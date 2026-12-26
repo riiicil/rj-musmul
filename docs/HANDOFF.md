@@ -6,27 +6,27 @@
 
 ## 1. Immediate Operational State
 
-- **Current Milestone**: Phase 2 Entry Remediation (`Sub-Phase 2.0a` `[COMPLETE]`, Next: `2.0b`)
+- **Current Milestone**: Phase 2 Entry Remediation (`Sub-Phase 2.0a` & `2.0b` `[COMPLETE]`, Next: `[OWNER CHECKPOINT 2.0]` -> `2.1`)
 - **Active Branch**: `task/deck-viewport-and-ui-polish`
-- **Latest Commit**: `fix(deck): guard blocked viewport, add pickers, and fix state ux` (after `dev` merge `a3ccb72`)
+- **Latest Commit**: `feat(ui): port rj custom components, tabbed settings, and motion` (after `2.0a` commit `59687ae`)
 - **Working Tree**: Clean upon commit
-- **Build / Test State**: `.\scripts\check.ps1` (`[CHECK_OK]`: `0` native emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc -p tsconfig.json` build, `91/91` core tests, `5/5` frontend tests, live headless Electron CDP smoke `[PASS]`, Spikes `S-01` & `S-04` `[GO]`)
+- **Build / Test State**: `.\scripts\check.ps1` (`[CHECK_OK]`: `0` native emoji across 85 files, `VERSION_OK 0.1.0-dev.0`, Electron `tsc -p tsconfig.json` build, `91/91` core tests, `6/6` frontend tests, live headless Electron CDP smoke `[PASS]`, Spikes `S-01` & `S-04` `[GO]`)
 
 ---
 
 ## 2. Active In-Flight Context
 
-Sub-Phase `2.0a` resolves findings `P1-01`, `P1-03`, `P1-04` (file pickers + actionable Xray install), `P1-08`, `P1-09`, `P1-11`, and `P1-13` on `task/deck-viewport-and-ui-polish` (branched from `dev` after Phase 1 merge `a3ccb72`). `DeckManager` now skips creating/attaching native `WebContentsView` instances when `!routeOpen`, sets `#07080a` background on views, detaches and records errors on main-frame `did-fail-load` (ignoring subframes and `-3`), clears `activeAccountId` when sleeping a blocked account without a view, and exposes `syncAccountRouteOpen`/`markScopeViewsNeedReload` wired into `main.ts` (`hybridRouter.onStatusChange`, `account:activate`, `account:navigate`, `network:*`).
+Sub-Phase `2.0b` resolves findings `P1-02`, `P1-04` (custom controls + dark scrollbars), `P1-05`, `P1-06`, `P1-07`, `P1-10`, and `P1-12` on `task/deck-viewport-and-ui-polish` with zero backend/IPC/preload-muse changes. Ported RJ Suite primitives: `CustomSelect` (searchable for 25+ options or `data-searchable="true"`, smart dropup, balanced overlay guard callbacks for `DeckBoundsController`), `enhanceNumberStepper` (`clampStepValue`, boundary disabling), `modal_focus.js` (focus trap + Escape + focus restoration), and `settings_autosave.js` (`createDebouncedSaver` + `registerSettingsFlusher`). Standardized `dialog_modal.js` into `.rc-modal-backdrop` (`backdrop-filter: blur(4px)`), `.rc-modal-header` (title + close `X`), `.rc-modal-body`, `.rc-modal-footer` with fixed `sm`/`md`/`lg` tiers (`420px`/`520px`/`680px`), Escape handling that closes nested `CustomSelect` before closing the modal, and exit animations gated behind `prefers-reduced-motion` and DOM runtime checks.
 
-`electron/src/network/filePicker.ts` reads `.conf` and SSH key files strictly in Main Process without leaking absolute paths, and `installXrayBinary` in `electron/src/network/sidecarManager.ts` downloads pinned Xray releases with pre-extraction SHA-256 verification and sidecar `.sha256` digests. On the frontend, `deck.js` renders `Blocked` (`badge--err`) instead of `Ready` when `!routeOpen`, toggles `.is-active`/`aria-pressed`/icon swap on Pin and Sleep with `.is-sleeping` row dimming, adds a dark `loadError` retry card, adds `.conf` file picking, and patches `#deckListRegion` in place so `#deckSearchInput` keeps focus. `settings.js` adds `.conf`/SSH key pickers, actionable `Install Xray`, `settingsDirty` tracking, and in-place `patchSettingsLiveStatus` so background IPC pushes never wipe unsaved form inputs. `.gitignore` now ignores `electron/resources/tools/*` so downloaded `.sha256` digests stay untracked.
+Updated `reset.css` (dark thin scrollbars, `user-select: text` on inputs/textareas, expanded `:focus-visible`, `.tabular-nums`/`.mono`), `components.css` (`.rj-checkbox`, `.rj-switch`, `.rj-segment-group`, `.rj-select-*`, `.rj-stepper`, `@keyframes` for modals/toasts/dropdowns/routes, utility classes, `prefers-reduced-motion`), `layout.css` (route fade + nav press feedback), and `pages.css` (Deck 2-line wrapped route meta, 4-col filter strip, unified `.deck-zoom-bar`, collapsible `.drawer-quick-card`, centered 4-tab Settings shell at `max-width: 760px`). Removed all inline `style="..."` attributes from `deck.js` and `settings.js`, converted Settings into 4 centered tabs (`network`, `privacy`, `workspace`, `backup`) with disabled Custom Timezone/Language in `auto` mode and debounced auto-save, and verified everything with `scripts/check.ps1` and live headless Electron CDP smoke checks.
 
 ---
 
 ## 3. Actionable Next Steps for Incoming Agent
 
-1. **Step 1 (Sub-Phase `2.0b`)**: Implement `feat(ui): port rj custom components, tabbed settings, and motion` on `task/deck-viewport-and-ui-polish` (covering `P1-02`, `P1-04` custom controls + dark scrollbars, `P1-05`, `P1-06`, `P1-07`, `P1-10`, `P1-12`).
-2. **Step 2 (`[OWNER CHECKPOINT 2.0]`)**: Pause for live visual sign-off on dark fail-closed viewport, `muse.ai` login, custom controls, tabbed Settings, and micro-interactions before merging `task/deck-viewport-and-ui-polish` into `dev`.
-3. **Step 3 (Pre-Phase 2 Spike `S-02` & Sub-Phase `2.1`)**: Branch `task/direct-gateway-workforce-studio` from `dev` and port the `muse4ai` Noise XX + Protobuf Direct Gateway (`gateway/` + `workforce/lease.ts`).
+1. **Step 1 (`[OWNER CHECKPOINT 2.0]`)**: Pause for live visual sign-off on dark fail-closed viewport, `muse.ai` login (Direct opt-in or WireGuard `.conf` via file picker), custom controls, tabbed Settings, and micro-interactions before merging `task/deck-viewport-and-ui-polish` into `dev`.
+2. **Step 2 (Pre-Phase 2 Spike `S-02` & Sub-Phase `2.1`)**: Branch `task/direct-gateway-workforce-studio` from `dev` and port the `muse4ai` Noise XX + Protobuf Direct Gateway (`gateway/` + `workforce/lease.ts`).
+3. **Step 3 (Environment Quirk)**: When spawning Electron directly for CDP smoke tests in this shell, delete `ELECTRON_RUN_AS_NODE` from child env and launch `electron/node_modules/electron/dist/electron.exe`.
 
 ---
 
@@ -56,7 +56,8 @@ Sub-Phase `2.0a` resolves findings `P1-01`, `P1-03`, `P1-04` (file pickers + act
 
 | Session | Date | Branch | Commit | Summary | Next Focus |
 | :---: | :---: | :--- | :---: | :--- | :--- |
-| 10 | 2026-12-26 | `task/deck-viewport-and-ui-polish` | *(pending)* | Sub-Phase `2.0a`: guarded blocked viewport (`#07080a`, `did-fail-load`), added OS `.conf`/SSH key pickers + `installXrayBinary`, fixed Pin/Sleep active states & `Blocked` badge, preserved `#deckSearchInput` focus & dirty Settings edits, ignored `electron/resources/tools/*` (`91/91` core, `5/5` frontend, CDP smoke `[PASS]`) | Sub-Phase `2.0b` |
+| 11 | 2026-12-26 | `task/deck-viewport-and-ui-polish` | *(pending)* | Sub-Phase `2.0b`: ported `CustomSelect` (overlay guard + searchable), `enhanceNumberStepper`, `modal_focus.js`, `settings_autosave.js`; standardized `sm`/`md`/`lg` modals with blur & focus trap; converted Settings to centered 4-tab auto-save shell; polished Deck zoom bar/segments/meta; removed inline styles; added reduced-motion `@keyframes` (`91/91` core, `6/6` frontend, CDP smoke `[PASS]`) | `[OWNER CHECKPOINT 2.0]` -> `2.1` |
+| 10 | 2026-12-26 | `task/deck-viewport-and-ui-polish` | `59687ae` | Sub-Phase `2.0a`: guarded blocked viewport (`#07080a`, `did-fail-load`), added OS `.conf`/SSH key pickers + `installXrayBinary`, fixed Pin/Sleep active states & `Blocked` badge, preserved `#deckSearchInput` focus & dirty Settings edits, ignored `electron/resources/tools/*` (`91/91` core, `5/5` frontend, CDP smoke `[PASS]`) | Sub-Phase `2.0b` |
 | 09 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `bed53c7` | Fixed dev-mode `frontend/` (`404 Not Found`) and `electron/resources/tools/` (`wireproxy.exe`) lookup via `electron/src/paths.ts`, merged Phase 1 to `dev` at `a3ccb72` | Sub-Phase `2.0a` |
 | 08 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `c26c1ca` | Added `AsyncVault`, `ipProbe.ts`, `backup.ts`, wired `HybridNetworkRouter`/hotkeys/IPC into `main.ts`/`preload.ts`, built `deck.js` & upgraded `settings.js` + 7 core & 2 frontend tests (`83/83` core, `4/4` frontend) | `[OWNER CHECKPOINT 1]` |
 | 07 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `3347f80` | Added SQLite schema v2, `organize.ts`, `radar.ts`, `autoapprove.ts`, wired `DeckManager`/`main.ts` + 22 new unit tests (`76/76` core, `2/2` frontend) | Sub-Phase `1.5` |

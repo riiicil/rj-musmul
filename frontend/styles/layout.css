@@ -127,7 +127,11 @@
     align-items: center;
     justify-content: center;
     color: var(--text-muted);
-    transition: background-color var(--transition-fast), color var(--transition-fast);
+    transition: background-color var(--transition-fast), color var(--transition-fast), transform 100ms ease;
+  }
+
+  .nav-btn:active {
+    transform: scale(0.95);
   }
 
   .nav-btn:hover {
@@ -147,6 +151,20 @@
     overflow: auto;
     padding: 20px;
     background: var(--bg-canvas);
+  }
+
+  .page-stage > * {
+    animation: rjRouteFadeIn 150ms ease-out;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .nav-btn:active {
+      transform: none;
+    }
+
+    .page-stage > * {
+      animation: none;
+    }
   }
 
   .hud-footer {

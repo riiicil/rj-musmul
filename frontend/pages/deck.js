@@ -1,3 +1,4 @@
+import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
 import { showToast } from '../components/toast.js';
@@ -58,25 +59,31 @@ function routeBadgeInfo(account, globalPhase) {
 function globalPhaseMeta(routeGlobal) {
   const phase = routeGlobal?.phase || 'off';
   if (phase === 'connected') {
+    const exitText = routeGlobal?.exitIp ? `Exit ${routeGlobal.exitIp}` : 'Verified route';
     return {
       dot: 'status-dot status-dot--ok',
       title: routeGlobal?.countryHint
         ? `VPN: ${routeGlobal.countryHint} (${routeGlobal.label})`
         : `VPN: ${routeGlobal?.label || 'Connected'}`,
-      meta: routeGlobal?.exitIp ? `Exit ${routeGlobal.exitIp}` : 'Verified route'
+      meta: exitText,
+      fullMeta: exitText
     };
   }
   if (phase === 'connecting') {
     return {
       dot: 'status-dot status-dot--warn',
       title: `Connecting: ${routeGlobal?.label || 'Route'}`,
-      meta: 'Verifying exit IP...'
+      meta: 'Verifying exit IP...',
+      fullMeta: 'Verifying exit IP...'
     };
   }
+  const full = routeGlobal?.error || 'Fail-closed until a VPN/proxy is verified';
+  const concise = routeGlobal?.error || 'Fail-closed until VPN/proxy verified';
   return {
     dot: 'status-dot status-dot--err',
     title: 'Route: Blocked',
-    meta: routeGlobal?.error || 'Fail-closed until a VPN/proxy is verified'
+    meta: concise,
+    fullMeta: full
   };
 }
 
@@ -131,7 +138,7 @@ export function openNetworkDrawerModal(snapshotInput) {
 
   openFormModal({
     title: 'Network Route Drawer',
-    wide: true,
+    size: 'lg',
     onOpenChange: overlayHook,
     renderContent: (body, close) => {
       const statusCard = document.createElement('div');
@@ -148,7 +155,7 @@ export function openNetworkDrawerModal(snapshotInput) {
         <div class="field-hint" id="drawerGlobalMeta"></div>
       `;
       statusCard.querySelector('#drawerGlobalTitle').textContent = meta.title;
-      statusCard.querySelector('#drawerGlobalMeta').textContent = meta.meta;
+      statusCard.querySelector('#drawerGlobalMeta').textContent = meta.fullMeta;
 
       if (routeGlobal.phase === 'connected' || routeGlobal.phase === 'connecting') {
         const discBtn = document.createElement('button');
@@ -212,37 +219,56 @@ export function openNetworkDrawerModal(snapshotInput) {
         body.appendChild(list);
       }
 
-      const quickWrap = document.createElement('div');
-      quickWrap.style.marginTop = '8px';
-      quickWrap.innerHTML = `
-        <div class="field-label" style="margin-bottom:6px;">Quick Import WireGuard (.conf)</div>
-        <div class="field-row">
-          <div class="field-group">
-            <label class="field-label" for="drawerWgLabel">Label</label>
-            <input class="field-input" id="drawerWgLabel" type="text" placeholder="SG WireGuard" />
+      const quickExpandedDefault = profiles.length === 0;
+      const quickCard = document.createElement('div');
+      quickCard.className = 'drawer-quick-card mt-sm';
+      quickCard.innerHTML = `
+        <div class="drawer-quick-header">
+          <span class="field-label">Quick Import WireGuard (.conf)</span>
+          <button type="button" class="btn btn--ghost btn--sm" id="drawerQuickImportToggleBtn" aria-expanded="${quickExpandedDefault ? 'true' : 'false'}">
+            ${quickExpandedDefault ? 'Hide' : 'Show'}
+          </button>
+        </div>
+        <div class="drawer-quick-body" id="drawerQuickImportBody"${quickExpandedDefault ? '' : ' hidden'}>
+          <div class="field-row">
+            <div class="field-group">
+              <label class="field-label" for="drawerWgLabel">Label</label>
+              <input class="field-input" id="drawerWgLabel" type="text" placeholder="SG WireGuard" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="drawerWgCountry">Country Hint</label>
+              <input class="field-input" id="drawerWgCountry" type="text" placeholder="SG" />
+            </div>
           </div>
           <div class="field-group">
-            <label class="field-label" for="drawerWgCountry">Country Hint</label>
-            <input class="field-input" id="drawerWgCountry" type="text" placeholder="SG" />
+            <div class="field-label-row">
+              <label class="field-label" for="drawerWgConf">Config Body</label>
+              <button type="button" class="btn btn--sm" id="drawerPickWgBtn">${ICONS.file} Load .conf File</button>
+            </div>
+            <textarea class="field-textarea" id="drawerWgConf" placeholder="[Interface]\nPrivateKey = ...\n[Peer]\nPublicKey = ...\nEndpoint = ..."></textarea>
           </div>
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="drawerWgConf">Config Body</label>
-          <textarea class="field-textarea" id="drawerWgConf" placeholder="[Interface]\nPrivateKey = ...\n[Peer]\nPublicKey = ...\nEndpoint = ..."></textarea>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="btn btn--sm" id="drawerPickWgBtn">${ICONS.file} Load .conf File</button>
-          <button type="button" class="btn btn--sm" id="drawerImportWgBtn">Save WireGuard Profile</button>
+          <div class="drawer-quick-actions">
+            <span class="field-hint">Stored strictly inside the OS-encrypted vault.</span>
+            <button type="button" class="btn btn--primary btn--sm" id="drawerImportWgBtn">Save WireGuard Profile</button>
+          </div>
         </div>
       `;
-      quickWrap.querySelector('#drawerPickWgBtn').addEventListener('click', async () => {
+      const toggleBtn = quickCard.querySelector('#drawerQuickImportToggleBtn');
+      const quickBody = quickCard.querySelector('#drawerQuickImportBody');
+      toggleBtn.addEventListener('click', () => {
+        const nextHidden = !quickBody.hidden;
+        quickBody.hidden = nextHidden;
+        toggleBtn.textContent = nextHidden ? 'Show' : 'Hide';
+        toggleBtn.setAttribute('aria-expanded', nextHidden ? 'false' : 'true');
+      });
+      quickCard.querySelector('#drawerPickWgBtn').addEventListener('click', async () => {
         try {
           const picked = await networkApi.pickWireguardFile();
           if (!picked || picked.canceled) {
             return;
           }
-          quickWrap.querySelector('#drawerWgConf').value = picked.content || '';
-          const labelInput = quickWrap.querySelector('#drawerWgLabel');
+          quickCard.querySelector('#drawerWgConf').value = picked.content || '';
+          const labelInput = quickCard.querySelector('#drawerWgLabel');
           if (!labelInput.value.trim() && picked.suggestedLabel) {
             labelInput.value = picked.suggestedLabel;
           }
@@ -251,11 +277,11 @@ export function openNetworkDrawerModal(snapshotInput) {
           showToast(String(err?.message || err), 'err');
         }
       });
-      quickWrap.querySelector('#drawerImportWgBtn').addEventListener('click', async () => {
+      quickCard.querySelector('#drawerImportWgBtn').addEventListener('click', async () => {
         try {
-          const label = quickWrap.querySelector('#drawerWgLabel').value.trim();
-          const countryHint = quickWrap.querySelector('#drawerWgCountry').value.trim();
-          const confText = quickWrap.querySelector('#drawerWgConf').value;
+          const label = quickCard.querySelector('#drawerWgLabel').value.trim();
+          const countryHint = quickCard.querySelector('#drawerWgCountry').value.trim();
+          const confText = quickCard.querySelector('#drawerWgConf').value;
           await networkApi.importWireguard({ label, countryHint, confText });
           showToast('WireGuard profile saved to encrypted vault.', 'ok');
           close();
@@ -264,7 +290,7 @@ export function openNetworkDrawerModal(snapshotInput) {
           showToast(String(err?.message || err), 'err');
         }
       });
-      body.appendChild(quickWrap);
+      body.appendChild(quickCard);
     }
   });
 }
@@ -272,6 +298,7 @@ export function openNetworkDrawerModal(snapshotInput) {
 function openCreateAccountModal(folders, profiles) {
   openFormModal({
     title: 'Add Muse Account',
+    size: 'md',
     submitLabel: 'Create Account',
     onOpenChange: overlayHook,
     renderContent: (body) => {
@@ -287,13 +314,13 @@ function openCreateAccountModal(folders, profiles) {
         <div class="field-row">
           <div class="field-group">
             <label class="field-label" for="accFolderSelect">Folder</label>
-            <select class="field-select" id="accFolderSelect">
+            <select class="field-select rj-select" id="accFolderSelect">
               <option value="">Ungrouped</option>
             </select>
           </div>
           <div class="field-group">
             <label class="field-label" for="accRouteModeSelect">Route Mode</label>
-            <select class="field-select" id="accRouteModeSelect">
+            <select class="field-select rj-select" id="accRouteModeSelect">
               <option value="global_vpn">Global VPN (Fail-Closed)</option>
               <option value="account_proxy">Per-Account Proxy/Tunnel</option>
               <option value="direct">Direct (Opt-In, No Proxy)</option>
@@ -302,7 +329,7 @@ function openCreateAccountModal(folders, profiles) {
         </div>
         <div class="field-group">
           <label class="field-label" for="accProfileSelect">Per-Account Profile (Optional)</label>
-          <select class="field-select" id="accProfileSelect">
+          <select class="field-select rj-select" id="accProfileSelect">
             <option value="">None</option>
           </select>
         </div>
@@ -321,6 +348,7 @@ function openCreateAccountModal(folders, profiles) {
         opt.textContent = `${p.label} (${p.kind})`;
         profSel.appendChild(opt);
       }
+      CustomSelect.initAll(body, { onOpenChange: overlayHook });
     },
     onSubmit: async (body) => {
       const name = body.querySelector('#accNameInput').value.trim();
@@ -341,6 +369,7 @@ function openCreateAccountModal(folders, profiles) {
 function openAccountOptionsModal(account, folders, profiles) {
   openFormModal({
     title: `Account Options: ${account.name}`,
+    size: 'md',
     submitLabel: 'Save Changes',
     onOpenChange: overlayHook,
     renderContent: (body, close) => {
@@ -352,13 +381,13 @@ function openAccountOptionsModal(account, folders, profiles) {
         <div class="field-row">
           <div class="field-group">
             <label class="field-label" for="editAccFolder">Folder</label>
-            <select class="field-select" id="editAccFolder">
+            <select class="field-select rj-select" id="editAccFolder">
               <option value="">Ungrouped</option>
             </select>
           </div>
           <div class="field-group">
             <label class="field-label" for="editAccRouteMode">Route Mode</label>
-            <select class="field-select" id="editAccRouteMode">
+            <select class="field-select rj-select" id="editAccRouteMode">
               <option value="global_vpn">Global VPN (Fail-Closed)</option>
               <option value="account_proxy">Per-Account Proxy/Tunnel</option>
               <option value="direct">Direct (Opt-In, No Proxy)</option>
@@ -367,11 +396,11 @@ function openAccountOptionsModal(account, folders, profiles) {
         </div>
         <div class="field-group">
           <label class="field-label" for="editAccProfile">Per-Account Profile</label>
-          <select class="field-select" id="editAccProfile">
+          <select class="field-select rj-select" id="editAccProfile">
             <option value="">None</option>
           </select>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+        <div class="inline-actions mt-sm">
           <button type="button" class="btn btn--sm" id="applyRouteNowBtn">Apply Route Now</button>
           <button type="button" class="btn btn--danger btn--sm" id="deleteAccBtn">Delete Account</button>
         </div>
@@ -397,6 +426,8 @@ function openAccountOptionsModal(account, folders, profiles) {
         profSel.appendChild(opt);
       }
       profSel.value = account.routeProfileId || '';
+
+      CustomSelect.initAll(body, { onOpenChange: overlayHook });
 
       body.querySelector('#applyRouteNowBtn').addEventListener('click', async () => {
         try {
@@ -426,7 +457,7 @@ function openAccountOptionsModal(account, folders, profiles) {
       });
 
       body.querySelector('#deleteAccBtn').addEventListener('click', () => {
-        close();
+        close({ immediate: true });
         openConfirmModal({
           title: 'Delete Account',
           body: `Remove "${account.name}" from the Deck? Local browser cookies remain isolated in its partition.`,
@@ -468,7 +499,7 @@ function openDecisionInboxModal(snapshot) {
 
   openFormModal({
     title: 'Decision Inbox & Auto-Approve',
-    wide: true,
+    size: 'lg',
     onOpenChange: overlayHook,
     renderContent: (body, close) => {
       const notice = document.createElement('div');
@@ -481,19 +512,21 @@ function openDecisionInboxModal(snapshot) {
         const cfgCard = document.createElement('div');
         cfgCard.className = 'inbox-item';
         cfgCard.innerHTML = `
-          <div class="toggle-row">
+          <label class="toggle-row rc-settings-row-clickable">
             <span>Enable Auto-Approve for active account</span>
-            <input type="checkbox" id="aaEnabledChk" />
-          </div>
-          <div class="toggle-row">
+            <span class="rj-switch"><input type="checkbox" id="aaEnabledChk" /><span class="rj-switch-track"></span></span>
+          </label>
+          <label class="toggle-row rc-settings-row-clickable">
             <span>Low-risk Smart Mode</span>
-            <input type="checkbox" id="aaSmartChk" />
-          </div>
-          <div class="toggle-row">
+            <span class="rj-switch"><input type="checkbox" id="aaSmartChk" /><span class="rj-switch-track"></span></span>
+          </label>
+          <label class="toggle-row rc-settings-row-clickable">
             <span>I understand the heuristic selector warning</span>
-            <input type="checkbox" id="aaWarnedChk" />
+            <input type="checkbox" class="rj-checkbox" id="aaWarnedChk" />
+          </label>
+          <div class="inline-actions mt-sm">
+            <button type="button" class="btn btn--primary btn--sm" id="aaSaveBtn">Save Auto-Approve Rules</button>
           </div>
-          <button type="button" class="btn btn--primary btn--sm" id="aaSaveBtn">Save Auto-Approve Rules</button>
         `;
         cfgCard.querySelector('#aaEnabledChk').checked = Boolean(activeCfg.enabled);
         cfgCard.querySelector('#aaSmartChk').checked = Boolean(activeCfg.smart);
@@ -536,11 +569,11 @@ function openDecisionInboxModal(snapshot) {
           card.className = 'inbox-item';
           card.innerHTML = `
             <div class="deck-route-top">
-              <strong style="font-size:12px;"></strong>
+              <strong class="rc-toggle-title"></strong>
               <span class="badge ${item.checkout ? 'badge--err' : 'badge--warn'}">${item.checkout ? 'blocked-checkout' : escapeText(item.category || 'review')}</span>
             </div>
             <div class="field-hint"></div>
-            <div style="display:flex;gap:6px;">
+            <div class="inline-actions inline-actions--tight">
               <button type="button" class="btn btn--sm" data-dismiss="1">Dismiss</button>
             </div>
           `;
@@ -608,7 +641,7 @@ function renderAccountRow(account, globalPhase, folders, profiles) {
 
   if (account.weeklyUsedPct !== null && account.weeklyUsedPct !== undefined) {
     const usage = document.createElement('span');
-    usage.className = 'badge';
+    usage.className = 'badge tabular-nums';
     usage.textContent = `${account.weeklyUsedPct}%`;
     top.appendChild(usage);
   }
@@ -720,8 +753,7 @@ function renderAccountsTab(listEl, snap, state) {
 
   if (filtered.length === 0) {
     const empty = document.createElement('div');
-    empty.className = 'field-hint';
-    empty.style.padding = '8px';
+    empty.className = 'field-hint list-empty';
     empty.textContent = (snap.accounts || []).length === 0
       ? 'No accounts yet. Click + Account to create an isolated Muse partition.'
       : 'No accounts match your current search or filter.';
@@ -743,7 +775,8 @@ function renderAccountsTab(listEl, snap, state) {
     const toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'deck-folder-toggle';
-    toggle.innerHTML = `${folder.collapsed ? ICONS.chevronRight : ICONS.chevronDown} ${ICONS.folder} <span class="deck-folder-name"></span>`;
+    toggle.setAttribute('aria-expanded', folder.collapsed ? 'false' : 'true');
+    toggle.innerHTML = `<span class="deck-folder-chevron">${folder.collapsed ? ICONS.chevronRight : ICONS.chevronDown}</span> ${ICONS.folder} <span class="deck-folder-name"></span>`;
     toggle.querySelector('.deck-folder-name').textContent = `${folder.name} (${children.length})`;
     toggle.addEventListener('click', async () => {
       await organizeApi.setFolderCollapsed(folder.id, !folder.collapsed);
@@ -774,9 +807,12 @@ function renderAccountsTab(listEl, snap, state) {
     block.appendChild(header);
 
     if (!folder.collapsed) {
+      const itemsWrap = document.createElement('div');
+      itemsWrap.className = 'deck-folder-items';
       for (const acc of children) {
-        block.appendChild(renderAccountRow(acc, globalPhase, folders, profiles));
+        itemsWrap.appendChild(renderAccountRow(acc, globalPhase, folders, profiles));
       }
+      block.appendChild(itemsWrap);
     }
     listEl.appendChild(block);
   }
@@ -797,7 +833,7 @@ function renderProjectsTab(listEl, snap) {
     banner.innerHTML = '<div>Tracking new side chat (/thread/new)...</div>';
     const cancelBtn = document.createElement('button');
     cancelBtn.type = 'button';
-    cancelBtn.className = 'btn btn--sm';
+    cancelBtn.className = 'btn btn--sm mt-sm';
     cancelBtn.textContent = 'Cancel';
     cancelBtn.addEventListener('click', async () => {
       await organizeApi.cancelNewSideChat();
@@ -809,8 +845,7 @@ function renderProjectsTab(listEl, snap) {
 
   if (projects.length === 0) {
     const empty = document.createElement('div');
-    empty.className = 'field-hint';
-    empty.style.padding = '8px';
+    empty.className = 'field-hint list-empty';
     empty.textContent = 'No projects yet. Group saved side chats and decision notes by project.';
     listEl.appendChild(empty);
     return;
@@ -825,7 +860,8 @@ function renderProjectsTab(listEl, snap) {
     const toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'deck-folder-toggle';
-    toggle.innerHTML = `${proj.collapsed ? ICONS.chevronRight : ICONS.chevronDown} <span class="deck-folder-name"></span>`;
+    toggle.setAttribute('aria-expanded', proj.collapsed ? 'false' : 'true');
+    toggle.innerHTML = `<span class="deck-folder-chevron">${proj.collapsed ? ICONS.chevronRight : ICONS.chevronDown}</span> <span class="deck-folder-name"></span>`;
     toggle.querySelector('.deck-folder-name').textContent = `${proj.name} (${(proj.chats || []).length})`;
     toggle.addEventListener('click', async () => {
       await organizeApi.setProjectCollapsed(proj.id, !proj.collapsed);
@@ -843,6 +879,7 @@ function renderProjectsTab(listEl, snap) {
     addChatBtn.addEventListener('click', () => {
       openFormModal({
         title: `Add Side Chat to ${proj.name}`,
+        size: 'sm',
         submitLabel: 'Save Chat',
         onOpenChange: overlayHook,
         renderContent: (body) => {
@@ -857,7 +894,7 @@ function renderProjectsTab(listEl, snap) {
             </div>
             <div class="field-group">
               <label class="field-label" for="scAcc">Account</label>
-              <select class="field-select" id="scAcc"></select>
+              <select class="field-select rj-select" id="scAcc"></select>
             </div>
           `;
           const sel = body.querySelector('#scAcc');
@@ -867,6 +904,7 @@ function renderProjectsTab(listEl, snap) {
             opt.textContent = a.name;
             sel.appendChild(opt);
           }
+          CustomSelect.initAll(body, { onOpenChange: overlayHook });
         },
         onSubmit: async (body) => {
           const title = body.querySelector('#scTitle').value.trim();
@@ -890,6 +928,7 @@ function renderProjectsTab(listEl, snap) {
     addNoteBtn.addEventListener('click', () => {
       openFormModal({
         title: `New Decision Note (${proj.name})`,
+        size: 'sm',
         submitLabel: 'Add Note',
         onOpenChange: overlayHook,
         renderContent: (body) => {
@@ -935,14 +974,14 @@ function renderProjectsTab(listEl, snap) {
     block.appendChild(header);
 
     if (!proj.collapsed) {
+      const itemsWrap = document.createElement('div');
+      itemsWrap.className = 'deck-folder-items';
       for (const chat of proj.chats || []) {
         const chatRow = document.createElement('div');
         chatRow.className = 'deck-chat-row';
         const titleSpan = document.createElement('span');
+        titleSpan.className = 'truncate';
         titleSpan.textContent = chat.title;
-        titleSpan.style.overflow = 'hidden';
-        titleSpan.style.textOverflow = 'ellipsis';
-        titleSpan.style.whiteSpace = 'nowrap';
         chatRow.appendChild(titleSpan);
         const delChat = document.createElement('button');
         delChat.type = 'button';
@@ -963,7 +1002,7 @@ function renderProjectsTab(listEl, snap) {
           await navigateAccount(targetId, 'url', chat.url);
           await refreshDeck();
         });
-        block.appendChild(chatRow);
+        itemsWrap.appendChild(chatRow);
       }
 
       for (const note of proj.decisions || []) {
@@ -981,8 +1020,9 @@ function renderProjectsTab(listEl, snap) {
         });
         noteRow.appendChild(text);
         noteRow.appendChild(delNote);
-        block.appendChild(noteRow);
+        itemsWrap.appendChild(noteRow);
       }
+      block.appendChild(itemsWrap);
     }
 
     listEl.appendChild(block);
@@ -1008,15 +1048,15 @@ function renderDeckViewport(viewport, snap) {
 
   if (!activeAccount) {
     card.innerHTML = `
-      <div style="display:flex;align-items:center;gap:8px;color:var(--accent-text);">
+      <div class="vp-card-head vp-card-head--accent">
         ${ICONS.deck}
         <strong>Isolated Multi-Account Deck</strong>
       </div>
-      <p style="color:var(--text-secondary);font-size:12.5px;">
+      <p class="vp-card-copy">
         Add your first Muse account to create an isolated browser partition with fail-closed
         routing, privacy spoofing, smart downloads, and heuristic agent radar.
       </p>
-      <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap;">
+      <div class="vp-card-actions">
         <button type="button" class="btn btn--primary" id="vpAddAccountBtn">Add Account</button>
         <button type="button" class="btn" id="vpOpenNetworkBtn">Open Network Drawer</button>
       </div>
@@ -1029,14 +1069,16 @@ function renderDeckViewport(viewport, snap) {
     });
   } else if (activeAccount.sleeping) {
     card.innerHTML = `
-      <div style="display:flex;align-items:center;gap:8px;color:var(--text-ink);">
+      <div class="vp-card-head">
         ${ICONS.moon}
         <strong id="vpSleepTitle"></strong>
       </div>
-      <p style="color:var(--text-secondary);font-size:12.5px;">
+      <p class="vp-card-copy">
         This account partition is hibernated to conserve memory.
       </p>
-      <button type="button" class="btn btn--primary" id="vpWakeBtn">Wake Account</button>
+      <div class="vp-card-actions">
+        <button type="button" class="btn btn--primary" id="vpWakeBtn">Wake Account</button>
+      </div>
     `;
     card.querySelector('#vpSleepTitle').textContent = `${activeAccount.name} is sleeping`;
     card.querySelector('#vpWakeBtn').addEventListener('click', async () => {
@@ -1045,15 +1087,15 @@ function renderDeckViewport(viewport, snap) {
     });
   } else if (!activeAccount.routeOpen) {
     card.innerHTML = `
-      <div style="display:flex;align-items:center;gap:8px;color:var(--status-red);">
+      <div class="vp-card-head vp-card-head--err">
         ${ICONS.shield}
         <strong>Route Blocked (Fail-Closed)</strong>
       </div>
-      <p style="color:var(--text-secondary);font-size:12.5px;">
+      <p class="vp-card-copy">
         Traffic for this account is pinned to 127.0.0.1:9 so your real IP cannot leak.
         Connect a verified VPN or proxy profile, or explicitly opt into Direct mode.
       </p>
-      <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap;">
+      <div class="vp-card-actions">
         <button type="button" class="btn btn--primary" id="vpConnectRouteBtn">Open Network Drawer</button>
         <button type="button" class="btn btn--danger" id="vpOptInDirectBtn">Opt-In Direct</button>
       </div>
@@ -1077,12 +1119,12 @@ function renderDeckViewport(viewport, snap) {
     });
   } else if (activeAccount.loadError) {
     card.innerHTML = `
-      <div style="display:flex;align-items:center;gap:8px;color:var(--status-red);">
+      <div class="vp-card-head vp-card-head--err">
         ${ICONS.shield}
         <strong>Failed to load Muse</strong>
       </div>
-      <p style="color:var(--text-secondary);font-size:12.5px;" id="vpLoadErrorDetail"></p>
-      <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap;">
+      <p class="vp-card-copy" id="vpLoadErrorDetail"></p>
+      <div class="vp-card-actions">
         <button type="button" class="btn btn--primary" id="vpRetryLoadBtn">Retry Load</button>
         <button type="button" class="btn" id="vpOpenNetworkBtn">Open Network Drawer</button>
       </div>
@@ -1097,11 +1139,11 @@ function renderDeckViewport(viewport, snap) {
     });
   } else {
     card.innerHTML = `
-      <div style="display:flex;align-items:center;gap:8px;color:var(--status-green);">
+      <div class="vp-card-head vp-card-head--ok">
         ${ICONS.globe}
         <strong id="vpReadyTitle"></strong>
       </div>
-      <p style="color:var(--text-secondary);font-size:12.5px;">
+      <p class="vp-card-copy">
         Verified route active. Native WebContentsView overlays this region and automatically
         detaches whenever any modal, drawer, or non-Deck route opens.
       </p>
@@ -1183,6 +1225,7 @@ export function patchDeckLive(snapInput, stateInput) {
   const metaEl = document.getElementById('deckRouteMeta');
   if (metaEl) {
     metaEl.textContent = routeMeta.meta;
+    metaEl.title = routeMeta.fullMeta;
   }
 
   const listEl = document.getElementById('deckListRegion');
@@ -1237,12 +1280,15 @@ export function renderDeckPage(container, stateInput) {
     <div class="deck-route-meta" id="deckRouteMeta"></div>
   `;
   routeCard.querySelector('#deckRouteTitle').textContent = routeMeta.title;
-  routeCard.querySelector('#deckRouteMeta').textContent = routeMeta.meta;
+  const metaNode = routeCard.querySelector('#deckRouteMeta');
+  metaNode.textContent = routeMeta.meta;
+  metaNode.title = routeMeta.fullMeta;
   routeCard.querySelector('#deckOpenNetworkBtn').addEventListener('click', () => {
     openNetworkDrawerModal(getState().deckSnapshot || snap);
   });
   sidebar.appendChild(routeCard);
 
+  const isProjectsTab = st.deckSidebarTab === 'projects';
   const controls = document.createElement('div');
   controls.className = 'deck-controls';
   controls.innerHTML = `
@@ -1251,9 +1297,9 @@ export function renderDeckPage(container, stateInput) {
       <input type="text" class="field-input deck-search-input" id="deckSearchInput" placeholder="Search accounts..." />
     </div>
     <div class="deck-tabs">
-      <div style="display:flex;gap:3px;">
-        <button type="button" class="pill-tab ${st.deckSidebarTab !== 'projects' ? 'is-active' : ''}" id="deckTabAccounts">Accounts</button>
-        <button type="button" class="pill-tab ${st.deckSidebarTab === 'projects' ? 'is-active' : ''}" id="deckTabProjects">Projects</button>
+      <div class="rj-segment-group" role="tablist" aria-label="Deck view">
+        <button type="button" role="tab" class="rj-segment-btn ${!isProjectsTab ? 'active is-active' : ''}" id="deckTabAccounts" aria-selected="${!isProjectsTab ? 'true' : 'false'}">Accounts</button>
+        <button type="button" role="tab" class="rj-segment-btn ${isProjectsTab ? 'active is-active' : ''}" id="deckTabProjects" aria-selected="${isProjectsTab ? 'true' : 'false'}">Projects</button>
       </div>
     </div>
     <div class="deck-filter-row" id="deckFilterRow">
@@ -1295,7 +1341,7 @@ export function renderDeckPage(container, stateInput) {
       }
     });
   }
-  if (st.deckSidebarTab === 'projects') {
+  if (isProjectsTab) {
     controls.querySelector('#deckFilterRow').hidden = true;
   }
   sidebar.appendChild(controls);
@@ -1308,16 +1354,16 @@ export function renderDeckPage(container, stateInput) {
 
   const footer = document.createElement('div');
   footer.className = 'deck-sidebar-footer';
-  if (st.deckSidebarTab === 'projects') {
+  if (isProjectsTab) {
     const addProjBtn = document.createElement('button');
     addProjBtn.type = 'button';
-    addProjBtn.className = 'btn btn--sm btn--primary';
+    addProjBtn.className = 'btn btn--sm btn--primary flex-1';
     addProjBtn.id = 'deckAddProjectBtn';
     addProjBtn.innerHTML = `${ICONS.plus} Project`;
-    addProjBtn.style.flex = '1';
     addProjBtn.addEventListener('click', () => {
       openFormModal({
         title: 'Create Project',
+        size: 'sm',
         submitLabel: 'Create',
         onOpenChange: overlayHook,
         renderContent: (body) => {
@@ -1345,6 +1391,7 @@ export function renderDeckPage(container, stateInput) {
     addFolderBtn.addEventListener('click', () => {
       openFormModal({
         title: 'Create Folder',
+        size: 'sm',
         submitLabel: 'Create',
         onOpenChange: overlayHook,
         renderContent: (body) => {
@@ -1365,9 +1412,8 @@ export function renderDeckPage(container, stateInput) {
 
     const addAccBtn = document.createElement('button');
     addAccBtn.type = 'button';
-    addAccBtn.className = 'btn btn--sm btn--primary';
+    addAccBtn.className = 'btn btn--sm btn--primary flex-1';
     addAccBtn.id = 'deckAddAccountBtn';
-    addAccBtn.style.flex = '1';
     addAccBtn.innerHTML = `${ICONS.plus} Account`;
     addAccBtn.addEventListener('click', () => {
       const latestSnap = getState().deckSnapshot || snap;
@@ -1395,9 +1441,11 @@ export function renderDeckPage(container, stateInput) {
     <button type="button" class="btn btn--ghost btn--icon" id="tbForwardBtn" title="Forward">${ICONS.arrowRight}</button>
     <button type="button" class="btn btn--ghost btn--icon" id="tbReloadBtn" title="Reload">${ICONS.reload}</button>
     <div class="deck-url-bar" id="tbUrlBar"></div>
-    <button type="button" class="btn btn--sm" id="tbZoomOutBtn" title="Zoom out">-</button>
-    <button type="button" class="btn btn--sm" id="tbZoomResetBtn" title="Reset zoom">${zoomPct}%</button>
-    <button type="button" class="btn btn--sm" id="tbZoomInBtn" title="Zoom in">+</button>
+    <div class="deck-zoom-bar" role="group" aria-label="Page zoom">
+      <button type="button" class="deck-zoom-btn" id="tbZoomOutBtn" title="Zoom out" aria-label="Zoom out">${ICONS.minus}</button>
+      <button type="button" class="deck-zoom-btn deck-zoom-btn--reset" id="tbZoomResetBtn" title="Reset zoom">${zoomPct}%</button>
+      <button type="button" class="deck-zoom-btn" id="tbZoomInBtn" title="Zoom in" aria-label="Zoom in">${ICONS.plus}</button>
+    </div>
     <button type="button" class="btn btn--sm" id="tbInboxBtn">${ICONS.inbox} Inbox: ${pendingCount}</button>
   `;
   toolbar.querySelector('#tbUrlBar').textContent =

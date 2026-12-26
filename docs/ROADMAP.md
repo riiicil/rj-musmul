@@ -78,9 +78,9 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Preserve `#deckSearchInput` focus via `#deckListRegion` patching and protect dirty Settings edits via `patchSettingsLiveStatus` (`P1-08`, `P1-09`); ignore `electron/resources/tools/*` in `.gitignore` (`P1-13`).
 - [x] Gate: `scripts/check.ps1` (`91/91` core, `5/5` frontend) + headless CDP smoke `[CDP_SMOKE_20A_OK]`.
 
-##### Sub-Phase 2.0b — `feat(ui): port rj custom components, tabbed settings, and motion` `[PLANNED]`
-- [ ] Port RJ Suite `CustomSelect` (with overlay guard), `enhanceNumberStepper`, `.rj-switch`, `.rj-checkbox`, `.rj-segment-group`, dark scrollbars, centered top-tab Settings with debounced auto-save, structured modal tiers + focus trap, and micro-interactions (`P1-02`, `P1-04`, `P1-05`, `P1-06`, `P1-07`, `P1-10`, `P1-12`).
-- [ ] Gate: `node --test tests/frontend/*.test.mjs` + `scripts/check.ps1` + `[OWNER CHECKPOINT 2.0]`.
+##### Sub-Phase 2.0b — `feat(ui): port rj custom components, tabbed settings, and motion` `[COMPLETE]`
+- [x] Port RJ Suite `CustomSelect` (with overlay guard), `enhanceNumberStepper`, `.rj-switch`, `.rj-checkbox`, `.rj-segment-group`, dark scrollbars, centered top-tab Settings with debounced auto-save, structured modal tiers + focus trap, and micro-interactions (`P1-02`, `P1-04`, `P1-05`, `P1-06`, `P1-07`, `P1-10`, `P1-12`).
+- [x] Gate: `node --test tests/frontend/*.test.mjs` (`6/6`) + `scripts/check.ps1` (`[CHECK_OK]`, `91/91` core, `6/6` frontend) + headless CDP smoke `[PASS]` -> awaiting `[OWNER CHECKPOINT 2.0]`.
 
 #### Feature Branch (`task/direct-gateway-workforce-studio`)
 

@@ -16,6 +16,9 @@ export function showToast(message, tone = 'info') {
   el.textContent = String(message || '');
   region.appendChild(el);
   setTimeout(() => {
+    el.classList.add('is-leaving');
+  }, 2660);
+  setTimeout(() => {
     if (el.parentNode) {
       el.parentNode.removeChild(el);
     }

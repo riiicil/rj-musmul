@@ -316,12 +316,64 @@ export class ShimElement {
     }
   }
 
+  get tabIndex() {
+    const raw = this.getAttribute('tabindex');
+    if (raw === null) return this.tagName === 'BUTTON' || this.tagName === 'INPUT' || this.tagName === 'SELECT' || this.tagName === 'TEXTAREA' ? 0 : -1;
+    const n = Number(raw);
+    return Number.isNaN(n) ? -1 : n;
+  }
+
+  set tabIndex(val) {
+    this.setAttribute('tabindex', String(val));
+  }
+
+  get text() {
+    return this.textContent;
+  }
+
+  get options() {
+    if (this.tagName !== 'SELECT') return undefined;
+    return this.children.filter((c) => c.tagName === 'OPTION');
+  }
+
+  get selectedIndex() {
+    if (this.tagName !== 'SELECT') return -1;
+    const opts = this.options;
+    if (!opts.length) return -1;
+    if (this._value !== null) {
+      const idx = opts.findIndex((o) => String(o.value) === String(this._value));
+      if (idx !== -1) return idx;
+    }
+    const selIdx = opts.findIndex((o) => o.hasAttribute('selected'));
+    return selIdx !== -1 ? selIdx : 0;
+  }
+
+  set selectedIndex(idx) {
+    if (this.tagName !== 'SELECT') return;
+    const opts = this.options;
+    if (idx >= 0 && idx < opts.length) {
+      this._value = opts[idx].value;
+      this._attrs.set('value', this._value);
+    }
+  }
+
   get value() {
     if (this._value !== null) {
       return this._value;
     }
     if (this.tagName === 'TEXTAREA') {
       return this.textContent;
+    }
+    if (this.tagName === 'OPTION') {
+      return this.hasAttribute('value') ? this.getAttribute('value') : this.textContent;
+    }
+    if (this.tagName === 'SELECT') {
+      const opts = this.options;
+      if (opts.length > 0) {
+        const idx = opts.findIndex((o) => o.hasAttribute('selected'));
+        return opts[idx >= 0 ? idx : 0].value;
+      }
+      return '';
     }
     return '';
   }
@@ -503,15 +555,28 @@ export class ShimElement {
   }
 
   dispatchEvent(evt) {
-    const eventObj = evt && typeof evt === 'object' ? evt : { type: String(evt) };
-    if (!eventObj.target) {
-      eventObj.target = this;
+    let eventObj = evt && typeof evt === 'object' ? evt : { type: String(evt) };
+    if (typeof Event === 'function' && eventObj instanceof Event) {
+      eventObj = {
+        type: eventObj.type,
+        bubbles: Boolean(eventObj.bubbles),
+        target: this,
+        currentTarget: this,
+        preventDefault: () => eventObj.preventDefault(),
+        stopPropagation: () => eventObj.stopPropagation()
+      };
+    } else {
+      if (!eventObj.target) {
+        eventObj.target = this;
+      }
+      eventObj.currentTarget = this;
+      eventObj.preventDefault = eventObj.preventDefault || (() => {});
     }
-    eventObj.currentTarget = this;
-    eventObj.preventDefault = eventObj.preventDefault || (() => {});
     let propagationStopped = false;
+    const origStop = eventObj.stopPropagation;
     eventObj.stopPropagation = () => {
       propagationStopped = true;
+      origStop?.();
     };
 
     const set = this._listeners.get(eventObj.type);
@@ -613,6 +678,14 @@ export class ShimDocument {
 
   createElement(tagName) {
     return new ShimElement(tagName, this);
+  }
+
+  createElementNS(_ns, tagName) {
+    return new ShimElement(tagName, this);
+  }
+
+  contains(target) {
+    return this.body.contains(target);
   }
 
   getElementById(id) {

@@ -1,3 +1,5 @@
+import { initSteppers, syncStepper } from '../components/custom_controls.js';
+import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
 import { showToast } from '../components/toast.js';
@@ -10,7 +12,15 @@ import {
   networkApi,
   updateSettings
 } from '../services/ipc_bridge.js';
+import { createDebouncedSaver, registerSettingsFlusher } from '../services/settings_autosave.js';
 import { getState, setState } from '../state.js';
+
+const SETTINGS_TABS = Object.freeze([
+  { id: 'network', label: 'Network & Routing', icon: 'shield' },
+  { id: 'privacy', label: 'Privacy Isolation', icon: 'globe' },
+  { id: 'workspace', label: 'Workspace & Hotkeys', icon: 'keyboard' },
+  { id: 'backup', label: 'Backup & Diagnostics', icon: 'database' }
+]);
 
 function overlayHook(open) {
   void setModalOverlayDelta(open ? 1 : -1);
@@ -130,9 +140,8 @@ function renderGlobalDisconnectButton(wrap, routeGlobal) {
   if (routeGlobal?.phase === 'connected' || routeGlobal?.phase === 'connecting') {
     const discBtn = document.createElement('button');
     discBtn.type = 'button';
-    discBtn.className = 'btn btn--danger btn--sm';
+    discBtn.className = 'btn btn--danger btn--sm mt-md';
     discBtn.id = 'settingsDisconnectGlobalBtn';
-    discBtn.style.marginTop = '8px';
     discBtn.textContent = 'Disconnect Global Route';
     discBtn.addEventListener('click', async () => {
       await networkApi.disconnectGlobal();
@@ -202,6 +211,7 @@ export function patchSettingsLiveStatus(statusInput, deckSnapshotInput, settings
 function openImportWireguardModal() {
   openFormModal({
     title: 'Import WireGuard (.conf)',
+    size: 'md',
     submitLabel: 'Save Profile',
     onOpenChange: overlayHook,
     renderContent: (body) => {
@@ -217,7 +227,7 @@ function openImportWireguardModal() {
           </div>
         </div>
         <div class="field-group">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div class="field-label-row">
             <label class="field-label" for="wgConf">WireGuard Configuration</label>
             <button type="button" class="btn btn--sm" id="wgPickFileBtn">${ICONS.file} Load .conf File</button>
           </div>
@@ -255,6 +265,7 @@ function openImportWireguardModal() {
 function openImportXrayModal() {
   openFormModal({
     title: 'Import Xray Link (VLESS / VMess)',
+    size: 'md',
     submitLabel: 'Save Profile',
     onOpenChange: overlayHook,
     renderContent: (body) => {
@@ -289,6 +300,7 @@ function openImportXrayModal() {
 function openManualProxyModal() {
   openFormModal({
     title: 'Add SOCKS5 / HTTP Proxy',
+    size: 'md',
     submitLabel: 'Save Proxy',
     onOpenChange: overlayHook,
     renderContent: (body) => {
@@ -300,7 +312,7 @@ function openManualProxyModal() {
           </div>
           <div class="field-group">
             <label class="field-label" for="mpKind">Type</label>
-            <select class="field-select" id="mpKind">
+            <select class="field-select rj-select" id="mpKind">
               <option value="socks5">SOCKS5</option>
               <option value="http">HTTP CONNECT</option>
             </select>
@@ -313,7 +325,7 @@ function openManualProxyModal() {
           </div>
           <div class="field-group">
             <label class="field-label" for="mpPort">Port</label>
-            <input class="field-input" id="mpPort" type="number" placeholder="1080" />
+            <input class="field-input" id="mpPort" type="number" data-stepper="true" min="1" max="65535" step="1" value="1080" />
           </div>
         </div>
         <div class="field-row">
@@ -337,6 +349,8 @@ function openManualProxyModal() {
           </div>
         </div>
       `;
+      CustomSelect.initAll(body, { onOpenChange: overlayHook });
+      initSteppers(body);
     },
     onSubmit: async (body) => {
       await networkApi.saveManualProxy({
@@ -358,6 +372,7 @@ function openManualProxyModal() {
 function openSshProfileModal() {
   openFormModal({
     title: 'Add SSH SOCKS Tunnel',
+    size: 'md',
     submitLabel: 'Save SSH Profile',
     onOpenChange: overlayHook,
     renderContent: (body) => {
@@ -379,7 +394,7 @@ function openSshProfileModal() {
           </div>
           <div class="field-group">
             <label class="field-label" for="sshPort">Port</label>
-            <input class="field-input" id="sshPort" type="number" value="22" />
+            <input class="field-input" id="sshPort" type="number" data-stepper="true" min="1" max="65535" step="1" value="22" />
           </div>
         </div>
         <div class="field-group">
@@ -391,13 +406,14 @@ function openSshProfileModal() {
           <input class="field-input" id="sshKnownHosts" type="text" placeholder="vps.example.com ssh-ed25519 AAAA..." />
         </div>
         <div class="field-group">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div class="field-label-row">
             <label class="field-label" for="sshKey">Private Key PEM (optional if ssh-agent used)</label>
             <button type="button" class="btn btn--sm" id="sshPickKeyBtn">${ICONS.file} Load Key File</button>
           </div>
           <textarea class="field-textarea" id="sshKey" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
         </div>
       `;
+      initSteppers(body);
       body.querySelector('#sshPickKeyBtn').addEventListener('click', async () => {
         try {
           const picked = await networkApi.pickSshKeyFile();
@@ -431,6 +447,7 @@ function openBackupModal(mode) {
   const isExport = mode === 'export';
   openFormModal({
     title: isExport ? 'Export Encrypted Backup' : 'Import Encrypted Backup',
+    size: 'sm',
     submitLabel: isExport ? 'Export Backup' : 'Import Backup',
     onOpenChange: overlayHook,
     renderContent: (body) => {
@@ -499,253 +516,400 @@ export function renderSettingsPage(container, stateInput) {
   const snap = st?.deckSnapshot || { profiles: [], routeGlobal: null };
   const profiles = snap.profiles || [];
   const routeGlobal = snap.routeGlobal || { phase: 'off', label: 'Blocked' };
-
-  const header = document.createElement('div');
-  header.className = 'page-header';
-  header.innerHTML = `
-    <div>
-      <h1 class="page-title">Settings</h1>
-      <p class="page-subtitle">Hybrid routing profiles, privacy isolation, hotkeys, encrypted backup, and runtime diagnostics.</p>
-    </div>
-  `;
-  container.appendChild(header);
-
-  const stack = document.createElement('div');
-  stack.className = 'settings-stack';
+  const activeTab = SETTINGS_TABS.some((t) => t.id === st.settingsTab) ? st.settingsTab : 'network';
 
   setState({ settingsDirty: false });
 
-  // 1. Network Profiles & Hybrid Routing
-  const netCard = document.createElement('section');
-  netCard.className = 'card';
-  netCard.innerHTML = `
-    <div class="settings-section-head">
-      <div class="settings-section-title">${ICONS.shield} Network Profiles & Hybrid Routing</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <button type="button" class="btn btn--sm" id="setImportWgBtn">Import WireGuard</button>
-        <button type="button" class="btn btn--sm" id="setImportXrBtn">Import Xray</button>
-        <button type="button" class="btn btn--sm" id="setAddProxyBtn">Add Proxy</button>
-        <button type="button" class="btn btn--sm" id="setAddSshBtn">Add SSH</button>
+  const shell = document.createElement('section');
+  shell.className = 'rc-settings-shell';
+  shell.setAttribute('data-view', 'settings');
+  shell.innerHTML = `
+    <div class="rc-settings-topbar">
+      <div class="rc-settings-tabs" role="tablist" aria-label="Settings Categories">
+        ${SETTINGS_TABS.map(
+          (tab) => `
+          <button
+            type="button"
+            role="tab"
+            class="rc-settings-tab-btn ${tab.id === activeTab ? 'active' : ''}"
+            data-settings-tab="${tab.id}"
+            aria-selected="${tab.id === activeTab ? 'true' : 'false'}"
+          >
+            ${ICONS[tab.icon]}
+            <span>${tab.label}</span>
+          </button>`
+        ).join('')}
+      </div>
+      <span class="rc-autosave-indicator" id="settingsAutosaveStatus" aria-live="polite">Auto-save on</span>
+    </div>
+
+    <div class="rc-settings-scroll">
+      <div class="rc-settings-pane ${activeTab === 'network' ? 'is-active' : ''}" data-settings-pane="network">
+        <div class="rc-settings-section-head">
+          <div>
+            <h2 class="rc-settings-section-title">Network Profiles &amp; Hybrid Routing</h2>
+            <p class="rc-settings-section-desc">Fail-closed routing profiles stored strictly in the OS-encrypted vault.</p>
+          </div>
+          <div class="inline-actions inline-actions--tight">
+            <button type="button" class="btn btn--sm" id="setImportWgBtn">Import WireGuard</button>
+            <button type="button" class="btn btn--sm" id="setImportXrBtn">Import Xray</button>
+            <button type="button" class="btn btn--sm" id="setAddProxyBtn">Add Proxy</button>
+            <button type="button" class="btn btn--sm" id="setAddSshBtn">Add SSH</button>
+          </div>
+        </div>
+
+        <div class="rc-settings-panel">
+          <div class="rc-settings-row">
+            <div class="rc-settings-status-row">
+              <span class="status-dot ${routeGlobal.phase === 'connected' ? 'status-dot--ok' : 'status-dot--err'}" id="settingsGlobalDot"></span>
+              <span id="setGlobalStatusText"></span>
+            </div>
+            <div class="rc-settings-sidecars" id="settingsSidecarsRegion"></div>
+          </div>
+          <div class="rc-settings-row rc-settings-row-stack">
+            <div class="profile-list" id="settingsProfileList"></div>
+            <div id="settingsGlobalDisconnectWrap"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="rc-settings-pane ${activeTab === 'privacy' ? 'is-active' : ''}" data-settings-pane="privacy">
+        <div class="rc-settings-section-head">
+          <div>
+            <h2 class="rc-settings-section-title">Privacy Isolation Defaults</h2>
+            <p class="rc-settings-section-desc">Applied to isolated Muse partitions. Changes auto-save automatically.</p>
+          </div>
+        </div>
+
+        <div class="rc-settings-panel">
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <label class="rc-toggle-title" for="isoTzMode">Timezone Mode</label>
+              <span class="rc-toggle-desc">Match verified route exit country or override manually</span>
+            </div>
+            <div class="rc-settings-control-220">
+              <select class="field-select rj-select" id="isoTzMode">
+                <option value="auto">Auto (match route)</option>
+                <option value="custom">Custom</option>
+                <option value="system">System</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <label class="rc-toggle-title" for="isoCustomTz">Custom Timezone</label>
+              <span class="rc-toggle-desc">Enabled only when Timezone Mode is set to Custom</span>
+            </div>
+            <div class="rc-settings-control-220">
+              <select class="field-select rj-select" id="isoCustomTz" data-searchable="true"></select>
+            </div>
+          </div>
+
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <label class="rc-toggle-title" for="isoLangMode">Language Mode</label>
+              <span class="rc-toggle-desc">Controls navigator language and Accept-Language alignment</span>
+            </div>
+            <div class="rc-settings-control-220">
+              <select class="field-select rj-select" id="isoLangMode">
+                <option value="auto">Auto (match route)</option>
+                <option value="custom">Custom</option>
+                <option value="system">System</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <label class="rc-toggle-title" for="isoCustomLang">Custom Language (BCP 47)</label>
+              <span class="rc-toggle-desc">Enabled only when Language Mode is set to Custom</span>
+            </div>
+            <div class="rc-settings-control-220">
+              <input class="field-input" id="isoCustomLang" type="text" placeholder="en-SG" />
+            </div>
+          </div>
+
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <label class="rc-toggle-title" for="isoGeo">Geolocation</label>
+              <span class="rc-toggle-desc">Block browser geolocation or spoof VPN city coordinates</span>
+            </div>
+            <div class="rc-settings-control-220">
+              <select class="field-select rj-select" id="isoGeo">
+                <option value="block">Block (Recommended)</option>
+                <option value="fake">Spoof VPN city coordinates</option>
+                <option value="system">Allow system</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="rc-settings-row rc-settings-row-clickable">
+            <span class="rc-toggle-copy">
+              <span class="rc-toggle-title">Block non-proxied WebRTC UDP</span>
+              <span class="rc-toggle-desc">Prevents STUN/TURN local and public IP leaks across partitions</span>
+            </span>
+            <span class="rj-switch"><input type="checkbox" id="isoWebrtc" /><span class="rj-switch-track"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="rc-settings-pane ${activeTab === 'workspace' ? 'is-active' : ''}" data-settings-pane="workspace">
+        <div class="rc-settings-section-head">
+          <div>
+            <h2 class="rc-settings-section-title">Workspace &amp; Hotkeys</h2>
+            <p class="rc-settings-section-desc">Global focus shortcut and idle partition hibernation policy.</p>
+          </div>
+        </div>
+
+        <div class="rc-settings-panel">
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <label class="rc-toggle-title" for="setHotkeySelect">Global Window Toggle Hotkey</label>
+              <span class="rc-toggle-desc">Bring Musmul to the front or minimize from anywhere</span>
+            </div>
+            <div class="rc-settings-control-180">
+              <select class="field-select rj-select" id="setHotkeySelect">
+                <option value="ctrl+alt+v">Ctrl+Alt+V</option>
+                <option value="ctrl+shift+v">Ctrl+Shift+V</option>
+                <option value="alt+v">Alt+V</option>
+                <option value="off">Off</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <label class="rc-toggle-title" for="setAutoSleepInput">Idle Auto-Sleep (minutes)</label>
+              <span class="rc-toggle-desc">Set to 0 to disable automatic view hibernation (max 240 min)</span>
+            </div>
+            <div class="rc-settings-control-180">
+              <input class="field-input tabular-nums" id="setAutoSleepInput" type="number" data-stepper="true" min="0" max="240" step="5" />
+            </div>
+          </div>
+        </div>
+
+        <div class="rc-settings-section-head mt-sm">
+          <div>
+            <h2 class="rc-settings-section-title">Keyboard Shortcuts</h2>
+            <p class="rc-settings-section-desc">Built-in quick navigation bindings.</p>
+          </div>
+        </div>
+
+        <div class="rc-settings-panel rc-settings-shortcuts-pad">
+          <div class="shortcut-row">
+            <span>Switch Deck account (or Deck/Settings when empty)</span>
+            <span class="keycap">Ctrl+1..9</span>
+          </div>
+          <div class="shortcut-row">
+            <span>Open Settings</span>
+            <span class="keycap">Ctrl+,</span>
+          </div>
+          <div class="shortcut-row">
+            <span>Toggle Window Focus</span>
+            <span class="keycap" id="hkActiveBadge">Ctrl+Alt+V</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="rc-settings-pane ${activeTab === 'backup' ? 'is-active' : ''}" data-settings-pane="backup">
+        <div class="rc-settings-section-head">
+          <div>
+            <h2 class="rc-settings-section-title">Encrypted Backup</h2>
+            <p class="rc-settings-section-desc">Uses scrypt + AES-256-GCM. Browser cookies remain strictly local.</p>
+          </div>
+        </div>
+
+        <div class="rc-settings-panel">
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <span class="rc-toggle-title">Portable Metadata &amp; Vault Archive</span>
+              <span class="rc-toggle-desc">On import, auto-approve resets to OFF and media grants retain only block rules.</span>
+            </div>
+            <div class="inline-actions inline-actions--tight">
+              <button type="button" class="btn btn--primary btn--sm" id="exportBackupBtn">${ICONS.download} Export Encrypted Backup</button>
+              <button type="button" class="btn btn--sm" id="importBackupBtn">${ICONS.upload} Import Encrypted Backup</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="rc-settings-section-head mt-sm">
+          <div>
+            <h2 class="rc-settings-section-title">Local Storage &amp; Vault Diagnostics</h2>
+            <p class="rc-settings-section-desc">Live runtime metadata for troubleshooting and audits.</p>
+          </div>
+        </div>
+
+        <div class="rc-settings-panel rc-settings-diag-pad">
+          <div class="kv-grid" id="settingsDiagGrid">
+            <span class="kv-key">App Version</span><span class="kv-value" id="diagVersion"></span>
+            <span class="kv-key">Platform</span><span class="kv-value" id="diagPlatform"></span>
+            <span class="kv-key">Data Directory</span><span class="kv-value" id="diagDataDir"></span>
+            <span class="kv-key">SQLite Mode / Schema</span><span class="kv-value" id="diagDb"></span>
+            <span class="kv-key">Vault Protection</span><span class="kv-value" id="diagVault"></span>
+          </div>
+        </div>
       </div>
     </div>
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-      <div style="display:flex;align-items:center;gap:8px;font-size:12px;">
-        <span class="status-dot ${routeGlobal.phase === 'connected' ? 'status-dot--ok' : 'status-dot--err'}" id="settingsGlobalDot"></span>
-        <span id="setGlobalStatusText"></span>
-      </div>
-      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;" id="settingsSidecarsRegion"></div>
-    </div>
-    <div class="profile-list" id="settingsProfileList"></div>
-    <div id="settingsGlobalDisconnectWrap"></div>
   `;
-  netCard.querySelector('#setGlobalStatusText').textContent =
+
+  container.appendChild(shell);
+
+  // Hydrate Network tab
+  shell.querySelector('#setGlobalStatusText').textContent =
     routeGlobal.phase === 'connected'
       ? `Global VPN Connected: ${routeGlobal.label}${routeGlobal.exitIp ? ` (${routeGlobal.exitIp})` : ''}`
       : 'Global Route: Blocked (Fail-Closed)';
+  shell.querySelector('#setImportWgBtn').addEventListener('click', openImportWireguardModal);
+  shell.querySelector('#setImportXrBtn').addEventListener('click', openImportXrayModal);
+  shell.querySelector('#setAddProxyBtn').addEventListener('click', openManualProxyModal);
+  shell.querySelector('#setAddSshBtn').addEventListener('click', openSshProfileModal);
+  renderSettingsSidecars(shell.querySelector('#settingsSidecarsRegion'), settingsData);
+  renderSettingsProfiles(shell.querySelector('#settingsProfileList'), profiles);
+  renderGlobalDisconnectButton(shell.querySelector('#settingsGlobalDisconnectWrap'), routeGlobal);
 
-  netCard.querySelector('#setImportWgBtn').addEventListener('click', openImportWireguardModal);
-  netCard.querySelector('#setImportXrBtn').addEventListener('click', openImportXrayModal);
-  netCard.querySelector('#setAddProxyBtn').addEventListener('click', openManualProxyModal);
-  netCard.querySelector('#setAddSshBtn').addEventListener('click', openSshProfileModal);
-
-  renderSettingsSidecars(netCard.querySelector('#settingsSidecarsRegion'), settingsData);
-  renderSettingsProfiles(netCard.querySelector('#settingsProfileList'), profiles);
-  renderGlobalDisconnectButton(netCard.querySelector('#settingsGlobalDisconnectWrap'), routeGlobal);
-  stack.appendChild(netCard);
-
-  // 2. Privacy Isolation Defaults
+  // Hydrate Privacy Isolation tab
   const iso = settingsData.defaultIsolation || {};
-  const isoCard = document.createElement('section');
-  isoCard.className = 'card';
-  isoCard.innerHTML = `
-    <div class="settings-section-head">
-      <div class="settings-section-title">${ICONS.globe} Privacy Isolation Defaults</div>
-    </div>
-    <div class="field-row">
-      <div class="field-group">
-        <label class="field-label" for="isoTzMode">Timezone Mode</label>
-        <select class="field-select" id="isoTzMode">
-          <option value="auto">Auto (match route)</option>
-          <option value="custom">Custom</option>
-          <option value="system">System</option>
-        </select>
-      </div>
-      <div class="field-group">
-        <label class="field-label" for="isoCustomTz">Custom Timezone</label>
-        <select class="field-select" id="isoCustomTz"></select>
-      </div>
-    </div>
-    <div class="field-row">
-      <div class="field-group">
-        <label class="field-label" for="isoLangMode">Language Mode</label>
-        <select class="field-select" id="isoLangMode">
-          <option value="auto">Auto (match route)</option>
-          <option value="custom">Custom</option>
-          <option value="system">System</option>
-        </select>
-      </div>
-      <div class="field-group">
-        <label class="field-label" for="isoCustomLang">Custom Language (BCP 47)</label>
-        <input class="field-input" id="isoCustomLang" type="text" placeholder="en-SG" />
-      </div>
-    </div>
-    <div class="field-row">
-      <div class="field-group">
-        <label class="field-label" for="isoGeo">Geolocation</label>
-        <select class="field-select" id="isoGeo">
-          <option value="block">Block (Recommended)</option>
-          <option value="fake">Spoof VPN city coordinates</option>
-          <option value="system">Allow system</option>
-        </select>
-      </div>
-      <div class="toggle-row" style="align-self:end;padding-bottom:6px;">
-        <span>Block non-proxied WebRTC UDP</span>
-        <input type="checkbox" id="isoWebrtc" />
-      </div>
-    </div>
-    <button type="button" class="btn btn--primary btn--sm" id="saveIsoBtn">Save Isolation Defaults</button>
-  `;
-  const tzSel = isoCard.querySelector('#isoCustomTz');
+  const tzModeSel = shell.querySelector('#isoTzMode');
+  const tzSel = shell.querySelector('#isoCustomTz');
+  const langModeSel = shell.querySelector('#isoLangMode');
+  const customLangInput = shell.querySelector('#isoCustomLang');
+  const geoSel = shell.querySelector('#isoGeo');
+  const webrtcChk = shell.querySelector('#isoWebrtc');
+
   for (const place of settingsData.places || []) {
     const opt = document.createElement('option');
     opt.value = place.timezone;
     opt.textContent = `${place.timezone} (${place.language})`;
     tzSel.appendChild(opt);
   }
-  isoCard.querySelector('#isoTzMode').value = iso.timezoneMode || 'auto';
+  tzModeSel.value = iso.timezoneMode || 'auto';
   tzSel.value = iso.customTimezone || 'Asia/Singapore';
-  isoCard.querySelector('#isoLangMode').value = iso.languageMode || 'auto';
-  isoCard.querySelector('#isoCustomLang').value = iso.customLanguage || 'en-SG';
-  isoCard.querySelector('#isoGeo').value = iso.geolocation || 'block';
-  isoCard.querySelector('#isoWebrtc').checked = iso.blockWebrtc !== false;
+  langModeSel.value = iso.languageMode || 'auto';
+  customLangInput.value = iso.customLanguage || 'en-SG';
+  geoSel.value = iso.geolocation || 'block';
+  webrtcChk.checked = iso.blockWebrtc !== false;
 
-  const markDirty = () => setState({ settingsDirty: true });
-  for (const id of ['#isoTzMode', '#isoCustomTz', '#isoLangMode', '#isoCustomLang', '#isoGeo', '#isoWebrtc']) {
-    const el = isoCard.querySelector(id);
-    el?.addEventListener('change', markDirty);
-    el?.addEventListener('input', markDirty);
-  }
+  // Hydrate Workspace & Hotkeys tab
+  const hkSel = shell.querySelector('#setHotkeySelect');
+  const sleepInput = shell.querySelector('#setAutoSleepInput');
+  const hkBadge = shell.querySelector('#hkActiveBadge');
+  hkSel.value = settingsData.globalHotkey || 'ctrl+alt+v';
+  sleepInput.value = String(settingsData.autoSleepMinutes || 0);
+  hkBadge.textContent = hkSel.value.toUpperCase();
 
-  isoCard.querySelector('#saveIsoBtn').addEventListener('click', async () => {
-    const updated = await updateSettings({
-      defaultIsolation: {
-        timezoneMode: isoCard.querySelector('#isoTzMode').value,
-        customTimezone: isoCard.querySelector('#isoCustomTz').value,
-        languageMode: isoCard.querySelector('#isoLangMode').value,
-        customLanguage: isoCard.querySelector('#isoCustomLang').value.trim(),
-        geolocation: isoCard.querySelector('#isoGeo').value,
-        blockWebrtc: isoCard.querySelector('#isoWebrtc').checked
+  // Hydrate Backup & Diagnostics tab
+  shell.querySelector('#exportBackupBtn').addEventListener('click', () => openBackupModal('export'));
+  shell.querySelector('#importBackupBtn').addEventListener('click', () => openBackupModal('import'));
+  shell.querySelector('#diagVersion').textContent = String(status.version || '0.1.0-dev.0');
+  shell.querySelector('#diagPlatform').textContent = String(status.platform || 'unknown');
+  shell.querySelector('#diagDataDir').textContent = String(status.dataDir || 'unavailable');
+  shell.querySelector('#diagDb').textContent = `${status.dbMode || 'offline'} / v${status.dbSchemaVersion || 0}`;
+  shell.querySelector('#diagVault').textContent = `${vault.level || 'plain'} (${vault.backend || 'unknown'}, entries: ${vault.entryCount || 0})`;
+
+  // Progressive enhancement for CustomSelect and NumberStepper
+  CustomSelect.initAll(shell, { onOpenChange: overlayHook });
+  initSteppers(shell);
+
+  const syncIsolationFieldStates = () => {
+    const tzDisabled = tzModeSel.value !== 'custom';
+    tzSel.disabled = tzDisabled;
+    CustomSelect.refresh(tzSel);
+    customLangInput.disabled = langModeSel.value !== 'custom';
+  };
+  syncIsolationFieldStates();
+
+  // Tab switching
+  const tabBtns = Array.from(shell.querySelectorAll('[data-settings-tab]'));
+  const panes = Array.from(shell.querySelectorAll('[data-settings-pane]'));
+  for (const btn of tabBtns) {
+    btn.addEventListener('click', () => {
+      const targetTab = btn.getAttribute('data-settings-tab') || 'network';
+      CustomSelect.closeAll();
+      setState({ settingsTab: targetTab });
+      for (const peer of tabBtns) {
+        const active = peer.getAttribute('data-settings-tab') === targetTab;
+        peer.classList.toggle('active', active);
+        peer.setAttribute('aria-selected', active ? 'true' : 'false');
+      }
+      for (const pane of panes) {
+        pane.classList.toggle('is-active', pane.getAttribute('data-settings-pane') === targetTab);
       }
     });
-    setState({ settingsData: updated, settingsDirty: false });
-    showToast('Isolation defaults saved.', 'ok');
+  }
+
+  // Debounced auto-save for Privacy Isolation and Workspace & Hotkeys
+  const statusEl = shell.querySelector('#settingsAutosaveStatus');
+  let isDisposed = false;
+
+  const setSaveIndicator = (stateName, err) => {
+    if (isDisposed || !statusEl) return;
+    statusEl.classList.remove('is-saving', 'is-saved', 'is-error');
+    if (stateName === 'pending') {
+      statusEl.textContent = 'Unsaved changes...';
+    } else if (stateName === 'saving') {
+      statusEl.classList.add('is-saving');
+      statusEl.textContent = 'Saving...';
+    } else if (stateName === 'saved') {
+      statusEl.classList.add('is-saved');
+      statusEl.textContent = 'Saved';
+    } else if (stateName === 'error') {
+      statusEl.classList.add('is-error');
+      statusEl.textContent = 'Save failed';
+      showToast(String(err?.message || err || 'Failed to save settings.'), 'err');
+    } else {
+      statusEl.textContent = 'Auto-save on';
+    }
+  };
+
+  const buildPayload = () => ({
+    globalHotkey: hkSel.value,
+    autoSleepMinutes: Math.max(0, Math.min(240, Math.trunc(Number(sleepInput.value) || 0))),
+    defaultIsolation: {
+      timezoneMode: tzModeSel.value,
+      customTimezone: tzSel.value,
+      languageMode: langModeSel.value,
+      customLanguage: customLangInput.value.trim(),
+      geolocation: geoSel.value,
+      blockWebrtc: webrtcChk.checked
+    }
   });
-  stack.appendChild(isoCard);
 
-  // 3. Hotkeys & Auto-Sleep
-  const hkCard = document.createElement('section');
-  hkCard.className = 'card';
-  hkCard.innerHTML = `
-    <div class="settings-section-head">
-      <div class="settings-section-title">${ICONS.keyboard} Hotkeys & Auto-Sleep</div>
-    </div>
-    <div class="field-row">
-      <div class="field-group">
-        <label class="field-label" for="setHotkeySelect">Global Window Toggle Hotkey</label>
-        <select class="field-select" id="setHotkeySelect">
-          <option value="ctrl+alt+v">Ctrl+Alt+V</option>
-          <option value="ctrl+shift+v">Ctrl+Shift+V</option>
-          <option value="alt+v">Alt+V</option>
-          <option value="off">Off</option>
-        </select>
-      </div>
-      <div class="field-group">
-        <label class="field-label" for="setAutoSleepSelect">Idle Auto-Sleep</label>
-        <select class="field-select" id="setAutoSleepSelect">
-          <option value="0">Off</option>
-          <option value="15">15 minutes</option>
-          <option value="30">30 minutes</option>
-          <option value="60">60 minutes</option>
-        </select>
-      </div>
-    </div>
-    <button type="button" class="btn btn--primary btn--sm" id="saveHotkeyBtn">Save Hotkey & Sleep</button>
-    <div style="margin-top:12px;">
-      <div class="shortcut-row">
-        <span>Switch Deck account (or Deck/Settings when empty)</span>
-        <span class="keycap">Ctrl+1..9</span>
-      </div>
-      <div class="shortcut-row">
-        <span>Open Settings</span>
-        <span class="keycap">Ctrl+,</span>
-      </div>
-      <div class="shortcut-row">
-        <span>Toggle Window Focus</span>
-        <span class="keycap" id="hkActiveBadge">Ctrl+Alt+V</span>
-      </div>
-    </div>
-  `;
-  const hkSel = hkCard.querySelector('#setHotkeySelect');
-  hkSel.value = settingsData.globalHotkey || 'ctrl+alt+v';
-  const sleepSel = hkCard.querySelector('#setAutoSleepSelect');
-  sleepSel.value = String(settingsData.autoSleepMinutes || 0);
-  hkCard.querySelector('#hkActiveBadge').textContent = hkSel.value.toUpperCase();
-  hkSel.addEventListener('change', markDirty);
-  sleepSel.addEventListener('change', markDirty);
-  hkCard.querySelector('#saveHotkeyBtn').addEventListener('click', async () => {
-    const updated = await updateSettings({
-      globalHotkey: hkSel.value,
-      autoSleepMinutes: Number(sleepSel.value) || 0
-    });
-    setState({ settingsData: updated, settingsDirty: false });
-    hkCard.querySelector('#hkActiveBadge').textContent = (updated.globalHotkey || 'off').toUpperCase();
-    showToast('Hotkeys and auto-sleep updated.', 'ok');
+  const saver = createDebouncedSaver({
+    delayMs: 400,
+    getPayload: buildPayload,
+    saveFn: async (payload) => {
+      const updated = await updateSettings(payload);
+      setState({ settingsData: updated, settingsDirty: false });
+      if (!isDisposed && hkBadge) {
+        hkBadge.textContent = (updated?.globalHotkey || 'off').toUpperCase();
+      }
+      return updated;
+    },
+    onStateChange: setSaveIndicator
   });
-  stack.appendChild(hkCard);
 
-  // 4. Encrypted Backup
-  const bakCard = document.createElement('section');
-  bakCard.className = 'card';
-  bakCard.innerHTML = `
-    <div class="settings-section-head">
-      <div class="settings-section-title">${ICONS.lock} Encrypted Backup (Export / Import)</div>
-    </div>
-    <p class="field-hint" style="margin-bottom:10px;">
-      Uses scrypt + AES-256-GCM with your chosen passphrase. Browser sign-in cookies remain in OS
-      partitions and are never exported. On import, auto-approve resets to OFF and media grants
-      retain only block rules.
-    </p>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <button type="button" class="btn btn--primary btn--sm" id="exportBackupBtn">${ICONS.download} Export Encrypted Backup</button>
-      <button type="button" class="btn btn--sm" id="importBackupBtn">${ICONS.upload} Import Encrypted Backup</button>
-    </div>
-  `;
-  bakCard.querySelector('#exportBackupBtn').addEventListener('click', () => openBackupModal('export'));
-  bakCard.querySelector('#importBackupBtn').addEventListener('click', () => openBackupModal('import'));
-  stack.appendChild(bakCard);
+  const unregisterFlusher = registerSettingsFlusher(() => saver.flush({ captureNow: true }));
 
-  // 5. Local Storage & Vault Diagnostics (IDs preserved for shell_and_router.test.mjs)
-  const diagCard = document.createElement('section');
-  diagCard.className = 'card';
-  diagCard.innerHTML = `
-    <div class="settings-section-head">
-      <div class="settings-section-title">${ICONS.database} Local Storage & Vault</div>
-    </div>
-    <div class="kv-grid" id="settingsDiagGrid">
-      <span class="kv-key">App Version</span><span class="kv-value" id="diagVersion"></span>
-      <span class="kv-key">Platform</span><span class="kv-value" id="diagPlatform"></span>
-      <span class="kv-key">Data Directory</span><span class="kv-value" id="diagDataDir"></span>
-      <span class="kv-key">SQLite Mode / Schema</span><span class="kv-value" id="diagDb"></span>
-      <span class="kv-key">Vault Protection</span><span class="kv-value" id="diagVault"></span>
-    </div>
-  `;
+  const scheduleSave = () => {
+    syncIsolationFieldStates();
+    syncStepper(sleepInput);
+    setState({ settingsDirty: true });
+    saver.schedule();
+  };
 
-  diagCard.querySelector('#diagVersion').textContent = String(status.version || '0.1.0-dev.0');
-  diagCard.querySelector('#diagPlatform').textContent = String(status.platform || 'unknown');
-  diagCard.querySelector('#diagDataDir').textContent = String(status.dataDir || 'unavailable');
-  diagCard.querySelector('#diagDb').textContent = `${status.dbMode || 'offline'} / v${status.dbSchemaVersion || 0}`;
-  diagCard.querySelector('#diagVault').textContent = `${vault.level || 'plain'} (${vault.backend || 'unknown'}, entries: ${vault.entryCount || 0})`;
-  stack.appendChild(diagCard);
+  for (const el of [tzModeSel, tzSel, langModeSel, customLangInput, geoSel, webrtcChk, hkSel, sleepInput]) {
+    el.addEventListener('change', scheduleSave);
+  }
+  customLangInput.addEventListener('input', scheduleSave);
+  sleepInput.addEventListener('input', scheduleSave);
 
-  container.appendChild(stack);
+  return () => {
+    isDisposed = true;
+    unregisterFlusher();
+    if (saver.isDirty()) {
+      void saver.flush({ captureNow: true });
+    }
+    CustomSelect.destroyAll(shell);
+  };
 }

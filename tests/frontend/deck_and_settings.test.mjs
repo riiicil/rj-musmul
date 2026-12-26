@@ -372,7 +372,7 @@ test('Deck page renders folders/accounts, filters, projects tab, modals with ove
   navigateTo('deck');
 });
 
-test('Settings page renders network profiles, isolation, hotkeys, backup modal, and diagnostics', async () => {
+test('Settings page renders tabbed preferences, auto-save, network profiles, backup modal, and diagnostics', async () => {
   const { doc, getSavedSettings } = setupDom();
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
@@ -381,24 +381,53 @@ test('Settings page renders network profiles, isolation, hotkeys, backup modal, 
   await new Promise((r) => setTimeout(r, 15));
   navigateTo('settings');
 
+  // Centered 4-tab preferences shell
+  const tabIds = doc
+    .querySelectorAll('[data-settings-tab]')
+    .map((el) => el.getAttribute('data-settings-tab'));
+  assert.deepEqual(tabIds, ['network', 'privacy', 'workspace', 'backup']);
+
   assert.ok(doc.getElementById('settingsProfileList').textContent.includes('SG Proton'));
   assert.equal(doc.getElementById('diagDb').textContent, 'WAL / v2');
 
-  // Save isolation defaults.
+  // Privacy tab: Custom Timezone & Custom Language start disabled in auto mode
+  doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
+  assert.ok(doc.querySelector('[data-settings-pane="privacy"]').classList.contains('is-active'));
+  assert.equal(doc.getElementById('isoCustomTz').disabled, true);
+  assert.equal(doc.getElementById('isoCustomLang').disabled, true);
+
+  // Switch Timezone/Language modes to custom -> enables controls
+  doc.getElementById('isoTzMode').value = 'custom';
+  doc.getElementById('isoTzMode').dispatchEvent({ type: 'change' });
+  assert.equal(doc.getElementById('isoCustomTz').disabled, false);
+
+  doc.getElementById('isoLangMode').value = 'custom';
+  doc.getElementById('isoLangMode').dispatchEvent({ type: 'change' });
+  assert.equal(doc.getElementById('isoCustomLang').disabled, false);
+
+  // Debounced auto-save persists isolation edits
   doc.getElementById('isoGeo').value = 'fake';
-  doc.getElementById('saveIsoBtn').dispatchEvent({ type: 'click' });
-  await new Promise((r) => setTimeout(r, 10));
+  doc.getElementById('isoGeo').dispatchEvent({ type: 'change' });
+  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Unsaved changes...');
+  await new Promise((r) => setTimeout(r, 480));
   assert.equal(getSavedSettings().defaultIsolation.geolocation, 'fake');
+  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Saved');
 
-  // Save hotkey and auto-sleep.
+  // Workspace tab: hotkey CustomSelect + auto-sleep stepper auto-save
+  doc.querySelector('[data-settings-tab="workspace"]').dispatchEvent({ type: 'click' });
   doc.getElementById('setHotkeySelect').value = 'ctrl+shift+v';
-  doc.getElementById('setAutoSleepSelect').value = '15';
-  doc.getElementById('saveHotkeyBtn').dispatchEvent({ type: 'click' });
-  await new Promise((r) => setTimeout(r, 10));
+  doc.getElementById('setHotkeySelect').dispatchEvent({ type: 'change' });
+  const sleepInput = doc.getElementById('setAutoSleepInput');
+  assert.equal(sleepInput.value, '30');
+  const sleepWrapper = sleepInput.parentNode;
+  sleepWrapper.querySelector('[data-step="-1"]').dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(sleepInput.value, '25');
+  await new Promise((r) => setTimeout(r, 480));
   assert.equal(getSavedSettings().globalHotkey, 'ctrl+shift+v');
-  assert.equal(getSavedSettings().autoSleepMinutes, 15);
+  assert.equal(getSavedSettings().autoSleepMinutes, 25);
 
-  // Encrypted backup modal rejects short passphrase.
+  // Backup tab: encrypted backup modal rejects short passphrase
+  doc.querySelector('[data-settings-tab="backup"]').dispatchEvent({ type: 'click' });
   doc.getElementById('exportBackupBtn').dispatchEvent({ type: 'click' });
   doc.getElementById('backupPassInput').value = 'short';
   doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
@@ -478,8 +507,12 @@ test('2.0a UX regressions: Blocked badge, Pin/Sleep active states, search focus 
   searchInput.dispatchEvent({ type: 'input' });
   assert.equal(doc.querySelectorAll('[data-account-id]').length, 2);
 
-  // P1-04: WireGuard file picker in Network Drawer populates config and label.
+  // P1-04: WireGuard file picker in Network Drawer populates config and label (expand toggle first when profiles exist).
   doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+  const quickToggle = doc.getElementById('drawerQuickImportToggleBtn');
+  if (doc.getElementById('drawerQuickImportBody').hidden) {
+    quickToggle.dispatchEvent({ type: 'click' });
+  }
   doc.getElementById('drawerPickWgBtn').dispatchEvent({ type: 'click' });
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(doc.getElementById('drawerWgConf').value.includes('PrivateKey = AAAA'));
@@ -488,9 +521,13 @@ test('2.0a UX regressions: Blocked badge, Pin/Sleep active states, search focus 
 
   // P1-09: Dirty edits on Settings survive background deckChanged and routeStatus pushes.
   navigateTo('settings');
+  doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
   const isoGeo = doc.getElementById('isoGeo');
+  const isoLangMode = doc.getElementById('isoLangMode');
   const isoCustomLang = doc.getElementById('isoCustomLang');
   const hkSelect = doc.getElementById('setHotkeySelect');
+  isoLangMode.value = 'custom';
+  isoLangMode.dispatchEvent({ type: 'change' });
   isoGeo.value = 'fake';
   isoGeo.dispatchEvent({ type: 'change' });
   isoCustomLang.value = 'id-ID';
@@ -510,6 +547,9 @@ test('2.0a UX regressions: Blocked badge, Pin/Sleep active states, search focus 
   assert.equal(isoCustomLang.value, 'id-ID');
   assert.equal(hkSelect.value, 'alt+v');
   assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
+
+  // Switch back to Network tab for picker & Xray install checks.
+  doc.querySelector('[data-settings-tab="network"]').dispatchEvent({ type: 'click' });
 
   // P1-04: WireGuard & SSH key file pickers in Settings modals.
   doc.getElementById('setImportWgBtn').dispatchEvent({ type: 'click' });
@@ -534,4 +574,150 @@ test('2.0a UX regressions: Blocked badge, Pin/Sleep active states, search focus 
 
   setState({ settingsDirty: false });
   navigateTo('deck');
+});
+
+test('2.0b UI polish: CustomSelect overlay guard & search, stepper clamping, modal tiers/focus trap, Deck polish, and CSS motion', async () => {
+  const { doc } = setupDom();
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { clampStepValue, enhanceNumberStepper } = await import('../../frontend/components/custom_controls.js');
+  const { openFormModal } = await import('../../frontend/components/dialog_modal.js');
+  const { bootstrapApp } = await import('../../frontend/app.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P1-02: Deck uses segmented tabs, unified zoom bar, and route meta tooltip
+  assert.ok(doc.querySelector('.rj-segment-group #deckTabAccounts'));
+  assert.ok(doc.querySelector('.rj-segment-group #deckTabProjects'));
+  assert.ok(doc.querySelector('.deck-zoom-bar #tbZoomOutBtn'));
+  assert.ok(doc.querySelector('.deck-zoom-bar #tbZoomResetBtn'));
+  assert.ok(doc.querySelector('.deck-zoom-bar #tbZoomInBtn'));
+  assert.ok(doc.getElementById('deckRouteMeta').getAttribute('title').includes('Fail-closed'));
+
+  // P1-06: Zero inline style="" attributes in deck.js and settings.js
+  const deckSrc = fs.readFileSync(path.resolve('frontend/pages/deck.js'), 'utf8');
+  const settingsSrc = fs.readFileSync(path.resolve('frontend/pages/settings.js'), 'utf8');
+  assert.equal(/style\s*=\s*["']/.test(deckSrc), false, 'deck.js should not contain inline style attributes');
+  assert.equal(/style\s*=\s*["']/.test(settingsSrc), false, 'settings.js should not contain inline style attributes');
+
+  // P1-04 & P1-10: CustomSelect searchable mode, change dispatch, Escape handling, and balanced overlay guard
+  const guardEvents = [];
+  const sel = doc.createElement('select');
+  for (let i = 0; i < 25; i += 1) {
+    const opt = doc.createElement('option');
+    opt.value = `v${i}`;
+    opt.textContent = i === 7 ? 'Tokyo Special' : `Option ${i}`;
+    sel.appendChild(opt);
+  }
+  let changedValue = null;
+  sel.addEventListener('change', () => {
+    changedValue = sel.value;
+  });
+  const host = doc.createElement('div');
+  host.appendChild(sel);
+  doc.body.appendChild(host);
+  const inst = CustomSelect.enhance(sel, { onOpenChange: (open) => guardEvents.push(open) });
+  assert.ok(inst.wrapper.querySelector('.rj-select-search'), 'Expected search input for 25+ options');
+  CustomSelect.open(sel);
+  assert.equal(CustomSelect.hasOpen(), true);
+  assert.deepEqual(guardEvents, [true]);
+  inst.searchInput.value = 'Tokyo';
+  inst.searchInput.dispatchEvent({ type: 'input' });
+  const visibleOpts = inst.wrapper.querySelectorAll('.rj-select-option').filter((o) => !o.hidden);
+  assert.equal(visibleOpts.length, 1);
+  visibleOpts[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(changedValue, 'v7');
+  assert.equal(CustomSelect.hasOpen(), false);
+  assert.deepEqual(guardEvents, [true, false]);
+
+  // Destroy while open also balances guard
+  CustomSelect.open(sel);
+  assert.deepEqual(guardEvents, [true, false, true]);
+  CustomSelect.destroy(sel);
+  assert.deepEqual(guardEvents, [true, false, true, false]);
+  host.remove();
+
+  // P1-04: Stepper clamping and boundary disabling
+  assert.equal(clampStepValue('999', 0, 100, 5), 100);
+  assert.equal(clampStepValue('-5', 0, 100, 5), 0);
+  assert.equal(clampStepValue('1.234', 0, 2, 0.1), 1.2);
+  const numInput = doc.createElement('input');
+  numInput.setAttribute('type', 'number');
+  numInput.setAttribute('min', '0');
+  numInput.setAttribute('max', '10');
+  numInput.setAttribute('step', '5');
+  numInput.value = '5';
+  const stepHost = doc.createElement('div');
+  stepHost.appendChild(numInput);
+  doc.body.appendChild(stepHost);
+  const stepInst = enhanceNumberStepper(numInput);
+  stepInst.incBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(numInput.value, '10');
+  assert.equal(stepInst.incBtn.disabled, true);
+  stepInst.decBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  stepInst.decBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(numInput.value, '0');
+  assert.equal(stepInst.decBtn.disabled, true);
+  stepHost.remove();
+
+  // P1-06 & P1-12: Modal sizing tiers, header/footer, Escape closes nested dropdown first, focus trap & restore
+  const triggerBtn = doc.getElementById('deckOpenNetworkBtn');
+  triggerBtn.focus();
+  assert.equal(doc.activeElement, triggerBtn);
+
+  openFormModal({
+    title: 'Tier Check',
+    size: 'lg',
+    renderContent: (body) => {
+      body.innerHTML = `
+        <select class="rj-select" id="modalTestSel">
+          <option value="a">Alpha</option>
+          <option value="b">Beta</option>
+        </select>
+        <input class="field-input" id="modalTestInput" type="text" />
+      `;
+      CustomSelect.initAll(body);
+    },
+    onSubmit: async () => true
+  });
+
+  const modalBackdrop = doc.querySelector('.rc-modal-backdrop');
+  assert.ok(modalBackdrop);
+  assert.ok(modalBackdrop.querySelector('.rc-modal--lg'));
+  assert.ok(modalBackdrop.querySelector('.rc-modal-header'));
+  assert.ok(modalBackdrop.querySelector('.rc-modal-body'));
+  assert.ok(modalBackdrop.querySelector('.rc-modal-footer'));
+  assert.ok(modalBackdrop.querySelector('.rc-modal-close'));
+  assert.ok(modalBackdrop.contains(doc.activeElement), 'Initial focus should enter modal');
+
+  // Escape closes nested CustomSelect before closing modal
+  const modalSel = doc.getElementById('modalTestSel');
+  CustomSelect.open(modalSel);
+  assert.equal(CustomSelect.hasOpen(), true);
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
+  assert.equal(CustomSelect.hasOpen(), false);
+  assert.ok(doc.querySelector('.rc-modal-backdrop'), 'Modal should remain open after closing dropdown');
+
+  // Shift+Tab from first focusable wraps to last
+  const closeX = modalBackdrop.querySelector('.rc-modal-close');
+  closeX.focus();
+  doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true, preventDefault() {} });
+  assert.equal(doc.activeElement, modalBackdrop.querySelector('[data-action="submit"]'));
+
+  // Escape now closes modal and restores focus to triggerBtn
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
+  assert.equal(doc.querySelector('.rc-modal-backdrop'), null);
+  assert.equal(doc.activeElement, triggerBtn);
+
+  // P1-04, P1-07, P1-12: CSS static check for motion keyframes, blur, scrollbars, user-select, and reduced-motion
+  const resetCss = fs.readFileSync(path.resolve('frontend/styles/reset.css'), 'utf8');
+  const compCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  assert.ok(resetCss.includes('::-webkit-scrollbar'));
+  assert.ok(resetCss.includes('user-select: text'));
+  assert.ok(compCss.includes('backdrop-filter: blur(4px)'));
+  assert.ok(compCss.includes('@keyframes rcModalBackdropIn'));
+  assert.ok(compCss.includes('@keyframes rcModalPanelIn'));
+  assert.ok(compCss.includes('@keyframes rjToastSlideIn'));
+  assert.ok(compCss.includes('@keyframes rjRouteFadeIn'));
+  assert.ok(compCss.includes('prefers-reduced-motion: reduce'));
 });

@@ -7,7 +7,8 @@ const state = {
   deckSearch: '',
   deckSidebarTab: 'accounts',
   settingsData: null,
-  settingsDirty: false
+  settingsDirty: false,
+  settingsTab: 'network'
 };
 
 const listeners = new Set();

@@ -1,6 +1,7 @@
+import { CustomSelect } from './components/custom_select.js';
 import { openNetworkDrawerModal, patchDeckLive, renderDeckPage } from './pages/deck.js';
 import { patchSettingsLiveStatus, renderSettingsPage } from './pages/settings.js';
-import { navigateTo, registerRoute, rerenderCurrentRoute } from './router.js';
+import { navigateTo, registerRoute, rerenderCurrentRoute, setModalOverlayDelta } from './router.js';
 import {
   activateAccount,
   bindWindowControls,
@@ -9,10 +10,12 @@ import {
   fetchSettings,
   subscribeEvents
 } from './services/ipc_bridge.js';
+import { flushPendingSettingsSaves } from './services/settings_autosave.js';
 import { getState, setState } from './state.js';
 
 let keyHandlerBound = false;
 let hudRouteClickBound = false;
+let unloadBound = false;
 let unsubscribePush = null;
 
 function hudRouteMeta(status) {
@@ -127,6 +130,15 @@ function applyLiveRoutePatch() {
 }
 
 export async function bootstrapApp() {
+  CustomSelect.setDefaultOverlayGuard((open) => {
+    void setModalOverlayDelta(open ? 1 : -1);
+  });
+  if (!unloadBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    unloadBound = true;
+    window.addEventListener('beforeunload', () => {
+      void flushPendingSettingsSaves({ keepalive: true, captureNow: true });
+    });
+  }
   registerRoute('deck', renderDeckPage);
   registerRoute('settings', renderSettingsPage);
   bindWindowControls();
