@@ -145,10 +145,12 @@ export async function deleteAccount(accountId) {
   throw new Error('Desktop backend is unavailable.');
 }
 
-export async function activateAccount(accountId) {
+export async function activateAccount(accountId, opts) {
   const bridge = getBridge();
   if (bridge?.accounts?.activate) {
-    return bridge.accounts.activate(accountId);
+    return opts !== undefined
+      ? bridge.accounts.activate(accountId, opts)
+      : bridge.accounts.activate(accountId);
   }
   throw new Error('Desktop backend is unavailable.');
 }

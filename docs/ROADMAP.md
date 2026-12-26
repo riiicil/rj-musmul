@@ -10,7 +10,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | :---: | :--- | :--- | :---: |
 | **Phase 0** | `task/repo-bootstrap-governance` | Repo bootstrap, `.gitignore`, licenses, Raycast `DESIGN.md`, governance docs, Electron 45 shell, `node:sqlite`, `safeStorage` vault, spikes `S-01`/`S-04` | `[COMPLETE]` |
 | **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[COMPLETE]` |
-| **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway, `AccountLease`, AI Employees, snapshots, Account Swap, Studio Image 2 / Video 2 queue | `[IN_PROGRESS]` |
+| **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), CTA/sleep/folder/modal polish (`2.1`), HUD/sync/launchers (`2.2`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway (`2.3`), AI Employees/Account Swap/Tasks (`2.4`), Studio Image 2 / Video 2 queue (`2.5`), Workforce & Studio UI (`2.6`) | `[IN_PROGRESS]` |
 | **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics | `[PLANNED]` |
 | **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio, E2EE Mobile Companion PWA Relay (`4.3` Supabase Room deferred to `0.2.x+`) | `[PLANNED]` |
 | **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, `verify_electron_fuses.mjs` gate, CDP smoke test, `v0.1.0` release | `[PLANNED]` |
@@ -96,19 +96,31 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 #### Feature Branch (`task/direct-gateway-workforce-studio`)
 
-#### Sub-Phase 2.1 — `feat(gateway): port noise xx protobuf direct channel and hidden light page` `[PLANNED]`
+#### Sub-Phase 2.1 — `fix(ui): calibrate cta tone, sleep select, folders, and modal footers` `[COMPLETE]`
+- [x] Recalibrated dark-mode CTA tokens (`.btn--primary` deep teal `#067a6e`/`#ffffff` `5.23:1`, `.btn--accent-soft` `rgba(7,145,131,0.16)`/`#2dd4bf` `8.68:1`) and updated `DESIGN.md` (`P2D-01`).
+- [x] Converted Network Drawer top card to read-only telemetry with fallback disconnect only if active profile is missing; split `!activeAccount` into empty vs unselected states; hid default `[WG Global]` chips, flattened available sidecar badges to muted mono metadata, and stripped trailing ellipses from placeholders (`P2D-02`, `P2D-03`, `P2D-04`).
+- [x] Separated `select` (`wake: false`) from explicit `wake` (`wake: true`) across `DeckManager`, `main.ts`, `preload.ts`, `ipc_bridge.js`, `app.js`, and `deck.js` so clicking a sleeping row shows `#vpWakeBtn` without waking or evicting views (`P2D-05`).
+- [x] Added indented folder tree rail, `Ungrouped` divider, left teal active accent bar, and hover/focus-within reveal for compact `24x24` row/folder/project actions (`P2D-06`).
+- [x] Added `renderFooterLeft`, `hideFooter`, `.rc-modal-footer--split`, `Enter` submit (non-textarea), and `panel.inert = true` on closing in `dialog_modal.js`; unified Drawer/Account Options/Decision Inbox footers, Settings `+ Add Profile` menu, compact `#tbInboxBtn`, and reduced-motion/fallback `is-tab-entering` cleanup (`P2D-07`).
+- [x] Gate: `scripts/check.ps1` (`97/97` core, `9/9` frontend, `[CHECK_OK]`) + live headless Electron CDP sweep `[PASS]`.
+
+#### Sub-Phase 2.2 — `feat(hud): streamline footer, fix live sync, and add launcher scripts` `[PLANNED]`
+- [ ] Rename `Views: X/8` to `Awake: X/8` with tooltip, hide healthy `Store` pill, centralize concise `VPN:` route labels, fix `index.html` fallback to `Route: Blocked`, keep `#deckRouteCard` patched behind overlays, filter `onDeckChanged(reason)`, add `did-redirect-navigation`/URL dedup & `did-fail-load` `navGen` guard, and add `scripts/{dev.ps1,app.bat,app.ps1}` (`P2D-08`..`P2D-14`).
+- [ ] Gate: `scripts/check.ps1` + clean launcher exit check.
+
+#### Sub-Phase 2.3 — `feat(gateway): port noise xx protobuf direct channel and hidden light page` `[PLANNED]`
 - [ ] Copy/adapt `proto.ts`, `noise.ts`, `vmState.ts`, `events.ts`, `upload.ts`, `profileFs.ts`, `client.ts`, `gatewayPage.ts`, `httpChannel.ts`, and `workforce/lease.ts` (`AccountLease`).
 - [ ] Gate: Offline `fakeGateway` & `fakeMuseFs` suites pass 100%.
 
-#### Sub-Phase 2.2 — `feat(workforce): implement ai employees, snapshots, account swap, and tasks` `[PLANNED]`
+#### Sub-Phase 2.4 — `feat(workforce): implement ai employees, snapshots, account swap, and tasks` `[PLANNED]`
 - [ ] Build `workforce/blobs.ts`, `employeeService.ts`, and `taskService.ts` (`V-0001..` turns, autonomous cap).
 - [ ] Gate: `node --test tests/core/employee_service.test.mjs tests/core/employee_swap.test.mjs tests/core/task_service.test.mjs`.
 
-#### Sub-Phase 2.3 — `feat(studio): implement image 2 and video 2 queue, batches, chains, and library` `[PLANNED]`
+#### Sub-Phase 2.5 — `feat(studio): implement image 2 and video 2 queue, batches, chains, and library` `[PLANNED]`
 - [ ] Build `workforce/studioCoordinator.ts` (image fit <= 2 MiB, video extend chains, OS Trash, library).
 - [ ] Gate: `node --test tests/core/studio_coordinator.test.mjs`.
 
-#### Sub-Phase 2.4 — `feat(ui): build workforce and studio vanilla esm pages` `[PLANNED]`
+#### Sub-Phase 2.6 — `feat(ui): build workforce and studio vanilla esm pages` `[PLANNED]`
 - [ ] Add `Workforce` and `Studio` routes to the progressive left rail and implement `frontend/pages/{workforce,studio}.js`.
 - [ ] Gate: `node --test tests/frontend/*.test.mjs` + `scripts/check.ps1` + `[OWNER CHECKPOINT 2]`.
 

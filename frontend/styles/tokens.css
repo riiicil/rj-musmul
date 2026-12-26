@@ -51,10 +51,16 @@
     --text-disabled: #6a6b6c;
     --text-inverse: #07080a;
 
-    --btn-primary-bg: #ffffff;
-    --btn-primary-hover: #e8e8e8;
-    --btn-primary-active: #d8d8d8;
-    --btn-primary-fg: #07080a;
+    --btn-primary-bg: #067a6e;
+    --btn-primary-hover: #056b60;
+    --btn-primary-active: #045b52;
+    --btn-primary-border: #0d8f82;
+    --btn-primary-fg: #ffffff;
+
+    --accent-soft-bg: rgba(7, 145, 131, 0.16);
+    --accent-soft-hover: rgba(7, 145, 131, 0.24);
+    --accent-soft-border: rgba(20, 184, 166, 0.36);
+    --accent-soft-fg: #2dd4bf;
 
     --accent-primary: #079183;
     --accent-bright: #14b8a6;

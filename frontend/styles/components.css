@@ -126,19 +126,32 @@
 
   .btn--primary {
     background: var(--btn-primary-bg);
-    border-color: var(--btn-primary-bg);
+    border-color: var(--btn-primary-border);
     color: var(--btn-primary-fg);
     font-weight: 600;
   }
 
   .btn--primary:hover:not(:disabled) {
     background: var(--btn-primary-hover);
-    border-color: var(--btn-primary-hover);
+    border-color: var(--accent-bright);
   }
 
   .btn--primary:active:not(:disabled) {
     background: var(--btn-primary-active);
-    border-color: var(--btn-primary-active);
+    border-color: var(--accent-solid-bg);
+  }
+
+  .btn--accent-soft {
+    background: var(--accent-soft-bg);
+    border-color: var(--accent-soft-border);
+    color: var(--accent-soft-fg);
+    font-weight: 500;
+  }
+
+  .btn--accent-soft:hover:not(:disabled) {
+    background: var(--accent-soft-hover);
+    border-color: var(--accent-bright);
+    color: var(--text-primary);
   }
 
   .btn--accent {
@@ -921,6 +934,71 @@
     border-top: 1px solid var(--rc-border-subtle);
     background: var(--bg-surface);
     flex-shrink: 0;
+  }
+
+  .rc-modal-footer--split {
+    justify-content: space-between;
+  }
+
+  .rc-modal-footer-left,
+  .rc-modal-footer-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Action Menu (.rj-action-menu) — z-index tier: 80 */
+  .rj-action-menu-wrap {
+    position: relative;
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .rj-action-menu-wrap .btn svg:last-child {
+    transition: transform var(--transition-fast);
+  }
+
+  .rj-action-menu-wrap.is-open .btn svg:last-child {
+    transform: rotate(180deg);
+  }
+
+  .rj-action-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 196px;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--rc-control-border);
+    box-shadow: var(--shadow-dropdown);
+    z-index: 80;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    transform-origin: top right;
+    animation: rjDropdownIn 140ms var(--ease-out) backwards;
+  }
+
+  .rj-action-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--radius-xs);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 110ms ease, color 110ms ease;
+  }
+
+  .rj-action-menu-item:hover:not(:disabled),
+  .rj-action-menu-item:focus-visible {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
   }
 
   /* Toasts — z-index tier: 300 */

@@ -42,7 +42,8 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     update: (accountId: string, patch: unknown) =>
       ipcRenderer.invoke('account:update', accountId, patch),
     delete: (accountId: string) => ipcRenderer.invoke('account:delete', accountId),
-    activate: (accountId: string) => ipcRenderer.invoke('account:activate', accountId),
+    activate: (accountId: string, opts?: { wake?: boolean }) =>
+      ipcRenderer.invoke('account:activate', accountId, opts),
     sleep: (accountId: string) => ipcRenderer.invoke('account:sleep', accountId),
     navigate: (accountId: string, action: string, url?: string) =>
       ipcRenderer.invoke('account:navigate', accountId, action, url),

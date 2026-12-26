@@ -349,3 +349,45 @@ test('2.0c: DeckManager guards onPrepareSession resolution, surfaces rejection, 
 
   mgr.disposeAll();
 });
+
+test('2.1: DeckManager activateAccount with wake: false selects sleeping account without creating or attaching a view', () => {
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: fake.loader
+  });
+
+  // Activate a1 awake so a view exists and is attached.
+  assert.equal(mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: true }), true);
+  assert.equal(mgr.getActiveViewCount(), 1);
+  assert.equal(bounds.getState().attached, true);
+
+  // Select sleeping a2 with wake: false -> activeAccountId becomes a2, prior view detaches, zero new views created.
+  assert.equal(
+    mgr.activateAccount({ id: 'a2', name: 'A2' }, { routeOpen: true, wake: false }),
+    false
+  );
+  assert.equal(mgr.getActiveAccountId(), 'a2');
+  assert.equal(mgr.getActiveViewCount(), 1);
+  assert.equal(mgr.hasView('a2'), false);
+  assert.equal(bounds.getState().attached, false);
+  assert.equal(fake.createdViews.length, 1);
+
+  // Explicit wake: true creates and attaches a2.
+  assert.equal(
+    mgr.activateAccount({ id: 'a2', name: 'A2' }, { routeOpen: true, wake: true }),
+    true
+  );
+  assert.equal(mgr.hasView('a2'), true);
+  assert.equal(mgr.getActiveViewCount(), 2);
+  assert.equal(bounds.getState().attached, true);
+
+  mgr.disposeAll();
+});

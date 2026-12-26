@@ -11,6 +11,7 @@ const BODY_HTML = BODY_MATCH ? BODY_MATCH[1] : '';
 function makeFullMockBridge() {
   const overlayEvents = [];
   const activatedIds = [];
+  const activatedCalls = [];
   const pushListeners = new Map();
   let savedSettings = {
     globalHotkey: 'ctrl+alt+v',
@@ -186,8 +187,9 @@ function makeFullMockBridge() {
         });
         return snapshot();
       },
-      activate: async (id) => {
+      activate: async (id, opts) => {
         activatedIds.push(id);
+        activatedCalls.push([id, opts]);
         return snapshot();
       },
       sleep: async () => snapshot(),
@@ -271,7 +273,7 @@ function makeFullMockBridge() {
     }
   };
 
-  return { bridge, overlayEvents, activatedIds, pushListeners, getSavedSettings: () => savedSettings };
+  return { bridge, overlayEvents, activatedIds, activatedCalls, pushListeners, getSavedSettings: () => savedSettings };
 }
 
 function setupDom() {
@@ -928,8 +930,8 @@ test('2.0d visual craft & animation fixes: easing split, drawer, keyed tabs/chev
   assert.ok(compCss.includes('.deck-zoom-btn:active:not(:disabled)'));
   assert.ok(compCss.includes('pointer-events: none;'));
   assert.ok(compCss.includes('color: var(--btn-primary-fg);'));
-  assert.ok(tokensCss.includes('--btn-primary-bg: #ffffff;'));
-  assert.ok(tokensCss.includes('--btn-primary-fg: #07080a;'));
+  assert.ok(tokensCss.includes('--btn-primary-bg: #067a6e;'));
+  assert.ok(tokensCss.includes('--btn-primary-fg: #ffffff;'));
   assert.ok(compCss.includes('background: var(--bg-surface);'));
   assert.ok(compCss.includes('z-index: 80;'));
   assert.ok(compCss.includes('z-index: 200;'));
@@ -1091,7 +1093,7 @@ test('2.0d visual craft & animation fixes: easing split, drawer, keyed tabs/chev
   assert.equal(doc.getElementById('settingsGlobalDisconnectWrap'), null);
   assert.ok(doc.querySelector('.profile-row.is-connected'));
   assert.ok(doc.querySelector('.profile-row.is-connected [data-disconnect]'));
-  assert.equal(doc.getElementById('setImportWgBtn').classList.contains('btn--primary'), true);
+  assert.equal(doc.getElementById('setAddProfileBtn').classList.contains('btn--accent-soft'), true);
 
   doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
   assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, false);
@@ -1118,5 +1120,224 @@ test('2.0d visual craft & animation fixes: easing split, drawer, keyed tabs/chev
   releaseInstall();
   await new Promise((r) => setTimeout(r, 20));
   globalThis.rjMusmul.network.installXray = origInstall;
+  navigateTo('deck');
+});
+
+test('2.1 UI polish: calibrated CTA tokens, read-only drawer card, split empty state, quiet chips/sidecars, sleep select vs wake, folder rail, modal footers, + Add Profile menu, Enter submit, and closing inert', async () => {
+  const { doc, activatedCalls } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P2D-01 & P2D-06: CSS tokens, soft accent buttons, folder tree rail, active bar, calm row icons
+  const tokensCss = fs.readFileSync(path.resolve('frontend/styles/tokens.css'), 'utf8');
+  const compCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  assert.ok(tokensCss.includes('--btn-primary-bg: #067a6e;'));
+  assert.ok(tokensCss.includes('--btn-primary-border: #0d8f82;'));
+  assert.ok(tokensCss.includes('--accent-soft-bg: rgba(7, 145, 131, 0.16);'));
+  assert.ok(tokensCss.includes('--accent-soft-fg: #2dd4bf;'));
+  assert.ok(compCss.includes('.btn--accent-soft'));
+  assert.ok(compCss.includes('.rc-modal-footer--split'));
+  assert.ok(pagesCss.includes('margin-left: 11px;'));
+  assert.ok(pagesCss.includes('border-left: 1px solid var(--rc-border-subtle);'));
+  assert.ok(pagesCss.includes('box-shadow: inset 2px 0 0 var(--accent-bright);'));
+  assert.ok(pagesCss.includes('opacity: 0.85;'));
+  assert.equal(doc.getElementById('deckAddAccountBtn').classList.contains('btn--accent-soft'), true);
+
+  // P2D-04: Default global_vpn account hides redundant [WG Global] chip; override accounts show chip.
+  const a1RouteBadge = doc.querySelector('[data-account-id="a1"] [data-role="route-badge"]');
+  assert.equal(a1RouteBadge.hidden, true);
+
+  // P2D-04: Zero trailing ellipsis "…" in input/textarea placeholders across deck.js and settings.js.
+  const deckSrc = fs.readFileSync(path.resolve('frontend/pages/deck.js'), 'utf8');
+  const settingsSrc = fs.readFileSync(path.resolve('frontend/pages/settings.js'), 'utf8');
+  const deckPlaceholders = [...deckSrc.matchAll(/placeholder="([^"]*)"/g)].map((m) => m[1]);
+  const settingsPlaceholders = [...settingsSrc.matchAll(/placeholder="([^"]*)"/g)].map((m) => m[1]);
+  for (const ph of [...deckPlaceholders, ...settingsPlaceholders]) {
+    assert.equal(ph.endsWith('\u2026'), false, `Placeholder should not end with ellipsis: ${ph}`);
+  }
+
+  // P2D-05: Clicking sleeping row sends { wake: false }; play button & #vpWakeBtn send { wake: true }.
+  activatedCalls.length = 0;
+  doc.querySelector('[data-account-id="a2"]').dispatchEvent({ type: 'click', stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(activatedCalls[0], ['a2', { wake: false }]);
+
+  doc.querySelector('[data-account-id="a2"] [data-action="sleep"]').dispatchEvent({
+    type: 'click',
+    stopPropagation() {}
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(activatedCalls[1], ['a2', { wake: true }]);
+
+  const baseSnap = getState().deckSnapshot;
+  const sleepActiveSnap = { ...baseSnap, activeAccountId: 'a2' };
+  patchDeckLive(sleepActiveSnap, { ...getState(), deckSnapshot: sleepActiveSnap });
+  assert.ok(doc.getElementById('vpWakeBtn'));
+  doc.getElementById('vpWakeBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(activatedCalls[2], ['a2', { wake: true }]);
+
+  // P2D-03: Split empty vs unselected viewport state.
+  const unselectedSnap = { ...baseSnap, activeAccountId: null };
+  patchDeckLive(unselectedSnap, { ...getState(), deckSnapshot: unselectedSnap });
+  assert.ok(doc.getElementById('deckViewport').textContent.includes('Select an account'));
+  assert.equal(doc.getElementById('vpAddAccountBtn').classList.contains('btn--accent-soft'), true);
+
+  const emptySnap = { ...baseSnap, accounts: [], activeAccountId: null };
+  patchDeckLive(emptySnap, { ...getState(), deckSnapshot: emptySnap });
+  assert.ok(doc.getElementById('deckViewport').textContent.includes('Add your first Muse account'));
+  assert.equal(doc.getElementById('vpAddAccountBtn').classList.contains('btn--primary'), true);
+
+  // P2D-06: Ungrouped divider renders when both folders and ungrouped accounts exist.
+  const mixedSnap = {
+    ...baseSnap,
+    accounts: [
+      ...baseSnap.accounts,
+      { ...baseSnap.accounts[0], id: 'a3', name: '@solo', folderId: null, active: false, pinned: false }
+    ]
+  };
+  patchDeckLive(mixedSnap, { ...getState(), deckSnapshot: mixedSnap });
+  assert.ok(doc.querySelector('[data-role="ungrouped-divider"]'));
+  assert.equal(doc.querySelector('[data-role="ungrouped-divider"]').textContent, 'Ungrouped');
+  patchDeckLive(baseSnap, { ...getState(), deckSnapshot: baseSnap });
+
+  // P2D-07: Compact #tbInboxBtn shows count badge when pending > 0, icon-only when 0.
+  assert.equal(doc.getElementById('tbInboxBtn').querySelector('.deck-inbox-badge').textContent, '1');
+  const zeroInboxSnap = { ...baseSnap, pendingDecisions: [] };
+  patchDeckLive(zeroInboxSnap, { ...getState(), deckSnapshot: zeroInboxSnap });
+  assert.equal(doc.getElementById('tbInboxBtn').querySelector('.deck-inbox-badge'), null);
+  patchDeckLive(baseSnap, { ...getState(), deckSnapshot: baseSnap });
+
+  // P2D-02 & P2D-07: Network Drawer top card is read-only when active profile matches list;
+  // footer hides when Quick Import collapsed and appears when expanded; fallback disconnect shows if profile missing.
+  setState({
+    deckSnapshot: {
+      ...baseSnap,
+      routeGlobal: {
+        scopeId: 'global',
+        phase: 'connected',
+        profileId: 'p1',
+        label: 'SG Proton',
+        exitIp: '198.51.100.1',
+        error: null
+      }
+    }
+  });
+  doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('drawerDisconnectBtn'), null);
+  assert.ok(doc.querySelector('.profile-row.is-connected [data-disconnect-profile="p1"]'));
+  const drawerFooter = doc.querySelector('.rc-modal--drawer .rc-modal-footer');
+  assert.equal(drawerFooter.hidden, true);
+  doc.getElementById('drawerQuickImportToggleBtn').dispatchEvent({ type: 'click' });
+  assert.equal(drawerFooter.hidden, false);
+  assert.equal(doc.querySelector('.rc-modal--drawer [data-action="submit"]').textContent, 'Save WireGuard Profile');
+  assert.equal(doc.getElementById('drawerImportWgBtn'), null);
+  // Active profile missing from list -> fallback disconnect appears in top card.
+  setState({
+    deckSnapshot: {
+      ...getState().deckSnapshot,
+      routeGlobal: {
+        scopeId: 'global',
+        phase: 'connected',
+        profileId: 'deleted-id',
+        label: 'Deleted VPN',
+        exitIp: '198.51.100.2',
+        error: null
+      }
+    }
+  });
+  assert.ok(doc.getElementById('drawerDisconnectBtn'));
+  closeAllModals({ immediate: true });
+  setState({ deckSnapshot: baseSnap });
+
+  // P2D-07: Account Options split footer (Delete Account left, Save & Apply right; no #applyRouteNowBtn).
+  const optBtn = doc.querySelectorAll('[data-account-id="a1"] .deck-account-actions button')[2];
+  optBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.ok(doc.querySelector('.rc-modal-footer--split'));
+  assert.ok(doc.querySelector('.rc-modal-footer-left #deleteAccBtn'));
+  assert.equal(doc.getElementById('applyRouteNowBtn'), null);
+  assert.equal(doc.querySelector('.rc-modal-footer-right [data-action="submit"]').textContent, 'Save & Apply');
+  closeAllModals({ immediate: true });
+
+  // P2D-07: Decision Inbox moves Save Auto-Approve Rules to footer and Clear Logs to header.
+  setState({
+    deckSnapshot: {
+      ...baseSnap,
+      autoApproveLogs: [{ id: 1, summary: 'Approved test' }]
+    }
+  });
+  doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('aaSaveBtn'), null);
+  assert.equal(doc.querySelector('.rc-modal-footer [data-action="submit"]').textContent, 'Save Auto-Approve Rules');
+  assert.ok(doc.getElementById('inboxClearLogsBtn'));
+  closeAllModals({ immediate: true });
+  setState({ deckSnapshot: baseSnap });
+
+  // P2D-07: Enter submits from <input>, never from <textarea>; closing modal sets panel.inert = true.
+  let submitCount = 0;
+  const closeEnterModal = openFormModal({
+    title: 'Enter Submit Check',
+    size: 'sm',
+    renderContent: (body) => {
+      body.innerHTML = '<input id="entIn" type="text" /><textarea id="entTa"></textarea>';
+    },
+    onSubmit: async () => {
+      submitCount += 1;
+      return false;
+    }
+  });
+  const taEl = doc.getElementById('entTa');
+  taEl.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true, target: taEl, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(submitCount, 0);
+  const inEl = doc.getElementById('entIn');
+  inEl.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true, target: inEl, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(submitCount, 1);
+
+  const prevGetComputed = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible' });
+  try {
+    closeEnterModal();
+    const closingPanel = doc.querySelector('.rc-modal-backdrop.is-closing .rc-modal');
+    assert.ok(closingPanel);
+    assert.equal(closingPanel.inert, true);
+    closeEnterModal({ immediate: true });
+  } finally {
+    globalThis.getComputedStyle = prevGetComputed;
+  }
+
+  // P2D-01, P2D-04 & P2D-07: Settings quiet sidecars, + Add Profile menu, Export Backup soft CTA, is-tab-entering fallback.
+  setState({ settingsTab: 'network' });
+  navigateTo('settings');
+  const wpMeta = doc.querySelector('#settingsSidecarsRegion .rc-sidecar-meta');
+  assert.ok(wpMeta && wpMeta.textContent.includes('wireproxy: bundled'));
+  assert.equal(doc.querySelector('#settingsSidecarsRegion .badge--ok'), null);
+  assert.ok(doc.querySelector('#settingsSidecarsRegion .badge--warn'));
+
+  const addProfileBtn = doc.getElementById('setAddProfileBtn');
+  const addProfileMenu = doc.getElementById('setAddProfileMenu');
+  assert.equal(addProfileMenu.hidden, true);
+  assert.equal(addProfileBtn.getAttribute('aria-expanded'), 'false');
+  addProfileBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(addProfileMenu.hidden, false);
+  assert.equal(addProfileBtn.getAttribute('aria-expanded'), 'true');
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(addProfileMenu.hidden, true);
+
+  doc.querySelector('[data-settings-tab="backup"]').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('exportBackupBtn').classList.contains('btn--accent-soft'), true);
+  const backupPane = doc.querySelector('[data-settings-pane="backup"]');
+  assert.equal(backupPane.classList.contains('is-tab-entering'), true);
+  await new Promise((r) => setTimeout(r, 230));
+  assert.equal(backupPane.classList.contains('is-tab-entering'), false);
+
   navigateTo('deck');
 });

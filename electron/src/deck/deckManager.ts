@@ -688,9 +688,18 @@ export class DeckManager {
     };
   }
 
-  activateAccount(record: DeckAccountRecord, opts?: { routeOpen?: boolean }): boolean {
+  activateAccount(
+    record: DeckAccountRecord,
+    opts?: { routeOpen?: boolean; wake?: boolean }
+  ): boolean {
+    const wake = opts?.wake ?? true;
     const routeOpen = opts?.routeOpen ?? record.routeOpen ?? true;
     this.activeAccountId = record.id;
+
+    if (!wake) {
+      this.bounds.setActiveView(null);
+      return false;
+    }
 
     if (!routeOpen) {
       const existing = this.views.get(record.id);

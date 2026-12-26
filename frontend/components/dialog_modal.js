@@ -204,6 +204,8 @@ function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChang
     if (!immediate && shouldAnimateExit()) {
       closingModals.add(stackEntry);
       backdrop.classList.add('is-closing');
+      panel.inert = true;
+      panel.setAttribute?.('inert', '');
       onAnimEnd = (evt) => {
         if (!evt || evt.target === panel) {
           finalizeClose();
@@ -326,30 +328,19 @@ export function openFormModal({
   wide = false,
   variant = 'dialog',
   submitLabel = 'Save',
+  hideFooter = false,
+  renderFooterLeft,
   renderContent,
   onSubmit,
   onOpenChange
 }) {
   const modal = mountModal({ title, size, wide, variant, onOpenChange });
+  modal.actionsEl.hidden = Boolean(hideFooter);
+
   const errorEl = document.createElement('div');
   errorEl.className = 'field-error';
   errorEl.setAttribute('role', 'alert');
   errorEl.hidden = true;
-
-  const ctx = {
-    isClosed: modal.isClosed,
-    onClose: modal.onClose
-  };
-
-  if (typeof renderContent === 'function') {
-    try {
-      renderContent(modal.bodyEl, modal.close, ctx);
-    } catch (err) {
-      modal.close({ immediate: true });
-      throw err;
-    }
-  }
-  modal.bodyEl.appendChild(errorEl);
 
   const cancelBtn = document.createElement('button');
   cancelBtn.type = 'button';
@@ -364,9 +355,40 @@ export function openFormModal({
   submitBtn.setAttribute('data-action', 'submit');
   submitBtn.textContent = submitLabel;
 
+  const setFooterVisible = (visible) => {
+    modal.actionsEl.hidden = !visible;
+  };
+  const setSubmitVisible = (visible) => {
+    submitBtn.hidden = !visible;
+  };
+  const setSubmitLabel = (label) => {
+    submitBtn.textContent = String(label || 'Save');
+  };
+
+  const ctx = {
+    isClosed: modal.isClosed,
+    onClose: modal.onClose,
+    actionsEl: modal.actionsEl,
+    submitBtn,
+    cancelBtn,
+    setFooterVisible,
+    setSubmitVisible,
+    setSubmitLabel
+  };
+
+  if (typeof renderContent === 'function') {
+    try {
+      renderContent(modal.bodyEl, modal.close, ctx);
+    } catch (err) {
+      modal.close({ immediate: true });
+      throw err;
+    }
+  }
+  modal.bodyEl.appendChild(errorEl);
+
   let submitting = false;
-  submitBtn.addEventListener('click', async () => {
-    if (submitting || modal.isClosed()) {
+  const runSubmit = async () => {
+    if (submitting || modal.isClosed() || typeof onSubmit !== 'function') {
       return;
     }
     submitting = true;
@@ -374,7 +396,7 @@ export function openFormModal({
     errorEl.hidden = true;
     errorEl.textContent = '';
     try {
-      const ok = await onSubmit?.(modal.bodyEl, modal.close, ctx);
+      const ok = await onSubmit(modal.bodyEl, modal.close, ctx);
       if (!modal.isClosed() && ok !== false) {
         modal.close();
       }
@@ -389,14 +411,65 @@ export function openFormModal({
         submitBtn.disabled = false;
       }
     }
+  };
+
+  submitBtn.addEventListener('click', () => {
+    void runSubmit();
   });
 
+  modal.bodyEl.addEventListener('keydown', (event) => {
+    if (
+      event?.key !== 'Enter' ||
+      event.shiftKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.metaKey ||
+      event.defaultPrevented
+    ) {
+      return;
+    }
+    if (CustomSelect.hasOpen()) {
+      return;
+    }
+    const target = event.target;
+    const tag = String(target?.tagName || '').toUpperCase();
+    if (tag !== 'INPUT') {
+      return;
+    }
+    const inputType = String(target.getAttribute?.('type') || target.type || 'text').toLowerCase();
+    if (inputType === 'button' || inputType === 'checkbox' || inputType === 'radio' || inputType === 'submit' || inputType === 'file') {
+      return;
+    }
+    if (typeof onSubmit === 'function' && !modal.actionsEl.hidden && !submitBtn.hidden && !submitBtn.disabled && !modal.isClosed()) {
+      event.preventDefault?.();
+      void runSubmit();
+    }
+  });
+
+  let footerTarget = modal.actionsEl;
+  if (typeof renderFooterLeft === 'function') {
+    modal.actionsEl.classList.add('rc-modal-footer--split');
+    const leftEl = document.createElement('div');
+    leftEl.className = 'rc-modal-footer-left';
+    const rightEl = document.createElement('div');
+    rightEl.className = 'rc-modal-footer-right';
+    try {
+      renderFooterLeft(leftEl, modal.close, ctx);
+    } catch (err) {
+      modal.close({ immediate: true });
+      throw err;
+    }
+    modal.actionsEl.appendChild(leftEl);
+    modal.actionsEl.appendChild(rightEl);
+    footerTarget = rightEl;
+  }
+
   if (typeof onSubmit === 'function') {
-    modal.actionsEl.appendChild(cancelBtn);
-    modal.actionsEl.appendChild(submitBtn);
+    footerTarget.appendChild(cancelBtn);
+    footerTarget.appendChild(submitBtn);
   } else {
     cancelBtn.textContent = 'Close';
-    modal.actionsEl.appendChild(cancelBtn);
+    footerTarget.appendChild(cancelBtn);
   }
   modal.activateFocus();
   return modal.close;

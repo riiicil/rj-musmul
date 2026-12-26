@@ -946,30 +946,43 @@ function registerIpcHandlers(): void {
     return buildDeckSnapshot();
   });
 
-  ipcMain.handle('account:activate', (_event, accountId: string) => {
-    if (!database || !deckManager) {
-      throw new Error('Deck is not ready.');
+  ipcMain.handle(
+    'account:activate',
+    (_event, accountId: string, opts?: { wake?: boolean }) => {
+      if (!database || !deckManager) {
+        throw new Error('Deck is not ready.');
+      }
+      const row = database
+        .prepare(
+          'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
+        )
+        .get(accountId) as AccountDbRow | undefined;
+      if (!row) {
+        throw new Error('Account not found.');
+      }
+      const shouldWake = opts?.wake !== false;
+      if (row.sleeping && !shouldWake) {
+        deckManager.activateAccount(buildDeckRecord(row), {
+          routeOpen: isRowRouteOpen(row),
+          wake: false
+        });
+        emitDeckChanged('account-selected');
+        return buildDeckSnapshot();
+      }
+      const nowSecs = Math.floor(Date.now() / 1000);
+      database
+        .prepare('UPDATE accounts SET sleeping=0, last_active_at=?, updated_at=? WHERE id=?')
+        .run(nowSecs, nowSecs, accountId);
+      const updatedRow = { ...row, sleeping: 0, last_active_at: nowSecs };
+      deckManager.activateAccount(buildDeckRecord(updatedRow), {
+        routeOpen: isRowRouteOpen(updatedRow),
+        wake: true
+      });
+      radarTracker?.markViewed(accountId, nowSecs);
+      emitDeckChanged('account-activated');
+      return buildDeckSnapshot();
     }
-    const row = database
-      .prepare(
-        'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
-      )
-      .get(accountId) as AccountDbRow | undefined;
-    if (!row) {
-      throw new Error('Account not found.');
-    }
-    const nowSecs = Math.floor(Date.now() / 1000);
-    database
-      .prepare('UPDATE accounts SET sleeping=0, last_active_at=?, updated_at=? WHERE id=?')
-      .run(nowSecs, nowSecs, accountId);
-    const updatedRow = { ...row, sleeping: 0, last_active_at: nowSecs };
-    deckManager.activateAccount(buildDeckRecord(updatedRow), {
-      routeOpen: isRowRouteOpen(updatedRow)
-    });
-    radarTracker?.markViewed(accountId, nowSecs);
-    emitDeckChanged('account-activated');
-    return buildDeckSnapshot();
-  });
+  );
 
   ipcMain.handle('account:sleep', (_event, accountId: string) => {
     if (!database || !deckManager) {

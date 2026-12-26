@@ -124,7 +124,11 @@ function bindNavigation() {
             navigateTo('deck');
           }
           const seq = nextSliceSeq('deckSnapshot');
-          void activateAccount(accounts[index].id)
+          const targetAccount = accounts[index];
+          const activateCall = targetAccount.sleeping
+            ? activateAccount(targetAccount.id, { wake: false })
+            : activateAccount(targetAccount.id);
+          void activateCall
             .then((next) => {
               if (commitSliceIfCurrent('deckSnapshot', seq, next) && getState().route === 'deck') {
                 applyLiveRoutePatch();
