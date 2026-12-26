@@ -459,24 +459,18 @@ test('2.0a UX regressions: Blocked badge, Pin/Sleep active states, search focus 
   assert.equal(firstStateBadge.textContent, 'Blocked');
   assert.ok(firstStateBadge.className.includes('badge--err'));
 
-  // P1-03: Pin & Sleep active state, aria-pressed, icon swap, and .is-sleeping class.
-  const firstPin = firstRow.querySelector('[data-action="pin"]');
-  assert.ok(firstPin.classList.contains('is-active'));
-  assert.equal(firstPin.getAttribute('aria-pressed'), 'true');
-  const firstSleep = firstRow.querySelector('[data-action="sleep"]');
-  assert.ok(!firstSleep.classList.contains('is-active'));
-  assert.equal(firstSleep.getAttribute('aria-pressed'), 'false');
-  assert.ok(firstSleep.innerHTML.includes('M12 3a6 6'));
+  // P1-03 / P26U-02: Pin indicator & sleeping class on single-row item; Sleep/Wake live in chevron popover.
+  const firstPin = firstRow.querySelector('.deck-account-pin');
+  assert.ok(firstPin && !firstPin.hidden);
+  const firstMenuBtn = firstRow.querySelector('.deck-row-menu-btn');
+  assert.ok(firstMenuBtn);
 
   const secondRow = doc.querySelector('[data-account-id="a2"]');
   assert.ok(secondRow.classList.contains('is-sleeping'));
-  const secondPin = secondRow.querySelector('[data-action="pin"]');
-  assert.ok(!secondPin.classList.contains('is-active'));
-  assert.equal(secondPin.getAttribute('aria-pressed'), 'false');
-  const secondSleep = secondRow.querySelector('[data-action="sleep"]');
-  assert.ok(secondSleep.classList.contains('is-active'));
-  assert.equal(secondSleep.getAttribute('aria-pressed'), 'true');
-  assert.ok(secondSleep.innerHTML.includes('polygon points="6 4 20 12 6 20 6 4"'));
+  const secondPin = secondRow.querySelector('.deck-account-pin');
+  assert.ok(secondPin && secondPin.hidden);
+  const secondStateBadge = secondRow.querySelector('[data-role="state-badge"]');
+  assert.equal(secondStateBadge.textContent, 'Sleeping');
 
   // P1-01: Blocked active account shows dark recovery card with CTA buttons.
   assert.ok(doc.getElementById('deckViewport').textContent.includes('Route Blocked (Fail-Closed)'));
@@ -1021,12 +1015,15 @@ test('2.0d visual craft & animation fixes: easing split, drawer, keyed tabs/chev
     doc.querySelector('.rc-modal-close').dispatchEvent({ type: 'click' });
     closeAllModals({ immediate: true });
 
-    // Atomic modal-to-modal handoff on Delete Account never dips overlayCount to 0
-    const optBtn = doc.querySelectorAll('[data-account-id="a1"] .deck-account-actions button')[2];
+    // Atomic popover -> Account Options -> Delete Account handoff never dips overlayCount to 0
+    const menuTrigger = doc.querySelector('[data-account-id="a1"] .deck-row-menu-btn');
     const overlayHistory = [];
     const { subscribe } = await import('../../frontend/state.js');
     const unsubOv = subscribe((s) => overlayHistory.push(s.overlayCount));
-    optBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    menuTrigger.dispatchEvent({ type: 'click', stopPropagation() {} });
+    const optsItem = doc.querySelector('#deckRowPopover [data-menu-action="options"]');
+    assert.ok(optsItem);
+    optsItem.dispatchEvent({ type: 'click', stopPropagation() {} });
     doc.getElementById('deleteAccBtn').dispatchEvent({ type: 'click' });
     unsubOv();
     assert.equal(overlayHistory.includes(0), false, `overlayCount dipped to 0 during handoff: ${JSON.stringify(overlayHistory)}`);
@@ -1155,9 +1152,9 @@ test('2.1 UI polish: calibrated CTA tokens, read-only drawer card, split empty s
   assert.ok(pagesCss.includes('opacity: 0.85;'));
   assert.equal(doc.getElementById('deckAddAccountBtn').classList.contains('btn--accent-soft'), true);
 
-  // P2D-04: Default global_vpn account hides redundant [WG Global] chip; override accounts show chip.
-  const a1RouteBadge = doc.querySelector('[data-account-id="a1"] [data-role="route-badge"]');
-  assert.equal(a1RouteBadge.hidden, true);
+  // P2D-04 / P26U-02: Single-row layout keeps route/usage metadata out of row chrome and inside popover meta.
+  assert.equal(doc.querySelector('[data-account-id="a1"] [data-role="route-badge"]'), null);
+  assert.ok(doc.querySelector('[data-account-id="a1"]').getAttribute('title').includes('Global VPN'));
 
   // P2D-04: Zero trailing ellipsis "…" in input/textarea placeholders across deck.js and settings.js.
   const deckSrc = fs.readFileSync(path.resolve('frontend/pages/deck.js'), 'utf8');
@@ -1168,13 +1165,17 @@ test('2.1 UI polish: calibrated CTA tokens, read-only drawer card, split empty s
     assert.equal(ph.endsWith('\u2026'), false, `Placeholder should not end with ellipsis: ${ph}`);
   }
 
-  // P2D-05: Clicking sleeping row sends { wake: false }; play button & #vpWakeBtn send { wake: true }.
+  // P2D-05 / P26U-02: Clicking sleeping row sends { wake: false }; popover Wake & #vpWakeBtn send { wake: true }.
   activatedCalls.length = 0;
   doc.querySelector('[data-account-id="a2"]').dispatchEvent({ type: 'click', stopPropagation() {} });
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(activatedCalls[0], ['a2', { wake: false }]);
 
-  doc.querySelector('[data-account-id="a2"] [data-action="sleep"]').dispatchEvent({
+  doc.querySelector('[data-account-id="a2"] .deck-row-menu-btn').dispatchEvent({
+    type: 'click',
+    stopPropagation() {}
+  });
+  doc.querySelector('#deckRowPopover [data-menu-action="sleep"]').dispatchEvent({
     type: 'click',
     stopPropagation() {}
   });
@@ -1263,8 +1264,8 @@ test('2.1 UI polish: calibrated CTA tokens, read-only drawer card, split empty s
   setState({ deckSnapshot: baseSnap });
 
   // P2D-07: Account Options split footer (Delete Account left, Save & Apply right; no #applyRouteNowBtn).
-  const optBtn = doc.querySelectorAll('[data-account-id="a1"] .deck-account-actions button')[2];
-  optBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  doc.querySelector('[data-account-id="a1"] .deck-row-menu-btn').dispatchEvent({ type: 'click', stopPropagation() {} });
+  doc.querySelector('#deckRowPopover [data-menu-action="options"]').dispatchEvent({ type: 'click', stopPropagation() {} });
   assert.ok(doc.querySelector('.rc-modal-footer--split'));
   assert.ok(doc.querySelector('.rc-modal-footer-left #deleteAccBtn'));
   assert.equal(doc.getElementById('applyRouteNowBtn'), null);
@@ -1507,4 +1508,151 @@ test('2.7 auto-connect toggle calls updateSettings immediately and reverts on er
     globalThis.rjMusmul.settings.update = origUpdate;
   }
   navigateTo('deck');
+});
+
+test('2.8 UI craft & shared controls: formatIpcError, makeSwitchControl, modal submittingLabel spinner, and Deck chevron popover + overlay guard + unified status casing', async () => {
+  const { doc, overlayEvents } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { formatIpcError } = await import('../../frontend/services/ipc_bridge.js');
+  const { makeSwitchControl } = await import('../../frontend/components/custom_controls.js');
+  const { openConfirmModal, openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState } = await import('../../frontend/state.js');
+
+  // P26U-08: formatIpcError strips Electron IPC wrapper and PascalCase Error class prefixes
+  assert.equal(
+    formatIpcError(new Error("Error invoking remote method 'workforce:sync': WorkforceCommandError: Account route is blocked.")),
+    'Account route is blocked.'
+  );
+  assert.equal(
+    formatIpcError(new Error("Error invoking remote method 'a:b': Error: Plain error")),
+    'Plain error'
+  );
+  assert.equal(formatIpcError('Network error: timed out'), 'Network error: timed out');
+  assert.equal(formatIpcError('', 'Fallback msg'), 'Fallback msg');
+  assert.equal(formatIpcError({}, 'Fallback msg'), 'Fallback msg');
+
+  // P26U-05: makeSwitchControl builds proper .rj-switch wrapper + .rj-switch-track
+  const changes = [];
+  const sw = makeSwitchControl('testSwitch', true, {
+    ariaLabel: 'Test toggle',
+    onChange: (val) => changes.push(val)
+  });
+  assert.ok(sw.wrap.classList.contains('rj-switch'));
+  assert.equal(sw.input.id, 'testSwitch');
+  assert.equal(sw.input.getAttribute('type'), 'checkbox');
+  assert.equal(sw.input.checked, true);
+  assert.equal(sw.input.getAttribute('aria-label'), 'Test toggle');
+  assert.ok(sw.wrap.querySelector('.rj-switch-track'));
+  sw.input.checked = false;
+  sw.input.dispatchEvent({ type: 'change' });
+  assert.deepEqual(changes, [false]);
+
+  const disabledSw = makeSwitchControl('disSwitch', false, { disabled: true });
+  assert.ok(disabledSw.wrap.classList.contains('disabled'));
+  assert.equal(disabledSw.input.disabled, true);
+
+  // P26U-09: openFormModal and openConfirmModal show inline .rc-btn-spinner + submittingLabel while pending
+  let releaseSubmit;
+  openFormModal({
+    title: 'Spinner Check',
+    submitLabel: 'Adopt',
+    submittingLabel: 'Adopting...',
+    renderContent: (body) => {
+      body.textContent = 'Body';
+    },
+    onSubmit: () =>
+      new Promise((resolve) => {
+        releaseSubmit = resolve;
+      })
+  });
+  const submitBtn = doc.querySelector('.rc-modal [data-action="submit"]');
+  assert.equal(submitBtn.textContent, 'Adopt');
+  submitBtn.dispatchEvent({ type: 'click' });
+  assert.equal(submitBtn.disabled, true);
+  assert.ok(submitBtn.classList.contains('is-submitting'));
+  assert.equal(submitBtn.getAttribute('aria-busy'), 'true');
+  assert.ok(submitBtn.querySelector('.rc-btn-spinner svg'));
+  assert.equal(submitBtn.querySelector('.rc-btn-label').textContent, 'Adopting...');
+  releaseSubmit(false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(submitBtn.classList.contains('is-submitting'), false);
+  assert.equal(submitBtn.textContent, 'Adopt');
+  closeAllModals({ immediate: true });
+
+  let releaseConfirm;
+  openConfirmModal({
+    title: 'Confirm Spinner',
+    body: 'Sure?',
+    confirmLabel: 'Delete',
+    submittingLabel: 'Deleting...',
+    danger: true,
+    onConfirm: () =>
+      new Promise((_, reject) => {
+        releaseConfirm = () =>
+          reject(new Error("Error invoking remote method 'x:y': DomainError: Boom"));
+      })
+  });
+  const confirmBtn = doc.querySelector('.rc-modal [data-action="confirm"]');
+  confirmBtn.dispatchEvent({ type: 'click' });
+  assert.ok(confirmBtn.classList.contains('is-submitting'));
+  assert.equal(confirmBtn.querySelector('.rc-btn-label').textContent, 'Deleting...');
+  releaseConfirm();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(confirmBtn.disabled, false);
+  assert.equal(doc.querySelector('.rc-modal .field-error').textContent, 'Boom');
+  closeAllModals({ immediate: true });
+
+  // P26U-01 & P26U-02: Deck single-row chevron popover, overlay guard, Escape focus restore, and unified status casing
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const row1 = doc.querySelector('[data-account-id="a1"]');
+  const trigger1 = row1.querySelector('.deck-row-menu-btn');
+  assert.equal(trigger1.getAttribute('aria-haspopup'), 'menu');
+  assert.equal(trigger1.getAttribute('aria-expanded'), 'false');
+
+  const beforeOv = overlayEvents.length;
+  trigger1.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(overlayEvents[beforeOv], true);
+  assert.equal(trigger1.getAttribute('aria-expanded'), 'true');
+  assert.ok(row1.classList.contains('is-menu-open'));
+  const popover = doc.getElementById('deckRowPopover');
+  assert.ok(popover && popover.getAttribute('role') === 'menu');
+  const items = popover.querySelectorAll('.deck-row-popover-item');
+  assert.deepEqual(
+    items.map((el) => el.getAttribute('data-menu-action')),
+    ['pin', 'sleep', 'options']
+  );
+
+  // Escape closes popover, decrements overlay guard, and restores focus to trigger
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} });
+  assert.equal(doc.getElementById('deckRowPopover'), null);
+  assert.equal(trigger1.getAttribute('aria-expanded'), 'false');
+  assert.equal(overlayEvents[beforeOv + 1], false);
+  assert.equal(doc.activeElement, trigger1);
+
+  // Unified status badge casing across Ready / Idle / Busy / Done / Approval / Stuck / Sleeping / Blocked
+  const baseSnap = getState().deckSnapshot;
+  const cases = [
+    { patch: { sleeping: true, routeOpen: true, radarStatus: 'idle' }, label: 'Sleeping', dot: 'status-dot--idle' },
+    { patch: { sleeping: false, routeOpen: false, radarStatus: 'idle' }, label: 'Blocked', dot: 'status-dot--err' },
+    { patch: { sleeping: false, routeOpen: true, radarStatus: 'unknown' }, label: 'Ready', dot: 'status-dot--ok' },
+    { patch: { sleeping: false, routeOpen: true, radarStatus: 'idle' }, label: 'Idle', dot: 'status-dot--ok' },
+    { patch: { sleeping: false, routeOpen: true, radarStatus: 'working' }, label: 'Busy', dot: 'status-dot--warn' },
+    { patch: { sleeping: false, routeOpen: true, radarStatus: 'done' }, label: 'Done', dot: 'status-dot--ok' },
+    { patch: { sleeping: false, routeOpen: true, radarStatus: 'waiting-approval' }, label: 'Approval', dot: 'status-dot--err' },
+    { patch: { sleeping: false, routeOpen: true, radarStatus: 'stuck' }, label: 'Stuck', dot: 'status-dot--err' }
+  ];
+  for (const c of cases) {
+    const snap = {
+      ...baseSnap,
+      accounts: baseSnap.accounts.map((a) => (a.id === 'a1' ? { ...a, ...c.patch } : a))
+    };
+    patchDeckLive(snap, { ...getState(), deckSnapshot: snap });
+    const r = doc.querySelector('[data-account-id="a1"]');
+    assert.equal(r.querySelector('[data-role="state-badge"]').textContent, c.label);
+    assert.ok(r.querySelector('[data-role="account-dot"]').className.includes(c.dot));
+  }
 });

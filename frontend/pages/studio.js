@@ -1,10 +1,10 @@
-import { enhanceNumberStepper } from '../components/custom_controls.js';
+import { enhanceNumberStepper, syncStepper } from '../components/custom_controls.js';
 import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal, openInfoModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
 import { showToast } from '../components/toast.js';
 import { setModalOverlayDelta } from '../router.js';
-import { emptyStudioSnapshot, studioApi } from '../services/ipc_bridge.js';
+import { emptyStudioSnapshot, formatIpcError, studioApi } from '../services/ipc_bridge.js';
 import {
   commitSliceIfCurrent,
   getState,
@@ -57,10 +57,67 @@ const ACTIVE_JOB_STATES = new Set([
   'download_retry'
 ]);
 
+const QUEUE_FILTER_STATES = {
+  active: [...ACTIVE_JOB_STATES],
+  review: ['needs_review'],
+  failed: ['failed'],
+  completed: ['completed']
+};
+
+const QUEUE_PAGE_SIZE = 25;
+const MAX_REF_COUNT = 50;
+const MAX_REF_BYTES = 20 * 1024 * 1024;
+const ALLOWED_REF_EXT = /\.(png|jpe?g|webp|mp4)$/i;
+const VIDEO_REF_EXT = /\.mp4$/i;
 const TEXT_PREVIEW_EXT = /\.(txt|md|csv|json)$/i;
+const SEARCH_DEBOUNCE_MS = 150;
 
 let activeRoot = null;
 const selectedAssetIds = new Set();
+
+let queueQuerySeq = 0;
+let queueSearchTimer = null;
+let lastQueueSnapshotRev = -1;
+let queuePage = createEmptyQueuePage();
+
+function createEmptyQueuePage() {
+  return {
+    key: '',
+    items: [],
+    total: 0,
+    limit: QUEUE_PAGE_SIZE,
+    ready: false,
+    loading: false
+  };
+}
+
+function clearQueueSearchTimer() {
+  if (queueSearchTimer !== null) {
+    clearTimeout(queueSearchTimer);
+    queueSearchTimer = null;
+  }
+}
+
+function hasServerJobQuery() {
+  return typeof globalThis.rjMusmul?.studio?.queryJobs === 'function';
+}
+
+function buildQueueQueryKey(filter, search) {
+  return `${filter || 'all'}\u001f${String(search || '').trim().toLowerCase()}`;
+}
+
+function buildQueueQueryParams(filter, search, { limit = QUEUE_PAGE_SIZE, offset = 0 } = {}) {
+  const params = { limit, offset };
+  const states = QUEUE_FILTER_STATES[filter || 'all'];
+  if (states) {
+    params.states = states;
+  }
+  const q = String(search || '').trim();
+  if (q) {
+    params.search = q;
+  }
+  return params;
+}
 
 function overlayHook(open) {
   void setModalOverlayDelta(open ? 1 : -1);
@@ -72,6 +129,12 @@ function getSnapshot(st = getState()) {
 
 function getAccounts() {
   return getState().deckSnapshot?.accounts || [];
+}
+
+function accountOptionsSig() {
+  return getAccounts()
+    .map((a) => `${a.id}:${a.name}:${a.routeOpen ? 1 : 0}`)
+    .join('\u001f');
 }
 
 function accountAliasOf(accountId) {
@@ -106,6 +169,58 @@ function isTaskTurnJob(job) {
   return typeof job?.clientRequestId === 'string' && job.clientRequestId.startsWith('staff-turn:');
 }
 
+function readFileAsText(file) {
+  if (file && typeof file.text === 'function') {
+    return file.text();
+  }
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === 'undefined') {
+      reject(new Error('File reading is unavailable in this environment.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Failed to read file.'));
+    reader.readAsText(file);
+  });
+}
+
+function uint8ToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function readFileAsBase64(file) {
+  if (file && typeof file.arrayBuffer === 'function') {
+    const buf = await file.arrayBuffer();
+    return uint8ToBase64(new Uint8Array(buf));
+  }
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === 'undefined') {
+      reject(new Error('File reading is unavailable in this environment.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Failed to read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function setTextIfChanged(el, text) {
+  if (el && el.textContent !== text) {
+    el.textContent = text;
+  }
+}
+
 function makeFieldGroup(labelText, controlEl, id) {
   const group = document.createElement('div');
   group.className = 'field-group';
@@ -136,6 +251,84 @@ function populateAccountSelect(sel, { includeAuto = true, value = 'auto' } = {})
     sel.appendChild(opt);
   }
   sel.value = value;
+  sel._accountsSig = accountOptionsSig();
+}
+
+function reconcileKeyedChildren(container, nodes) {
+  let cursor = 0;
+  for (const node of nodes) {
+    const current = container.childNodes[cursor] || null;
+    if (current !== node) {
+      container.insertBefore(node, current);
+    }
+    cursor += 1;
+  }
+  while (container.childNodes.length > nodes.length) {
+    container.removeChild(container.childNodes[container.childNodes.length - 1]);
+  }
+}
+
+async function loadQueuePage({ reset = false, append = false } = {}) {
+  if (!hasServerJobQuery()) return;
+  const st = getState();
+  const filter = st.studioQueueFilter || 'all';
+  const search = st.studioQueueSearch || '';
+  const key = buildQueueQueryKey(filter, search);
+  const sameKey = queuePage.key === key;
+  const limit = reset || !sameKey
+    ? QUEUE_PAGE_SIZE
+    : Math.max(QUEUE_PAGE_SIZE, queuePage.limit);
+  const offset = append && sameKey ? queuePage.items.length : 0;
+  const fetchLimit = append ? QUEUE_PAGE_SIZE : limit;
+
+  const seq = ++queueQuerySeq;
+  queuePage = {
+    ...queuePage,
+    key,
+    limit: append && sameKey ? queuePage.items.length + QUEUE_PAGE_SIZE : limit,
+    ready: sameKey ? queuePage.ready : false,
+    loading: true
+  };
+  renderQueuePagination(activeRoot?.querySelector('#studioQueuePagination'));
+
+  try {
+    const res = await studioApi.queryJobs(
+      buildQueueQueryParams(filter, search, { limit: fetchLimit, offset })
+    );
+    if (seq !== queueQuerySeq) return;
+    const incoming = Array.isArray(res?.items) ? res.items : [];
+    let nextItems = incoming;
+    if (append && sameKey) {
+      const seen = new Set(queuePage.items.map((j) => j.id));
+      nextItems = [...queuePage.items];
+      for (const item of incoming) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          nextItems.push(item);
+        }
+      }
+    }
+    queuePage = {
+      key,
+      items: nextItems,
+      total: Number(res?.total ?? nextItems.length),
+      limit: Math.max(QUEUE_PAGE_SIZE, nextItems.length),
+      ready: true,
+      loading: false
+    };
+  } catch (err) {
+    if (seq !== queueQuerySeq) return;
+    queuePage = {
+      ...queuePage,
+      loading: false
+    };
+    showToast(formatIpcError(err), 'err');
+  }
+
+  if (activeRoot && getState().route === 'studio' && getState().studioTab === 'queue') {
+    renderQueueList(activeRoot.querySelector('#studioQueueList'), getState());
+    renderQueuePagination(activeRoot.querySelector('#studioQueuePagination'));
+  }
 }
 
 export async function refreshStudioState({ includeAssets = false } = {}) {
@@ -148,6 +341,9 @@ export async function refreshStudioState({ includeAssets = false } = {}) {
   }
   if (getState().route === 'studio' && activeRoot) {
     patchStudioLive(getState());
+    if (getState().studioTab === 'queue' && hasServerJobQuery()) {
+      await loadQueuePage();
+    }
   }
 }
 
@@ -244,7 +440,7 @@ function openJobDetailModal(jobId) {
         })
         .catch((err) => {
           if (!ctx.isClosed()) {
-            body.textContent = String(err?.message || err);
+            body.textContent = formatIpcError(err);
           }
         });
     }
@@ -256,10 +452,11 @@ function openChangeAccountModal(job) {
     title: 'Change Job Account',
     size: 'sm',
     submitLabel: 'Update Account',
+    submittingLabel: 'Updating...',
     onOpenChange: overlayHook,
     renderContent: (body) => {
       const sel = document.createElement('select');
-      sel.className = 'field-select';
+      sel.className = 'field-select rj-select';
       populateAccountSelect(sel, { includeAuto: true, value: job.accountPref || 'auto' });
       body.appendChild(makeFieldGroup('Target Account', sel, 'studioJobAccountSel'));
       CustomSelect.initAll(body, { onOpenChange: overlayHook });
@@ -275,12 +472,16 @@ function openChangeAccountModal(job) {
 
 function openBatchBuilderModal() {
   let parsedResult = null;
+  let modalBodyRef = null;
+  let importedFileName = null;
+
   openFormModal({
     title: 'New Batch',
     size: 'lg',
     submitLabel: 'Save & Start',
+    submittingLabel: 'Starting...',
     onOpenChange: overlayHook,
-    renderFooterLeft: (left, close, ctx) => {
+    renderFooterLeft: (left, close) => {
       const saveDraftBtn = document.createElement('button');
       saveDraftBtn.type = 'button';
       saveDraftBtn.className = 'btn btn--sm';
@@ -293,20 +494,19 @@ function openBatchBuilderModal() {
         }
         saveDraftBtn.disabled = true;
         try {
-          const modalBody = ctx.actionsEl.parentNode.querySelector('.rc-modal-body');
-          const name = modalBody?.querySelector('#studioBatchName')?.value?.trim() || 'Batch';
+          const name = modalBodyRef?.querySelector('#studioBatchName')?.value?.trim() || 'Batch';
           const settings = {
-            kind: modalBody?.querySelector('#studioBatchKind')?.value || 'image',
-            mode: modalBody?.querySelector('#studioBatchMode')?.value || 'text',
-            accountPref: modalBody?.querySelector('#studioBatchAccount')?.value || 'auto',
-            repeat: Math.max(1, Math.min(4, Number(modalBody?.querySelector('#studioBatchRepeat')?.value || 1)))
+            kind: modalBodyRef?.querySelector('#studioBatchKind')?.value === 'video' ? 'video' : 'image',
+            mode: modalBodyRef?.querySelector('#studioBatchMode')?.value === 'reference' ? 'reference' : 'text',
+            accountPref: modalBodyRef?.querySelector('#studioBatchAccount')?.value || 'auto',
+            repeat: Math.max(1, Math.min(4, Number(modalBodyRef?.querySelector('#studioBatchRepeat')?.value || 1)))
           };
           await studioApi.saveBatchDraft({ name, settings, rows: parsedResult.rows });
           showToast('Saved batch draft', 'ok');
           close({ immediate: true });
           await refreshStudioState();
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          showToast(formatIpcError(err), 'err');
         } finally {
           saveDraftBtn.disabled = false;
         }
@@ -314,6 +514,8 @@ function openBatchBuilderModal() {
       left.appendChild(saveDraftBtn);
     },
     renderContent: (body, _close, ctx) => {
+      modalBodyRef = body;
+
       const nameInput = document.createElement('input');
       nameInput.type = 'text';
       nameInput.className = 'field-input';
@@ -323,12 +525,12 @@ function openBatchBuilderModal() {
       const row = document.createElement('div');
       row.className = 'field-row';
       const kindSel = document.createElement('select');
-      kindSel.className = 'field-select';
+      kindSel.className = 'field-select rj-select';
       kindSel.innerHTML = '<option value="image">Image 2</option><option value="video">Video 2</option>';
       row.appendChild(makeFieldGroup('Default Kind', kindSel, 'studioBatchKind'));
 
       const modeSel = document.createElement('select');
-      modeSel.className = 'field-select';
+      modeSel.className = 'field-select rj-select';
       modeSel.innerHTML = '<option value="text">Text</option><option value="reference">Reference</option>';
       row.appendChild(makeFieldGroup('Default Mode', modeSel, 'studioBatchMode'));
       body.appendChild(row);
@@ -336,7 +538,7 @@ function openBatchBuilderModal() {
       const row2 = document.createElement('div');
       row2.className = 'field-row';
       const accSel = document.createElement('select');
-      accSel.className = 'field-select';
+      accSel.className = 'field-select rj-select';
       populateAccountSelect(accSel, { includeAuto: true, value: 'auto' });
       row2.appendChild(makeFieldGroup('Account', accSel, 'studioBatchAccount'));
 
@@ -352,18 +554,42 @@ function openBatchBuilderModal() {
       enhanceNumberStepper(repInput);
 
       const promptsEl = document.createElement('textarea');
-      promptsEl.className = 'field-textarea field-textarea--code';
+      promptsEl.className = 'field-textarea field-textarea--code studio-textarea-fixed';
       promptsEl.placeholder = 'One prompt per line (.txt) or CSV with a "prompt" header column';
       body.appendChild(makeFieldGroup('Prompts', promptsEl, 'studioBatchText'));
 
       const parseBar = document.createElement('div');
       parseBar.className = 'wf-inline-actions wf-mb-10';
+
+      const fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.id = 'studioBatchFileInput';
+      fileInput.className = 'studio-file-input';
+      fileInput.accept = '.txt,.csv,text/plain,text/csv';
+      fileInput.hidden = true;
+      fileInput.setAttribute('aria-label', 'Import batch prompts file');
+
+      const importBtn = document.createElement('button');
+      importBtn.type = 'button';
+      importBtn.id = 'studioBatchImportBtn';
+      importBtn.className = 'btn btn--sm';
+      importBtn.innerHTML = `${ICONS.upload}<span>Import .txt/.csv</span>`;
+
       const parseBtn = document.createElement('button');
       parseBtn.type = 'button';
       parseBtn.id = 'studioParseBatchBtn';
       parseBtn.className = 'btn btn--sm';
       parseBtn.textContent = 'Parse & Validate';
+
+      const fileHint = document.createElement('span');
+      fileHint.id = 'studioBatchFileHint';
+      fileHint.className = 'field-hint studio-batch-file-hint';
+      fileHint.hidden = true;
+
+      parseBar.appendChild(fileInput);
+      parseBar.appendChild(importBtn);
       parseBar.appendChild(parseBtn);
+      parseBar.appendChild(fileHint);
       body.appendChild(parseBar);
 
       const previewEl = document.createElement('div');
@@ -372,16 +598,17 @@ function openBatchBuilderModal() {
       previewEl.hidden = true;
       body.appendChild(previewEl);
 
-      parseBtn.addEventListener('click', async () => {
+      const runParse = async (fileNameOverride) => {
         const text = promptsEl.value || '';
         const defaults = {
           kind: kindSel.value === 'video' ? 'video' : 'image',
           mode: modeSel.value === 'reference' ? 'reference' : 'text',
           repeat: Math.max(1, Math.min(4, Number(repInput.value || 1)))
         };
+        const fileName = fileNameOverride !== undefined ? fileNameOverride : (importedFileName || undefined);
         parseBtn.disabled = true;
         try {
-          parsedResult = await studioApi.parseBatch(text, defaults);
+          parsedResult = await studioApi.parseBatch(text, defaults, fileName);
           if (ctx.isClosed()) return;
           previewEl.hidden = false;
           previewEl.innerHTML = '';
@@ -404,11 +631,66 @@ function openBatchBuilderModal() {
         } catch (err) {
           if (!ctx.isClosed()) {
             previewEl.hidden = false;
-            previewEl.textContent = String(err?.message || err);
+            previewEl.textContent = formatIpcError(err);
           }
         } finally {
           if (!ctx.isClosed()) parseBtn.disabled = false;
         }
+      };
+
+      const invalidateParsed = () => {
+        parsedResult = null;
+      };
+
+      promptsEl.addEventListener('input', () => {
+        invalidateParsed();
+        if (!promptsEl.value.trim()) {
+          importedFileName = null;
+          fileHint.textContent = '';
+          fileHint.hidden = true;
+        }
+      });
+      kindSel.addEventListener('change', invalidateParsed);
+      modeSel.addEventListener('change', invalidateParsed);
+      repInput.addEventListener('change', invalidateParsed);
+
+      importBtn.addEventListener('click', () => {
+        fileInput.click();
+      });
+
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files?.[0] || null;
+        if (!file) return;
+        const fname = String(file.name || 'prompts.txt');
+        if (!/\.(txt|csv)$/i.test(fname)) {
+          showToast('Choose a .txt or .csv prompt file.', 'warn');
+          fileInput.value = '';
+          return;
+        }
+        importBtn.disabled = true;
+        try {
+          const text = await readFileAsText(file);
+          if (ctx.isClosed()) return;
+          importedFileName = fname;
+          promptsEl.value = text;
+          fileHint.textContent = fname;
+          fileHint.hidden = false;
+          if (!nameInput.value.trim()) {
+            nameInput.value = fname.replace(/\.(txt|csv)$/i, '').slice(0, 80);
+          }
+          await runParse(fname);
+        } catch (err) {
+          if (!ctx.isClosed()) {
+            showToast(formatIpcError(err), 'err');
+          }
+        } finally {
+          fileInput.value = '';
+          if (!ctx.isClosed()) importBtn.disabled = false;
+        }
+      });
+
+      parseBtn.addEventListener('click', () => {
+        void runParse();
       });
 
       CustomSelect.initAll(body, { onOpenChange: overlayHook });
@@ -422,7 +704,8 @@ function openBatchBuilderModal() {
         };
         parsedResult = await studioApi.parseBatch(
           body.querySelector('#studioBatchText')?.value || '',
-          defaults
+          defaults,
+          importedFileName || undefined
         );
       }
       if (!parsedResult || parsedResult.validCount === 0) {
@@ -477,7 +760,7 @@ function openChainDetailModal(chainId) {
           body.appendChild(list);
         })
         .catch((err) => {
-          if (!ctx.isClosed()) body.textContent = String(err?.message || err);
+          if (!ctx.isClosed()) body.textContent = formatIpcError(err);
         });
     }
   });
@@ -488,7 +771,7 @@ async function openExtendVideoModal(asset) {
   try {
     eligibility = await studioApi.getExtendEligibility(asset.id);
   } catch (err) {
-    showToast(String(err?.message || err), 'err');
+    showToast(formatIpcError(err), 'err');
     return;
   }
   if (!eligibility || !eligibility.ok) {
@@ -504,6 +787,7 @@ async function openExtendVideoModal(asset) {
     title: 'Extend Video',
     size: 'md',
     submitLabel: 'Start Extend Chain',
+    submittingLabel: 'Starting...',
     onOpenChange: overlayHook,
     renderContent: (body) => {
       if (eligibility.waitNote) {
@@ -514,14 +798,14 @@ async function openExtendVideoModal(asset) {
       }
 
       const modeSel = document.createElement('select');
-      modeSel.className = 'field-select';
+      modeSel.className = 'field-select rj-select';
       modeSel.innerHTML = '<option value="auto">Auto continuation</option><option value="directive">Directive</option>';
       body.appendChild(makeFieldGroup('Mode', modeSel, 'studioExtendMode'));
 
       const dirGroup = document.createElement('div');
       dirGroup.hidden = true;
       const dirInput = document.createElement('textarea');
-      dirInput.className = 'field-textarea wf-textarea-sm';
+      dirInput.className = 'field-textarea wf-textarea-sm studio-textarea-fixed';
       dirInput.placeholder = 'Describe how the next scene should continue';
       dirGroup.appendChild(makeFieldGroup('Scene Direction', dirInput, 'studioExtendDirective'));
       body.appendChild(dirGroup);
@@ -533,7 +817,7 @@ async function openExtendVideoModal(asset) {
       const row = document.createElement('div');
       row.className = 'field-row';
       const planType = document.createElement('select');
-      planType.className = 'field-select';
+      planType.className = 'field-select rj-select';
       planType.innerHTML = '<option value="steps">Number of steps</option><option value="target">Target duration (s)</option>';
       row.appendChild(makeFieldGroup('Stop Condition', planType, 'studioExtendPlanType'));
 
@@ -560,6 +844,7 @@ async function openExtendVideoModal(asset) {
           planVal.setAttribute('step', '1');
           planVal.value = '1';
         }
+        syncStepper(planVal);
       });
 
       CustomSelect.initAll(body, { onOpenChange: overlayHook });
@@ -586,24 +871,33 @@ function renderHeader(root, st) {
   const snap = getSnapshot(st);
   const warnings = root.querySelector('#studioWarnings');
   if (warnings) {
-    warnings.innerHTML = '';
+    const badges = [];
     if (snap.diskState === 'warn' || snap.diskState === 'paused') {
-      const pill = document.createElement('span');
-      pill.className = snap.diskState === 'paused' ? 'badge badge--err' : 'badge badge--warn';
-      pill.textContent = snap.diskState === 'paused' ? 'Disk: Paused' : 'Disk: Low';
-      warnings.appendChild(pill);
+      badges.push({
+        cls: snap.diskState === 'paused' ? 'badge badge--err' : 'badge badge--warn',
+        text: snap.diskState === 'paused' ? 'Disk: Paused' : 'Disk: Low'
+      });
     }
     if (snap.compat === 'incompatible') {
-      const pill = document.createElement('span');
-      pill.className = 'badge badge--err';
-      pill.textContent = 'Compat: Incompatible';
-      warnings.appendChild(pill);
+      badges.push({ cls: 'badge badge--err', text: 'Compat: Incompatible' });
     }
     if (Number(snap.counts?.review || 0) > 0) {
-      const pill = document.createElement('span');
-      pill.className = 'badge badge--err tabular-nums';
-      pill.textContent = `Review: ${snap.counts.review}`;
-      warnings.appendChild(pill);
+      badges.push({
+        cls: 'badge badge--err tabular-nums',
+        text: `Review: ${snap.counts.review}`
+      });
+    }
+    const sig = badges.map((b) => `${b.cls}:${b.text}`).join('|');
+    if (warnings._sig !== sig) {
+      warnings._sig = sig;
+      warnings.innerHTML = '';
+      for (const b of badges) {
+        const pill = document.createElement('span');
+        pill.className = b.cls;
+        pill.textContent = b.text;
+        warnings.appendChild(pill);
+      }
+      warnings.hidden = badges.length === 0;
     }
   }
 
@@ -617,25 +911,38 @@ function renderHeader(root, st) {
     if (countSpan) {
       if (id === 'queue') {
         const n = Number(snap.counts?.unfinished || 0);
-        countSpan.textContent = n > 0 ? String(n) : '';
+        setTextIfChanged(countSpan, n > 0 ? String(n) : '');
         countSpan.hidden = n <= 0;
       } else if (id === 'library') {
         const n = Number(snap.counts?.assets || 0);
-        countSpan.textContent = n > 0 ? String(n) : '';
+        setTextIfChanged(countSpan, n > 0 ? String(n) : '');
         countSpan.hidden = n <= 0;
       }
     }
   }
 }
 
-function renderComposerRefs(container) {
+function renderComposerRefs(container, limitEl = null) {
   if (!container) return;
   const refs = getState().studioComposerRefs || [];
+  if (limitEl) {
+    setTextIfChanged(
+      limitEl,
+      refs.length > 0 ? `${refs.length} attached · 1 MP4 / 50 images` : '1 MP4 / 50 images'
+    );
+  }
+  const sig = refs
+    .map((r) => `${r.id}:${r.filename || ''}:${r.kind || ''}:${r.width || 0}x${r.height || 0}:${r.bytes || 0}`)
+    .join('\u001f');
+  if (container._sig === sig && container.childNodes.length > 0) {
+    return;
+  }
+  container._sig = sig;
   container.innerHTML = '';
   if (refs.length === 0) {
-    const hint = document.createElement('span');
-    hint.className = 'field-hint';
-    hint.textContent = 'No reference files attached.';
+    const hint = document.createElement('div');
+    hint.className = 'field-hint studio-ref-drop-hint';
+    hint.textContent = 'Drop images or 1 MP4 here, or click Add Reference.';
     container.appendChild(hint);
     return;
   }
@@ -653,7 +960,7 @@ function renderComposerRefs(container) {
     rm.addEventListener('click', () => {
       const next = (getState().studioComposerRefs || []).filter((r) => r.id !== ref.id);
       setState({ studioComposerRefs: next });
-      renderComposerRefs(container);
+      renderComposerRefs(container, limitEl);
     });
     chip.appendChild(label);
     chip.appendChild(rm);
@@ -663,12 +970,48 @@ function renderComposerRefs(container) {
 
 function renderRecentQueue(container, snap) {
   if (!container) return;
-  container.innerHTML = '';
   const items = (snap.jobs || []).slice(0, 6);
+  const sig = items.length === 0
+    ? '__empty__'
+    : items.map((j) => `${j.id}:${j.kind}:${j.state}:${j.prompt}`).join('\u001f');
+  if (container._sig === sig && container.childNodes.length > 0) {
+    return;
+  }
+  container._sig = sig;
+  container.innerHTML = '';
   if (items.length === 0) {
     const empty = document.createElement('div');
-    empty.className = 'wf-list-empty';
-    empty.textContent = 'No jobs queued yet.';
+    empty.className = 'studio-empty-card';
+
+    const icon = document.createElement('span');
+    icon.className = 'studio-empty-icon';
+    icon.innerHTML = ICONS.layers;
+
+    const title = document.createElement('div');
+    title.className = 'studio-empty-title';
+    title.textContent = 'Queue is empty';
+
+    const desc = document.createElement('div');
+    desc.className = 'studio-empty-desc';
+    desc.textContent = 'Submitted image and video jobs appear here with live status.';
+
+    const tips = document.createElement('div');
+    tips.className = 'studio-empty-tips';
+    for (const tipText of [
+      'Reference mode accepts up to 1 MP4 / 50 images per job',
+      'Press Ctrl+Enter in the prompt box to queue immediately',
+      'Open Batches to import .txt or .csv prompt lists'
+    ]) {
+      const tip = document.createElement('div');
+      tip.className = 'studio-empty-tip';
+      tip.textContent = tipText;
+      tips.appendChild(tip);
+    }
+
+    empty.appendChild(icon);
+    empty.appendChild(title);
+    empty.appendChild(desc);
+    empty.appendChild(tips);
     container.appendChild(empty);
     return;
   }
@@ -695,9 +1038,68 @@ function renderRecentQueue(container, snap) {
   }
 }
 
+async function attachDroppedReferences(fileList, refListEl, refLimitEl) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+
+  const curState = getState();
+  const kind = curState.studioComposerKind || 'image';
+  let nextRefs = [...(curState.studioComposerRefs || [])];
+  let added = 0;
+
+  for (const file of files) {
+    const name = String(file?.name || 'reference.png');
+    const isVideo = file?.type === 'video/mp4' || VIDEO_REF_EXT.test(name);
+    const isAllowed = ALLOWED_REF_EXT.test(name)
+      || file?.type === 'image/png'
+      || file?.type === 'image/jpeg'
+      || file?.type === 'image/webp'
+      || file?.type === 'video/mp4';
+
+    if (!isAllowed) {
+      showToast(`Unsupported reference type: ${name}`, 'warn');
+      continue;
+    }
+    if (Number(file?.size || 0) > MAX_REF_BYTES) {
+      showToast(`${name} exceeds the 20 MiB reference limit.`, 'warn');
+      continue;
+    }
+    if (isVideo && kind !== 'video') {
+      showToast('Switch to Video 2 to attach an MP4 reference.', 'warn');
+      continue;
+    }
+    if (isVideo && nextRefs.some((r) => r.kind === 'video')) {
+      showToast('At most 1 MP4 reference is allowed per job.', 'warn');
+      continue;
+    }
+    if (nextRefs.length >= MAX_REF_COUNT) {
+      showToast('Reference limit reached (1 MP4 / 50 images).', 'warn');
+      break;
+    }
+
+    try {
+      const b64 = await readFileAsBase64(file);
+      const ref = await studioApi.addReferenceBytes(b64, name);
+      if (ref && ref.id && !nextRefs.some((r) => r.id === ref.id)) {
+        nextRefs = [...nextRefs, ref];
+        added += 1;
+      }
+    } catch (err) {
+      showToast(formatIpcError(err), 'err');
+    }
+  }
+
+  if (added > 0) {
+    setState({ studioComposerRefs: nextRefs });
+    renderComposerRefs(refListEl, refLimitEl);
+    showToast(`Added ${added} reference file(s)`, 'ok');
+  }
+}
+
 function renderComposerPane(pane, st) {
   let grid = pane.querySelector('#studioComposerGrid');
   if (!grid) {
+    CustomSelect.destroyAll(pane);
     pane.innerHTML = '';
     grid = document.createElement('div');
     grid.id = 'studioComposerGrid';
@@ -745,7 +1147,7 @@ function renderComposerPane(pane, st) {
 
     const promptEl = document.createElement('textarea');
     promptEl.id = 'studioPromptInput';
-    promptEl.className = 'field-textarea studio-prompt-input';
+    promptEl.className = 'field-textarea studio-prompt-input studio-textarea-fixed';
     promptEl.placeholder = 'Describe the image or video to generate';
     const counter = document.createElement('div');
     counter.id = 'studioPromptCounter';
@@ -757,12 +1159,25 @@ function renderComposerPane(pane, st) {
 
     const refPanel = document.createElement('div');
     refPanel.id = 'studioRefPanel';
-    refPanel.className = 'studio-ref-panel';
+    refPanel.className = 'studio-ref-panel studio-ref-dropzone';
     const refHead = document.createElement('div');
     refHead.className = 'wf-pane-head';
+    const refHeadMeta = document.createElement('div');
+    refHeadMeta.className = 'studio-ref-head-meta';
     const refTitle = document.createElement('span');
     refTitle.className = 'field-label';
     refTitle.textContent = 'Reference Media';
+    const refLimit = document.createElement('span');
+    refLimit.id = 'studioRefLimit';
+    refLimit.className = 'field-hint tabular-nums studio-ref-limit';
+    refLimit.textContent = '1 MP4 / 50 images';
+    refHeadMeta.appendChild(refTitle);
+    refHeadMeta.appendChild(refLimit);
+
+    const refList = document.createElement('div');
+    refList.id = 'studioRefList';
+    refList.className = 'studio-ref-list';
+
     const addRefBtn = document.createElement('button');
     addRefBtn.type = 'button';
     addRefBtn.id = 'studioAddRefBtn';
@@ -773,27 +1188,54 @@ function renderComposerPane(pane, st) {
         const ref = await studioApi.pickReferenceFile();
         if (!ref) return;
         const cur = getState().studioComposerRefs || [];
+        if (cur.length >= MAX_REF_COUNT && !cur.some((r) => r.id === ref.id)) {
+          showToast('Reference limit reached (1 MP4 / 50 images).', 'warn');
+          return;
+        }
         if (!cur.some((r) => r.id === ref.id)) {
           setState({ studioComposerRefs: [...cur, ref] });
         }
-        renderComposerRefs(left.querySelector('#studioRefList'));
+        renderComposerRefs(refList, refLimit);
       } catch (err) {
-        showToast(String(err?.message || err), 'err');
+        showToast(formatIpcError(err), 'err');
       }
     });
-    refHead.appendChild(refTitle);
+    refHead.appendChild(refHeadMeta);
     refHead.appendChild(addRefBtn);
-    const refList = document.createElement('div');
-    refList.id = 'studioRefList';
-    refList.className = 'studio-ref-list';
     refPanel.appendChild(refHead);
     refPanel.appendChild(refList);
+
+    let dragDepth = 0;
+    refPanel.addEventListener('dragenter', (e) => {
+      e.preventDefault?.();
+      dragDepth += 1;
+      refPanel.classList.add('is-drag-over');
+    });
+    refPanel.addEventListener('dragover', (e) => {
+      e.preventDefault?.();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+      refPanel.classList.add('is-drag-over');
+    });
+    refPanel.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) {
+        refPanel.classList.remove('is-drag-over');
+      }
+    });
+    refPanel.addEventListener('drop', (e) => {
+      e.preventDefault?.();
+      dragDepth = 0;
+      refPanel.classList.remove('is-drag-over');
+      void attachDroppedReferences(e.dataTransfer?.files, refList, refLimit);
+    });
     left.appendChild(refPanel);
 
     const controls = document.createElement('div');
     controls.className = 'field-row';
     const accSel = document.createElement('select');
-    accSel.className = 'field-select';
+    accSel.className = 'field-select rj-select';
     populateAccountSelect(accSel, { includeAuto: true, value: 'auto' });
     controls.appendChild(makeFieldGroup('Account', accSel, 'studioAccountSelect'));
 
@@ -808,11 +1250,18 @@ function renderComposerPane(pane, st) {
     left.appendChild(controls);
     enhanceNumberStepper(repInput);
 
+    const submitRow = document.createElement('div');
+    submitRow.className = 'studio-submit-row';
     const genBtn = document.createElement('button');
     genBtn.type = 'button';
     genBtn.id = 'studioGenerateBtn';
     genBtn.className = 'btn btn--primary studio-submit-btn';
-    left.appendChild(genBtn);
+    const submitHint = document.createElement('span');
+    submitHint.className = 'studio-submit-hint field-hint';
+    submitHint.innerHTML = '<kbd class="keycap">Ctrl</kbd>+<kbd class="keycap">Enter</kbd> to queue';
+    submitRow.appendChild(genBtn);
+    submitRow.appendChild(submitHint);
+    left.appendChild(submitRow);
 
     const syncComposerControls = () => {
       const cur = getState();
@@ -855,7 +1304,7 @@ function renderComposerPane(pane, st) {
         showToast(`Queued ${ids.length} ${kind} job(s)`, 'ok');
         await refreshStudioState();
       } catch (err) {
-        showToast(String(err?.message || err), 'err');
+        showToast(formatIpcError(err), 'err');
       } finally {
         genBtn.disabled = false;
       }
@@ -901,7 +1350,12 @@ function renderComposerPane(pane, st) {
     openQueueBtn.textContent = 'Open Queue';
     openQueueBtn.addEventListener('click', () => {
       setState({ studioTab: 'queue' });
-      if (activeRoot) patchStudioLive(getState());
+      if (activeRoot) {
+        patchStudioLive(getState());
+        if (hasServerJobQuery()) {
+          void loadQueuePage({ reset: true });
+        }
+      }
     });
     rHead.appendChild(rTitle);
     rHead.appendChild(openQueueBtn);
@@ -926,18 +1380,23 @@ function renderComposerPane(pane, st) {
     const refPanel = grid.querySelector('#studioRefPanel');
     if (refPanel) refPanel.hidden = m !== 'reference';
     const genBtn = grid.querySelector('#studioGenerateBtn');
-    if (genBtn) {
-      genBtn.innerHTML = `${ICONS.sparkles}<span>${k === 'video' ? 'Queue Video' : 'Queue Image'}</span>`;
+    const nextGenLabel = k === 'video' ? 'Queue Video' : 'Queue Image';
+    if (genBtn && genBtn._lastLabel !== nextGenLabel) {
+      genBtn._lastLabel = nextGenLabel;
+      genBtn.innerHTML = `${ICONS.sparkles}<span>${nextGenLabel}</span>`;
     }
     const accSel = grid.querySelector('#studioAccountSelect');
-    if (accSel) {
+    if (accSel && accSel._accountsSig !== accountOptionsSig()) {
       const prev = accSel.value || 'auto';
       populateAccountSelect(accSel, { includeAuto: true, value: prev });
       CustomSelect.refresh(accSel);
     }
   }
 
-  renderComposerRefs(grid.querySelector('#studioRefList'));
+  renderComposerRefs(
+    grid.querySelector('#studioRefList'),
+    grid.querySelector('#studioRefLimit')
+  );
   renderRecentQueue(grid.querySelector('#studioRecentList'), getSnapshot(st));
 }
 
@@ -953,140 +1412,228 @@ function filterJobs(jobs, filter, search) {
   });
 }
 
+function jobRowSig(job) {
+  return [
+    job.id,
+    job.kind || '',
+    job.state || '',
+    job.accountId || '',
+    job.accountPref || '',
+    job.boundAccountId || '',
+    job.priority ?? 0,
+    job.rev ?? 0,
+    job.errorClass || '',
+    job.errorMessage || '',
+    job.prompt || '',
+    isTaskTurnJob(job) ? 1 : 0
+  ].join('\u001f');
+}
+
+function buildJobRowElement(job) {
+  const row = document.createElement('div');
+  row.className = 'studio-job-row';
+  row.setAttribute('data-studio-job-id', job.id);
+  populateJobRow(row, job);
+  return row;
+}
+
+function populateJobRow(row, job) {
+  const meta = JOB_STATE_META[job.state] || JOB_STATE_META.queued;
+  row.innerHTML = '';
+
+  const top = document.createElement('div');
+  top.className = 'studio-job-top';
+  const badges = document.createElement('div');
+  badges.className = 'wf-inline-actions';
+  const kBadge = document.createElement('span');
+  kBadge.className = 'badge';
+  kBadge.textContent = String(job.kind || '').toUpperCase();
+  const sBadge = document.createElement('span');
+  sBadge.className = meta.badge;
+  sBadge.textContent = meta.label;
+  const accSpan = document.createElement('span');
+  accSpan.className = 'wf-item-meta';
+  accSpan.textContent = accountAliasOf(job.accountId || job.accountPref);
+  const timeSpan = document.createElement('span');
+  timeSpan.className = 'wf-item-meta tabular-nums';
+  timeSpan.setAttribute('data-role', 'job-time');
+  timeSpan.textContent = formatRelativeTime(job.updatedAt);
+  badges.appendChild(kBadge);
+  badges.appendChild(sBadge);
+  badges.appendChild(accSpan);
+  badges.appendChild(timeSpan);
+  top.appendChild(badges);
+
+  const actions = document.createElement('div');
+  actions.className = 'wf-inline-actions';
+  const addBtn = (label, cls, onClick) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = cls;
+    b.textContent = label;
+    b.addEventListener('click', () => {
+      b.disabled = true;
+      Promise.resolve(onClick())
+        .catch((err) => showToast(formatIpcError(err), 'err'))
+        .finally(() => {
+          b.disabled = false;
+        });
+    });
+    actions.appendChild(b);
+  };
+
+  if (job.state === 'queued') {
+    addBtn('Prioritize', 'btn btn--sm', async () => {
+      await studioApi.prioritizeJob(job.id);
+      await refreshStudioState();
+    });
+    if (!isTaskTurnJob(job) && !job.boundAccountId) {
+      addBtn('Account', 'btn btn--ghost btn--sm', () => openChangeAccountModal(job));
+    }
+    addBtn('Cancel', 'btn btn--danger-quiet btn--sm', async () => {
+      await studioApi.cancelJob(job.id);
+      await refreshStudioState();
+    });
+  } else if (job.state === 'retry_wait') {
+    addBtn('Retry Now', 'btn btn--sm', async () => {
+      await studioApi.retryNow(job.id);
+      await refreshStudioState();
+    });
+    addBtn('Cancel', 'btn btn--danger-quiet btn--sm', async () => {
+      await studioApi.cancelJob(job.id);
+      await refreshStudioState();
+    });
+  } else if (['preparing', 'submitted', 'generating'].includes(job.state)) {
+    addBtn('Cancel', 'btn btn--danger-quiet btn--sm', async () => {
+      await studioApi.cancelJob(job.id, { stopRemote: true });
+      await refreshStudioState();
+    });
+  } else if (job.state === 'needs_review') {
+    addBtn('Import', 'btn btn--accent-soft btn--sm', async () => {
+      await studioApi.resolveReview(job.id, 'import');
+      await refreshStudioState();
+    });
+    if (!isTaskTurnJob(job)) {
+      addBtn('Resend', 'btn btn--sm', async () => {
+        await studioApi.resolveReview(job.id, 'resend');
+        await refreshStudioState();
+      });
+    }
+    addBtn('Dismiss', 'btn btn--danger-quiet btn--sm', async () => {
+      await studioApi.resolveReview(job.id, 'dismiss');
+      await refreshStudioState();
+    });
+  } else if (
+    (job.state === 'failed' || job.state === 'cancelled') &&
+    job.errorClass !== 'CONTENT_REFUSED' &&
+    !isTaskTurnJob(job)
+  ) {
+    addBtn('Retry', 'btn btn--sm', async () => {
+      await studioApi.retryJob(job.id);
+      await refreshStudioState();
+    });
+  }
+  addBtn('Details', 'btn btn--ghost btn--sm', () => openJobDetailModal(job.id));
+
+  top.appendChild(actions);
+  row.appendChild(top);
+
+  const prompt = document.createElement('div');
+  prompt.className = 'studio-job-prompt';
+  prompt.textContent = job.prompt;
+  row.appendChild(prompt);
+
+  if (job.errorMessage) {
+    const err = document.createElement('div');
+    err.className = 'field-hint wf-text-err';
+    err.textContent = job.errorMessage;
+    row.appendChild(err);
+  }
+  row._sig = jobRowSig(job);
+}
+
+function getDisplayedQueueJobs(st) {
+  const filter = st.studioQueueFilter || 'all';
+  const search = st.studioQueueSearch || '';
+  const key = buildQueueQueryKey(filter, search);
+  if (hasServerJobQuery() && queuePage.ready && queuePage.key === key) {
+    return queuePage.items;
+  }
+  return filterJobs(getSnapshot(st).jobs, filter, search);
+}
+
+function renderQueuePagination(bar) {
+  if (!bar) return;
+  const st = getState();
+  const key = buildQueueQueryKey(st.studioQueueFilter || 'all', st.studioQueueSearch || '');
+  const useServer = hasServerJobQuery() && queuePage.ready && queuePage.key === key;
+  if (!useServer || queuePage.total === 0) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const shown = queuePage.items.length;
+  const total = queuePage.total;
+  const info = bar.querySelector('[data-role="queue-page-info"]');
+  setTextIfChanged(info, `Showing ${shown} of ${total} jobs`);
+  const loadMoreBtn = bar.querySelector('#studioQueueLoadMoreBtn');
+  if (loadMoreBtn) {
+    loadMoreBtn.hidden = shown >= total;
+    loadMoreBtn.disabled = queuePage.loading;
+    setTextIfChanged(loadMoreBtn, queuePage.loading ? 'Loading...' : 'Load More');
+  }
+}
+
 function renderQueueList(container, st) {
   if (!container) return;
-  const snap = getSnapshot(st);
-  const jobs = filterJobs(snap.jobs, st.studioQueueFilter || 'all', st.studioQueueSearch || '');
-  container.innerHTML = '';
+  const jobs = getDisplayedQueueJobs(st);
   if (jobs.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'wf-list-empty';
-    empty.textContent = 'No jobs match the current filter.';
-    container.appendChild(empty);
+    if (container._empty !== true || container.childNodes.length === 0) {
+      container._empty = true;
+      container.innerHTML = '';
+      const empty = document.createElement('div');
+      empty.className = 'wf-list-empty';
+      empty.textContent = 'No jobs match the current filter.';
+      container.appendChild(empty);
+    }
     return;
   }
 
-  for (const job of jobs) {
-    const meta = JOB_STATE_META[job.state] || JOB_STATE_META.queued;
-    const row = document.createElement('div');
-    row.className = 'studio-job-row';
-    row.setAttribute('data-studio-job-id', job.id);
-
-    const top = document.createElement('div');
-    top.className = 'studio-job-top';
-    const badges = document.createElement('div');
-    badges.className = 'wf-inline-actions';
-    const kBadge = document.createElement('span');
-    kBadge.className = 'badge';
-    kBadge.textContent = String(job.kind || '').toUpperCase();
-    const sBadge = document.createElement('span');
-    sBadge.className = meta.badge;
-    sBadge.textContent = meta.label;
-    const accSpan = document.createElement('span');
-    accSpan.className = 'wf-item-meta';
-    accSpan.textContent = accountAliasOf(job.accountId || job.accountPref);
-    const timeSpan = document.createElement('span');
-    timeSpan.className = 'wf-item-meta tabular-nums';
-    timeSpan.textContent = formatRelativeTime(job.updatedAt);
-    badges.appendChild(kBadge);
-    badges.appendChild(sBadge);
-    badges.appendChild(accSpan);
-    badges.appendChild(timeSpan);
-    top.appendChild(badges);
-
-    const actions = document.createElement('div');
-    actions.className = 'wf-inline-actions';
-    const addBtn = (label, cls, onClick) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = cls;
-      b.textContent = label;
-      b.addEventListener('click', () => {
-        b.disabled = true;
-        Promise.resolve(onClick())
-          .catch((err) => showToast(String(err?.message || err), 'err'))
-          .finally(() => {
-            b.disabled = false;
-          });
-      });
-      actions.appendChild(b);
-    };
-
-    if (job.state === 'queued') {
-      addBtn('Prioritize', 'btn btn--sm', async () => {
-        await studioApi.prioritizeJob(job.id);
-        await refreshStudioState();
-      });
-      if (!isTaskTurnJob(job) && !job.boundAccountId) {
-        addBtn('Account', 'btn btn--ghost btn--sm', () => openChangeAccountModal(job));
-      }
-      addBtn('Cancel', 'btn btn--danger-quiet btn--sm', async () => {
-        await studioApi.cancelJob(job.id);
-        await refreshStudioState();
-      });
-    } else if (job.state === 'retry_wait') {
-      addBtn('Retry Now', 'btn btn--sm', async () => {
-        await studioApi.retryNow(job.id);
-        await refreshStudioState();
-      });
-      addBtn('Cancel', 'btn btn--danger-quiet btn--sm', async () => {
-        await studioApi.cancelJob(job.id);
-        await refreshStudioState();
-      });
-    } else if (['preparing', 'submitted', 'generating'].includes(job.state)) {
-      addBtn('Cancel', 'btn btn--danger-quiet btn--sm', async () => {
-        await studioApi.cancelJob(job.id, { stopRemote: true });
-        await refreshStudioState();
-      });
-    } else if (job.state === 'needs_review') {
-      addBtn('Import', 'btn btn--accent-soft btn--sm', async () => {
-        await studioApi.resolveReview(job.id, 'import');
-        await refreshStudioState();
-      });
-      if (!isTaskTurnJob(job)) {
-        addBtn('Resend', 'btn btn--sm', async () => {
-          await studioApi.resolveReview(job.id, 'resend');
-          await refreshStudioState();
-        });
-      }
-      addBtn('Dismiss', 'btn btn--danger-quiet btn--sm', async () => {
-        await studioApi.resolveReview(job.id, 'dismiss');
-        await refreshStudioState();
-      });
-    } else if (
-      (job.state === 'failed' || job.state === 'cancelled') &&
-      job.errorClass !== 'CONTENT_REFUSED' &&
-      !isTaskTurnJob(job)
-    ) {
-      addBtn('Retry', 'btn btn--sm', async () => {
-        await studioApi.retryJob(job.id);
-        await refreshStudioState();
-      });
-    }
-    addBtn('Details', 'btn btn--ghost btn--sm', () => openJobDetailModal(job.id));
-
-    top.appendChild(actions);
-    row.appendChild(top);
-
-    const prompt = document.createElement('div');
-    prompt.className = 'studio-job-prompt';
-    prompt.textContent = job.prompt;
-    row.appendChild(prompt);
-
-    if (job.errorMessage) {
-      const err = document.createElement('div');
-      err.className = 'field-hint wf-text-err';
-      err.textContent = job.errorMessage;
-      row.appendChild(err);
-    }
-    container.appendChild(row);
+  if (container._empty) {
+    container._empty = false;
+    container.innerHTML = '';
   }
+
+  const existing = new Map();
+  for (const child of container.children) {
+    const id = child.getAttribute?.('data-studio-job-id');
+    if (id) existing.set(id, child);
+  }
+
+  const nodes = [];
+  for (const job of jobs) {
+    const sig = jobRowSig(job);
+    let row = existing.get(job.id);
+    if (!row) {
+      row = buildJobRowElement(job);
+    } else if (row._sig !== sig) {
+      populateJobRow(row, job);
+    } else {
+      setTextIfChanged(
+        row.querySelector('[data-role="job-time"]'),
+        formatRelativeTime(job.updatedAt)
+      );
+    }
+    nodes.push(row);
+  }
+  reconcileKeyedChildren(container, nodes);
 }
 
 function renderQueuePane(pane, st) {
   const snap = getSnapshot(st);
   let wrap = pane.querySelector('#studioQueuePane');
   if (!wrap) {
+    CustomSelect.destroyAll(pane);
     pane.innerHTML = '';
     wrap = document.createElement('div');
     wrap.id = 'studioQueuePane';
@@ -1109,11 +1656,16 @@ function renderQueuePane(pane, st) {
       btn.setAttribute('data-studio-qfilter', id);
       btn.textContent = label;
       btn.addEventListener('click', () => {
+        clearQueueSearchTimer();
         setState({ studioQueueFilter: id });
         for (const p of pills.querySelectorAll('[data-studio-qfilter]')) {
           p.classList.toggle('is-active', p.getAttribute('data-studio-qfilter') === id);
         }
         renderQueueList(wrap.querySelector('#studioQueueList'), getState());
+        renderQueuePagination(wrap.querySelector('#studioQueuePagination'));
+        if (hasServerJobQuery()) {
+          void loadQueuePage({ reset: true });
+        }
       });
       pills.appendChild(btn);
     }
@@ -1129,6 +1681,14 @@ function renderQueuePane(pane, st) {
     search.addEventListener('input', () => {
       setState({ studioQueueSearch: search.value });
       renderQueueList(wrap.querySelector('#studioQueueList'), getState());
+      renderQueuePagination(wrap.querySelector('#studioQueuePagination'));
+      if (hasServerJobQuery()) {
+        clearQueueSearchTimer();
+        queueSearchTimer = setTimeout(() => {
+          queueSearchTimer = null;
+          void loadQueuePage({ reset: true });
+        }, SEARCH_DEBOUNCE_MS);
+      }
     });
     const seenBtn = document.createElement('button');
     seenBtn.type = 'button';
@@ -1140,7 +1700,7 @@ function renderQueuePane(pane, st) {
         await studioApi.markFailedSeen();
         await refreshStudioState();
       } catch (err) {
-        showToast(String(err?.message || err), 'err');
+        showToast(formatIpcError(err), 'err');
       }
     });
     right.appendChild(search);
@@ -1151,8 +1711,28 @@ function renderQueuePane(pane, st) {
     const list = document.createElement('div');
     list.id = 'studioQueueList';
     list.className = 'studio-queue-list';
+
+    const pagination = document.createElement('div');
+    pagination.id = 'studioQueuePagination';
+    pagination.className = 'studio-pagination';
+    pagination.hidden = true;
+    const pageInfo = document.createElement('span');
+    pageInfo.className = 'field-hint tabular-nums studio-pagination-info';
+    pageInfo.setAttribute('data-role', 'queue-page-info');
+    const loadMoreBtn = document.createElement('button');
+    loadMoreBtn.type = 'button';
+    loadMoreBtn.id = 'studioQueueLoadMoreBtn';
+    loadMoreBtn.className = 'btn btn--sm';
+    loadMoreBtn.textContent = 'Load More';
+    loadMoreBtn.addEventListener('click', () => {
+      void loadQueuePage({ append: true });
+    });
+    pagination.appendChild(pageInfo);
+    pagination.appendChild(loadMoreBtn);
+
     wrap.appendChild(bar);
     wrap.appendChild(list);
+    wrap.appendChild(pagination);
     pane.appendChild(wrap);
   }
 
@@ -1162,227 +1742,405 @@ function renderQueuePane(pane, st) {
       p.getAttribute('data-studio-qfilter') === (st.studioQueueFilter || 'all')
     );
   }
+  const searchEl = wrap.querySelector('#studioQueueSearch');
+  if (searchEl && typeof document !== 'undefined' && document.activeElement !== searchEl) {
+    const nextVal = st.studioQueueSearch || '';
+    if (searchEl.value !== nextVal) searchEl.value = nextVal;
+  }
   const seenBtn = wrap.querySelector('#studioMarkSeenBtn');
   if (seenBtn) {
     seenBtn.hidden = Number(snap.counts?.failedUnseen || 0) <= 0;
   }
   renderQueueList(wrap.querySelector('#studioQueueList'), st);
+  renderQueuePagination(wrap.querySelector('#studioQueuePagination'));
+
+  const currentKey = buildQueueQueryKey(st.studioQueueFilter || 'all', st.studioQueueSearch || '');
+  const nextRev = Number(snap.rev ?? 0);
+  if (hasServerJobQuery() && (nextRev !== lastQueueSnapshotRev || queuePage.key !== currentKey)) {
+    lastQueueSnapshotRev = nextRev;
+    void loadQueuePage();
+  }
+}
+
+function buildBatchActions(acts, b) {
+  acts.innerHTML = '';
+  const addBtn = (label, cls, fn) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = cls;
+    btn.textContent = label;
+    btn.addEventListener('click', () => {
+      btn.disabled = true;
+      Promise.resolve(fn())
+        .then(() => refreshStudioState())
+        .catch((err) => showToast(formatIpcError(err), 'err'))
+        .finally(() => {
+          btn.disabled = false;
+        });
+    });
+    acts.appendChild(btn);
+  };
+
+  if (b.state === 'draft') {
+    addBtn('Start', 'btn btn--primary btn--sm', () => studioApi.startBatch(b.id));
+    addBtn('Delete', 'btn btn--danger-quiet btn--sm', () => studioApi.deleteBatchDraft(b.id));
+  } else if (b.state === 'running') {
+    addBtn('Pause', 'btn btn--sm', () => studioApi.pauseBatch(b.id));
+    addBtn('Cancel Remaining', 'btn btn--danger-quiet btn--sm', () =>
+      studioApi.cancelBatchRemaining(b.id)
+    );
+  } else if (b.state === 'paused') {
+    addBtn('Resume', 'btn btn--accent-soft btn--sm', () => studioApi.resumeBatch(b.id));
+    addBtn('Cancel Remaining', 'btn btn--danger-quiet btn--sm', () =>
+      studioApi.cancelBatchRemaining(b.id)
+    );
+  }
+  if (Number(b.counts?.failed || 0) > 0) {
+    addBtn('Retry Failed', 'btn btn--sm', () => studioApi.retryBatchFailed(b.id));
+  }
+  if (b.state !== 'draft') {
+    addBtn('Export CSV', 'btn btn--ghost btn--sm', async () => {
+      const res = await studioApi.exportBatchCsv(b.id);
+      if (!res?.canceled) showToast('Exported batch CSV', 'ok');
+    });
+  }
+}
+
+function createBatchCard(b) {
+  const card = document.createElement('div');
+  card.className = 'studio-batch-card';
+  card.setAttribute('data-studio-batch-id', b.id);
+
+  const top = document.createElement('div');
+  top.className = 'studio-job-top';
+  const left = document.createElement('div');
+  left.className = 'wf-inline-actions';
+  const name = document.createElement('span');
+  name.className = 'wf-item-title';
+  name.setAttribute('data-role', 'batch-name');
+  const badge = document.createElement('span');
+  badge.setAttribute('data-role', 'batch-badge');
+  left.appendChild(name);
+  left.appendChild(badge);
+
+  const acts = document.createElement('div');
+  acts.className = 'wf-inline-actions';
+  acts.setAttribute('data-role', 'batch-actions');
+  top.appendChild(left);
+  top.appendChild(acts);
+  card.appendChild(top);
+
+  const track = document.createElement('div');
+  track.className = 'studio-progress-track';
+  track.setAttribute('role', 'progressbar');
+  track.setAttribute('aria-valuemin', '0');
+  track.setAttribute('aria-valuemax', '100');
+  const fill = document.createElement('div');
+  fill.className = 'studio-progress-fill';
+  fill.setAttribute('data-role', 'batch-fill');
+  track.appendChild(fill);
+  card.appendChild(track);
+
+  const metaLine = document.createElement('div');
+  metaLine.className = 'wf-item-meta tabular-nums';
+  metaLine.setAttribute('data-role', 'batch-meta');
+  card.appendChild(metaLine);
+
+  patchBatchCard(card, b);
+  return card;
+}
+
+function patchBatchCard(card, b) {
+  const meta = BATCH_STATE_META[b.state] || BATCH_STATE_META.draft;
+  const c = b.counts || { total: 0, completed: 0, failed: 0, needsReview: 0 };
+  const total = Math.max(0, Number(c.total || 0));
+  const pct = total > 0 ? Math.min(100, Math.round((Number(c.completed || 0) / total) * 100)) : 0;
+  const actsSig = `${b.state}|${Number(c.failed || 0) > 0 ? 1 : 0}|${b.state !== 'draft' ? 1 : 0}`;
+
+  setTextIfChanged(card.querySelector('[data-role="batch-name"]'), b.name);
+  const badgeEl = card.querySelector('[data-role="batch-badge"]');
+  if (badgeEl) {
+    if (badgeEl.className !== meta.badge) badgeEl.className = meta.badge;
+    setTextIfChanged(badgeEl, meta.label);
+  }
+  if (card._actionsSig !== actsSig) {
+    card._actionsSig = actsSig;
+    buildBatchActions(card.querySelector('[data-role="batch-actions"]'), b);
+  }
+  const trackEl = card.querySelector('.studio-progress-track');
+  if (trackEl) {
+    trackEl.setAttribute('aria-valuenow', String(pct));
+    trackEl.setAttribute('aria-label', `${b.name} progress`);
+  }
+  const fillEl = card.querySelector('[data-role="batch-fill"]');
+  const nextWidth = `${pct}%`;
+  if (fillEl && fillEl.style.width !== nextWidth) {
+    fillEl.style.width = nextWidth;
+  }
+  setTextIfChanged(
+    card.querySelector('[data-role="batch-meta"]'),
+    `${c.completed}/${c.total} completed · Failed: ${c.failed} · Review: ${c.needsReview}`
+  );
 }
 
 function renderBatchesPane(pane, st) {
   const snap = getSnapshot(st);
-  pane.innerHTML = '';
-  const head = document.createElement('div');
-  head.className = 'wf-pane-head';
-  const title = document.createElement('h3');
-  title.className = 'rc-settings-section-title';
-  title.textContent = `Batches (${(snap.batches || []).length})`;
-  const newBtn = document.createElement('button');
-  newBtn.type = 'button';
-  newBtn.id = 'studioNewBatchBtn';
-  newBtn.className = 'btn btn--accent-soft btn--sm';
-  newBtn.innerHTML = `${ICONS.plus}<span>New Batch</span>`;
-  newBtn.addEventListener('click', openBatchBuilderModal);
-  head.appendChild(title);
-  head.appendChild(newBtn);
-  pane.appendChild(head);
-
-  const list = document.createElement('div');
-  list.id = 'studioBatchList';
-  list.className = 'wf-card-list';
   const batches = snap.batches || [];
-  if (batches.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'wf-list-empty';
-    empty.textContent = 'No batches yet. Create a batch from text or CSV prompts.';
-    list.appendChild(empty);
-  } else {
-    for (const b of batches) {
-      const meta = BATCH_STATE_META[b.state] || BATCH_STATE_META.draft;
-      const card = document.createElement('div');
-      card.className = 'studio-batch-card';
-      const top = document.createElement('div');
-      top.className = 'studio-job-top';
-      const left = document.createElement('div');
-      left.className = 'wf-inline-actions';
-      const name = document.createElement('span');
-      name.className = 'wf-item-title';
-      name.textContent = b.name;
-      const badge = document.createElement('span');
-      badge.className = meta.badge;
-      badge.textContent = meta.label;
-      left.appendChild(name);
-      left.appendChild(badge);
+  let wrap = pane.querySelector('#studioBatchesPane');
+  if (!wrap) {
+    CustomSelect.destroyAll(pane);
+    pane.innerHTML = '';
+    wrap = document.createElement('div');
+    wrap.id = 'studioBatchesPane';
+    wrap.className = 'studio-section';
 
-      const acts = document.createElement('div');
-      acts.className = 'wf-inline-actions';
-      const addBtn = (label, cls, fn) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = cls;
-        btn.textContent = label;
-        btn.addEventListener('click', () => {
-          btn.disabled = true;
-          Promise.resolve(fn())
-            .then(() => refreshStudioState())
-            .catch((err) => showToast(String(err?.message || err), 'err'))
-            .finally(() => {
-              btn.disabled = false;
-            });
-        });
-        acts.appendChild(btn);
-      };
+    const head = document.createElement('div');
+    head.className = 'wf-pane-head';
+    const title = document.createElement('h3');
+    title.id = 'studioBatchesTitle';
+    title.className = 'rc-settings-section-title';
+    const newBtn = document.createElement('button');
+    newBtn.type = 'button';
+    newBtn.id = 'studioNewBatchBtn';
+    newBtn.className = 'btn btn--accent-soft btn--sm';
+    newBtn.innerHTML = `${ICONS.plus}<span>New Batch</span>`;
+    newBtn.addEventListener('click', openBatchBuilderModal);
+    head.appendChild(title);
+    head.appendChild(newBtn);
 
-      if (b.state === 'draft') {
-        addBtn('Start', 'btn btn--primary btn--sm', () => studioApi.startBatch(b.id));
-        addBtn('Delete', 'btn btn--danger-quiet btn--sm', () => studioApi.deleteBatchDraft(b.id));
-      } else if (b.state === 'running') {
-        addBtn('Pause', 'btn btn--sm', () => studioApi.pauseBatch(b.id));
-        addBtn('Cancel Remaining', 'btn btn--danger-quiet btn--sm', () =>
-          studioApi.cancelBatchRemaining(b.id)
-        );
-      } else if (b.state === 'paused') {
-        addBtn('Resume', 'btn btn--accent-soft btn--sm', () => studioApi.resumeBatch(b.id));
-        addBtn('Cancel Remaining', 'btn btn--danger-quiet btn--sm', () =>
-          studioApi.cancelBatchRemaining(b.id)
-        );
-      }
-      if (Number(b.counts?.failed || 0) > 0) {
-        addBtn('Retry Failed', 'btn btn--sm', () => studioApi.retryBatchFailed(b.id));
-      }
-      if (b.state !== 'draft') {
-        addBtn('Export CSV', 'btn btn--ghost btn--sm', async () => {
-          const res = await studioApi.exportBatchCsv(b.id);
-          if (!res?.canceled) showToast('Exported batch CSV', 'ok');
-        });
-      }
-
-      top.appendChild(left);
-      top.appendChild(acts);
-      card.appendChild(top);
-
-      const c = b.counts || { total: 0, completed: 0, failed: 0, needsReview: 0 };
-      const total = Math.max(0, Number(c.total || 0));
-      const pct = total > 0 ? Math.min(100, Math.round((Number(c.completed || 0) / total) * 100)) : 0;
-      const track = document.createElement('div');
-      track.className = 'studio-progress-track';
-      const fill = document.createElement('div');
-      fill.className = 'studio-progress-fill';
-      fill.style.width = `${pct}%`;
-      track.appendChild(fill);
-      card.appendChild(track);
-
-      const metaLine = document.createElement('div');
-      metaLine.className = 'wf-item-meta tabular-nums';
-      metaLine.textContent = `${c.completed}/${c.total} completed · Failed: ${c.failed} · Review: ${c.needsReview}`;
-      card.appendChild(metaLine);
-      list.appendChild(card);
-    }
+    const list = document.createElement('div');
+    list.id = 'studioBatchList';
+    list.className = 'wf-card-list';
+    wrap.appendChild(head);
+    wrap.appendChild(list);
+    pane.appendChild(wrap);
   }
-  pane.appendChild(list);
+
+  setTextIfChanged(wrap.querySelector('#studioBatchesTitle'), `Batches (${batches.length})`);
+  const list = wrap.querySelector('#studioBatchList');
+  if (!list) return;
+
+  if (batches.length === 0) {
+    if (list._empty !== true || list.childNodes.length === 0) {
+      list._empty = true;
+      list.innerHTML = '';
+      const empty = document.createElement('div');
+      empty.className = 'wf-list-empty';
+      empty.textContent = 'No batches yet. Create a batch from text or CSV prompts.';
+      list.appendChild(empty);
+    }
+    return;
+  }
+
+  if (list._empty) {
+    list._empty = false;
+    list.innerHTML = '';
+  }
+
+  const existing = new Map();
+  for (const child of list.children) {
+    const id = child.getAttribute?.('data-studio-batch-id');
+    if (id) existing.set(id, child);
+  }
+
+  const nodes = [];
+  for (const b of batches) {
+    let card = existing.get(b.id);
+    if (!card) {
+      card = createBatchCard(b);
+    } else {
+      patchBatchCard(card, b);
+    }
+    nodes.push(card);
+  }
+  reconcileKeyedChildren(list, nodes);
+}
+
+function buildChainActions(acts, c) {
+  acts.innerHTML = '';
+  const detBtn = document.createElement('button');
+  detBtn.type = 'button';
+  detBtn.className = 'btn btn--ghost btn--sm';
+  detBtn.textContent = 'Details';
+  detBtn.addEventListener('click', () => openChainDetailModal(c.id));
+  acts.appendChild(detBtn);
+  if (['running', 'waiting', 'needs_review'].includes(c.status)) {
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn--danger-quiet btn--sm';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', async () => {
+      try {
+        await studioApi.cancelChain(c.id);
+        await refreshStudioState();
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+      }
+    });
+    acts.appendChild(cancelBtn);
+  }
+  if (['stopped', 'cancelled', 'needs_review'].includes(c.status)) {
+    const contBtn = document.createElement('button');
+    contBtn.type = 'button';
+    contBtn.className = 'btn btn--accent-soft btn--sm';
+    contBtn.textContent = 'Continue';
+    contBtn.addEventListener('click', async () => {
+      try {
+        await studioApi.continueChain(c.id);
+        await refreshStudioState();
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+      }
+    });
+    acts.appendChild(contBtn);
+  }
+}
+
+function createChainCard(c) {
+  const card = document.createElement('div');
+  card.className = 'studio-chain-card';
+  card.setAttribute('data-studio-chain-id', c.id);
+
+  const top = document.createElement('div');
+  top.className = 'studio-job-top';
+  const left = document.createElement('div');
+  left.className = 'wf-inline-actions';
+  const badge = document.createElement('span');
+  badge.setAttribute('data-role', 'chain-badge');
+  const modeBadge = document.createElement('span');
+  modeBadge.className = 'badge';
+  modeBadge.setAttribute('data-role', 'chain-mode');
+  const steps = document.createElement('span');
+  steps.className = 'wf-item-meta tabular-nums';
+  steps.setAttribute('data-role', 'chain-steps');
+  left.appendChild(badge);
+  left.appendChild(modeBadge);
+  left.appendChild(steps);
+
+  const acts = document.createElement('div');
+  acts.className = 'wf-inline-actions';
+  acts.setAttribute('data-role', 'chain-actions');
+  top.appendChild(left);
+  top.appendChild(acts);
+  card.appendChild(top);
+
+  const dir = document.createElement('div');
+  dir.className = 'studio-job-prompt';
+  dir.setAttribute('data-role', 'chain-directive');
+  dir.hidden = true;
+  card.appendChild(dir);
+
+  const reason = document.createElement('div');
+  reason.className = 'field-hint';
+  reason.setAttribute('data-role', 'chain-reason');
+  reason.hidden = true;
+  card.appendChild(reason);
+
+  patchChainCard(card, c);
+  return card;
+}
+
+function patchChainCard(card, c) {
+  const meta = CHAIN_STATE_META[c.status] || CHAIN_STATE_META.running;
+  const badgeEl = card.querySelector('[data-role="chain-badge"]');
+  if (badgeEl) {
+    if (badgeEl.className !== meta.badge) badgeEl.className = meta.badge;
+    setTextIfChanged(badgeEl, meta.label);
+  }
+  setTextIfChanged(
+    card.querySelector('[data-role="chain-mode"]'),
+    c.mode === 'directive' ? 'Directive' : 'Auto'
+  );
+  const targetText = c.plan?.type === 'target'
+    ? `Target ${c.plan.value}s`
+    : `${c.stepsDone}/${c.plan?.value || c.maxSteps} step(s)`;
+  setTextIfChanged(
+    card.querySelector('[data-role="chain-steps"]'),
+    `${targetText}${c.lastDurationMs ? ` · ${formatDuration(c.lastDurationMs)}` : ''}`
+  );
+  if (card._actionsSig !== c.status) {
+    card._actionsSig = c.status;
+    buildChainActions(card.querySelector('[data-role="chain-actions"]'), c);
+  }
+  const dirEl = card.querySelector('[data-role="chain-directive"]');
+  if (dirEl) {
+    dirEl.hidden = !c.directive;
+    setTextIfChanged(dirEl, c.directive || '');
+  }
+  const reasonEl = card.querySelector('[data-role="chain-reason"]');
+  if (reasonEl) {
+    reasonEl.hidden = !c.reason;
+    setTextIfChanged(reasonEl, c.reason || '');
+  }
 }
 
 function renderChainsPane(pane, st) {
   const snap = getSnapshot(st);
-  pane.innerHTML = '';
-  const head = document.createElement('div');
-  head.className = 'wf-pane-head';
-  const title = document.createElement('h3');
-  title.className = 'rc-settings-section-title';
-  title.textContent = `Video Extend Chains (${(snap.chains || []).length})`;
-  head.appendChild(title);
-  pane.appendChild(head);
-
-  const list = document.createElement('div');
-  list.id = 'studioChainList';
-  list.className = 'wf-card-list';
   const chains = snap.chains || [];
-  if (chains.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'wf-list-empty';
-    empty.textContent = 'No video extend chains yet. Start one from a video in Library.';
-    list.appendChild(empty);
-  } else {
-    for (const c of chains) {
-      const meta = CHAIN_STATE_META[c.status] || CHAIN_STATE_META.running;
-      const card = document.createElement('div');
-      card.className = 'studio-chain-card';
-      const top = document.createElement('div');
-      top.className = 'studio-job-top';
-      const left = document.createElement('div');
-      left.className = 'wf-inline-actions';
-      const badge = document.createElement('span');
-      badge.className = meta.badge;
-      badge.textContent = meta.label;
-      const modeBadge = document.createElement('span');
-      modeBadge.className = 'badge';
-      modeBadge.textContent = c.mode === 'directive' ? 'Directive' : 'Auto';
-      const steps = document.createElement('span');
-      steps.className = 'wf-item-meta tabular-nums';
-      const targetText =
-        c.plan?.type === 'target' ? `Target ${c.plan.value}s` : `${c.stepsDone}/${c.plan?.value || c.maxSteps} step(s)`;
-      steps.textContent = `${targetText}${c.lastDurationMs ? ` · ${formatDuration(c.lastDurationMs)}` : ''}`;
-      left.appendChild(badge);
-      left.appendChild(modeBadge);
-      left.appendChild(steps);
+  let wrap = pane.querySelector('#studioChainsPane');
+  if (!wrap) {
+    CustomSelect.destroyAll(pane);
+    pane.innerHTML = '';
+    wrap = document.createElement('div');
+    wrap.id = 'studioChainsPane';
+    wrap.className = 'studio-section';
 
-      const acts = document.createElement('div');
-      acts.className = 'wf-inline-actions';
-      const detBtn = document.createElement('button');
-      detBtn.type = 'button';
-      detBtn.className = 'btn btn--ghost btn--sm';
-      detBtn.textContent = 'Details';
-      detBtn.addEventListener('click', () => openChainDetailModal(c.id));
-      acts.appendChild(detBtn);
-      if (['running', 'waiting', 'needs_review'].includes(c.status)) {
-        const cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'btn btn--danger-quiet btn--sm';
-        cancelBtn.textContent = 'Cancel';
-        cancelBtn.addEventListener('click', async () => {
-          try {
-            await studioApi.cancelChain(c.id);
-            await refreshStudioState();
-          } catch (err) {
-            showToast(String(err?.message || err), 'err');
-          }
-        });
-        acts.appendChild(cancelBtn);
-      }
-      if (['stopped', 'cancelled', 'needs_review'].includes(c.status)) {
-        const contBtn = document.createElement('button');
-        contBtn.type = 'button';
-        contBtn.className = 'btn btn--accent-soft btn--sm';
-        contBtn.textContent = 'Continue';
-        contBtn.addEventListener('click', async () => {
-          try {
-            await studioApi.continueChain(c.id);
-            await refreshStudioState();
-          } catch (err) {
-            showToast(String(err?.message || err), 'err');
-          }
-        });
-        acts.appendChild(contBtn);
-      }
-      top.appendChild(left);
-      top.appendChild(acts);
-      card.appendChild(top);
-      if (c.directive) {
-        const dir = document.createElement('div');
-        dir.className = 'studio-job-prompt';
-        dir.textContent = c.directive;
-        card.appendChild(dir);
-      }
-      if (c.reason) {
-        const reason = document.createElement('div');
-        reason.className = 'field-hint';
-        reason.textContent = c.reason;
-        card.appendChild(reason);
-      }
-      list.appendChild(card);
-    }
+    const head = document.createElement('div');
+    head.className = 'wf-pane-head';
+    const title = document.createElement('h3');
+    title.id = 'studioChainsTitle';
+    title.className = 'rc-settings-section-title';
+    head.appendChild(title);
+
+    const list = document.createElement('div');
+    list.id = 'studioChainList';
+    list.className = 'wf-card-list';
+    wrap.appendChild(head);
+    wrap.appendChild(list);
+    pane.appendChild(wrap);
   }
-  pane.appendChild(list);
+
+  setTextIfChanged(
+    wrap.querySelector('#studioChainsTitle'),
+    `Video Extend Chains (${chains.length})`
+  );
+  const list = wrap.querySelector('#studioChainList');
+  if (!list) return;
+
+  if (chains.length === 0) {
+    if (list._empty !== true || list.childNodes.length === 0) {
+      list._empty = true;
+      list.innerHTML = '';
+      const empty = document.createElement('div');
+      empty.className = 'wf-list-empty';
+      empty.textContent = 'No video extend chains yet. Start one from a video in Library.';
+      list.appendChild(empty);
+    }
+    return;
+  }
+
+  if (list._empty) {
+    list._empty = false;
+    list.innerHTML = '';
+  }
+
+  const existing = new Map();
+  for (const child of list.children) {
+    const id = child.getAttribute?.('data-studio-chain-id');
+    if (id) existing.set(id, child);
+  }
+
+  const nodes = [];
+  for (const c of chains) {
+    let card = existing.get(c.id);
+    if (!card) {
+      card = createChainCard(c);
+    } else {
+      patchChainCard(card, c);
+    }
+    nodes.push(card);
+  }
+  reconcileKeyedChildren(list, nodes);
 }
 
 function renderLibrarySelectionBar(bar, st) {
@@ -1391,12 +2149,17 @@ function renderLibrarySelectionBar(bar, st) {
   for (const id of [...selectedAssetIds]) {
     if (!items.some((a) => a.id === id)) selectedAssetIds.delete(id);
   }
-  bar.innerHTML = '';
   if (selectedAssetIds.size === 0) {
     bar.hidden = true;
+    bar._count = 0;
     return;
   }
   bar.hidden = false;
+  if (bar._count === selectedAssetIds.size && bar.childNodes.length > 0) {
+    return;
+  }
+  bar._count = selectedAssetIds.size;
+  bar.innerHTML = '';
   const count = document.createElement('span');
   count.className = 'field-hint tabular-nums';
   count.textContent = `${selectedAssetIds.size} selected`;
@@ -1406,7 +2169,7 @@ function renderLibrarySelectionBar(bar, st) {
   batchBtn.textContent = 'Create Video Batch';
   batchBtn.addEventListener('click', async () => {
     const imgIds = [...selectedAssetIds].filter(
-      (id) => items.find((a) => a.id === id)?.kind === 'image'
+      (id) => (getState().studioAssets?.items || []).find((a) => a.id === id)?.kind === 'image'
     );
     if (imgIds.length === 0) {
       showToast('Select at least one image asset.', 'warn');
@@ -1419,7 +2182,7 @@ function renderLibrarySelectionBar(bar, st) {
       showToast('Created video batch draft', 'ok');
       await refreshStudioState();
     } catch (err) {
-      showToast(String(err?.message || err), 'err');
+      showToast(formatIpcError(err), 'err');
     }
   });
   const trashBtn = document.createElement('button');
@@ -1447,65 +2210,116 @@ function renderLibrarySelectionBar(bar, st) {
   bar.appendChild(trashBtn);
 }
 
-function renderLibraryGrid(grid, st) {
-  if (!grid) return;
-  const items = st.studioAssets?.items || [];
-  grid.innerHTML = '';
-  if (items.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'wf-list-empty studio-grid-empty';
-    empty.textContent = 'No assets in library yet.';
-    grid.appendChild(empty);
-    return;
-  }
+function assetThumbSig(asset) {
+  return `${asset.id}|${asset.kind}|${asset.missing ? 1 : 0}`;
+}
 
-  for (const asset of items) {
-    const card = document.createElement('div');
-    card.className = 'studio-asset-card';
-    card.setAttribute('data-studio-asset-id', asset.id);
+function assetCardSig(asset) {
+  return [
+    asset.id,
+    asset.kind,
+    asset.missing ? 1 : 0,
+    asset.favorite ? 1 : 0,
+    asset.bytes ?? 0,
+    asset.width ?? 0,
+    asset.height ?? 0,
+    asset.durationMs ?? 0,
+    asset.filename || '',
+    asset.prompt || '',
+    asset.accountAlias || '',
+    asset.rev ?? 0,
+    asset.hasMuseSource ? 1 : 0
+  ].join('\u001f');
+}
 
-    const thumbWrap = document.createElement('div');
-    thumbWrap.className = 'studio-asset-thumb';
-    const check = document.createElement('input');
-    check.type = 'checkbox';
-    check.className = 'rj-checkbox studio-asset-check';
-    check.checked = selectedAssetIds.has(asset.id);
-    check.setAttribute('aria-label', `Select ${asset.filename || asset.id}`);
-    check.addEventListener('change', () => {
-      if (check.checked) selectedAssetIds.add(asset.id);
-      else selectedAssetIds.delete(asset.id);
-      renderLibrarySelectionBar(activeRoot?.querySelector('#studioLibrarySelectionBar'), getState());
-    });
-    thumbWrap.appendChild(check);
+function buildAssetCard(asset) {
+  const card = document.createElement('div');
+  card.className = 'studio-asset-card';
+  card.setAttribute('data-studio-asset-id', asset.id);
 
-    if (asset.kind !== 'file' && !asset.missing) {
-      const img = document.createElement('img');
-      img.className = 'studio-asset-img';
-      img.src = `app://rjmm/__media/thumb/${encodeURIComponent(asset.id)}`;
-      img.loading = 'lazy';
-      img.alt = asset.filename || asset.prompt || 'Studio asset';
-      img.addEventListener('error', () => {
-        if (img.parentNode) img.parentNode.removeChild(img);
-        const ph = document.createElement('span');
-        ph.className = 'studio-asset-placeholder';
-        ph.innerHTML = asset.kind === 'video' ? ICONS.video : ICONS.image;
-        thumbWrap.appendChild(ph);
-      });
-      thumbWrap.appendChild(img);
-    } else {
+  const thumbWrap = document.createElement('div');
+  thumbWrap.className = 'studio-asset-thumb';
+  const check = document.createElement('input');
+  check.type = 'checkbox';
+  check.className = 'rj-checkbox studio-asset-check';
+  check.checked = selectedAssetIds.has(asset.id);
+  check.setAttribute('aria-label', `Select ${asset.filename || asset.id}`);
+  check.addEventListener('change', () => {
+    if (check.checked) selectedAssetIds.add(asset.id);
+    else selectedAssetIds.delete(asset.id);
+    renderLibrarySelectionBar(activeRoot?.querySelector('#studioLibrarySelectionBar'), getState());
+  });
+  thumbWrap.appendChild(check);
+
+  if (asset.kind !== 'file' && !asset.missing) {
+    const img = document.createElement('img');
+    img.className = 'studio-asset-img';
+    img.src = `app://rjmm/__media/thumb/${encodeURIComponent(asset.id)}`;
+    img.loading = 'lazy';
+    img.alt = asset.filename || asset.prompt || 'Studio asset';
+    img.addEventListener('error', () => {
+      if (img.parentNode) img.parentNode.removeChild(img);
       const ph = document.createElement('span');
       ph.className = 'studio-asset-placeholder';
-      ph.innerHTML =
-        asset.kind === 'video'
-          ? ICONS.video
-          : asset.kind === 'image'
-            ? ICONS.image
-            : ICONS.fileText;
+      ph.innerHTML = asset.kind === 'video' ? ICONS.video : ICONS.image;
       thumbWrap.appendChild(ph);
-    }
+    });
+    thumbWrap.appendChild(img);
+  } else {
+    const ph = document.createElement('span');
+    ph.className = 'studio-asset-placeholder';
+    ph.innerHTML =
+      asset.kind === 'video'
+        ? ICONS.video
+        : asset.kind === 'image'
+          ? ICONS.image
+          : ICONS.fileText;
+    thumbWrap.appendChild(ph);
+  }
 
-    const badges = document.createElement('div');
-    badges.className = 'studio-asset-badges';
+  const badges = document.createElement('div');
+  badges.className = 'studio-asset-badges';
+  badges.setAttribute('data-role', 'asset-badges');
+  thumbWrap.appendChild(badges);
+  card.appendChild(thumbWrap);
+
+  const body = document.createElement('div');
+  body.className = 'studio-asset-body';
+  const prompt = document.createElement('div');
+  prompt.className = 'studio-asset-prompt';
+  prompt.setAttribute('data-role', 'asset-prompt');
+  const meta = document.createElement('div');
+  meta.className = 'wf-item-meta tabular-nums';
+  meta.setAttribute('data-role', 'asset-meta');
+  const acts = document.createElement('div');
+  acts.className = 'studio-asset-actions';
+  acts.setAttribute('data-role', 'asset-actions');
+
+  body.appendChild(prompt);
+  body.appendChild(meta);
+  body.appendChild(acts);
+  card.appendChild(body);
+
+  card._thumbSig = assetThumbSig(asset);
+  patchAssetCard(card, asset);
+  return card;
+}
+
+function patchAssetCard(card, asset) {
+  const sig = assetCardSig(asset);
+  const check = card.querySelector('.studio-asset-check');
+  if (check) {
+    check.checked = selectedAssetIds.has(asset.id);
+  }
+  if (card._sig === sig) {
+    return;
+  }
+  card._sig = sig;
+  card._asset = asset;
+
+  const badges = card.querySelector('[data-role="asset-badges"]');
+  if (badges) {
+    badges.innerHTML = '';
     const kBadge = document.createElement('span');
     kBadge.className = 'badge';
     kBadge.textContent = asset.kind.toUpperCase();
@@ -1522,148 +2336,183 @@ function renderLibraryGrid(grid, st) {
       mBadge.textContent = 'Missing';
       badges.appendChild(mBadge);
     }
-    thumbWrap.appendChild(badges);
-    card.appendChild(thumbWrap);
-
-    const body = document.createElement('div');
-    body.className = 'studio-asset-body';
-    const prompt = document.createElement('div');
-    prompt.className = 'studio-asset-prompt';
-    prompt.textContent = asset.prompt || asset.filename || '';
-    const meta = document.createElement('div');
-    meta.className = 'wf-item-meta tabular-nums';
-    const dims = asset.width && asset.height ? `${asset.width}x${asset.height} · ` : '';
-    meta.textContent = `${dims}${formatBytes(asset.bytes)}${asset.accountAlias ? ` · ${asset.accountAlias}` : ''}`;
-    body.appendChild(prompt);
-    body.appendChild(meta);
-
-    const acts = document.createElement('div');
-    acts.className = 'studio-asset-actions';
-    const favBtn = document.createElement('button');
-    favBtn.type = 'button';
-    favBtn.className = asset.favorite ? 'btn btn--ghost btn--icon is-active' : 'btn btn--ghost btn--icon';
-    favBtn.title = asset.favorite ? 'Unfavorite' : 'Favorite';
-    favBtn.setAttribute('aria-label', asset.favorite ? 'Unfavorite' : 'Favorite');
-    favBtn.innerHTML = ICONS.star;
-    favBtn.addEventListener('click', async () => {
-      try {
-        await studioApi.favoriteAsset(asset.id, !asset.favorite);
-        await refreshStudioAssets();
-      } catch (err) {
-        showToast(String(err?.message || err), 'err');
-      }
-    });
-    acts.appendChild(favBtn);
-
-    if (asset.kind === 'image' || asset.kind === 'video') {
-      const refBtn = document.createElement('button');
-      refBtn.type = 'button';
-      refBtn.className = 'btn btn--ghost btn--sm';
-      refBtn.textContent = 'Use as Ref';
-      refBtn.addEventListener('click', async () => {
-        try {
-          const ref = await studioApi.referenceFromAsset(asset.id);
-          const cur = getState().studioComposerRefs || [];
-          const next = cur.some((r) => r.id === ref.id) ? cur : [...cur, ref];
-          setState({
-            studioComposerRefs: next,
-            studioComposerMode: 'reference',
-            studioTab: 'composer'
-          });
-          showToast('Added asset as reference', 'ok');
-          if (activeRoot) patchStudioLive(getState());
-        } catch (err) {
-          showToast(String(err?.message || err), 'err');
-        }
-      });
-      acts.appendChild(refBtn);
-    }
-    if (asset.kind === 'video') {
-      const extBtn = document.createElement('button');
-      extBtn.type = 'button';
-      extBtn.className = 'btn btn--ghost btn--sm';
-      extBtn.textContent = 'Extend';
-      extBtn.addEventListener('click', () => void openExtendVideoModal(asset));
-      acts.appendChild(extBtn);
-    }
-    if (asset.kind === 'file' && TEXT_PREVIEW_EXT.test(asset.filename || asset.path || '')) {
-      const prevBtn = document.createElement('button');
-      prevBtn.type = 'button';
-      prevBtn.className = 'btn btn--ghost btn--sm';
-      prevBtn.textContent = 'Preview';
-      prevBtn.addEventListener('click', async () => {
-        try {
-          const res = await studioApi.readChatText(asset.id);
-          openInfoModal({
-            title: res.filename || 'File Preview',
-            body: res.text,
-            size: 'lg',
-            onOpenChange: overlayHook
-          });
-        } catch (err) {
-          showToast(String(err?.message || err), 'err');
-        }
-      });
-      acts.appendChild(prevBtn);
-    }
-
-    const openBtn = document.createElement('button');
-    openBtn.type = 'button';
-    openBtn.className = 'btn btn--ghost btn--icon';
-    openBtn.title = 'Open File';
-    openBtn.setAttribute('aria-label', 'Open File');
-    openBtn.innerHTML = ICONS.externalLink;
-    openBtn.addEventListener('click', () => {
-      void studioApi.openAssetFile(asset.id).catch((err) => showToast(String(err?.message || err), 'err'));
-    });
-    const revBtn = document.createElement('button');
-    revBtn.type = 'button';
-    revBtn.className = 'btn btn--ghost btn--icon';
-    revBtn.title = 'Reveal in Folder';
-    revBtn.setAttribute('aria-label', 'Reveal in Folder');
-    revBtn.innerHTML = ICONS.folderOpen;
-    revBtn.addEventListener('click', () => {
-      try {
-        void Promise.resolve(studioApi.openAssetFolder(asset.id)).catch((err) =>
-          showToast(String(err?.message || err), 'err')
-        );
-      } catch (err) {
-        showToast(String(err?.message || err), 'err');
-      }
-    });
-    const trashBtn = document.createElement('button');
-    trashBtn.type = 'button';
-    trashBtn.className = 'btn btn--ghost btn--icon';
-    trashBtn.title = 'Move to Trash';
-    trashBtn.setAttribute('aria-label', 'Move to Trash');
-    trashBtn.innerHTML = ICONS.trash;
-    trashBtn.addEventListener('click', () => {
-      openConfirmModal({
-        title: 'Move to Trash',
-        body: `Move "${asset.filename || asset.id}" to OS Trash?`,
-        confirmLabel: 'Move to Trash',
-        danger: true,
-        onOpenChange: overlayHook,
-        onConfirm: async () => {
-          await studioApi.trashAssets([asset.id]);
-          showToast('Moved to Trash', 'info');
-          await refreshStudioState({ includeAssets: true });
-        }
-      });
-    });
-
-    acts.appendChild(openBtn);
-    acts.appendChild(revBtn);
-    acts.appendChild(trashBtn);
-    body.appendChild(acts);
-    card.appendChild(body);
-    grid.appendChild(card);
   }
+
+  setTextIfChanged(
+    card.querySelector('[data-role="asset-prompt"]'),
+    asset.prompt || asset.filename || ''
+  );
+  const dims = asset.width && asset.height ? `${asset.width}x${asset.height} · ` : '';
+  setTextIfChanged(
+    card.querySelector('[data-role="asset-meta"]'),
+    `${dims}${formatBytes(asset.bytes)}${asset.accountAlias ? ` · ${asset.accountAlias}` : ''}`
+  );
+
+  const acts = card.querySelector('[data-role="asset-actions"]');
+  if (!acts) return;
+  acts.innerHTML = '';
+
+  const favBtn = document.createElement('button');
+  favBtn.type = 'button';
+  favBtn.className = asset.favorite ? 'btn btn--ghost btn--icon is-active' : 'btn btn--ghost btn--icon';
+  favBtn.title = asset.favorite ? 'Unfavorite' : 'Favorite';
+  favBtn.setAttribute('aria-label', asset.favorite ? 'Unfavorite' : 'Favorite');
+  favBtn.innerHTML = ICONS.star;
+  favBtn.addEventListener('click', async () => {
+    try {
+      await studioApi.favoriteAsset(asset.id, !asset.favorite);
+      await refreshStudioAssets();
+    } catch (err) {
+      showToast(formatIpcError(err), 'err');
+    }
+  });
+  acts.appendChild(favBtn);
+
+  if (asset.kind === 'image' || asset.kind === 'video') {
+    const refBtn = document.createElement('button');
+    refBtn.type = 'button';
+    refBtn.className = 'btn btn--ghost btn--sm';
+    refBtn.textContent = 'Use as Ref';
+    refBtn.addEventListener('click', async () => {
+      try {
+        const ref = await studioApi.referenceFromAsset(asset.id);
+        const cur = getState().studioComposerRefs || [];
+        const next = cur.some((r) => r.id === ref.id) ? cur : [...cur, ref];
+        setState({
+          studioComposerRefs: next,
+          studioComposerMode: 'reference',
+          studioTab: 'composer'
+        });
+        showToast('Added asset as reference', 'ok');
+        if (activeRoot) patchStudioLive(getState());
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+      }
+    });
+    acts.appendChild(refBtn);
+  }
+  if (asset.kind === 'video') {
+    const extBtn = document.createElement('button');
+    extBtn.type = 'button';
+    extBtn.className = 'btn btn--ghost btn--sm';
+    extBtn.textContent = 'Extend';
+    extBtn.addEventListener('click', () => void openExtendVideoModal(asset));
+    acts.appendChild(extBtn);
+  }
+  if (asset.kind === 'file' && TEXT_PREVIEW_EXT.test(asset.filename || asset.path || '')) {
+    const prevBtn = document.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.className = 'btn btn--ghost btn--sm';
+    prevBtn.textContent = 'Preview';
+    prevBtn.addEventListener('click', async () => {
+      try {
+        const res = await studioApi.readChatText(asset.id);
+        openInfoModal({
+          title: res.filename || 'File Preview',
+          body: res.text,
+          size: 'lg',
+          onOpenChange: overlayHook
+        });
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+      }
+    });
+    acts.appendChild(prevBtn);
+  }
+
+  const openBtn = document.createElement('button');
+  openBtn.type = 'button';
+  openBtn.className = 'btn btn--ghost btn--icon';
+  openBtn.title = 'Open File';
+  openBtn.setAttribute('aria-label', 'Open File');
+  openBtn.innerHTML = ICONS.externalLink;
+  openBtn.addEventListener('click', () => {
+    void studioApi.openAssetFile(asset.id).catch((err) => showToast(formatIpcError(err), 'err'));
+  });
+  const revBtn = document.createElement('button');
+  revBtn.type = 'button';
+  revBtn.className = 'btn btn--ghost btn--icon';
+  revBtn.title = 'Reveal in Folder';
+  revBtn.setAttribute('aria-label', 'Reveal in Folder');
+  revBtn.innerHTML = ICONS.folderOpen;
+  revBtn.addEventListener('click', () => {
+    try {
+      void Promise.resolve(studioApi.openAssetFolder(asset.id)).catch((err) =>
+        showToast(formatIpcError(err), 'err')
+      );
+    } catch (err) {
+      showToast(formatIpcError(err), 'err');
+    }
+  });
+  const trashBtn = document.createElement('button');
+  trashBtn.type = 'button';
+  trashBtn.className = 'btn btn--ghost btn--icon';
+  trashBtn.title = 'Move to Trash';
+  trashBtn.setAttribute('aria-label', 'Move to Trash');
+  trashBtn.innerHTML = ICONS.trash;
+  trashBtn.addEventListener('click', () => {
+    openConfirmModal({
+      title: 'Move to Trash',
+      body: `Move "${asset.filename || asset.id}" to OS Trash?`,
+      confirmLabel: 'Move to Trash',
+      danger: true,
+      onOpenChange: overlayHook,
+      onConfirm: async () => {
+        await studioApi.trashAssets([asset.id]);
+        showToast('Moved to Trash', 'info');
+        await refreshStudioState({ includeAssets: true });
+      }
+    });
+  });
+
+  acts.appendChild(openBtn);
+  acts.appendChild(revBtn);
+  acts.appendChild(trashBtn);
+}
+
+function renderLibraryGrid(grid, st) {
+  if (!grid) return;
+  const items = st.studioAssets?.items || [];
+  if (items.length === 0) {
+    if (grid._empty !== true || grid.childNodes.length === 0) {
+      grid._empty = true;
+      grid.innerHTML = '';
+      const empty = document.createElement('div');
+      empty.className = 'wf-list-empty studio-grid-empty';
+      empty.textContent = 'No assets in library yet.';
+      grid.appendChild(empty);
+    }
+    return;
+  }
+
+  if (grid._empty) {
+    grid._empty = false;
+    grid.innerHTML = '';
+  }
+
+  const existing = new Map();
+  for (const child of grid.children) {
+    const id = child.getAttribute?.('data-studio-asset-id');
+    if (id) existing.set(id, child);
+  }
+
+  const nodes = [];
+  for (const asset of items) {
+    let card = existing.get(asset.id);
+    if (!card || card._thumbSig !== assetThumbSig(asset)) {
+      card = buildAssetCard(asset);
+    } else {
+      patchAssetCard(card, asset);
+    }
+    nodes.push(card);
+  }
+  reconcileKeyedChildren(grid, nodes);
 }
 
 function renderLibraryPane(pane, st) {
   let wrap = pane.querySelector('#studioLibraryPane');
   if (!wrap) {
+    CustomSelect.destroyAll(pane);
     pane.innerHTML = '';
     wrap = document.createElement('div');
     wrap.id = 'studioLibraryPane';
@@ -1722,7 +2571,7 @@ function renderLibraryPane(pane, st) {
         );
         await refreshStudioAssets();
       } catch (err) {
-        showToast(String(err?.message || err), 'err');
+        showToast(formatIpcError(err), 'err');
       } finally {
         rescanBtn.disabled = false;
       }
@@ -1773,23 +2622,15 @@ export function patchStudioLive(state = getState()) {
 
 export function renderStudioPage(container, state = getState()) {
   selectedAssetIds.clear();
+  clearQueueSearchTimer();
+  lastQueueSnapshotRev = -1;
+  queuePage = createEmptyQueuePage();
 
   const shell = document.createElement('div');
   shell.className = 'studio-shell';
 
   const topbar = document.createElement('div');
   topbar.className = 'studio-topbar';
-
-  const titleWrap = document.createElement('div');
-  titleWrap.className = 'studio-topbar-left';
-  const title = document.createElement('h2');
-  title.className = 'page-title';
-  title.textContent = 'Studio';
-  const warnings = document.createElement('div');
-  warnings.id = 'studioWarnings';
-  warnings.className = 'wf-inline-actions';
-  titleWrap.appendChild(title);
-  titleWrap.appendChild(warnings);
 
   const tabBar = document.createElement('div');
   tabBar.className = 'rc-settings-tabs';
@@ -1818,6 +2659,7 @@ export function renderStudioPage(container, state = getState()) {
     }
     btn.addEventListener('click', () => {
       if (getState().studioTab === id) return;
+      CustomSelect.closeAll();
       setState({ studioTab: id });
       if (activeRoot) patchStudioLive(getState());
       if (id === 'library') {
@@ -1827,8 +2669,13 @@ export function renderStudioPage(container, state = getState()) {
     tabBar.appendChild(btn);
   }
 
-  topbar.appendChild(titleWrap);
+  const warnings = document.createElement('div');
+  warnings.id = 'studioWarnings';
+  warnings.className = 'studio-topbar-warnings wf-inline-actions';
+  warnings.hidden = true;
+
   topbar.appendChild(tabBar);
+  topbar.appendChild(warnings);
 
   const body = document.createElement('div');
   body.id = 'studioBody';
@@ -1843,6 +2690,7 @@ export function renderStudioPage(container, state = getState()) {
   void refreshStudioState({ includeAssets: state.studioTab === 'library' });
 
   return () => {
+    clearQueueSearchTimer();
     CustomSelect.destroyAll(shell);
     if (activeRoot === shell) {
       activeRoot = null;

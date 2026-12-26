@@ -172,6 +172,63 @@ export function syncStepper(inputEl) {
 }
 
 /**
+ * Create a Raycast-styled `.rj-switch` toggle wrapping a native checkbox input.
+ * Uses `<span class="rj-switch">` so it matches `components.css` and nests cleanly
+ * inside `<label class="rc-settings-row">` without invalid nested `<label>` tags.
+ *
+ * Markup:
+ * `<span class="rj-switch"><input type="checkbox" id="{id}" /><span class="rj-switch-track" aria-hidden="true"></span></span>`
+ *
+ * @param {string} [id='']
+ * @param {boolean} [checked=false]
+ * @param {{ ariaLabel?: string, disabled?: boolean, className?: string, onChange?: (checked: boolean, event: Event) => void }} [opts={}]
+ * @returns {{ wrap: HTMLSpanElement, input: HTMLInputElement, track: HTMLSpanElement }}
+ */
+export function makeSwitchControl(id = '', checked = false, opts = {}) {
+  const { ariaLabel, disabled = false, className, onChange } = opts || {};
+  const wrap = document.createElement('span');
+  wrap.className = className ? `rj-switch ${className}` : 'rj-switch';
+  if (disabled) {
+    wrap.classList.add('disabled');
+  }
+
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.setAttribute('type', 'checkbox');
+  if (id) {
+    input.id = String(id);
+  }
+  input.checked = Boolean(checked);
+  input.disabled = Boolean(disabled);
+  if (ariaLabel) {
+    input.setAttribute('aria-label', String(ariaLabel));
+  }
+  if (typeof onChange === 'function') {
+    input.addEventListener('change', (event) => {
+      onChange(Boolean(input.checked), event);
+    });
+  }
+
+  const track = document.createElement('span');
+  track.className = 'rj-switch-track';
+  track.setAttribute('aria-hidden', 'true');
+  track.addEventListener('click', (event) => {
+    if (input.disabled) {
+      return;
+    }
+    if (typeof wrap.closest === 'function' && wrap.closest('label')) {
+      return;
+    }
+    event?.preventDefault?.();
+    input.click();
+  });
+
+  wrap.appendChild(input);
+  wrap.appendChild(track);
+  return { wrap, input, track };
+}
+
+/**
  * Initialize all unenhanced `[data-stepper="true"]` inputs inside container.
  * @param {ParentNode | Document} [container=document]
  */

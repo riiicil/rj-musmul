@@ -26,6 +26,7 @@ import {
   fetchAppStatus,
   fetchDeckSnapshot,
   fetchSettings,
+  formatIpcError,
   studioApi,
   subscribeEvents,
   workforceApi
@@ -291,7 +292,7 @@ function bindNavigation() {
               }
             })
             .catch((err) => {
-              showToast(String(err?.message || err), 'err');
+              showToast(formatIpcError(err), 'err');
             });
           return;
         }

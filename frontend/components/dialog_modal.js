@@ -1,8 +1,35 @@
+import { formatIpcError } from '../services/ipc_bridge.js';
 import { CustomSelect } from './custom_select.js';
 import { ICONS } from './icons.js';
 import { captureModalTrigger, installModalFocusTrap } from './modal_focus.js';
 
 const MODAL_EXIT_FALLBACK_MS = 180;
+
+function setButtonBusy(btn, busy, idleLabel, submittingLabel) {
+  if (!btn) {
+    return;
+  }
+  if (busy) {
+    btn.disabled = true;
+    btn.classList?.add('is-submitting');
+    btn.setAttribute?.('aria-busy', 'true');
+    btn.innerHTML = '';
+    const spinner = document.createElement('span');
+    spinner.className = 'rc-btn-spinner';
+    spinner.setAttribute('aria-hidden', 'true');
+    spinner.innerHTML = ICONS.loader;
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'rc-btn-label';
+    labelSpan.textContent = String(submittingLabel || idleLabel);
+    btn.appendChild(spinner);
+    btn.appendChild(labelSpan);
+  } else {
+    btn.disabled = false;
+    btn.classList?.remove('is-submitting');
+    btn.removeAttribute?.('aria-busy');
+    btn.textContent = String(idleLabel);
+  }
+}
 
 let modalSeq = 0;
 const modalStack = [];
@@ -269,12 +296,19 @@ export function openConfirmModal({
   size = 'sm',
   variant = 'dialog',
   confirmLabel = 'Confirm',
+  submittingLabel,
   danger = false,
   onConfirm,
   onOpenChange
 }) {
   const modal = mountModal({ title, size, variant, onOpenChange });
   modal.bodyEl.textContent = String(body || '');
+
+  const errorEl = document.createElement('div');
+  errorEl.className = 'field-error';
+  errorEl.setAttribute('role', 'alert');
+  errorEl.hidden = true;
+  modal.bodyEl.appendChild(errorEl);
 
   const cancelBtn = document.createElement('button');
   cancelBtn.type = 'button';
@@ -294,7 +328,9 @@ export function openConfirmModal({
       return;
     }
     confirming = true;
-    confirmBtn.disabled = true;
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+    setButtonBusy(confirmBtn, true, confirmLabel, submittingLabel);
     try {
       await onConfirm?.();
       if (!modal.isClosed()) {
@@ -302,16 +338,13 @@ export function openConfirmModal({
       }
     } catch (err) {
       if (!modal.isClosed()) {
-        const errEl = document.createElement('div');
-        errEl.className = 'field-error';
-        errEl.setAttribute('role', 'alert');
-        errEl.textContent = String(err?.message || err);
-        modal.bodyEl.appendChild(errEl);
+        errorEl.textContent = formatIpcError(err);
+        errorEl.hidden = false;
       }
     } finally {
       confirming = false;
       if (!modal.isClosed()) {
-        confirmBtn.disabled = false;
+        setButtonBusy(confirmBtn, false, confirmLabel);
       }
     }
   });
@@ -328,6 +361,7 @@ export function openFormModal({
   wide = false,
   variant = 'dialog',
   submitLabel = 'Save',
+  submittingLabel,
   hideFooter = false,
   renderFooterLeft,
   renderContent,
@@ -336,6 +370,10 @@ export function openFormModal({
 }) {
   const modal = mountModal({ title, size, wide, variant, onOpenChange });
   modal.actionsEl.hidden = Boolean(hideFooter);
+
+  let currentSubmitLabel = String(submitLabel || 'Save');
+  let currentSubmittingLabel = submittingLabel ? String(submittingLabel) : '';
+  let submitting = false;
 
   const errorEl = document.createElement('div');
   errorEl.className = 'field-error';
@@ -353,7 +391,7 @@ export function openFormModal({
   submitBtn.type = 'button';
   submitBtn.className = 'btn btn--primary';
   submitBtn.setAttribute('data-action', 'submit');
-  submitBtn.textContent = submitLabel;
+  submitBtn.textContent = currentSubmitLabel;
 
   const setFooterVisible = (visible) => {
     modal.actionsEl.hidden = !visible;
@@ -362,7 +400,13 @@ export function openFormModal({
     submitBtn.hidden = !visible;
   };
   const setSubmitLabel = (label) => {
-    submitBtn.textContent = String(label || 'Save');
+    currentSubmitLabel = String(label || 'Save');
+    if (!submitting) {
+      submitBtn.textContent = currentSubmitLabel;
+    }
+  };
+  const setSubmittingLabel = (label) => {
+    currentSubmittingLabel = label ? String(label) : '';
   };
 
   const ctx = {
@@ -373,7 +417,8 @@ export function openFormModal({
     cancelBtn,
     setFooterVisible,
     setSubmitVisible,
-    setSubmitLabel
+    setSubmitLabel,
+    setSubmittingLabel
   };
 
   if (typeof renderContent === 'function') {
@@ -386,15 +431,14 @@ export function openFormModal({
   }
   modal.bodyEl.appendChild(errorEl);
 
-  let submitting = false;
   const runSubmit = async () => {
     if (submitting || modal.isClosed() || typeof onSubmit !== 'function') {
       return;
     }
     submitting = true;
-    submitBtn.disabled = true;
     errorEl.hidden = true;
     errorEl.textContent = '';
+    setButtonBusy(submitBtn, true, currentSubmitLabel, currentSubmittingLabel);
     try {
       const ok = await onSubmit(modal.bodyEl, modal.close, ctx);
       if (!modal.isClosed() && ok !== false) {
@@ -402,13 +446,13 @@ export function openFormModal({
       }
     } catch (err) {
       if (!modal.isClosed()) {
-        errorEl.textContent = String(err?.message || err);
+        errorEl.textContent = formatIpcError(err);
         errorEl.hidden = false;
       }
     } finally {
       submitting = false;
       if (!modal.isClosed()) {
-        submitBtn.disabled = false;
+        setButtonBusy(submitBtn, false, currentSubmitLabel);
       }
     }
   };

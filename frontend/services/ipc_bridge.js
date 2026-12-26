@@ -2,6 +2,39 @@ function getBridge() {
   return typeof globalThis !== 'undefined' ? globalThis.rjMusmul || null : null;
 }
 
+const IPC_WRAPPER_PREFIX_RE = /^Error invoking remote method\s+(?:'[^']*'|"[^"]*"|\S+)\s*:\s*/i;
+const ERROR_CLASS_PREFIX_RE = /^(?:[A-Z][A-Za-z0-9_]*Error|Error):\s*/;
+
+/**
+ * Strip Electron IPC invocation wrappers and leading error class prefixes
+ * to produce a clean user-facing message.
+ * @param {unknown} err
+ * @param {string} [fallback='Operation failed.']
+ * @returns {string}
+ */
+export function formatIpcError(err, fallback = 'Operation failed.') {
+  let msg = '';
+  if (typeof err === 'string') {
+    msg = err;
+  } else if (err && typeof err.message === 'string') {
+    msg = err.message;
+  } else if (err !== null && err !== undefined) {
+    msg = String(err);
+  }
+  msg = msg.trim();
+  if (!msg || msg === '[object Object]') {
+    return fallback;
+  }
+  for (let i = 0; i < 4; i += 1) {
+    const next = msg.replace(IPC_WRAPPER_PREFIX_RE, '').replace(ERROR_CLASS_PREFIX_RE, '').trim();
+    if (next === msg) {
+      break;
+    }
+    msg = next;
+  }
+  return msg || fallback;
+}
+
 function emptyDeckSnapshot() {
   return {
     accounts: [],

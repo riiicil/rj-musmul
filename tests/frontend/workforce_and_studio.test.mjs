@@ -961,3 +961,360 @@ test('2.7 Workforce guards blocked accounts in pickers and handles missing emplo
     globalThis.rjMusmul.workforce.readEmployeeFile = origReadFile;
   }
 });
+
+test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio centered topbar + syncStepper + Batch picker + drag-drop + pagination + empty card, Workforce Skills/Files/Memory + read-only View + Delete lock + Adopt spinner + Unbound/Attach + dirty draft persistence', async () => {
+  const { doc, calls, pushListeners } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  let readFileCalls = 0;
+  const origDetail = globalThis.rjMusmul.workforce.getEmployeeDetail;
+  const origReadFile = globalThis.rjMusmul.workforce.readEmployeeFile;
+  const origListEmployees = globalThis.rjMusmul.workforce.listEmployees;
+  const origCreateFromAccount = globalThis.rjMusmul.workforce.createEmployeeFromAccount;
+  const origQueryJobs = globalThis.rjMusmul.studio.queryJobs;
+  const origStudioSnap = globalThis.rjMusmul.studio.getSnapshot;
+  const origAddRefBytes = globalThis.rjMusmul.studio.addReferenceBytes;
+
+  const unboundEmp = {
+    id: 'em_unbound',
+    name: 'Unbound Agent',
+    handle: 'unbound',
+    description: 'No account yet',
+    avatar: 1,
+    accountId: null,
+    accountAlias: null,
+    swapMode: 'merge',
+    autoSwap: false,
+    syncedAt: null,
+    syncError: null,
+    syncErrorAt: null,
+    skipped: [],
+    createdAt: Date.now() - 10_000,
+    updatedAt: Date.now() - 10_000,
+    rev: 1,
+    status: 'needs_account',
+    accountTrouble: null,
+    progress: null,
+    fileCount: 3,
+    totalBytes: 200,
+    currentTask: null,
+    openTasks: 0,
+    runningTasks: 0,
+    suggestion: null
+  };
+
+  let addedRefBytes = [];
+  globalThis.rjMusmul.studio.addReferenceBytes = async (b64, name) => {
+    addedRefBytes.push({ b64, name });
+    return { id: 'ref-drop-1', filename: name, kind: 'image', width: 256, height: 256, bytes: 12 };
+  };
+
+  globalThis.rjMusmul.workforce.listEmployees = async () => {
+    const base = await origListEmployees();
+    return base.some((e) => e.id === 'em_unbound') ? base : [...base, unboundEmp];
+  };
+
+  globalThis.rjMusmul.workforce.getEmployeeDetail = async (id) => {
+    if (id === 'em_unbound') {
+      return {
+        employee: unboundEmp,
+        files: [
+          { path: 'IDENTITY.md', size: 20, sha256: '1'.repeat(64), group: 'home', restorable: true },
+          { path: 'config/agent.json', size: 30, sha256: '2'.repeat(64), group: 'config', restorable: false },
+          { path: 'memory/2026-12-26.md', size: 40, sha256: '3'.repeat(64), group: 'memory', restorable: true }
+        ],
+        skills: [
+          { dir: 'hooks', name: 'Hooks', description: 'Short hooks', path: 'workspace/custom-skills/hooks/SKILL.md', files: 1 }
+        ],
+        snapshots: [],
+        swaps: [],
+        cards: []
+      };
+    }
+    const d = await origDetail(id);
+    return {
+      ...d,
+      files: [
+        ...d.files,
+        { path: 'config/agent.json', size: 30, sha256: '4'.repeat(64), group: 'config', restorable: false },
+        { path: 'memory/2026-12-26.md', size: 40, sha256: '5'.repeat(64), group: 'memory', restorable: true }
+      ]
+    };
+  };
+
+  globalThis.rjMusmul.workforce.readEmployeeFile = async (id, filePath) => {
+    readFileCalls += 1;
+    if (filePath === 'config/agent.json') {
+      return { exists: true, path: filePath, size: 16, sha256: '4'.repeat(64), contentBase64: b64Utf8('{"model":"v1"}') };
+    }
+    if (filePath === 'memory/2026-12-26.md') {
+      return { exists: true, path: filePath, size: 12, sha256: '5'.repeat(64), contentBase64: b64Utf8('Daily log 1') };
+    }
+    return origReadFile(id, filePath);
+  };
+
+  try {
+    await bootstrapApp();
+    await flush();
+
+    // --- WORKFORCE 2.8 ---
+    setState({ workforceTab: 'tasks', workforceSelectedId: 'em_1', studioTab: 'composer', studioComposerMode: 'text' });
+    navigateTo('workforce');
+    await flush();
+
+    // P26U-05: Workforce task autonomous switch uses .rj-switch wrapper with .rj-switch-track
+    const autoChk = doc.getElementById('wfTaskAutonomous');
+    assert.ok(autoChk && autoChk.parentNode.classList.contains('rj-switch'));
+    assert.ok(autoChk.parentNode.querySelector('.rj-switch-track'));
+
+    // P26U-11: Concise tab labels (Identity / Soul / Memory)
+    const wfTabLabels = doc.querySelectorAll('[data-wf-tab]').map((el) => el.textContent.trim());
+    assert.ok(wfTabLabels.includes('Identity'));
+    assert.ok(wfTabLabels.includes('Soul'));
+    assert.ok(wfTabLabels.includes('Memory'));
+    assert.equal(wfTabLabels.includes('IDENTITY.md'), false);
+
+    // P26U-07: Skills vs Files / Memory Logs separation + collapsed memory/<date>.md + read-only View for config/*
+    doc.querySelector('[data-wf-tab="skills"]').dispatchEvent({ type: 'click' });
+    await flush();
+    const skillsSection = doc.querySelector('[data-wf-section="skills"]');
+    const filesSection = doc.querySelector('[data-wf-section="files"]');
+    assert.ok(skillsSection && filesSection);
+    assert.ok(skillsSection.textContent.includes('Hooks'));
+    const memDetails = doc.getElementById('wfMemoryLogsDetails');
+    assert.ok(memDetails && !memDetails.hasAttribute('open'));
+    assert.ok(memDetails.textContent.includes('memory/2026-12-26.md'));
+
+    // config/agent.json (restorable === false) has read-only View button instead of Edit
+    const fileButtons = filesSection.querySelectorAll('button');
+    const viewBtn = fileButtons.find((b) => b.getAttribute('aria-label') === 'View config/agent.json');
+    assert.ok(viewBtn, 'Expected View button for config/agent.json');
+    assert.equal(viewBtn.textContent.trim(), 'View');
+    assert.equal(fileButtons.some((b) => b.getAttribute('aria-label') === 'Edit config/agent.json'), false);
+    viewBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const roViewer = doc.querySelector('.wf-readonly-viewer');
+    assert.ok(roViewer && roViewer.readOnly === true && roViewer.value.includes('"model":"v1"'));
+    assert.equal(doc.querySelector('.rc-modal [data-action="submit"]'), null);
+    closeAllModals({ immediate: true });
+
+    // P26U-12: Dirty markdown draft persists across route switch + Reload confirms before discarding + ensureMarkdownLoaded skips missing file IPC
+    doc.querySelector('[data-wf-tab="identity"]').dispatchEvent({ type: 'click' });
+    await flush();
+    const editor = doc.getElementById('wfMarkdownEditor');
+    editor.value = '# Identity\nUnsaved across route switch';
+    editor.dispatchEvent({ type: 'input' });
+    assert.equal(getState().workforceEditorDirty, true);
+    assert.ok(getState().workforceDrafts['em_1:IDENTITY.md']?.dirty);
+
+    navigateTo('studio');
+    await flush();
+    navigateTo('workforce');
+    await flush();
+    assert.equal(doc.getElementById('wfMarkdownEditor').value, '# Identity\nUnsaved across route switch');
+    assert.equal(getState().workforceEditorDirty, true);
+
+    // Dirty Reload opens confirmation modal; Cancel preserves edits, Confirm discards
+    doc.getElementById('wfEditorReloadBtn').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.ok(doc.querySelector('.rc-modal'));
+    doc.querySelector('.rc-modal [data-action="cancel"]').dispatchEvent({ type: 'click' });
+    assert.equal(doc.getElementById('wfMarkdownEditor').value, '# Identity\nUnsaved across route switch');
+
+    doc.getElementById('wfEditorReloadBtn').dispatchEvent({ type: 'click' });
+    await flush();
+    doc.querySelector('.rc-modal [data-action="confirm"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(getState().workforceEditorDirty, false);
+
+    // Switch to Soul tab (not in em_1 detail.files) -> ensureMarkdownLoaded skips readEmployeeFile IPC
+    const readsBeforeSoul = readFileCalls;
+    doc.querySelector('[data-wf-tab="soul"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(readFileCalls, readsBeforeSoul, 'ensureMarkdownLoaded should skip IPC when file absent from detail.files');
+    assert.equal(doc.getElementById('wfEditorStatus').textContent, 'File not created yet');
+
+    // P26U-08 & P26U-09: Delete Employee modal placeholder & exact name lock + Adopt submittingLabel spinner
+    doc.getElementById('wfOptionsBtn').dispatchEvent({ type: 'click' });
+    await flush();
+    // Options modal uses CustomSelect & .rj-switch
+    assert.ok(doc.querySelector('.rc-modal .rj-select-wrapper'));
+    assert.ok(doc.querySelector('.rc-modal .rj-switch .rj-switch-track'));
+    doc.getElementById('wfDeleteEmployeeBtn').dispatchEvent({ type: 'click' });
+    await flush();
+    const delInput = doc.getElementById('wfDeleteConfirmName');
+    const delSubmit = doc.querySelector('.rc-modal [data-action="submit"]');
+    assert.equal(delInput.placeholder, 'Type name to confirm');
+    assert.equal(delSubmit.disabled, true);
+    delInput.value = 'Wrong Name';
+    delInput.dispatchEvent({ type: 'input' });
+    assert.equal(delSubmit.disabled, true);
+    delInput.value = 'Scriptwriter';
+    delInput.dispatchEvent({ type: 'input' });
+    assert.equal(delSubmit.disabled, false);
+    closeAllModals({ immediate: true });
+
+    // Adopt modal shows 'Adopting...' submittingLabel + inline spinner while pending
+    let releaseAdopt;
+    globalThis.rjMusmul.workforce.createEmployeeFromAccount = () =>
+      new Promise((resolve) => {
+        releaseAdopt = () => resolve(unboundEmp);
+      });
+    doc.getElementById('wfCreateBtn').dispatchEvent({ type: 'click' });
+    doc.querySelector('[data-wf-create-mode="adopt"]').dispatchEvent({ type: 'click' });
+    assert.ok(doc.querySelector('.rc-modal .rj-select-wrapper'));
+    doc.getElementById('wfCreateName').value = 'Adopted Agent';
+    const adoptSubmit = doc.querySelector('.rc-modal [data-action="submit"]');
+    adoptSubmit.dispatchEvent({ type: 'click' });
+    assert.ok(adoptSubmit.classList.contains('is-submitting'));
+    assert.ok(adoptSubmit.querySelector('.rc-btn-spinner svg'));
+    assert.equal(adoptSubmit.querySelector('.rc-btn-label').textContent, 'Adopting...');
+    releaseAdopt();
+    await flush();
+    closeAllModals({ immediate: true });
+
+    // P26U-10: Unbound employee shows calm amber Unbound badge, Attach label, disabled Sync with title
+    doc.querySelector('[data-wf-emp-id="em_unbound"]').dispatchEvent({ type: 'click' });
+    await flush();
+    const unboundRow = doc.querySelector('[data-wf-emp-id="em_unbound"]');
+    assert.ok(unboundRow.querySelector('.badge--warn').textContent.includes('Unbound'));
+    assert.ok(doc.getElementById('wfHeader').querySelector('.badge--warn').textContent.includes('Unbound'));
+    const syncBtn = doc.getElementById('wfSyncBtn');
+    assert.equal(syncBtn.disabled, true);
+    assert.equal(syncBtn.getAttribute('title'), 'Attach an account first');
+    const swapBtn = doc.getElementById('wfSwapBtn');
+    assert.equal(swapBtn.textContent.trim(), 'Attach');
+    swapBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    assert.ok(doc.querySelector('.rc-modal-title').textContent.includes('Attach Account'));
+    assert.ok(doc.querySelector('.rc-modal .rj-select-wrapper'));
+    closeAllModals({ immediate: true });
+
+    // #14: Blocked-only picker shows disabled placeholder and disables #wfPreviewSwapBtn
+    setState({
+      deckSnapshot: {
+        ...getState().deckSnapshot,
+        accounts: [
+          { id: 'acc-only-blk', name: '@only-blocked', routeMode: 'global_vpn', routeOpen: false, sleeping: false, pinned: false, radarStatus: 'idle', active: false, awake: false }
+        ]
+      }
+    });
+    doc.getElementById('wfSwapBtn').dispatchEvent({ type: 'click' });
+    await flush();
+    const blkDest = doc.getElementById('wfSwapDest');
+    assert.ok(blkDest.textContent.includes('No ready accounts (connect VPN/proxy)'));
+    assert.equal(doc.getElementById('wfPreviewSwapBtn').disabled, true);
+    closeAllModals({ immediate: true });
+
+    // --- STUDIO 2.8 ---
+    navigateTo('studio');
+    await flush();
+
+    // P26U-03: Centered .studio-topbar without duplicate "Studio" heading
+    const topbar = doc.querySelector('.studio-topbar');
+    assert.ok(topbar);
+    assert.equal(topbar.querySelector('h2'), null, 'Duplicate Studio heading must be removed');
+    assert.ok(topbar.querySelector('.rc-settings-tabs'));
+
+    // P26U-05: Studio Composer select is enhanced by CustomSelect (.rj-select-wrapper sibling)
+    const composerAccSel = doc.getElementById('studioAccountSelect');
+    assert.ok(composerAccSel && composerAccSel.classList.contains('rj-select'));
+    assert.ok(composerAccSel.parentNode.querySelector('.rj-select-wrapper'));
+
+    // P26U-04: Limit hint, Ctrl+Enter hint, drag-drop ref zone, and empty queue card
+    doc.querySelector('[data-studio-mode="reference"]').dispatchEvent({ type: 'click' });
+    const refPanel = doc.getElementById('studioRefPanel');
+    assert.ok(doc.getElementById('studioRefLimit').textContent.includes('1 MP4 / 50 images'));
+    assert.ok(doc.querySelector('.studio-submit-hint').textContent.includes('Ctrl'));
+    refPanel.dispatchEvent({ type: 'dragover', preventDefault() {} });
+    assert.ok(refPanel.classList.contains('is-drag-over'));
+    refPanel.dispatchEvent({
+      type: 'drop',
+      preventDefault() {},
+      dataTransfer: {
+        files: [{ name: 'drop.png', type: 'image/png', size: 4, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer }]
+      }
+    });
+    await flush();
+    assert.equal(refPanel.classList.contains('is-drag-over'), false);
+    assert.equal(addedRefBytes.length, 1);
+    assert.equal(addedRefBytes[0].name, 'drop.png');
+
+    // Empty queue renders balanced .studio-empty-card
+    const emptySnap = { ...(await origStudioSnap()), jobs: [] };
+    globalThis.rjMusmul.studio.getSnapshot = async () => emptySnap;
+    setState({ studioSnapshot: emptySnap });
+    pushListeners.get('rjmm:studioChanged')({ type: 'job', payload: {} });
+    await flush();
+    assert.ok(doc.querySelector('#studioRecentList .studio-empty-card'));
+    globalThis.rjMusmul.studio.getSnapshot = origStudioSnap;
+
+    // Queue server-side pagination (Showing X of Y + Load More)
+    const baseSnap = await origStudioSnap();
+    globalThis.rjMusmul.studio.queryJobs = async (q) => ({
+      items: q?.offset ? baseSnap.jobs.slice(1, 3) : baseSnap.jobs.slice(0, 1),
+      total: 3
+    });
+    doc.querySelector('[data-studio-tab="queue"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.ok(doc.getElementById('studioQueuePagination').textContent.includes('Showing 1 of 3'));
+    doc.getElementById('studioQueueLoadMoreBtn').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.ok(doc.getElementById('studioQueuePagination').textContent.includes('Showing 3 of 3'));
+
+    // Batches tab: fingerprinted .studio-progress-fill node preserved on live update + Batch .txt/.csv file picker
+    doc.querySelector('[data-studio-tab="batches"]').dispatchEvent({ type: 'click' });
+    await flush();
+    const fillBefore = doc.querySelector('[data-studio-batch-id="b-1"] .studio-progress-fill');
+    assert.ok(fillBefore);
+    const updatedBatchSnap = {
+      ...baseSnap,
+      rev: 99,
+      batches: [
+        {
+          ...baseSnap.batches[0],
+          rev: 2,
+          counts: { ...baseSnap.batches[0].counts, completed: 3 }
+        }
+      ]
+    };
+    globalThis.rjMusmul.studio.getSnapshot = async () => updatedBatchSnap;
+    pushListeners.get('rjmm:studioChanged')({ type: 'batch', payload: {} });
+    await flush();
+    const fillAfter = doc.querySelector('[data-studio-batch-id="b-1"] .studio-progress-fill');
+    assert.equal(fillAfter, fillBefore, 'Progress bar fill DOM node must be preserved for smooth CSS transitions');
+
+    // Batch Builder modal has .rj-select CustomSelect wrappers and #studioBatchFileInput
+    doc.getElementById('studioNewBatchBtn').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.ok(doc.getElementById('studioBatchFileInput'));
+    assert.ok(doc.querySelectorAll('.rc-modal .rj-select-wrapper').length >= 3);
+    closeAllModals({ immediate: true });
+
+    // Extend modal: syncStepper updates bounds/buttons when planType changes
+    doc.querySelector('[data-studio-tab="library"]').dispatchEvent({ type: 'click' });
+    await flush();
+    doc.querySelector('[data-studio-asset-id="ast-vid-1"]').querySelectorAll('button').find((b) => b.textContent === 'Extend').dispatchEvent({ type: 'click' });
+    await flush();
+    const planTypeSel = doc.getElementById('studioExtendPlanType');
+    const planValInp = doc.getElementById('studioExtendPlanVal');
+    assert.ok(planTypeSel.parentNode.querySelector('.rj-select-wrapper'));
+    planTypeSel.value = 'target';
+    planTypeSel.dispatchEvent({ type: 'change' });
+    assert.equal(planValInp.getAttribute('min'), '15');
+    assert.equal(planValInp.getAttribute('max'), '60');
+    assert.equal(planValInp.parentNode.querySelector('[data-step="-1"]').disabled, false);
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.rjMusmul.workforce.getEmployeeDetail = origDetail;
+    globalThis.rjMusmul.workforce.readEmployeeFile = origReadFile;
+    globalThis.rjMusmul.workforce.listEmployees = origListEmployees;
+    globalThis.rjMusmul.workforce.createEmployeeFromAccount = origCreateFromAccount;
+    globalThis.rjMusmul.studio.queryJobs = origQueryJobs;
+    globalThis.rjMusmul.studio.getSnapshot = origStudioSnap;
+    globalThis.rjMusmul.studio.addReferenceBytes = origAddRefBytes;
+  }
+});

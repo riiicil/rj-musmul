@@ -19,6 +19,7 @@ const state = {
   workforceSelectedTaskCode: null,
   workforceTaskDetail: null,
   workforceEditorDirty: false,
+  workforceDrafts: {}, // map of `${empId}:${filePath}` -> { content, dirty, sha256 }
   studioSnapshot: null,
   studioTab: 'composer',
   studioQueueFilter: 'all',

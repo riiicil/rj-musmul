@@ -15,6 +15,7 @@ import {
   createAccount,
   deleteAccount,
   fetchDeckSnapshot,
+  formatIpcError,
   navigateAccount,
   networkApi,
   organizeApi,
@@ -40,30 +41,342 @@ function escapeText(value) {
   return String(value ?? '');
 }
 
-function radarDotClass(status) {
-  if (status === 'working') {
-    return 'status-dot status-dot--warn';
-  }
-  if (status === 'done' || status === 'idle') {
-    return 'status-dot status-dot--ok';
-  }
-  if (status === 'stuck' || status === 'waiting-approval') {
-    return 'status-dot status-dot--err';
-  }
-  return 'status-dot status-dot--idle';
-}
-
-function routeBadgeInfo(account) {
+function accountRouteMeta(account) {
   if (account.routeMode === 'direct') {
-    return { label: 'Direct', cls: account.routeOpen ? 'badge badge--warn' : 'badge badge--err' };
+    return { text: 'Direct (no proxy)', isDirect: true };
   }
   if (account.routeMode === 'account_proxy') {
     return {
-      label: account.routeProfileLabel || 'Proxy',
-      cls: account.routeOpen ? 'badge badge--ok' : 'badge badge--err'
+      text: account.routeProfileLabel ? `Proxy: ${account.routeProfileLabel}` : 'Account Proxy',
+      isDirect: false
     };
   }
-  return null;
+  return { text: 'Global VPN', isDirect: false };
+}
+
+function accountStatusMeta(account) {
+  if (account.sleeping) {
+    return { label: 'Sleeping', badgeCls: 'badge deck-account-badge', dotCls: 'status-dot status-dot--idle' };
+  }
+  if (!account.routeOpen) {
+    return { label: 'Blocked', badgeCls: 'badge badge--err deck-account-badge', dotCls: 'status-dot status-dot--err' };
+  }
+  if (account.radarStatus === 'working') {
+    return { label: 'Busy', badgeCls: 'badge badge--warn deck-account-badge', dotCls: 'status-dot status-dot--warn' };
+  }
+  if (account.radarStatus === 'waiting-approval') {
+    return { label: 'Approval', badgeCls: 'badge badge--err deck-account-badge', dotCls: 'status-dot status-dot--err' };
+  }
+  if (account.radarStatus === 'stuck') {
+    return { label: 'Stuck', badgeCls: 'badge badge--err deck-account-badge', dotCls: 'status-dot status-dot--err' };
+  }
+  if (account.radarStatus === 'done') {
+    return { label: 'Done', badgeCls: 'badge badge--ok deck-account-badge', dotCls: 'status-dot status-dot--ok' };
+  }
+  if (account.radarStatus === 'idle') {
+    return { label: 'Idle', badgeCls: 'badge badge--ok deck-account-badge', dotCls: 'status-dot status-dot--ok' };
+  }
+  return { label: 'Ready', badgeCls: 'badge badge--ok deck-account-badge', dotCls: 'status-dot status-dot--ok' };
+}
+
+let activeRowMenu = null;
+let rowMenuOverlayActive = false;
+
+function setRowMenuOverlay(active) {
+  const next = Boolean(active);
+  if (rowMenuOverlayActive === next) {
+    return;
+  }
+  rowMenuOverlayActive = next;
+  overlayHook(next);
+}
+
+function closeRowMenu({ restoreFocus = false, keepOverlay = false } = {}) {
+  const menu = activeRowMenu;
+  if (!menu) {
+    if (!keepOverlay) {
+      setRowMenuOverlay(false);
+    }
+    return;
+  }
+  activeRowMenu = null;
+  menu.cleanup();
+  menu.popoverEl.remove();
+  if (menu.rowEl) {
+    menu.rowEl.classList.remove('is-menu-open');
+  }
+  if (menu.triggerEl) {
+    menu.triggerEl.setAttribute('aria-expanded', 'false');
+    menu.triggerEl.removeAttribute('aria-controls');
+  }
+  if (!keepOverlay) {
+    setRowMenuOverlay(false);
+  }
+  if (restoreFocus && menu.triggerEl && menu.triggerEl.isConnected !== false) {
+    menu.triggerEl.focus?.();
+  }
+}
+
+function positionRowPopover(popover, trigger) {
+  const rect = trigger.getBoundingClientRect?.() || {
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    width: 0,
+    height: 0
+  };
+  const winW = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+  const winH = (typeof window !== 'undefined' && window.innerHeight) || 800;
+  const margin = 8;
+  const gap = 6;
+  const estW = 196;
+  const estH = 152;
+
+  const popRect = popover.getBoundingClientRect?.();
+  const actualW = popRect && popRect.width > 0 ? popRect.width : estW;
+  const actualH = popRect && popRect.height > 0 ? popRect.height : estH;
+
+  let left = Math.round(rect.right - actualW);
+  if (left < margin) {
+    left = Math.round(rect.left);
+  }
+  if (left + actualW > winW - margin) {
+    left = Math.max(margin, Math.round(winW - actualW - margin));
+  }
+
+  const spaceBelow = winH - 46 - rect.bottom;
+  const spaceAbove = rect.top - 36;
+  let openAbove = false;
+  let top = Math.round(rect.bottom + gap);
+  if (spaceBelow < actualH + gap && spaceAbove > spaceBelow) {
+    openAbove = true;
+    top = Math.max(margin, Math.round(rect.top - actualH - gap));
+  } else if (top + actualH > winH - margin) {
+    top = Math.max(margin, Math.round(winH - actualH - margin));
+  }
+
+  popover.style.left = `${left}px`;
+  popover.style.top = `${top}px`;
+  popover.setAttribute('data-placement', openAbove ? 'top' : 'bottom');
+}
+
+function openRowMenu(triggerEl, rowEl, { focusMode = 'menu' } = {}) {
+  const ctx = rowEl._accountCtx;
+  if (!ctx?.account) {
+    return;
+  }
+  if (activeRowMenu && activeRowMenu.triggerEl === triggerEl) {
+    closeRowMenu({ restoreFocus: true });
+    return;
+  }
+
+  // Acquire overlay guard before closing any previous row menu so overlayCount never dips to 0.
+  setRowMenuOverlay(true);
+  if (activeRowMenu) {
+    closeRowMenu({ restoreFocus: false, keepOverlay: true });
+  }
+
+  const account = ctx.account;
+  const routeMeta = accountRouteMeta(account);
+  const hasUsage = account.weeklyUsedPct !== null && account.weeklyUsedPct !== undefined;
+
+  const popover = document.createElement('div');
+  popover.className = 'deck-row-popover';
+  popover.id = 'deckRowPopover';
+  popover.setAttribute('role', 'menu');
+  popover.setAttribute('tabindex', '-1');
+  popover.setAttribute('aria-label', `Actions for ${account.name}`);
+  popover.setAttribute('data-account-id', account.id);
+
+  const metaEl = document.createElement('div');
+  metaEl.className = 'deck-row-popover-meta';
+  metaEl.setAttribute('role', 'presentation');
+  const routeSpan = document.createElement('span');
+  routeSpan.className = routeMeta.isDirect
+    ? 'deck-row-popover-meta-route is-direct'
+    : 'deck-row-popover-meta-route';
+  routeSpan.textContent = routeMeta.text;
+  metaEl.appendChild(routeSpan);
+  if (hasUsage) {
+    const usageSpan = document.createElement('span');
+    usageSpan.className = 'deck-row-popover-meta-usage tabular-nums mono';
+    usageSpan.textContent = `${account.weeklyUsedPct}%`;
+    metaEl.appendChild(usageSpan);
+  }
+  popover.appendChild(metaEl);
+
+  const sepTop = document.createElement('div');
+  sepTop.className = 'deck-row-popover-sep';
+  sepTop.setAttribute('role', 'separator');
+  popover.appendChild(sepTop);
+
+  const makeMenuItem = (action, iconHtml, label, onSelect) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'deck-row-popover-item';
+    btn.setAttribute('role', 'menuitem');
+    btn.setAttribute('data-menu-action', action);
+    btn.innerHTML = `<span class="deck-row-popover-icon" aria-hidden="true">${iconHtml}</span><span class="deck-row-popover-label"></span>`;
+    btn.querySelector('.deck-row-popover-label').textContent = label;
+    btn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      void onSelect();
+    });
+    return btn;
+  };
+
+  const pinItem = makeMenuItem(
+    'pin',
+    ICONS.pin,
+    account.pinned ? 'Unpin' : 'Pin',
+    async () => {
+      const cur = rowEl._accountCtx?.account || account;
+      closeRowMenu({ restoreFocus: true });
+      try {
+        const next = await updateAccount(cur.id, { pinned: !cur.pinned });
+        await refreshDeck(next);
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+      }
+    }
+  );
+
+  const sleepItem = makeMenuItem(
+    'sleep',
+    account.sleeping ? ICONS.play : ICONS.moon,
+    account.sleeping ? 'Wake' : 'Sleep',
+    async () => {
+      const cur = rowEl._accountCtx?.account || account;
+      closeRowMenu({ restoreFocus: true });
+      try {
+        const next = cur.sleeping
+          ? await activateAccount(cur.id, { wake: true })
+          : await sleepAccount(cur.id);
+        await refreshDeck(next);
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+      }
+    }
+  );
+
+  const sepBottom = document.createElement('div');
+  sepBottom.className = 'deck-row-popover-sep';
+  sepBottom.setAttribute('role', 'separator');
+
+  const optionsItem = makeMenuItem(
+    'options',
+    ICONS.sliders,
+    'Account Options',
+    () => {
+      const latestCtx = rowEl._accountCtx || ctx;
+      // Open modal before closing popover so overlayCount transitions 1 -> 2 -> 1 cleanly.
+      openAccountOptionsModal(latestCtx.account, latestCtx.folders, latestCtx.profiles);
+      closeRowMenu({ restoreFocus: false });
+    }
+  );
+
+  popover.appendChild(pinItem);
+  popover.appendChild(sleepItem);
+  popover.appendChild(sepBottom);
+  popover.appendChild(optionsItem);
+
+  const items = [pinItem, sleepItem, optionsItem];
+
+  popover.style.visibility = 'hidden';
+  document.body.appendChild(popover);
+  positionRowPopover(popover, triggerEl);
+  popover.style.visibility = '';
+
+  rowEl.classList.add('is-menu-open');
+  triggerEl.setAttribute('aria-expanded', 'true');
+  triggerEl.setAttribute('aria-controls', popover.id);
+
+  const onOutsidePointer = (event) => {
+    const target = event?.target;
+    if (popover.contains?.(target) || triggerEl.contains?.(target)) {
+      return;
+    }
+    if (target?.closest?.('.deck-row-menu-btn')) {
+      return;
+    }
+    closeRowMenu({ restoreFocus: false });
+  };
+
+  const onKeyDown = (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      event.stopImmediatePropagation?.();
+      closeRowMenu({ restoreFocus: true });
+      return;
+    }
+    if (event.key === 'Tab') {
+      closeRowMenu({ restoreFocus: false });
+      return;
+    }
+    if (
+      event.key === 'ArrowDown' ||
+      event.key === 'ArrowUp' ||
+      event.key === 'Home' ||
+      event.key === 'End'
+    ) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      const curIdx = items.indexOf(document.activeElement);
+      let nextIdx = 0;
+      if (event.key === 'Home') {
+        nextIdx = 0;
+      } else if (event.key === 'End') {
+        nextIdx = items.length - 1;
+      } else if (event.key === 'ArrowDown') {
+        nextIdx = curIdx >= 0 ? (curIdx + 1) % items.length : 0;
+      } else {
+        nextIdx = curIdx >= 0 ? (curIdx - 1 + items.length) % items.length : items.length - 1;
+      }
+      items[nextIdx]?.focus?.();
+    }
+  };
+
+  const onViewportChange = () => {
+    closeRowMenu({ restoreFocus: false });
+  };
+
+  const listEl = typeof document.getElementById === 'function'
+    ? document.getElementById('deckListRegion')
+    : null;
+
+  document.addEventListener('mousedown', onOutsidePointer, true);
+  document.addEventListener('click', onOutsidePointer);
+  document.addEventListener('keydown', onKeyDown, true);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', onViewportChange);
+  }
+  listEl?.addEventListener('scroll', onViewportChange, { passive: true });
+
+  activeRowMenu = {
+    accountId: account.id,
+    rowEl,
+    triggerEl,
+    popoverEl: popover,
+    cleanup: () => {
+      document.removeEventListener('mousedown', onOutsidePointer, true);
+      document.removeEventListener('click', onOutsidePointer);
+      document.removeEventListener('keydown', onKeyDown, true);
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', onViewportChange);
+      }
+      listEl?.removeEventListener('scroll', onViewportChange);
+    }
+  };
+
+  if (focusMode === 'first') {
+    items[0]?.focus?.();
+  } else if (focusMode === 'last') {
+    items[items.length - 1]?.focus?.();
+  } else {
+    popover.focus?.();
+  }
 }
 
 function globalPhaseMeta(routeGlobal) {
@@ -95,42 +408,6 @@ function globalPhaseMeta(routeGlobal) {
     meta: concise,
     fullMeta: full
   };
-}
-
-function radarBadgeClass(status) {
-  if (status === 'working') {
-    return 'badge badge--warn';
-  }
-  if (status === 'stuck' || status === 'waiting-approval') {
-    return 'badge badge--err';
-  }
-  if (status === 'done' || status === 'idle') {
-    return 'badge badge--ok';
-  }
-  return 'badge badge--accent';
-}
-
-function accountStateBadge(account) {
-  if (account.sleeping) {
-    return { cls: 'badge', text: 'Sleep' };
-  }
-  if (!account.routeOpen) {
-    return { cls: 'badge badge--err', text: 'Blocked' };
-  }
-  if (account.radarStatus && account.radarStatus !== 'unknown') {
-    return { cls: radarBadgeClass(account.radarStatus), text: account.radarStatus };
-  }
-  return { cls: 'badge badge--accent', text: 'Ready' };
-}
-
-function accountDotClass(account) {
-  if (account.sleeping) {
-    return 'status-dot status-dot--idle';
-  }
-  if (!account.routeOpen) {
-    return 'status-dot status-dot--err';
-  }
-  return radarDotClass(account.radarStatus);
 }
 
 async function refreshDeck(snapshot) {
@@ -207,7 +484,7 @@ export function openNetworkDrawerModal(snapshotInput) {
           drawerErrorEl.textContent = '';
           return;
         }
-        drawerErrorEl.textContent = String(err?.message || err);
+        drawerErrorEl.textContent = formatIpcError(err);
         drawerErrorEl.hidden = false;
       };
 
@@ -443,7 +720,7 @@ export function openNetworkDrawerModal(snapshotInput) {
                       close();
                       await refreshDeck();
                     } else {
-                      setDrawerError(`Blocked: ${res?.error || 'Verification failed'}`);
+                      setDrawerError(`Blocked: ${formatIpcError(res?.error, 'Verification failed')}`);
                     }
                   } catch (err) {
                     if (!ctx.isClosed()) {
@@ -795,7 +1072,9 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
             return false;
           }
           showToast(
-            res?.phase === 'connected' ? 'Account proxy connected.' : `Blocked: ${res?.error || 'Failed'}`,
+            res?.phase === 'connected'
+              ? 'Account proxy connected.'
+              : `Blocked: ${formatIpcError(res?.error, 'Failed')}`,
             res?.phase === 'connected' ? 'ok' : 'err'
           );
         } else {
@@ -1019,6 +1298,7 @@ function openDecisionInboxModal(snapshotInput) {
 
 function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
   row._accountCtx = { account, globalPhase, folders, profiles };
+  const isMenuOpen = Boolean(activeRowMenu && activeRowMenu.accountId === account.id);
   const rowClasses = ['deck-account-row'];
   if (account.active) {
     rowClasses.push('is-active');
@@ -1026,59 +1306,50 @@ function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
   if (account.sleeping) {
     rowClasses.push('is-sleeping');
   }
+  if (isMenuOpen) {
+    rowClasses.push('is-menu-open');
+  }
   row.className = rowClasses.join(' ');
   row.setAttribute('data-account-id', account.id);
 
+  const stMeta = accountStatusMeta(account);
+  const routeMeta = accountRouteMeta(account);
+  const hasUsage = account.weeklyUsedPct !== null && account.weeklyUsedPct !== undefined;
+  const tipParts = [account.name, stMeta.label, routeMeta.text];
+  if (hasUsage) {
+    tipParts.push(`${account.weeklyUsedPct}% weekly`);
+  }
+  row.title = tipParts.join(' - ');
+
   const dot = row.querySelector('[data-role="account-dot"]');
   if (dot) {
-    dot.className = accountDotClass(account);
+    dot.className = stMeta.dotCls;
   }
   const nameEl = row.querySelector('.deck-account-name');
   if (nameEl) {
     nameEl.textContent = account.name;
   }
 
-  const usageEl = row.querySelector('[data-role="usage-badge"]');
-  const hasUsage = account.weeklyUsedPct !== null && account.weeklyUsedPct !== undefined;
-  if (usageEl) {
-    usageEl.hidden = !hasUsage;
-    if (hasUsage) {
-      usageEl.textContent = `${account.weeklyUsedPct}%`;
-    }
-  }
-
-  const routeBadge = row.querySelector('[data-role="route-badge"]');
-  if (routeBadge) {
-    const rInfo = routeBadgeInfo(account);
-    routeBadge.hidden = !rInfo;
-    if (rInfo) {
-      routeBadge.className = rInfo.cls;
-      routeBadge.textContent = rInfo.label;
+  const pinIcon = row.querySelector('[data-role="pin-icon"]');
+  if (pinIcon) {
+    pinIcon.hidden = !account.pinned;
+    if (account.pinned) {
+      pinIcon.title = 'Pinned';
+    } else {
+      pinIcon.removeAttribute('title');
     }
   }
 
   const stateBadge = row.querySelector('[data-role="state-badge"]');
   if (stateBadge) {
-    const stMeta = accountStateBadge(account);
-    stateBadge.className = stMeta.cls;
-    stateBadge.textContent = stMeta.text;
+    stateBadge.className = stMeta.badgeCls;
+    stateBadge.textContent = stMeta.label;
   }
 
-  const pinBtn = row.querySelector('[data-action="pin"]');
-  if (pinBtn) {
-    pinBtn.className = account.pinned ? 'btn btn--ghost btn--icon is-active' : 'btn btn--ghost btn--icon';
-    pinBtn.setAttribute('aria-pressed', account.pinned ? 'true' : 'false');
-    pinBtn.setAttribute('aria-label', account.pinned ? 'Unpin account' : 'Pin account');
-    pinBtn.title = account.pinned ? 'Unpin' : 'Pin';
-  }
-
-  const sleepBtn = row.querySelector('[data-action="sleep"]');
-  if (sleepBtn) {
-    sleepBtn.className = account.sleeping ? 'btn btn--ghost btn--icon is-active' : 'btn btn--ghost btn--icon';
-    sleepBtn.setAttribute('aria-pressed', account.sleeping ? 'true' : 'false');
-    sleepBtn.setAttribute('aria-label', account.sleeping ? 'Wake account' : 'Sleep account');
-    sleepBtn.title = account.sleeping ? 'Wake' : 'Sleep';
-    sleepBtn.innerHTML = account.sleeping ? ICONS.play : ICONS.moon;
+  const menuBtn = row.querySelector('[data-action="menu"]');
+  if (menuBtn) {
+    menuBtn.setAttribute('aria-expanded', isMenuOpen ? 'true' : 'false');
+    menuBtn.setAttribute('aria-label', `Actions for ${account.name}`);
   }
 }
 
@@ -1087,82 +1358,54 @@ function createAccountRowElement(account, globalPhase, folders, profiles) {
   row.setAttribute('role', 'button');
   row.setAttribute('tabindex', '0');
 
-  const top = document.createElement('div');
-  top.className = 'deck-account-top';
-  const nameWrap = document.createElement('div');
-  nameWrap.className = 'deck-account-name-wrap';
   const dot = document.createElement('span');
   dot.setAttribute('data-role', 'account-dot');
   dot.setAttribute('aria-hidden', 'true');
+
   const nameEl = document.createElement('span');
   nameEl.className = 'deck-account-name';
-  nameWrap.appendChild(dot);
-  nameWrap.appendChild(nameEl);
-  top.appendChild(nameWrap);
 
-  const usage = document.createElement('span');
-  usage.className = 'badge tabular-nums mono';
-  usage.setAttribute('data-role', 'usage-badge');
-  top.appendChild(usage);
+  const pinIcon = document.createElement('span');
+  pinIcon.className = 'deck-account-pin';
+  pinIcon.setAttribute('data-role', 'pin-icon');
+  pinIcon.setAttribute('aria-hidden', 'true');
+  pinIcon.innerHTML = ICONS.pin;
 
-  const bottom = document.createElement('div');
-  bottom.className = 'deck-account-bottom';
-  const badges = document.createElement('div');
-  badges.className = 'deck-account-badges';
-  const routeBadge = document.createElement('span');
-  routeBadge.setAttribute('data-role', 'route-badge');
-  badges.appendChild(routeBadge);
   const stateBadge = document.createElement('span');
   stateBadge.setAttribute('data-role', 'state-badge');
-  badges.appendChild(stateBadge);
 
-  const actions = document.createElement('div');
-  actions.className = 'deck-account-actions';
+  const menuBtn = document.createElement('button');
+  menuBtn.type = 'button';
+  menuBtn.className = 'btn btn--ghost btn--icon deck-row-menu-btn';
+  menuBtn.setAttribute('data-action', 'menu');
+  menuBtn.setAttribute('aria-haspopup', 'menu');
+  menuBtn.setAttribute('aria-expanded', 'false');
+  menuBtn.title = 'Account actions';
+  menuBtn.innerHTML = ICONS.chevronDown;
 
-  const pinBtn = document.createElement('button');
-  pinBtn.type = 'button';
-  pinBtn.setAttribute('data-action', 'pin');
-  pinBtn.innerHTML = ICONS.pin;
-  pinBtn.addEventListener('click', async (event) => {
+  menuBtn.addEventListener('click', (event) => {
     event.stopPropagation();
-    const cur = row._accountCtx.account;
-    const next = await updateAccount(cur.id, { pinned: !cur.pinned });
-    await refreshDeck(next);
+    const isKeyboardClick = event.detail === 0;
+    openRowMenu(menuBtn, row, { focusMode: isKeyboardClick ? 'first' : 'menu' });
+  });
+  menuBtn.addEventListener('keydown', (event) => {
+    if (
+      event.key === 'ArrowDown' ||
+      event.key === 'ArrowUp' ||
+      event.key === 'Enter' ||
+      event.key === ' '
+    ) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      openRowMenu(menuBtn, row, { focusMode: event.key === 'ArrowUp' ? 'last' : 'first' });
+    }
   });
 
-  const sleepBtn = document.createElement('button');
-  sleepBtn.type = 'button';
-  sleepBtn.setAttribute('data-action', 'sleep');
-  sleepBtn.addEventListener('click', async (event) => {
-    event.stopPropagation();
-    const cur = row._accountCtx.account;
-    const next = cur.sleeping
-      ? await activateAccount(cur.id, { wake: true })
-      : await sleepAccount(cur.id);
-    await refreshDeck(next);
-  });
-
-  const optBtn = document.createElement('button');
-  optBtn.type = 'button';
-  optBtn.className = 'btn btn--ghost btn--icon';
-  optBtn.title = 'Account options & route';
-  optBtn.setAttribute('aria-label', 'Account options and route');
-  optBtn.innerHTML = ICONS.sliders;
-  optBtn.addEventListener('click', (event) => {
-    event.stopPropagation();
-    const ctx = row._accountCtx;
-    openAccountOptionsModal(ctx.account, ctx.folders, ctx.profiles);
-  });
-
-  actions.appendChild(pinBtn);
-  actions.appendChild(sleepBtn);
-  actions.appendChild(optBtn);
-
-  bottom.appendChild(badges);
-  bottom.appendChild(actions);
-
-  row.appendChild(top);
-  row.appendChild(bottom);
+  row.appendChild(dot);
+  row.appendChild(nameEl);
+  row.appendChild(pinIcon);
+  row.appendChild(stateBadge);
+  row.appendChild(menuBtn);
 
   const activateSelf = async () => {
     try {
@@ -1172,7 +1415,7 @@ function createAccountRowElement(account, globalPhase, folders, profiles) {
         : await activateAccount(cur.id);
       await refreshDeck(next);
     } catch (err) {
-      showToast(String(err?.message || err), 'err');
+      showToast(formatIpcError(err), 'err');
     }
   };
   row.addEventListener('click', activateSelf);
@@ -1216,6 +1459,10 @@ function reconcileAccountsTab(listEl, snap, state) {
     }
     return true;
   });
+
+  if (activeRowMenu && !filtered.some((acc) => acc.id === activeRowMenu.accountId)) {
+    closeRowMenu({ restoreFocus: false });
+  }
 
   if (listEl._renderedTab !== 'accounts') {
     listEl.innerHTML = '';
@@ -1694,6 +1941,9 @@ function computeDeckListRenderKey(snap, st) {
 }
 
 function renderDeckListRegion(listEl, snap, st) {
+  if (st.deckSidebarTab === 'projects') {
+    closeRowMenu({ restoreFocus: false });
+  }
   const renderKey = computeDeckListRenderKey(snap, st);
   if (listEl._lastRenderKey === renderKey && listEl.childNodes.length > 0) {
     return;
@@ -1869,8 +2119,12 @@ function renderDeckViewport(viewport, snap) {
     `;
     card.querySelector('#vpSleepTitle').textContent = `${activeAccount.name} is sleeping`;
     card.querySelector('#vpWakeBtn').addEventListener('click', async () => {
-      const next = await activateAccount(activeAccount.id, { wake: true });
-      await refreshDeck(next);
+      try {
+        const next = await activateAccount(activeAccount.id, { wake: true });
+        await refreshDeck(next);
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+      }
     });
   } else if (!activeAccount.routeOpen) {
     card.innerHTML = `
@@ -1919,7 +2173,11 @@ function renderDeckViewport(viewport, snap) {
     card.querySelector('#vpLoadErrorDetail').textContent =
       activeAccount.loadError.errorDescription || 'The page could not be loaded over the active route.';
     card.querySelector('#vpRetryLoadBtn').addEventListener('click', async () => {
-      await navigateAccount(activeAccount.id, 'reload');
+      try {
+        await navigateAccount(activeAccount.id, 'reload');
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+      }
     });
     card.querySelector('#vpOpenNetworkBtn').addEventListener('click', () => {
       openNetworkDrawerModal(getState().deckSnapshot || snap);
@@ -2147,6 +2405,7 @@ export function renderDeckPage(container, stateInput) {
     if ((current.deckSidebarTab || 'accounts') === nextTab) {
       return;
     }
+    closeRowMenu({ restoreFocus: false });
     const nextIsProjects = nextTab === 'projects';
     setState({ deckSidebarTab: nextTab });
     accTabBtn.classList.toggle('active', !nextIsProjects);
@@ -2275,4 +2534,8 @@ export function renderDeckPage(container, stateInput) {
   layout.appendChild(sidebar);
   layout.appendChild(mainCol);
   container.appendChild(layout);
+
+  return () => {
+    closeRowMenu({ restoreFocus: false });
+  };
 }

@@ -12,6 +12,7 @@ import {
   exportEncryptedBackup,
   fetchDeckSnapshot,
   fetchSettings,
+  formatIpcError,
   importEncryptedBackup,
   networkApi,
   updateSettings
@@ -123,7 +124,7 @@ function renderSettingsSidecars(sidecarsEl, settingsData) {
           renderSettingsSidecars(liveSidecars, latestSettings);
         }
         showToast(
-          `${String(err?.message || err)} (Manual fallback: node scripts/fetch-xray.mjs)`,
+          `${formatIpcError(err)} (Manual fallback: node scripts/fetch-xray.mjs)`,
           'err'
         );
       }
@@ -171,7 +172,7 @@ function renderFallbackStatusDisconnect(wrapEl, profiles, routeGlobal) {
       showToast('Global route disconnected (Blocked).', 'warn');
       await refreshSettingsAndDeck();
     } catch (err) {
-      showToast(String(err?.message || err), 'err');
+      showToast(formatIpcError(err), 'err');
     } finally {
       busyNetworkAction = null;
       patchSettingsLiveStatus();
@@ -256,7 +257,7 @@ function renderSettingsProfiles(profList, profiles, routeGlobal) {
           showToast('Global route disconnected (Blocked).', 'warn');
           await refreshSettingsAndDeck();
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          showToast(formatIpcError(err), 'err');
         } finally {
           busyNetworkAction = null;
           patchSettingsLiveStatus();
@@ -282,12 +283,14 @@ function renderSettingsProfiles(profList, profiles, routeGlobal) {
             return;
           }
           showToast(
-            res?.phase === 'connected' ? `Connected: ${prof.label}` : `Blocked: ${res?.error || 'Failed'}`,
+            res?.phase === 'connected'
+              ? `Connected: ${prof.label}`
+              : `Blocked: ${formatIpcError(res?.error, 'Failed')}`,
             res?.phase === 'connected' ? 'ok' : 'err'
           );
           await refreshSettingsAndDeck();
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          showToast(formatIpcError(err), 'err');
         } finally {
           busyNetworkAction = null;
           patchSettingsLiveStatus();
@@ -427,7 +430,7 @@ function openImportWireguardModal() {
           showToast(`Loaded ${picked.fileName}.`, 'ok');
         } catch (err) {
           if (!ctx.isClosed()) {
-            showToast(String(err?.message || err), 'err');
+            showToast(formatIpcError(err), 'err');
           }
         } finally {
           if (!ctx.isClosed()) {
@@ -614,7 +617,7 @@ function openSshProfileModal() {
           showToast(`Loaded ${picked.fileName}.`, 'ok');
         } catch (err) {
           if (!ctx.isClosed()) {
-            showToast(String(err?.message || err), 'err');
+            showToast(formatIpcError(err), 'err');
           }
         } finally {
           if (!ctx.isClosed()) {
@@ -985,7 +988,7 @@ export function renderSettingsPage(container, stateInput) {
         }
       } catch (err) {
         autoConnectChk.checked = !nextValue;
-        showToast(String(err?.message || err || 'Failed to update auto-connect setting.'), 'err');
+        showToast(formatIpcError(err, 'Failed to update auto-connect setting.'), 'err');
       } finally {
         autoConnectChk._saving = false;
         autoConnectChk.disabled = false;
@@ -1221,7 +1224,7 @@ export function renderSettingsPage(container, stateInput) {
     } else if (stateName === 'error') {
       statusEl.classList.add('is-error');
       statusEl.textContent = 'Save failed';
-      showToast(String(err?.message || err || 'Failed to save settings.'), 'err');
+      showToast(formatIpcError(err, 'Failed to save settings.'), 'err');
     } else {
       statusEl.textContent = 'Auto-save on';
     }
