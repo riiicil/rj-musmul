@@ -289,3 +289,63 @@ test('DeckManager guards blocked viewport, sets #07080a background, handles did-
 
   mgr.disposeAll();
 });
+
+test('2.0c: DeckManager guards onPrepareSession resolution, surfaces rejection, and re-attaches on did-finish-load', async () => {
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+  const loadErrors = [];
+  let releasePrepare;
+  let mode = 'hold';
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: fake.loader,
+    onPrepareSession: () => {
+      if (mode === 'reject') {
+        return Promise.reject(new Error('Pin failed'));
+      }
+      return new Promise((resolve) => {
+        releasePrepare = resolve;
+      });
+    },
+    onLoadFailed: (id, err) => loadErrors.push({ id, err })
+  });
+
+  // Case 1: route closes before onPrepareSession resolves -> loadURL must NOT run.
+  mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: true });
+  const v1 = fake.createdViews[0];
+  mgr.markScopeViewsNeedReload(['a1']);
+  releasePrepare?.();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(v1.loads.length, 0);
+
+  // Case 2: newer navigation supersedes before onPrepareSession resolves -> initial loadURL skipped.
+  mgr.activateAccount({ id: 'a2', name: 'A2' }, { routeOpen: true });
+  const v2 = fake.createdViews[1];
+  assert.equal(mgr.loadAccountUrl('a2', 'https://muse.ai/thread/new'), true);
+  releasePrepare?.();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(v2.loads, ['https://muse.ai/thread/new']);
+
+  // Case 3: did-finish-load recovery re-attaches active view when routeOpen.
+  v2.webContents.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://muse.ai/', true);
+  assert.equal(bounds.getState().attached, false);
+  v2.currentUrl = 'https://muse.ai/';
+  v2.webContents.emit('did-finish-load');
+  assert.equal(bounds.getState().attached, true);
+
+  // Case 4: onPrepareSession rejection detaches view and reports load error.
+  mode = 'reject';
+  mgr.activateAccount({ id: 'a3', name: 'A3' }, { routeOpen: true });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bounds.getState().attached, false);
+  assert.equal(mgr.getLoadError('a3')?.errorDescription, 'Pin failed');
+  assert.equal(loadErrors.some((e) => e.id === 'a3'), true);
+
+  mgr.disposeAll();
+});

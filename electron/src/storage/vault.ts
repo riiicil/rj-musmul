@@ -150,6 +150,7 @@ export class AsyncVault {
   private data: Record<string, string> = {};
   private unreadable = new Set<string>();
   private isAvailable = false;
+  private writeChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly file: string,
@@ -164,6 +165,15 @@ export class AsyncVault {
     } catch {
       this.data = {};
     }
+  }
+
+  private enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
+    const run = this.writeChain.then(fn, fn);
+    this.writeChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
   }
 
   async init(): Promise<void> {
@@ -187,13 +197,15 @@ export class AsyncVault {
     return Object.keys(this.data);
   }
 
-  async set(ref: string, value: string): Promise<void> {
-    const encoded = this.isAvailable
-      ? ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64')
-      : PLAIN_PREFIX + Buffer.from(value, 'utf8').toString('base64');
-    this.data[ref] = encoded;
-    this.unreadable.delete(ref);
-    this.flush();
+  set(ref: string, value: string): Promise<void> {
+    return this.enqueue(async () => {
+      const encoded = this.isAvailable
+        ? ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64')
+        : PLAIN_PREFIX + Buffer.from(value, 'utf8').toString('base64');
+      this.data[ref] = encoded;
+      this.unreadable.delete(ref);
+      this.flush();
+    });
   }
 
   async get(ref: string): Promise<string | null> {
@@ -213,9 +225,15 @@ export class AsyncVault {
       );
       this.unreadable.delete(ref);
       if (decrypted.shouldReEncrypt && this.isAvailable) {
-        this.data[ref] =
-          ENCRYPTED_PREFIX + (await this.cipher.encrypt(decrypted.result)).toString('base64');
-        this.flush();
+        await this.enqueue(async () => {
+          // Skip stale re-encryption if a newer set/delete mutated this ref meanwhile.
+          if (this.data[ref] !== entry) {
+            return;
+          }
+          this.data[ref] =
+            ENCRYPTED_PREFIX + (await this.cipher.encrypt(decrypted.result)).toString('base64');
+          this.flush();
+        });
       }
       return decrypted.result;
     } catch {
@@ -224,29 +242,33 @@ export class AsyncVault {
     }
   }
 
-  delete(ref: string): void {
-    delete this.data[ref];
-    this.unreadable.delete(ref);
-    this.flush();
+  delete(ref: string): Promise<void> {
+    return this.enqueue(() => {
+      delete this.data[ref];
+      this.unreadable.delete(ref);
+      this.flush();
+    });
   }
 
-  async protectPlain(): Promise<number> {
-    if (!this.isAvailable) {
-      return 0;
-    }
-    let upgraded = 0;
-    for (const [key, entry] of Object.entries(this.data)) {
-      if (!entry.startsWith(PLAIN_PREFIX)) {
-        continue;
+  protectPlain(): Promise<number> {
+    return this.enqueue(async () => {
+      if (!this.isAvailable) {
+        return 0;
       }
-      const value = Buffer.from(entry.slice(PLAIN_PREFIX.length), 'base64').toString('utf8');
-      this.data[key] = ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64');
-      upgraded += 1;
-    }
-    if (upgraded > 0) {
-      this.flush();
-    }
-    return upgraded;
+      let upgraded = 0;
+      for (const [key, entry] of Object.entries(this.data)) {
+        if (!entry.startsWith(PLAIN_PREFIX)) {
+          continue;
+        }
+        const value = Buffer.from(entry.slice(PLAIN_PREFIX.length), 'base64').toString('utf8');
+        this.data[key] = ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64');
+        upgraded += 1;
+      }
+      if (upgraded > 0) {
+        this.flush();
+      }
+      return upgraded;
+    });
   }
 
   async exportAll(): Promise<{ entries: Record<string, string>; unreadableRefs: string[] }> {
@@ -265,16 +287,18 @@ export class AsyncVault {
     return { entries, unreadableRefs };
   }
 
-  async replaceAll(entries: Record<string, string>): Promise<void> {
-    const next: Record<string, string> = {};
-    for (const [ref, value] of Object.entries(entries)) {
-      next[ref] = this.isAvailable
-        ? ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64')
-        : PLAIN_PREFIX + Buffer.from(value, 'utf8').toString('base64');
-    }
-    this.data = next;
-    this.unreadable.clear();
-    this.flush();
+  replaceAll(entries: Record<string, string>): Promise<void> {
+    return this.enqueue(async () => {
+      const next: Record<string, string> = {};
+      for (const [ref, value] of Object.entries(entries)) {
+        next[ref] = this.isAvailable
+          ? ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64')
+          : PLAIN_PREFIX + Buffer.from(value, 'utf8').toString('base64');
+      }
+      this.data = next;
+      this.unreadable.clear();
+      this.flush();
+    });
   }
 
   private flush(): void {

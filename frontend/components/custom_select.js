@@ -282,17 +282,18 @@ export class CustomSelect {
   }
 
   static open(selectEl) {
-    CustomSelect.closeAll(selectEl);
     const instance = CustomSelect.instances.get(selectEl);
     if (!instance || selectEl.disabled || instance.isOpen) return;
 
     const { trigger, dropdown } = instance;
 
+    // Activate incoming select's overlay guard before closing peers so overlayCount never dips to 0.
     dropdown.classList.remove('align-right');
     instance.isOpen = true;
     instance.wrapper.classList.add('open');
     trigger.setAttribute('aria-expanded', 'true');
     CustomSelect._setOverlayActive(instance, true);
+    CustomSelect.closeAll(selectEl);
 
     if (typeof window !== 'undefined' && trigger && dropdown) {
       const rect = trigger.getBoundingClientRect?.() || { top: 0, bottom: 0, left: 0, right: 0 };

@@ -13,7 +13,13 @@ import {
   updateSettings
 } from '../services/ipc_bridge.js';
 import { createDebouncedSaver, registerSettingsFlusher } from '../services/settings_autosave.js';
-import { getState, setState } from '../state.js';
+import {
+  commitSliceIfCurrent,
+  getState,
+  mergeSettingsOverlay,
+  nextSliceSeq,
+  setState
+} from '../state.js';
 
 const SETTINGS_TABS = Object.freeze([
   { id: 'network', label: 'Network & Routing', icon: 'shield' },
@@ -22,17 +28,29 @@ const SETTINGS_TABS = Object.freeze([
   { id: 'backup', label: 'Backup & Diagnostics', icon: 'database' }
 ]);
 
+let busyNetworkAction = null;
+
 function overlayHook(open) {
   void setModalOverlayDelta(open ? 1 : -1);
 }
 
 async function refreshSettingsAndDeck() {
+  const settingsSeq = nextSliceSeq('settingsData');
+  const deckSeq = nextSliceSeq('deckSnapshot');
   const [settingsData, deckSnapshot] = await Promise.all([
     fetchSettings(),
     fetchDeckSnapshot()
   ]);
-  setState({ settingsData, deckSnapshot });
-  if (!patchSettingsLiveStatus(getState().status, deckSnapshot, settingsData)) {
+  const sCommitted = commitSliceIfCurrent('settingsData', settingsSeq, settingsData);
+  const dCommitted = commitSliceIfCurrent('deckSnapshot', deckSeq, deckSnapshot);
+  if (!sCommitted && !dCommitted) {
+    return;
+  }
+  const st = getState();
+  if (st.overlayCount > 0 || st.route !== 'settings') {
+    return;
+  }
+  if (!patchSettingsLiveStatus(st.status, st.deckSnapshot, st.settingsData)) {
     rerenderCurrentRoute();
   }
 }
@@ -93,21 +111,32 @@ function renderSettingsProfiles(profList, profiles) {
   for (const prof of profiles) {
     const row = document.createElement('div');
     row.className = 'profile-row';
+    const isConnectingThis = busyNetworkAction === prof.id;
     row.innerHTML = `
       <div class="profile-row-info">
         <div class="profile-row-name"></div>
         <div class="profile-row-meta"></div>
       </div>
       <div class="profile-row-actions">
-        <button type="button" class="btn btn--primary btn--sm" data-connect="1">Connect Global</button>
+        <button type="button" class="btn btn--primary btn--sm" data-connect="1">${isConnectingThis ? 'Connecting...' : 'Connect Global'}</button>
         <button type="button" class="btn btn--danger btn--sm" data-delete="1">Delete</button>
       </div>
     `;
     row.querySelector('.profile-row-name').textContent = prof.label;
     row.querySelector('.profile-row-meta').textContent = `${prof.kind.toUpperCase()} - ${prof.host}:${prof.port}${prof.country_hint ? ` (${prof.country_hint})` : ''}`;
-    row.querySelector('[data-connect]').addEventListener('click', async () => {
+    const connectBtn = row.querySelector('[data-connect]');
+    connectBtn.disabled = busyNetworkAction !== null;
+    connectBtn.addEventListener('click', async () => {
+      if (busyNetworkAction !== null) {
+        return;
+      }
+      busyNetworkAction = prof.id;
+      patchSettingsLiveStatus();
       try {
         const res = await networkApi.connectGlobal(prof.id);
+        if (res?.superseded) {
+          return;
+        }
         showToast(
           res?.phase === 'connected' ? `Connected: ${prof.label}` : `Blocked: ${res?.error || 'Failed'}`,
           res?.phase === 'connected' ? 'ok' : 'err'
@@ -115,6 +144,9 @@ function renderSettingsProfiles(profList, profiles) {
         await refreshSettingsAndDeck();
       } catch (err) {
         showToast(String(err?.message || err), 'err');
+      } finally {
+        busyNetworkAction = null;
+        patchSettingsLiveStatus();
       }
     });
     row.querySelector('[data-delete]').addEventListener('click', () => {
@@ -142,11 +174,25 @@ function renderGlobalDisconnectButton(wrap, routeGlobal) {
     discBtn.type = 'button';
     discBtn.className = 'btn btn--danger btn--sm mt-md';
     discBtn.id = 'settingsDisconnectGlobalBtn';
-    discBtn.textContent = 'Disconnect Global Route';
+    discBtn.disabled = busyNetworkAction !== null;
+    discBtn.textContent =
+      busyNetworkAction === 'disconnect' ? 'Disconnecting...' : 'Disconnect Global Route';
     discBtn.addEventListener('click', async () => {
-      await networkApi.disconnectGlobal();
-      showToast('Global route disconnected (Blocked).', 'warn');
-      await refreshSettingsAndDeck();
+      if (busyNetworkAction !== null) {
+        return;
+      }
+      busyNetworkAction = 'disconnect';
+      patchSettingsLiveStatus();
+      try {
+        await networkApi.disconnectGlobal();
+        showToast('Global route disconnected (Blocked).', 'warn');
+        await refreshSettingsAndDeck();
+      } catch (err) {
+        showToast(String(err?.message || err), 'err');
+      } finally {
+        busyNetworkAction = null;
+        patchSettingsLiveStatus();
+      }
     });
     wrap.appendChild(discBtn);
   }
@@ -214,7 +260,7 @@ function openImportWireguardModal() {
     size: 'md',
     submitLabel: 'Save Profile',
     onOpenChange: overlayHook,
-    renderContent: (body) => {
+    renderContent: (body, _close, ctx) => {
       body.innerHTML = `
         <div class="field-row">
           <div class="field-group">
@@ -234,10 +280,15 @@ function openImportWireguardModal() {
           <textarea class="field-textarea" id="wgConf" placeholder="[Interface]\nPrivateKey = ...\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = ...\nEndpoint = 1.2.3.4:51820"></textarea>
         </div>
       `;
-      body.querySelector('#wgPickFileBtn').addEventListener('click', async () => {
+      const pickBtn = body.querySelector('#wgPickFileBtn');
+      pickBtn.addEventListener('click', async () => {
+        if (pickBtn.disabled || ctx.isClosed()) {
+          return;
+        }
+        pickBtn.disabled = true;
         try {
           const picked = await networkApi.pickWireguardFile();
-          if (!picked || picked.canceled) {
+          if (ctx.isClosed() || !picked || picked.canceled) {
             return;
           }
           body.querySelector('#wgConf').value = picked.content || '';
@@ -247,7 +298,13 @@ function openImportWireguardModal() {
           }
           showToast(`Loaded ${picked.fileName}.`, 'ok');
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          if (!ctx.isClosed()) {
+            showToast(String(err?.message || err), 'err');
+          }
+        } finally {
+          if (!ctx.isClosed()) {
+            pickBtn.disabled = false;
+          }
         }
       });
     },
@@ -375,7 +432,7 @@ function openSshProfileModal() {
     size: 'md',
     submitLabel: 'Save SSH Profile',
     onOpenChange: overlayHook,
-    renderContent: (body) => {
+    renderContent: (body, _close, ctx) => {
       body.innerHTML = `
         <div class="field-row">
           <div class="field-group">
@@ -414,16 +471,27 @@ function openSshProfileModal() {
         </div>
       `;
       initSteppers(body);
-      body.querySelector('#sshPickKeyBtn').addEventListener('click', async () => {
+      const pickKeyBtn = body.querySelector('#sshPickKeyBtn');
+      pickKeyBtn.addEventListener('click', async () => {
+        if (pickKeyBtn.disabled || ctx.isClosed()) {
+          return;
+        }
+        pickKeyBtn.disabled = true;
         try {
           const picked = await networkApi.pickSshKeyFile();
-          if (!picked || picked.canceled) {
+          if (ctx.isClosed() || !picked || picked.canceled) {
             return;
           }
           body.querySelector('#sshKey').value = picked.content || '';
           showToast(`Loaded ${picked.fileName}.`, 'ok');
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          if (!ctx.isClosed()) {
+            showToast(String(err?.message || err), 'err');
+          }
+        } finally {
+          if (!ctx.isClosed()) {
+            pickKeyBtn.disabled = false;
+          }
         }
       });
     },
@@ -492,7 +560,7 @@ export function renderSettingsPage(container, stateInput) {
   const st = stateInput || getState();
   const status = st?.status || {};
   const vault = status.vault || {};
-  const settingsData = st?.settingsData || {
+  const baseSettingsData = st?.settingsData || {
     globalHotkey: status.globalHotkey || 'ctrl+alt+v',
     autoSleepMinutes: 0,
     defaultIsolation: {
@@ -513,12 +581,13 @@ export function renderSettingsPage(container, stateInput) {
       xray: { available: false, source: 'missing' }
     }
   };
+  const settingsData = mergeSettingsOverlay(baseSettingsData, st?.settingsPendingPatch);
   const snap = st?.deckSnapshot || { profiles: [], routeGlobal: null };
   const profiles = snap.profiles || [];
   const routeGlobal = snap.routeGlobal || { phase: 'off', label: 'Blocked' };
   const activeTab = SETTINGS_TABS.some((t) => t.id === st.settingsTab) ? st.settingsTab : 'network';
 
-  setState({ settingsDirty: false });
+  setState({ settingsDirty: Boolean(st?.settingsPendingPatch) });
 
   const shell = document.createElement('section');
   shell.className = 'rc-settings-shell';
@@ -811,10 +880,14 @@ export function renderSettingsPage(container, stateInput) {
   CustomSelect.initAll(shell, { onOpenChange: overlayHook });
   initSteppers(shell);
 
+  let prevTzDisabled = null;
   const syncIsolationFieldStates = () => {
     const tzDisabled = tzModeSel.value !== 'custom';
     tzSel.disabled = tzDisabled;
-    CustomSelect.refresh(tzSel);
+    if (prevTzDisabled !== tzDisabled) {
+      prevTzDisabled = tzDisabled;
+      CustomSelect.refresh(tzSel);
+    }
     customLangInput.disabled = langModeSel.value !== 'custom';
   };
   syncIsolationFieldStates();
@@ -862,25 +935,46 @@ export function renderSettingsPage(container, stateInput) {
     }
   };
 
-  const buildPayload = () => ({
-    globalHotkey: hkSel.value,
-    autoSleepMinutes: Math.max(0, Math.min(240, Math.trunc(Number(sleepInput.value) || 0))),
-    defaultIsolation: {
-      timezoneMode: tzModeSel.value,
-      customTimezone: tzSel.value,
-      languageMode: langModeSel.value,
-      customLanguage: customLangInput.value.trim(),
-      geolocation: geoSel.value,
-      blockWebrtc: webrtcChk.checked
+  const dirtyKeys = new Set();
+
+  const buildDeltaPayload = () => {
+    const full = {
+      globalHotkey: hkSel.value,
+      autoSleepMinutes: Math.max(0, Math.min(240, Math.trunc(Number(sleepInput.value) || 0))),
+      defaultIsolation: {
+        timezoneMode: tzModeSel.value,
+        customTimezone: tzSel.value,
+        languageMode: langModeSel.value,
+        customLanguage: customLangInput.value.trim(),
+        geolocation: geoSel.value,
+        blockWebrtc: webrtcChk.checked
+      }
+    };
+    if (dirtyKeys.size === 0) {
+      return full;
     }
-  });
+    const patch = {};
+    for (const key of dirtyKeys) {
+      patch[key] = full[key];
+    }
+    dirtyKeys.clear();
+    return patch;
+  };
 
   const saver = createDebouncedSaver({
     delayMs: 400,
-    getPayload: buildPayload,
+    getPayload: buildDeltaPayload,
     saveFn: async (payload) => {
+      const seq = nextSliceSeq('settingsData');
       const updated = await updateSettings(payload);
-      setState({ settingsData: updated, settingsDirty: false });
+      const stillDirty = saver.isDirty();
+      const extraPatch = {
+        settingsPendingPatch: stillDirty ? getState().settingsPendingPatch : null
+      };
+      if (!stillDirty && !isDisposed) {
+        extraPatch.settingsDirty = false;
+      }
+      commitSliceIfCurrent('settingsData', seq, updated, extraPatch);
       if (!isDisposed && hkBadge) {
         hkBadge.textContent = (updated?.globalHotkey || 'off').toUpperCase();
       }
@@ -889,20 +983,48 @@ export function renderSettingsPage(container, stateInput) {
     onStateChange: setSaveIndicator
   });
 
-  const unregisterFlusher = registerSettingsFlusher(() => saver.flush({ captureNow: true }));
+  const unregisterFlusher = registerSettingsFlusher((opts) =>
+    saver.flush({ ...opts, captureNow: true })
+  );
 
-  const scheduleSave = () => {
+  const scheduleSave = (key) => {
+    if (key) {
+      dirtyKeys.add(key);
+    }
     syncIsolationFieldStates();
     syncStepper(sleepInput);
-    setState({ settingsDirty: true });
+    const liveDelta = {};
+    if (dirtyKeys.has('globalHotkey')) {
+      liveDelta.globalHotkey = hkSel.value;
+    }
+    if (dirtyKeys.has('autoSleepMinutes')) {
+      liveDelta.autoSleepMinutes = Math.max(
+        0,
+        Math.min(240, Math.trunc(Number(sleepInput.value) || 0))
+      );
+    }
+    if (dirtyKeys.has('defaultIsolation')) {
+      liveDelta.defaultIsolation = {
+        timezoneMode: tzModeSel.value,
+        customTimezone: tzSel.value,
+        languageMode: langModeSel.value,
+        customLanguage: customLangInput.value.trim(),
+        geolocation: geoSel.value,
+        blockWebrtc: webrtcChk.checked
+      };
+    }
+    const nextPending = mergeSettingsOverlay(getState().settingsPendingPatch, liveDelta);
+    setState({ settingsDirty: true, settingsPendingPatch: nextPending });
     saver.schedule();
   };
 
-  for (const el of [tzModeSel, tzSel, langModeSel, customLangInput, geoSel, webrtcChk, hkSel, sleepInput]) {
-    el.addEventListener('change', scheduleSave);
+  for (const el of [tzModeSel, tzSel, langModeSel, customLangInput, geoSel, webrtcChk]) {
+    el.addEventListener('change', () => scheduleSave('defaultIsolation'));
   }
-  customLangInput.addEventListener('input', scheduleSave);
-  sleepInput.addEventListener('input', scheduleSave);
+  customLangInput.addEventListener('input', () => scheduleSave('defaultIsolation'));
+  hkSel.addEventListener('change', () => scheduleSave('globalHotkey'));
+  sleepInput.addEventListener('change', () => scheduleSave('autoSleepMinutes'));
+  sleepInput.addEventListener('input', () => scheduleSave('autoSleepMinutes'));
 
   return () => {
     isDisposed = true;

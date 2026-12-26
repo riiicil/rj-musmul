@@ -10,7 +10,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | :---: | :--- | :--- | :---: |
 | **Phase 0** | `task/repo-bootstrap-governance` | Repo bootstrap, `.gitignore`, licenses, Raycast `DESIGN.md`, governance docs, Electron 45 shell, `node:sqlite`, `safeStorage` vault, spikes `S-01`/`S-04` | `[COMPLETE]` |
 | **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[COMPLETE]` |
-| **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish (`2.0a`–`2.0b`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway, `AccountLease`, AI Employees, snapshots, Account Swap, Studio Image 2 / Video 2 queue | `[IN_PROGRESS]` |
+| **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway, `AccountLease`, AI Employees, snapshots, Account Swap, Studio Image 2 / Video 2 queue | `[IN_PROGRESS]` |
 | **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics | `[PLANNED]` |
 | **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio, E2EE Mobile Companion PWA Relay (`4.3` Supabase Room deferred to `0.2.x+`) | `[PLANNED]` |
 | **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, `verify_electron_fuses.mjs` gate, CDP smoke test, `v0.1.0` release | `[PLANNED]` |
@@ -67,7 +67,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ---
 
-### Phase 2: UI Polish (`2.0a`–`2.0b`), Direct Muse Gateway, AI Workforce & Studio Queue `[IN_PROGRESS]`
+### Phase 2: UI Polish (`2.0a`–`2.0d`), Direct Muse Gateway, AI Workforce & Studio Queue `[IN_PROGRESS]`
 
 #### Entry Remediation (`task/deck-viewport-and-ui-polish`)
 
@@ -80,7 +80,19 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ##### Sub-Phase 2.0b — `feat(ui): port rj custom components, tabbed settings, and motion` `[COMPLETE]`
 - [x] Port RJ Suite `CustomSelect` (with overlay guard), `enhanceNumberStepper`, `.rj-switch`, `.rj-checkbox`, `.rj-segment-group`, dark scrollbars, centered top-tab Settings with debounced auto-save, structured modal tiers + focus trap, and micro-interactions (`P1-02`, `P1-04`, `P1-05`, `P1-06`, `P1-07`, `P1-10`, `P1-12`).
-- [x] Gate: `node --test tests/frontend/*.test.mjs` (`6/6`) + `scripts/check.ps1` (`[CHECK_OK]`, `91/91` core, `6/6` frontend) + headless CDP smoke `[PASS]` -> awaiting `[OWNER CHECKPOINT 2.0]`.
+- [x] Gate: `node --test tests/frontend/*.test.mjs` (`6/6`) + `scripts/check.ps1` (`[CHECK_OK]`, `91/91` core, `6/6` frontend) + headless CDP smoke `[PASS]`.
+
+##### Sub-Phase 2.0c — `fix(network): resolve startup, health, modal, and autosave races` `[COMPLETE]`
+- [x] Harden startup orphan cleanup (`await cleanupOrphanSidecars` before IPC; preserve active ledger IDs/PIDs/config paths), early post-spawn sidecar registration, `AbortSignal` startup cancellation, and async `taskkill` teardown (`P2R-01`, `P2R-06`).
+- [x] Calibrate `PONG_STALE_TICKS` to `3` (15 s interval), add single-flight generation/sidecar-locked `checkHealth()` with exit-IP emit, parallel `probeDirectIp()`, cold `probeThroughForwarder()` retries, `superseded: true` preemption, and pre-open `pinSessions()` (`P2R-02`, `P2R-05`, `P2R-07`, `P2R-08`).
+- [x] Guard `DeckManager` `onPrepareSession` against closed routes / nav generation and surface rejections; re-attach active view on `did-finish-load` recovery; validate `resolveProfileSpec` before DB mutation; clean deleted profile refs (`P2R-08`, `P2R-12`).
+- [x] Serialize `AsyncVault` mutations with a promise mutex and stale re-encrypt guard (`P2R-12`).
+- [x] Add monotonic per-slice `fetchSeq` + microtask burst coalescing, pending live-patch flush on `overlayCount === 0`, live-subscribing Deck modals with busy button gating and `superseded` guards, LIFO modal `Escape` stack, `renderContent` throw cleanup, `navigateTo` modal close, Select A -> B overlay continuity, Deck list render fingerprinting, `Ctrl+1..9` route guard, and delta/pending-overlay Settings auto-save (`P2R-03`, `P2R-04`, `P2R-05`, `P2R-09`, `P2R-10`, `P2R-11`, `P2R-12`).
+- [x] Gate: `scripts/check.ps1` (`96/96` core, `7/7` frontend, `[CHECK_OK]`) + headless Electron CDP smoke `[CDP_SMOKE_20C]`.
+
+##### Sub-Phase 2.0d — `fix(ui): eliminate animation glitches and refine raycast visual craft` `[PLANNED]`
+- [ ] Resolve `P2G-01`..`P2G-10` and `P2U-01`..`P2U-12` using the 3-skill playbook (`impeccable`, `emil-design-eng`, `web-design-guidelines`).
+- [ ] Gate: `scripts/check.ps1` + live Electron CDP visual/contrast/motion sweep -> awaiting `[OWNER CHECKPOINT 2.0]`.
 
 #### Feature Branch (`task/direct-gateway-workforce-studio`)
 

@@ -101,6 +101,8 @@ interface ManagedAccountView {
   loadFailed: boolean;
   lastLoadError: DeckLoadError | null;
   needsReloadOnResume: boolean;
+  routeOpen: boolean;
+  navGen: number;
 }
 
 export function clampZoomFactor(factor: number): number {
@@ -426,6 +428,7 @@ export class DeckManager {
         ? entry.record.lastUrl
         : MUSE_HOME_URL;
     const currentUrl = wc.getURL();
+    entry.navGen += 1;
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('chrome-error://')) {
       void wc.loadURL(startUrl);
     } else {
@@ -463,7 +466,9 @@ export class DeckManager {
       lastActiveAt: Date.now(),
       loadFailed: false,
       lastLoadError: null,
-      needsReloadOnResume: false
+      needsReloadOnResume: false,
+      routeOpen: true,
+      navGen: 1
     };
 
     const wc = view.webContents;
@@ -511,6 +516,9 @@ export class DeckManager {
       if (entry.loadFailed || entry.lastLoadError) {
         entry.loadFailed = false;
         entry.lastLoadError = null;
+        if (this.activeAccountId === entry.accountId && entry.routeOpen && !entry.needsReloadOnResume) {
+          this.bounds.setActiveView(entry.view);
+        }
         this.onLoadRecovered?.(entry.accountId);
       }
     });
@@ -550,14 +558,35 @@ export class DeckManager {
       record.lastUrl && navigationOutcome(record.lastUrl, this.testHomeActive) === 'allow_in_app'
         ? record.lastUrl
         : MUSE_HOME_URL;
+    const initGen = entry.navGen;
     if (this.onPrepareSession) {
       Promise.resolve(this.onPrepareSession(record.id, sess))
         .then(() => {
-          if (this.views.get(record.id) === entry && !wc.isDestroyed()) {
+          if (
+            this.views.get(record.id) === entry &&
+            !wc.isDestroyed() &&
+            entry.routeOpen &&
+            !entry.needsReloadOnResume &&
+            entry.navGen === initGen
+          ) {
             void wc.loadURL(startUrl);
           }
         })
-        .catch(() => undefined);
+        .catch((err) => {
+          if (this.views.get(record.id) === entry && !wc.isDestroyed()) {
+            const errObj: DeckLoadError = {
+              errorCode: -1,
+              errorDescription: err instanceof Error ? err.message : String(err),
+              url: startUrl
+            };
+            entry.loadFailed = true;
+            entry.lastLoadError = errObj;
+            if (this.activeAccountId === entry.accountId) {
+              this.bounds.setActiveView(null);
+            }
+            this.onLoadFailed?.(entry.accountId, errObj);
+          }
+        });
     } else {
       void wc.loadURL(startUrl);
     }
@@ -596,16 +625,21 @@ export class DeckManager {
   }
 
   reloadAccount(accountId: string, opts?: { routeOpen?: boolean }): boolean {
+    const entry = this.views.get(accountId);
     if (opts?.routeOpen === false) {
+      if (entry) {
+        entry.routeOpen = false;
+        entry.needsReloadOnResume = true;
+      }
       if (this.activeAccountId === accountId) {
         this.bounds.setActiveView(null);
       }
       return false;
     }
-    const entry = this.views.get(accountId);
     if (!entry || entry.view.webContents.isDestroyed()) {
       return false;
     }
+    entry.routeOpen = true;
     entry.loadFailed = false;
     entry.lastLoadError = null;
     entry.needsReloadOnResume = false;
@@ -629,6 +663,7 @@ export class DeckManager {
     if (navigationOutcome(url, this.testHomeActive) !== 'allow_in_app') {
       return false;
     }
+    entry.navGen += 1;
     void entry.view.webContents.loadURL(url);
     return true;
   }
@@ -661,6 +696,7 @@ export class DeckManager {
       const existing = this.views.get(record.id);
       if (existing) {
         existing.record = { ...existing.record, ...record };
+        existing.routeOpen = false;
         existing.needsReloadOnResume = true;
       }
       this.bounds.setActiveView(null);
@@ -673,6 +709,7 @@ export class DeckManager {
       entry = this.createViewEntry(record);
     } else {
       entry.record = { ...entry.record, ...record };
+      entry.routeOpen = true;
       if (entry.loadFailed || entry.needsReloadOnResume) {
         entry.loadFailed = false;
         entry.lastLoadError = null;
@@ -689,12 +726,17 @@ export class DeckManager {
     if (!routeOpen) {
       const existing = this.views.get(record.id);
       if (existing) {
+        existing.routeOpen = false;
         existing.needsReloadOnResume = true;
       }
       if (this.activeAccountId === record.id) {
         this.bounds.setActiveView(null);
       }
       return false;
+    }
+    const existing = this.views.get(record.id);
+    if (existing) {
+      existing.routeOpen = true;
     }
     if (this.activeAccountId === record.id) {
       return this.activateAccount(record, { routeOpen: true });
@@ -706,6 +748,7 @@ export class DeckManager {
     for (const id of accountIds) {
       const entry = this.views.get(id);
       if (entry) {
+        entry.routeOpen = false;
         entry.needsReloadOnResume = true;
       }
       if (this.activeAccountId === id) {

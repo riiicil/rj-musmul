@@ -38,6 +38,15 @@ export class SidecarStartError extends Error {
   }
 }
 
+export class SidecarAbortedError extends SidecarStartError {
+  readonly aborted = true;
+
+  constructor(message = 'Sidecar startup was cancelled.') {
+    super(message);
+    this.name = 'SidecarAbortedError';
+  }
+}
+
 export interface SidecarLedgerEntry {
   id: string;
   kind: SidecarKind;
@@ -371,12 +380,26 @@ export function writeSecretConfig(
 }
 
 /** Remove stale secret runtime configs left behind by a crash. */
-export function cleanupStaleConfigs(runtimeDir: string): number {
+export function cleanupStaleConfigs(
+  runtimeDir: string,
+  opts?: { excludePaths?: Iterable<string>; platform?: NodeJS.Platform }
+): number {
   let entries: string[];
   try {
     entries = fs.readdirSync(runtimeDir);
   } catch {
     return 0;
+  }
+  const platform = opts?.platform ?? process.platform;
+  const normalizePath = (p: string): string =>
+    platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+  const excluded = new Set<string>();
+  if (opts?.excludePaths) {
+    for (const p of opts.excludePaths) {
+      if (p) {
+        excluded.add(normalizePath(p));
+      }
+    }
   }
   let removed = 0;
   for (const name of entries) {
@@ -386,8 +409,12 @@ export function cleanupStaleConfigs(runtimeDir: string): number {
       name.startsWith('ssh-key-') ||
       name.startsWith('ssh-known-hosts-');
     if (ours) {
+      const fullPath = path.join(runtimeDir, name);
+      if (excluded.has(normalizePath(fullPath))) {
+        continue;
+      }
       try {
-        fs.rmSync(path.join(runtimeDir, name), { force: true });
+        fs.rmSync(fullPath, { force: true });
         removed += 1;
       } catch {
         // Best-effort cleanup.
@@ -554,6 +581,47 @@ export function terminateProcessTree(
   }
 }
 
+export async function terminateProcessTreeAsync(
+  pid: number,
+  opts?: {
+    platform?: NodeJS.Platform;
+    execFileFn?: typeof execFile;
+    killFn?: (targetPid: number, signal?: NodeJS.Signals | number) => void;
+  }
+): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return;
+  }
+  const platform = opts?.platform ?? process.platform;
+  if (platform === 'win32') {
+    const run = opts?.execFileFn ?? execFile;
+    await new Promise<void>((resolve) => {
+      try {
+        run(
+          'taskkill',
+          ['/pid', String(Math.trunc(pid)), '/T', '/F'],
+          { windowsHide: true, timeout: 10_000 },
+          () => resolve()
+        );
+      } catch {
+        resolve();
+      }
+    });
+    return;
+  }
+  const kill = opts?.killFn ?? ((p, sig) => process.kill(p, sig));
+  try {
+    kill(pid, 'SIGTERM');
+  } catch {
+    return;
+  }
+  try {
+    kill(pid, 'SIGKILL');
+  } catch {
+    // Already exited.
+  }
+}
+
 /**
  * Resolve sidecar binary following Hybrid D-3:
  * - `wireproxy`: env override -> extraResources/tools -> localToolsDir
@@ -626,19 +694,34 @@ export async function cleanupOrphanSidecars(
   runtimeDir: string,
   opts?: {
     processPathFn?: (pid: number) => Promise<string | null>;
-    terminateFn?: (pid: number) => void;
+    terminateFn?: (pid: number) => void | Promise<void>;
     platform?: NodeJS.Platform;
+    excludeIds?: Iterable<string>;
+    excludePids?: Iterable<number>;
+    excludePaths?: Iterable<string>;
   }
 ): Promise<{ killed: number; kept: number; removed: number }> {
   const ledgerPath = path.join(runtimeDir, LEDGER_FILE);
   const entries = readLedger(ledgerPath);
   const processPathFn = opts?.processPathFn ?? defaultProcessPath;
   const terminateFn =
-    opts?.terminateFn ?? ((pid: number) => terminateProcessTree(pid, { platform: opts?.platform }));
+    opts?.terminateFn ??
+    ((pid: number) => terminateProcessTreeAsync(pid, { platform: opts?.platform }));
+  const excludeIds = new Set(opts?.excludeIds ?? []);
+  const excludePids = new Set(opts?.excludePids ?? []);
+  const excludePaths = new Set<string>(opts?.excludePaths ?? []);
+  const reapedIds = new Set<string>();
 
   let killed = 0;
   let kept = 0;
   for (const entry of entries) {
+    if (excludeIds.has(entry.id) || (entry.pid > 0 && excludePids.has(entry.pid))) {
+      if (entry.configPath) {
+        excludePaths.add(entry.configPath);
+      }
+      continue;
+    }
+    reapedIds.add(entry.id);
     if (entry.configPath) {
       fs.rmSync(entry.configPath, { force: true });
     }
@@ -650,14 +733,28 @@ export async function cleanupOrphanSidecars(
       continue;
     }
     if (actual.length > 0 && sameExecutablePath(actual, entry.exe, opts?.platform)) {
-      terminateFn(entry.pid);
+      await terminateFn(entry.pid);
       killed += 1;
     } else {
       kept += 1;
     }
   }
-  fs.rmSync(ledgerPath, { force: true });
-  const removed = cleanupStaleConfigs(runtimeDir);
+
+  const surviving = readLedger(ledgerPath).filter((entry) => !reapedIds.has(entry.id));
+  for (const entry of surviving) {
+    if (entry.configPath) {
+      excludePaths.add(entry.configPath);
+    }
+  }
+  if (surviving.length === 0) {
+    fs.rmSync(ledgerPath, { force: true });
+  } else {
+    writeLedger(ledgerPath, surviving);
+  }
+  const removed = cleanupStaleConfigs(runtimeDir, {
+    excludePaths,
+    platform: opts?.platform
+  });
   return { killed, kept, removed };
 }
 
@@ -693,8 +790,24 @@ function defaultTcpProbe(port: number): Promise<boolean> {
   });
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export interface SidecarManagerOptions {
@@ -703,7 +816,7 @@ export interface SidecarManagerOptions {
   extraResourcesDir?: string;
   spawnFn?: typeof nodeSpawn;
   processPathFn?: (pid: number) => Promise<string | null>;
-  terminateFn?: (pid: number) => void;
+  terminateFn?: (pid: number) => void | Promise<void>;
   healthCheckFn?: (port: number) => Promise<boolean>;
   tcpProbeFn?: (port: number) => Promise<boolean>;
   expectedSha256ByKind?: Partial<Record<SidecarKind, string>>;
@@ -712,6 +825,7 @@ export interface SidecarManagerOptions {
 interface ActiveSidecar {
   entry: SidecarLedgerEntry;
   handle: SidecarHandle;
+  cleanupPaths: string[];
 }
 
 export class SidecarManager {
@@ -720,7 +834,7 @@ export class SidecarManager {
   private readonly extraResourcesDir?: string;
   private readonly spawnFn: typeof nodeSpawn;
   private readonly processPathFn: (pid: number) => Promise<string | null>;
-  private readonly terminateFn: (pid: number) => void;
+  private readonly terminateFn: (pid: number) => void | Promise<void>;
   private readonly healthCheckFn: (port: number) => Promise<boolean>;
   private readonly tcpProbeFn: (port: number) => Promise<boolean>;
   private readonly expectedSha256ByKind: Partial<Record<SidecarKind, string>>;
@@ -732,7 +846,7 @@ export class SidecarManager {
     this.extraResourcesDir = opts.extraResourcesDir;
     this.spawnFn = opts.spawnFn ?? nodeSpawn;
     this.processPathFn = opts.processPathFn ?? defaultProcessPath;
-    this.terminateFn = opts.terminateFn ?? ((pid: number) => terminateProcessTree(pid));
+    this.terminateFn = opts.terminateFn ?? ((pid: number) => terminateProcessTreeAsync(pid));
     this.healthCheckFn = opts.healthCheckFn ?? defaultHttpHealthCheck;
     this.tcpProbeFn = opts.tcpProbeFn ?? defaultTcpProbe;
     this.expectedSha256ByKind = opts.expectedSha256ByKind ?? {};
@@ -785,9 +899,24 @@ export class SidecarManager {
   }
 
   async cleanupOrphans(): Promise<{ killed: number; kept: number; removed: number }> {
+    const excludeIds: string[] = [];
+    const excludePids: number[] = [];
+    const excludePaths: string[] = [];
+    for (const active of this.active.values()) {
+      excludeIds.push(active.entry.id);
+      if (active.entry.pid > 0) {
+        excludePids.push(active.entry.pid);
+      }
+      for (const p of active.cleanupPaths) {
+        excludePaths.push(p);
+      }
+    }
     return cleanupOrphanSidecars(this.runtimeDir, {
       processPathFn: this.processPathFn,
-      terminateFn: this.terminateFn
+      terminateFn: this.terminateFn,
+      excludeIds,
+      excludePids,
+      excludePaths
     });
   }
 
@@ -799,11 +928,21 @@ export class SidecarManager {
       timeoutMs?: number;
       binaryPath?: string;
       expectedSha256?: string;
+      signal?: AbortSignal;
     }
   ): Promise<SidecarHandle> {
+    if (opts?.signal?.aborted) {
+      throw new SidecarAbortedError();
+    }
     const binary = await this.resolveAndVerify('wireproxy', opts?.binaryPath, opts?.expectedSha256);
+    if (opts?.signal?.aborted) {
+      throw new SidecarAbortedError();
+    }
     const socksPort = opts?.socksPort ?? (await freePort());
-    const healthPort = opts?.healthPort ?? (await freePort());
+    let healthPort = opts?.healthPort ?? (await freePort());
+    if (healthPort === socksPort) {
+      healthPort = await freePort();
+    }
     const timeoutMs = opts?.timeoutMs ?? 25_000;
     const configPath = writeSecretConfig(this.runtimeDir, 'wireproxy', 'conf', configText);
 
@@ -820,7 +959,8 @@ export class SidecarManager {
       pollIntervalMs: 150,
       readyCheck: () => this.healthCheckFn(healthPort),
       pongCheck: () => this.healthCheckFn(healthPort),
-      label: 'VPN engine'
+      label: 'VPN engine',
+      signal: opts?.signal
     });
   }
 
@@ -831,9 +971,16 @@ export class SidecarManager {
       timeoutMs?: number;
       binaryPath?: string;
       expectedSha256?: string;
+      signal?: AbortSignal;
     }
   ): Promise<SidecarHandle> {
+    if (opts?.signal?.aborted) {
+      throw new SidecarAbortedError();
+    }
     const binary = await this.resolveAndVerify('xray', opts?.binaryPath, opts?.expectedSha256);
+    if (opts?.signal?.aborted) {
+      throw new SidecarAbortedError();
+    }
     const socksPort = opts?.socksPort ?? (await freePort());
     const timeoutMs = opts?.timeoutMs ?? 15_000;
     const configPath = writeSecretConfig(this.runtimeDir, 'xray', 'json', configJson);
@@ -850,7 +997,8 @@ export class SidecarManager {
       pollIntervalMs: 150,
       readyCheck: () => this.tcpProbeFn(socksPort),
       pongCheck: async () => true,
-      label: 'Xray engine'
+      label: 'Xray engine',
+      signal: opts?.signal
     });
   }
 
@@ -863,8 +1011,15 @@ export class SidecarManager {
     knownHostsEntry: string;
     timeoutMs?: number;
     binaryPath?: string;
+    signal?: AbortSignal;
   }): Promise<SidecarHandle> {
+    if (opts.signal?.aborted) {
+      throw new SidecarAbortedError();
+    }
     const binary = await this.resolveAndVerify('ssh', opts.binaryPath);
+    if (opts.signal?.aborted) {
+      throw new SidecarAbortedError();
+    }
     const socksPort = opts.socksPort ?? (await freePort());
     const timeoutMs = opts.timeoutMs ?? 20_000;
     const knownHostsPath = writeSecretConfig(
@@ -909,7 +1064,8 @@ export class SidecarManager {
       pollIntervalMs: 150,
       readyCheck: () => this.tcpProbeFn(socksPort),
       pongCheck: async () => true,
-      label: 'SSH tunnel'
+      label: 'SSH tunnel',
+      signal: opts.signal
     });
   }
 
@@ -927,7 +1083,18 @@ export class SidecarManager {
     readyCheck: () => Promise<boolean>;
     pongCheck: () => Promise<boolean>;
     label: string;
+    signal?: AbortSignal;
   }): Promise<SidecarHandle> {
+    const cleanupFiles = (): void => {
+      for (const p of spec.extraCleanupPaths) {
+        fs.rmSync(p, { force: true });
+      }
+    };
+    if (spec.signal?.aborted) {
+      cleanupFiles();
+      throw new SidecarAbortedError(`The ${spec.label} startup was cancelled.`);
+    }
+
     const id = randomUUID();
     let child: ChildProcess;
     try {
@@ -937,9 +1104,7 @@ export class SidecarManager {
         env: buildSidecarEnv(spec.goSidecar)
       });
     } catch (err) {
-      for (const p of spec.extraCleanupPaths) {
-        fs.rmSync(p, { force: true });
-      }
+      cleanupFiles();
       throw new SidecarStartError(`Could not start the ${spec.label}: ${String(err)}`);
     }
 
@@ -948,46 +1113,9 @@ export class SidecarManager {
 
     let exited = false;
     let exitCode: number | null = null;
-    child.once('exit', (code) => {
-      exited = true;
-      exitCode = code;
-    });
-    child.once('error', () => {
-      exited = true;
-    });
-
+    let stopPromise: Promise<void> | null = null;
     const pid = child.pid ?? 0;
-    const cleanupFiles = (): void => {
-      for (const p of spec.extraCleanupPaths) {
-        fs.rmSync(p, { force: true });
-      }
-    };
 
-    const deadline = Date.now() + spec.timeoutMs;
-    while (true) {
-      if (exited || child.exitCode !== null || child.signalCode !== null) {
-        const detail = stderrDrain.getFirstLine();
-        cleanupFiles();
-        throw new SidecarStartError(
-          `The ${spec.label} stopped immediately (code ${exitCode ?? child.exitCode ?? 'unknown'}).${detail ? ` ${detail}` : ''}`
-        );
-      }
-      if (await spec.readyCheck()) {
-        break;
-      }
-      if (Date.now() >= deadline) {
-        if (pid > 0) {
-          this.terminateFn(pid);
-        }
-        cleanupFiles();
-        throw new SidecarStartError(
-          `The ${spec.label} did not come up within ${Math.round(spec.timeoutMs / 1000)} seconds.`
-        );
-      }
-      await sleep(spec.pollIntervalMs);
-    }
-
-    let stopped = false;
     const handle: SidecarHandle = {
       id,
       kind: spec.kind,
@@ -998,16 +1126,20 @@ export class SidecarManager {
       processExited: () => exited || child.exitCode !== null || child.signalCode !== null,
       pongReady: () => spec.pongCheck(),
       stop: async () => {
-        if (stopped) {
-          return;
+        if (!stopPromise) {
+          stopPromise = (async () => {
+            this.active.delete(id);
+            this.syncLedger();
+            try {
+              if (!exited && child.exitCode === null && child.signalCode === null && pid > 0) {
+                await this.terminateFn(pid);
+              }
+            } finally {
+              cleanupFiles();
+            }
+          })();
         }
-        stopped = true;
-        this.active.delete(id);
-        this.syncLedger();
-        if (!exited && child.exitCode === null && child.signalCode === null && pid > 0) {
-          this.terminateFn(pid);
-        }
-        cleanupFiles();
+        return stopPromise;
       }
     };
 
@@ -1019,8 +1151,66 @@ export class SidecarManager {
       configPath: spec.configPath,
       startedAt: Date.now()
     };
-    this.active.set(id, { entry, handle });
+    // Register immediately after spawn so shutdown and orphan cleanup always see in-flight startups.
+    this.active.set(id, { entry, handle, cleanupPaths: [...spec.extraCleanupPaths] });
     this.syncLedger();
+
+    child.once('exit', (code) => {
+      exited = true;
+      exitCode = code;
+      if (this.active.delete(id)) {
+        this.syncLedger();
+      }
+    });
+    child.once('error', () => {
+      exited = true;
+      if (this.active.delete(id)) {
+        this.syncLedger();
+      }
+    });
+
+    const onAbort = (): void => {
+      void handle.stop();
+    };
+    spec.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const deadline = Date.now() + spec.timeoutMs;
+      while (true) {
+        if (spec.signal?.aborted) {
+          await handle.stop();
+          throw new SidecarAbortedError(`The ${spec.label} startup was cancelled.`);
+        }
+        if (exited || child.exitCode !== null || child.signalCode !== null) {
+          const detail = stderrDrain.getFirstLine();
+          await handle.stop();
+          throw new SidecarStartError(
+            `The ${spec.label} stopped immediately (code ${exitCode ?? child.exitCode ?? 'unknown'}).${detail ? ` ${detail}` : ''}`
+          );
+        }
+        if (await spec.readyCheck()) {
+          if (spec.signal?.aborted) {
+            await handle.stop();
+            throw new SidecarAbortedError(`The ${spec.label} startup was cancelled.`);
+          }
+          break;
+        }
+        if (spec.signal?.aborted) {
+          await handle.stop();
+          throw new SidecarAbortedError(`The ${spec.label} startup was cancelled.`);
+        }
+        if (Date.now() >= deadline) {
+          await handle.stop();
+          throw new SidecarStartError(
+            `The ${spec.label} did not come up within ${Math.round(spec.timeoutMs / 1000)} seconds.`
+          );
+        }
+        await sleepWithSignal(spec.pollIntervalMs, spec.signal);
+      }
+    } finally {
+      spec.signal?.removeEventListener('abort', onAbort);
+    }
+
     return handle;
   }
 

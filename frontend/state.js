@@ -8,10 +8,69 @@ const state = {
   deckSidebarTab: 'accounts',
   settingsData: null,
   settingsDirty: false,
+  settingsPendingPatch: null,
   settingsTab: 'network'
 };
 
 const listeners = new Set();
+const sliceIssuedSeq = {
+  status: 0,
+  deckSnapshot: 0,
+  settingsData: 0
+};
+const sliceCommittedSeq = {
+  status: 0,
+  deckSnapshot: 0,
+  settingsData: 0
+};
+
+export function mergeSettingsOverlay(base, patch) {
+  if (!patch || typeof patch !== 'object') {
+    return base;
+  }
+  const src = base && typeof base === 'object' ? base : {};
+  const merged = { ...src, ...patch };
+  if (patch.defaultIsolation && typeof patch.defaultIsolation === 'object') {
+    merged.defaultIsolation = {
+      ...(src.defaultIsolation && typeof src.defaultIsolation === 'object'
+        ? src.defaultIsolation
+        : {}),
+      ...patch.defaultIsolation
+    };
+  }
+  return merged;
+}
+
+export function nextSliceSeq(slice) {
+  sliceIssuedSeq[slice] = (sliceIssuedSeq[slice] || 0) + 1;
+  return sliceIssuedSeq[slice];
+}
+
+export function bumpSliceSeq(slice) {
+  const next = nextSliceSeq(slice);
+  sliceCommittedSeq[slice] = next;
+  return next;
+}
+
+export function commitSliceIfCurrent(slice, seq, value, extraPatch = {}) {
+  const committed = sliceCommittedSeq[slice] || 0;
+  if (typeof seq === 'number' && seq < committed) {
+    return false;
+  }
+  if (typeof seq === 'number') {
+    sliceCommittedSeq[slice] = seq;
+  }
+  let nextValue = value;
+  const hasExplicitPendingPatch = Object.prototype.hasOwnProperty.call(
+    extraPatch,
+    'settingsPendingPatch'
+  );
+  if (slice === 'settingsData' && !hasExplicitPendingPatch && state.settingsPendingPatch) {
+    nextValue = mergeSettingsOverlay(value, state.settingsPendingPatch);
+  }
+  setState({ [slice]: nextValue, ...extraPatch });
+  return true;
+}
 
 export function getState() {
   return state;

@@ -3,6 +3,47 @@ import { ICONS } from './icons.js';
 import { captureModalTrigger, installModalFocusTrap } from './modal_focus.js';
 
 let modalSeq = 0;
+const modalStack = [];
+let boundEscDoc = null;
+
+function onGlobalModalEscape(event) {
+  if (event?.key !== 'Escape') {
+    return;
+  }
+  if (CustomSelect.hasOpen()) {
+    event.preventDefault?.();
+    event.stopImmediatePropagation?.();
+    CustomSelect.closeAll();
+    return;
+  }
+  const top = modalStack[modalStack.length - 1];
+  if (!top) {
+    return;
+  }
+  event.preventDefault?.();
+  event.stopImmediatePropagation?.();
+  top.close();
+}
+
+function ensureEscapeListener() {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+    return;
+  }
+  if (boundEscDoc === document) {
+    return;
+  }
+  if (boundEscDoc && typeof boundEscDoc.removeEventListener === 'function') {
+    boundEscDoc.removeEventListener('keydown', onGlobalModalEscape);
+  }
+  boundEscDoc = document;
+  document.addEventListener('keydown', onGlobalModalEscape);
+}
+
+export function closeAllModals({ immediate = true } = {}) {
+  for (const entry of [...modalStack].reverse()) {
+    entry.close({ immediate });
+  }
+}
 
 function shouldAnimateExit() {
   if (typeof globalThis.getComputedStyle !== 'function') {
@@ -24,6 +65,7 @@ function resolveModalSize(size, wide) {
 }
 
 function mountModal({ title, size, wide = false, onOpenChange }) {
+  ensureEscapeListener();
   modalSeq += 1;
   const titleId = `rcModalTitle_${modalSeq}`;
   const tier = resolveModalSize(size, wide);
@@ -68,46 +110,77 @@ function mountModal({ title, size, wide = false, onOpenChange }) {
   backdrop.appendChild(panel);
 
   const restoreFocusTo = captureModalTrigger(backdrop);
+  const closeCallbacks = new Set();
   let releaseFocus = () => {};
   let closed = false;
+  let openNotified = false;
+  let exitTimer = null;
+
+  const isClosed = () => closed;
+  const onClose = (fn) => {
+    if (typeof fn !== 'function') {
+      return () => {};
+    }
+    if (closed) {
+      fn();
+      return () => {};
+    }
+    closeCallbacks.add(fn);
+    return () => closeCallbacks.delete(fn);
+  };
+
+  const stackEntry = {
+    close: (opts) => close(opts)
+  };
+
+  const notifyClose = () => {
+    if (openNotified) {
+      openNotified = false;
+      if (typeof onOpenChange === 'function') {
+        onOpenChange(false);
+      }
+    }
+  };
 
   const finalizeClose = () => {
+    if (exitTimer !== null) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
     if (backdrop.parentNode) {
       backdrop.parentNode.removeChild(backdrop);
     }
     releaseFocus();
-    if (typeof onOpenChange === 'function') {
-      onOpenChange(false);
-    }
+    notifyClose();
   };
 
   const close = ({ immediate = false } = {}) => {
     if (closed) {
+      if (immediate && exitTimer !== null) {
+        finalizeClose();
+      }
       return;
     }
     closed = true;
-    CustomSelect.destroyAll(backdrop);
-    if (typeof document.removeEventListener === 'function') {
-      document.removeEventListener('keydown', onKeyDown);
+    const idx = modalStack.indexOf(stackEntry);
+    if (idx !== -1) {
+      modalStack.splice(idx, 1);
     }
+    for (const cb of [...closeCallbacks]) {
+      closeCallbacks.delete(cb);
+      try {
+        cb();
+      } catch {
+        // Ignore listener cleanup errors.
+      }
+    }
+    CustomSelect.destroyAll(backdrop);
     if (!immediate && shouldAnimateExit()) {
       backdrop.classList.add('is-closing');
-      setTimeout(finalizeClose, 120);
+      exitTimer = setTimeout(finalizeClose, 120);
       return;
     }
     finalizeClose();
-  };
-
-  const onKeyDown = (event) => {
-    if (event.key === 'Escape') {
-      if (CustomSelect.hasOpen()) {
-        event.preventDefault?.();
-        CustomSelect.closeAll();
-        return;
-      }
-      event.preventDefault?.();
-      close();
-    }
   };
 
   closeXBtn.addEventListener('click', () => close());
@@ -117,12 +190,10 @@ function mountModal({ title, size, wide = false, onOpenChange }) {
     }
   });
 
-  if (typeof document.addEventListener === 'function') {
-    document.addEventListener('keydown', onKeyDown);
-  }
-
   document.body.appendChild(backdrop);
+  modalStack.push(stackEntry);
   if (typeof onOpenChange === 'function') {
+    openNotified = true;
     onOpenChange(true);
   }
 
@@ -130,7 +201,17 @@ function mountModal({ title, size, wide = false, onOpenChange }) {
     releaseFocus = installModalFocusTrap(backdrop, { restoreFocusTo });
   };
 
-  return { backdrop, panel, headerEl, bodyEl, actionsEl, close, activateFocus };
+  return {
+    backdrop,
+    panel,
+    headerEl,
+    bodyEl,
+    actionsEl,
+    close,
+    isClosed,
+    onClose,
+    activateFocus
+  };
 }
 
 export function openInfoModal({ title, body, size = 'sm', onOpenChange }) {
@@ -171,15 +252,30 @@ export function openConfirmModal({
   confirmBtn.className = danger ? 'btn btn--danger' : 'btn btn--primary';
   confirmBtn.setAttribute('data-action', 'confirm');
   confirmBtn.textContent = confirmLabel;
+  let confirming = false;
   confirmBtn.addEventListener('click', async () => {
+    if (confirming || modal.isClosed()) {
+      return;
+    }
+    confirming = true;
+    confirmBtn.disabled = true;
     try {
       await onConfirm?.();
-      modal.close();
+      if (!modal.isClosed()) {
+        modal.close();
+      }
     } catch (err) {
-      const errEl = document.createElement('div');
-      errEl.className = 'field-error';
-      errEl.textContent = String(err?.message || err);
-      modal.bodyEl.appendChild(errEl);
+      if (!modal.isClosed()) {
+        const errEl = document.createElement('div');
+        errEl.className = 'field-error';
+        errEl.textContent = String(err?.message || err);
+        modal.bodyEl.appendChild(errEl);
+      }
+    } finally {
+      confirming = false;
+      if (!modal.isClosed()) {
+        confirmBtn.disabled = false;
+      }
     }
   });
 
@@ -203,8 +299,18 @@ export function openFormModal({
   errorEl.className = 'field-error';
   errorEl.hidden = true;
 
+  const ctx = {
+    isClosed: modal.isClosed,
+    onClose: modal.onClose
+  };
+
   if (typeof renderContent === 'function') {
-    renderContent(modal.bodyEl, modal.close);
+    try {
+      renderContent(modal.bodyEl, modal.close, ctx);
+    } catch (err) {
+      modal.close({ immediate: true });
+      throw err;
+    }
   }
   modal.bodyEl.appendChild(errorEl);
 
@@ -221,17 +327,30 @@ export function openFormModal({
   submitBtn.setAttribute('data-action', 'submit');
   submitBtn.textContent = submitLabel;
 
+  let submitting = false;
   submitBtn.addEventListener('click', async () => {
+    if (submitting || modal.isClosed()) {
+      return;
+    }
+    submitting = true;
+    submitBtn.disabled = true;
     errorEl.hidden = true;
     errorEl.textContent = '';
     try {
-      const ok = await onSubmit?.(modal.bodyEl, modal.close);
-      if (ok !== false) {
+      const ok = await onSubmit?.(modal.bodyEl, modal.close, ctx);
+      if (!modal.isClosed() && ok !== false) {
         modal.close();
       }
     } catch (err) {
-      errorEl.textContent = String(err?.message || err);
-      errorEl.hidden = false;
+      if (!modal.isClosed()) {
+        errorEl.textContent = String(err?.message || err);
+        errorEl.hidden = false;
+      }
+    } finally {
+      submitting = false;
+      if (!modal.isClosed()) {
+        submitBtn.disabled = false;
+      }
     }
   });
 

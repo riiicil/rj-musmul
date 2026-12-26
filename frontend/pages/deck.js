@@ -17,7 +17,14 @@ import {
   updateAccount,
   zoomAccount
 } from '../services/ipc_bridge.js';
-import { getState, setState } from '../state.js';
+import {
+  bumpSliceSeq,
+  commitSliceIfCurrent,
+  getState,
+  nextSliceSeq,
+  setState,
+  subscribe
+} from '../state.js';
 
 function overlayHook(open) {
   void setModalOverlayDelta(open ? 1 : -1);
@@ -124,102 +131,199 @@ function accountDotClass(account) {
 }
 
 async function refreshDeck(snapshot) {
-  const next = snapshot || (await fetchDeckSnapshot());
-  setState({ deckSnapshot: next });
-  if (!patchDeckLive(next, getState())) {
+  let next;
+  if (snapshot) {
+    const seq = bumpSliceSeq('deckSnapshot');
+    commitSliceIfCurrent('deckSnapshot', seq, snapshot);
+    next = snapshot;
+  } else {
+    const seq = nextSliceSeq('deckSnapshot');
+    next = await fetchDeckSnapshot();
+    if (!commitSliceIfCurrent('deckSnapshot', seq, next)) {
+      return;
+    }
+  }
+  const st = getState();
+  if (st.overlayCount > 0 || st.route !== 'deck') {
+    return;
+  }
+  if (!patchDeckLive(next, st)) {
     rerenderCurrentRoute();
   }
 }
 
+function syncSelectOptions(selectEl, items, formatLabel) {
+  if (!selectEl) {
+    return;
+  }
+  const prevValue = selectEl.value;
+  const sig = items.map((item) => `${item.id}:${formatLabel(item)}`).join('|');
+  if (selectEl._lastOptionsSig === sig) {
+    return;
+  }
+  selectEl._lastOptionsSig = sig;
+  selectEl.innerHTML = '';
+  for (const item of items) {
+    const opt = document.createElement('option');
+    opt.value = item.id;
+    opt.textContent = formatLabel(item);
+    selectEl.appendChild(opt);
+  }
+  if (items.some((item) => item.id === prevValue)) {
+    selectEl.value = prevValue;
+  }
+  CustomSelect.refresh(selectEl);
+}
+
 export function openNetworkDrawerModal(snapshotInput) {
-  const snap = snapshotInput || getState().deckSnapshot || { profiles: [], routeGlobal: null };
-  const profiles = snap.profiles || [];
-  const routeGlobal = snap.routeGlobal || { phase: 'off', label: 'Blocked', error: null };
+  let busyAction = null;
 
   openFormModal({
     title: 'Network Route Drawer',
     size: 'lg',
     onOpenChange: overlayHook,
-    renderContent: (body, close) => {
-      const statusCard = document.createElement('div');
-      statusCard.className = 'inbox-item';
-      const meta = globalPhaseMeta(routeGlobal);
-      statusCard.innerHTML = `
-        <div class="deck-route-top">
-          <div class="deck-route-title">
-            <span class="${meta.dot}"></span>
-            <span id="drawerGlobalTitle"></span>
+    renderContent: (body, close, ctx) => {
+      const statusRegion = document.createElement('div');
+      statusRegion.id = 'drawerStatusRegion';
+      const profilesRegion = document.createElement('div');
+      profilesRegion.id = 'drawerProfilesRegion';
+
+      const initialSnap = getState().deckSnapshot || snapshotInput || { profiles: [], routeGlobal: null };
+      const initialProfiles = initialSnap.profiles || [];
+
+      const renderLiveSections = (snapInput) => {
+        if (ctx.isClosed()) {
+          return;
+        }
+        const snap = snapInput || { profiles: [], routeGlobal: null };
+        const profiles = snap.profiles || [];
+        const routeGlobal = snap.routeGlobal || { phase: 'off', label: 'Blocked', error: null };
+
+        statusRegion.innerHTML = '';
+        const statusCard = document.createElement('div');
+        statusCard.className = 'inbox-item';
+        const meta = globalPhaseMeta(routeGlobal);
+        statusCard.innerHTML = `
+          <div class="deck-route-top">
+            <div class="deck-route-title">
+              <span class="${meta.dot}"></span>
+              <span id="drawerGlobalTitle"></span>
+            </div>
+            <span class="badge ${routeGlobal.phase === 'connected' ? 'badge--ok' : 'badge--err'}">${escapeText(routeGlobal.phase || 'off')}</span>
           </div>
-          <span class="badge ${routeGlobal.phase === 'connected' ? 'badge--ok' : 'badge--err'}">${escapeText(routeGlobal.phase || 'off')}</span>
-        </div>
-        <div class="field-hint" id="drawerGlobalMeta"></div>
-      `;
-      statusCard.querySelector('#drawerGlobalTitle').textContent = meta.title;
-      statusCard.querySelector('#drawerGlobalMeta').textContent = meta.fullMeta;
+          <div class="field-hint" id="drawerGlobalMeta"></div>
+        `;
+        statusCard.querySelector('#drawerGlobalTitle').textContent = meta.title;
+        statusCard.querySelector('#drawerGlobalMeta').textContent = meta.fullMeta;
 
-      if (routeGlobal.phase === 'connected' || routeGlobal.phase === 'connecting') {
-        const discBtn = document.createElement('button');
-        discBtn.type = 'button';
-        discBtn.className = 'btn btn--danger btn--sm';
-        discBtn.id = 'drawerDisconnectBtn';
-        discBtn.textContent = 'Disconnect (Fail-Closed Block)';
-        discBtn.addEventListener('click', async () => {
-          await networkApi.disconnectGlobal();
-          showToast('Global route disconnected and blocked.', 'warn');
-          close();
-          await refreshDeck();
-        });
-        statusCard.appendChild(discBtn);
-      }
-      body.appendChild(statusCard);
-
-      const listLabel = document.createElement('div');
-      listLabel.className = 'field-label';
-      listLabel.textContent = `Saved Profiles (${profiles.length})`;
-      body.appendChild(listLabel);
-
-      if (profiles.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'field-hint';
-        empty.textContent =
-          'No VPN or proxy profiles imported yet. Use Quick Import below or open Settings to add WireGuard, Xray, SSH, SOCKS5, or HTTP profiles.';
-        body.appendChild(empty);
-      } else {
-        const list = document.createElement('div');
-        list.className = 'profile-list';
-        for (const prof of profiles) {
-          const row = document.createElement('div');
-          row.className = 'profile-row';
-          row.innerHTML = `
-            <div class="profile-row-info">
-              <div class="profile-row-name"></div>
-              <div class="profile-row-meta"></div>
-            </div>
-            <div class="profile-row-actions">
-              <button type="button" class="btn btn--primary btn--sm" data-connect="${escapeText(prof.id)}">Connect Global</button>
-            </div>
-          `;
-          row.querySelector('.profile-row-name').textContent = prof.label;
-          row.querySelector('.profile-row-meta').textContent = `${prof.kind.toUpperCase()} - ${prof.host}:${prof.port}${prof.country_hint ? ` (${prof.country_hint})` : ''}`;
-          row.querySelector('[data-connect]').addEventListener('click', async () => {
+        if (routeGlobal.phase === 'connected' || routeGlobal.phase === 'connecting') {
+          const discBtn = document.createElement('button');
+          discBtn.type = 'button';
+          discBtn.className = 'btn btn--danger btn--sm';
+          discBtn.id = 'drawerDisconnectBtn';
+          discBtn.disabled = busyAction !== null;
+          discBtn.textContent =
+            busyAction === 'disconnect' ? 'Disconnecting...' : 'Disconnect (Fail-Closed Block)';
+          discBtn.addEventListener('click', async () => {
+            if (busyAction !== null || ctx.isClosed()) {
+              return;
+            }
+            busyAction = 'disconnect';
+            renderLiveSections(getState().deckSnapshot || snap);
             try {
-              const res = await networkApi.connectGlobal(prof.id);
-              showToast(
-                res?.phase === 'connected' ? `Connected: ${prof.label}` : `Blocked: ${res?.error || 'Verification failed'}`,
-                res?.phase === 'connected' ? 'ok' : 'err'
-              );
+              await networkApi.disconnectGlobal();
+              if (ctx.isClosed()) {
+                return;
+              }
+              showToast('Global route disconnected and blocked.', 'warn');
               close();
               await refreshDeck();
             } catch (err) {
-              showToast(String(err?.message || err), 'err');
+              if (!ctx.isClosed()) {
+                showToast(String(err?.message || err), 'err');
+              }
+            } finally {
+              busyAction = null;
+              if (!ctx.isClosed()) {
+                renderLiveSections(getState().deckSnapshot || snap);
+              }
             }
           });
-          list.appendChild(row);
+          statusCard.appendChild(discBtn);
         }
-        body.appendChild(list);
-      }
+        statusRegion.appendChild(statusCard);
 
-      const quickExpandedDefault = profiles.length === 0;
+        profilesRegion.innerHTML = '';
+        const listLabel = document.createElement('div');
+        listLabel.className = 'field-label';
+        listLabel.textContent = `Saved Profiles (${profiles.length})`;
+        profilesRegion.appendChild(listLabel);
+
+        if (profiles.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'field-hint';
+          empty.textContent =
+            'No VPN or proxy profiles imported yet. Use Quick Import below or open Settings to add WireGuard, Xray, SSH, SOCKS5, or HTTP profiles.';
+          profilesRegion.appendChild(empty);
+        } else {
+          const list = document.createElement('div');
+          list.className = 'profile-list';
+          for (const prof of profiles) {
+            const row = document.createElement('div');
+            row.className = 'profile-row';
+            const isConnectingThis = busyAction === prof.id;
+            row.innerHTML = `
+              <div class="profile-row-info">
+                <div class="profile-row-name"></div>
+                <div class="profile-row-meta"></div>
+              </div>
+              <div class="profile-row-actions">
+                <button type="button" class="btn btn--primary btn--sm" data-connect="${escapeText(prof.id)}">${isConnectingThis ? 'Connecting...' : 'Connect Global'}</button>
+              </div>
+            `;
+            row.querySelector('.profile-row-name').textContent = prof.label;
+            row.querySelector('.profile-row-meta').textContent = `${prof.kind.toUpperCase()} - ${prof.host}:${prof.port}${prof.country_hint ? ` (${prof.country_hint})` : ''}`;
+            const connectBtn = row.querySelector('[data-connect]');
+            connectBtn.disabled = busyAction !== null;
+            connectBtn.addEventListener('click', async () => {
+              if (busyAction !== null || ctx.isClosed()) {
+                return;
+              }
+              busyAction = prof.id;
+              renderLiveSections(getState().deckSnapshot || snap);
+              try {
+                const res = await networkApi.connectGlobal(prof.id);
+                if (ctx.isClosed() || res?.superseded) {
+                  return;
+                }
+                showToast(
+                  res?.phase === 'connected' ? `Connected: ${prof.label}` : `Blocked: ${res?.error || 'Verification failed'}`,
+                  res?.phase === 'connected' ? 'ok' : 'err'
+                );
+                close();
+                await refreshDeck();
+              } catch (err) {
+                if (!ctx.isClosed()) {
+                  showToast(String(err?.message || err), 'err');
+                }
+              } finally {
+                busyAction = null;
+                if (!ctx.isClosed()) {
+                  renderLiveSections(getState().deckSnapshot || snap);
+                }
+              }
+            });
+            list.appendChild(row);
+          }
+          profilesRegion.appendChild(list);
+        }
+      };
+
+      body.appendChild(statusRegion);
+      body.appendChild(profilesRegion);
+      renderLiveSections(initialSnap);
+
+      const quickExpandedDefault = initialProfiles.length === 0;
       const quickCard = document.createElement('div');
       quickCard.className = 'drawer-quick-card mt-sm';
       quickCard.innerHTML = `
@@ -261,10 +365,15 @@ export function openNetworkDrawerModal(snapshotInput) {
         toggleBtn.textContent = nextHidden ? 'Show' : 'Hide';
         toggleBtn.setAttribute('aria-expanded', nextHidden ? 'false' : 'true');
       });
-      quickCard.querySelector('#drawerPickWgBtn').addEventListener('click', async () => {
+      const pickWgBtn = quickCard.querySelector('#drawerPickWgBtn');
+      pickWgBtn.addEventListener('click', async () => {
+        if (pickWgBtn.disabled || ctx.isClosed()) {
+          return;
+        }
+        pickWgBtn.disabled = true;
         try {
           const picked = await networkApi.pickWireguardFile();
-          if (!picked || picked.canceled) {
+          if (ctx.isClosed() || !picked || picked.canceled) {
             return;
           }
           quickCard.querySelector('#drawerWgConf').value = picked.content || '';
@@ -274,34 +383,66 @@ export function openNetworkDrawerModal(snapshotInput) {
           }
           showToast(`Loaded ${picked.fileName}.`, 'ok');
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          if (!ctx.isClosed()) {
+            showToast(String(err?.message || err), 'err');
+          }
+        } finally {
+          if (!ctx.isClosed()) {
+            pickWgBtn.disabled = false;
+          }
         }
       });
-      quickCard.querySelector('#drawerImportWgBtn').addEventListener('click', async () => {
+      const importWgBtn = quickCard.querySelector('#drawerImportWgBtn');
+      importWgBtn.addEventListener('click', async () => {
+        if (importWgBtn.disabled || ctx.isClosed()) {
+          return;
+        }
+        importWgBtn.disabled = true;
+        importWgBtn.textContent = 'Saving...';
         try {
           const label = quickCard.querySelector('#drawerWgLabel').value.trim();
           const countryHint = quickCard.querySelector('#drawerWgCountry').value.trim();
           const confText = quickCard.querySelector('#drawerWgConf').value;
           await networkApi.importWireguard({ label, countryHint, confText });
+          if (ctx.isClosed()) {
+            return;
+          }
           showToast('WireGuard profile saved to encrypted vault.', 'ok');
           close();
           await refreshDeck();
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          if (!ctx.isClosed()) {
+            showToast(String(err?.message || err), 'err');
+          }
+        } finally {
+          if (!ctx.isClosed()) {
+            importWgBtn.disabled = false;
+            importWgBtn.textContent = 'Save WireGuard Profile';
+          }
         }
       });
       body.appendChild(quickCard);
+
+      let lastRenderedSnap = initialSnap;
+      const unsub = subscribe((st) => {
+        if (ctx.isClosed() || st.deckSnapshot === lastRenderedSnap) {
+          return;
+        }
+        lastRenderedSnap = st.deckSnapshot;
+        renderLiveSections(st.deckSnapshot);
+      });
+      ctx.onClose(unsub);
     }
   });
 }
 
-function openCreateAccountModal(folders, profiles) {
+function openCreateAccountModal(foldersInput, profilesInput) {
   openFormModal({
     title: 'Add Muse Account',
     size: 'md',
     submitLabel: 'Create Account',
     onOpenChange: overlayHook,
-    renderContent: (body) => {
+    renderContent: (body, _close, ctx) => {
       body.innerHTML = `
         <div class="field-group">
           <label class="field-label" for="accNameInput">Account Name</label>
@@ -335,22 +476,35 @@ function openCreateAccountModal(folders, profiles) {
         </div>
       `;
       const folderSel = body.querySelector('#accFolderSelect');
-      for (const f of folders) {
-        const opt = document.createElement('option');
-        opt.value = f.id;
-        opt.textContent = f.name;
-        folderSel.appendChild(opt);
-      }
       const profSel = body.querySelector('#accProfileSelect');
-      for (const p of profiles) {
-        const opt = document.createElement('option');
-        opt.value = p.id;
-        opt.textContent = `${p.label} (${p.kind})`;
-        profSel.appendChild(opt);
-      }
       CustomSelect.initAll(body, { onOpenChange: overlayHook });
+
+      const syncLists = (snap) => {
+        const folders = snap?.folders || foldersInput || [];
+        const profiles = snap?.profiles || profilesInput || [];
+        syncSelectOptions(
+          folderSel,
+          [{ id: '', name: 'Ungrouped' }, ...folders],
+          (f) => f.name
+        );
+        syncSelectOptions(
+          profSel,
+          [{ id: '', label: 'None', kind: '' }, ...profiles],
+          (p) => (p.id ? `${p.label} (${p.kind})` : p.label)
+        );
+      };
+      syncLists(getState().deckSnapshot);
+      let lastSnap = getState().deckSnapshot;
+      const unsub = subscribe((st) => {
+        if (ctx.isClosed() || st.deckSnapshot === lastSnap) {
+          return;
+        }
+        lastSnap = st.deckSnapshot;
+        syncLists(st.deckSnapshot);
+      });
+      ctx.onClose(unsub);
     },
-    onSubmit: async (body) => {
+    onSubmit: async (body, _close, ctx) => {
       const name = body.querySelector('#accNameInput').value.trim();
       if (!name) {
         throw new Error('Enter an account name.');
@@ -360,19 +514,24 @@ function openCreateAccountModal(folders, profiles) {
       const routeMode = body.querySelector('#accRouteModeSelect').value || 'global_vpn';
       const routeProfileId = body.querySelector('#accProfileSelect').value || null;
       const next = await createAccount({ name, email, folderId, routeMode, routeProfileId });
+      if (ctx.isClosed()) {
+        await refreshDeck(next);
+        return false;
+      }
       showToast(`Created account ${name}.`, 'ok');
       await refreshDeck(next);
     }
   });
 }
 
-function openAccountOptionsModal(account, folders, profiles) {
+function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
+  const accountId = accountInput.id;
   openFormModal({
-    title: `Account Options: ${account.name}`,
+    title: `Account Options: ${accountInput.name}`,
     size: 'md',
     submitLabel: 'Save Changes',
     onOpenChange: overlayHook,
-    renderContent: (body, close) => {
+    renderContent: (body, close, ctx) => {
       body.innerHTML = `
         <div class="field-group">
           <label class="field-label" for="editAccName">Name</label>
@@ -405,54 +564,95 @@ function openAccountOptionsModal(account, folders, profiles) {
           <button type="button" class="btn btn--danger btn--sm" id="deleteAccBtn">Delete Account</button>
         </div>
       `;
-      body.querySelector('#editAccName').value = account.name;
+      body.querySelector('#editAccName').value = accountInput.name;
       const folderSel = body.querySelector('#editAccFolder');
-      for (const f of folders) {
-        const opt = document.createElement('option');
-        opt.value = f.id;
-        opt.textContent = f.name;
-        folderSel.appendChild(opt);
-      }
-      folderSel.value = account.folderId || '';
-
       const modeSel = body.querySelector('#editAccRouteMode');
-      modeSel.value = account.routeMode || 'global_vpn';
-
       const profSel = body.querySelector('#editAccProfile');
-      for (const p of profiles) {
-        const opt = document.createElement('option');
-        opt.value = p.id;
-        opt.textContent = `${p.label} (${p.kind})`;
-        profSel.appendChild(opt);
-      }
-      profSel.value = account.routeProfileId || '';
-
+      modeSel.value = accountInput.routeMode || 'global_vpn';
       CustomSelect.initAll(body, { onOpenChange: overlayHook });
 
-      body.querySelector('#applyRouteNowBtn').addEventListener('click', async () => {
+      const syncLists = (snap) => {
+        const folders = snap?.folders || foldersInput || [];
+        const profiles = snap?.profiles || profilesInput || [];
+        syncSelectOptions(
+          folderSel,
+          [{ id: '', name: 'Ungrouped' }, ...folders],
+          (f) => f.name
+        );
+        syncSelectOptions(
+          profSel,
+          [{ id: '', label: 'None', kind: '' }, ...profiles],
+          (p) => (p.id ? `${p.label} (${p.kind})` : p.label)
+        );
+      };
+      const initSnap = getState().deckSnapshot;
+      syncLists(initSnap);
+      folderSel.value = accountInput.folderId || '';
+      profSel.value = accountInput.routeProfileId || '';
+      CustomSelect.refresh(folderSel);
+      CustomSelect.refresh(profSel);
+
+      let lastSnap = initSnap;
+      const unsub = subscribe((st) => {
+        if (ctx.isClosed() || st.deckSnapshot === lastSnap) {
+          return;
+        }
+        lastSnap = st.deckSnapshot;
+        const stillExists = (st.deckSnapshot?.accounts || []).some((a) => a.id === accountId);
+        if (!stillExists) {
+          close({ immediate: true });
+          return;
+        }
+        syncLists(st.deckSnapshot);
+      });
+      ctx.onClose(unsub);
+
+      const applyBtn = body.querySelector('#applyRouteNowBtn');
+      applyBtn.addEventListener('click', async () => {
+        if (applyBtn.disabled || ctx.isClosed()) {
+          return;
+        }
+        applyBtn.disabled = true;
+        applyBtn.textContent = 'Applying...';
         try {
           const mode = modeSel.value;
           if (mode === 'direct') {
-            await networkApi.connectAccountDirect(account.id);
-            showToast(`${account.name} switched to Direct (opt-in).`, 'warn');
+            const res = await networkApi.connectAccountDirect(accountId);
+            if (ctx.isClosed() || res?.superseded) {
+              return;
+            }
+            showToast(`${accountInput.name} switched to Direct (opt-in).`, 'warn');
           } else if (mode === 'account_proxy') {
             const profileId = profSel.value;
             if (!profileId) {
               throw new Error('Select a per-account profile first.');
             }
-            const res = await networkApi.connectAccount(account.id, profileId);
+            const res = await networkApi.connectAccount(accountId, profileId);
+            if (ctx.isClosed() || res?.superseded) {
+              return;
+            }
             showToast(
               res?.phase === 'connected' ? 'Account proxy connected.' : `Blocked: ${res?.error || 'Failed'}`,
               res?.phase === 'connected' ? 'ok' : 'err'
             );
           } else {
-            await networkApi.useGlobalForAccount(account.id);
-            showToast(`${account.name} linked to Global VPN.`, 'ok');
+            const res = await networkApi.useGlobalForAccount(accountId);
+            if (ctx.isClosed() || res?.superseded) {
+              return;
+            }
+            showToast(`${accountInput.name} linked to Global VPN.`, 'ok');
           }
           close();
           await refreshDeck();
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          if (!ctx.isClosed()) {
+            showToast(String(err?.message || err), 'err');
+          }
+        } finally {
+          if (!ctx.isClosed()) {
+            applyBtn.disabled = false;
+            applyBtn.textContent = 'Apply Route Now';
+          }
         }
       });
 
@@ -460,48 +660,51 @@ function openAccountOptionsModal(account, folders, profiles) {
         close({ immediate: true });
         openConfirmModal({
           title: 'Delete Account',
-          body: `Remove "${account.name}" from the Deck? Local browser cookies remain isolated in its partition.`,
+          body: `Remove "${accountInput.name}" from the Deck? Local browser cookies remain isolated in its partition.`,
           confirmLabel: 'Delete',
           danger: true,
           onOpenChange: overlayHook,
           onConfirm: async () => {
-            const next = await deleteAccount(account.id);
-            showToast(`Removed ${account.name}.`, 'warn');
+            const next = await deleteAccount(accountId);
+            showToast(`Removed ${accountInput.name}.`, 'warn');
             await refreshDeck(next);
           }
         });
       });
     },
-    onSubmit: async (body) => {
+    onSubmit: async (body, _close, ctx) => {
       const name = body.querySelector('#editAccName').value.trim();
       const folderId = body.querySelector('#editAccFolder').value || null;
       const routeMode = body.querySelector('#editAccRouteMode').value;
       const routeProfileId = body.querySelector('#editAccProfile').value || null;
-      const next = await updateAccount(account.id, { name, folderId, routeMode, routeProfileId });
+      const next = await updateAccount(accountId, { name, folderId, routeMode, routeProfileId });
+      if (ctx.isClosed()) {
+        await refreshDeck(next);
+        return false;
+      }
       showToast('Account updated.', 'ok');
       await refreshDeck(next);
     }
   });
 }
 
-function openDecisionInboxModal(snapshot) {
-  const pending = snapshot.pendingDecisions || [];
-  const logs = snapshot.autoApproveLogs || [];
-  const activeId = snapshot.activeAccountId;
-  const activeCfg = snapshot.autoApproveConfig || {
-    enabled: false,
-    smart: false,
-    warned: false,
-    trustedSites: [],
-    trustedCategories: [],
-    trustedChats: []
-  };
-
+function openDecisionInboxModal(snapshotInput) {
   openFormModal({
     title: 'Decision Inbox & Auto-Approve',
     size: 'lg',
     onOpenChange: overlayHook,
-    renderContent: (body, close) => {
+    renderContent: (body, close, ctx) => {
+      const initSnap = getState().deckSnapshot || snapshotInput || {};
+      const activeId = initSnap.activeAccountId;
+      const activeCfg = initSnap.autoApproveConfig || {
+        enabled: false,
+        smart: false,
+        warned: false,
+        trustedSites: [],
+        trustedCategories: [],
+        trustedChats: []
+      };
+
       const notice = document.createElement('div');
       notice.className = 'notice-banner';
       notice.textContent =
@@ -531,7 +734,13 @@ function openDecisionInboxModal(snapshot) {
         cfgCard.querySelector('#aaEnabledChk').checked = Boolean(activeCfg.enabled);
         cfgCard.querySelector('#aaSmartChk').checked = Boolean(activeCfg.smart);
         cfgCard.querySelector('#aaWarnedChk').checked = Boolean(activeCfg.warned);
-        cfgCard.querySelector('#aaSaveBtn').addEventListener('click', async () => {
+        const aaSaveBtn = cfgCard.querySelector('#aaSaveBtn');
+        aaSaveBtn.addEventListener('click', async () => {
+          if (aaSaveBtn.disabled || ctx.isClosed()) {
+            return;
+          }
+          aaSaveBtn.disabled = true;
+          aaSaveBtn.textContent = 'Saving...';
           try {
             const nextCfg = {
               ...activeCfg,
@@ -543,73 +752,135 @@ function openDecisionInboxModal(snapshot) {
               throw new Error('Acknowledge the heuristic selector warning before enabling auto-approve.');
             }
             await autoApproveApi.saveConfig(activeId, nextCfg);
+            if (ctx.isClosed()) {
+              return;
+            }
             showToast('Auto-approve rules saved.', 'ok');
             close();
             await refreshDeck();
           } catch (err) {
-            showToast(String(err?.message || err), 'err');
+            if (!ctx.isClosed()) {
+              showToast(String(err?.message || err), 'err');
+            }
+          } finally {
+            if (!ctx.isClosed()) {
+              aaSaveBtn.disabled = false;
+              aaSaveBtn.textContent = 'Save Auto-Approve Rules';
+            }
           }
         });
         body.appendChild(cfgCard);
       }
 
-      const pendingLabel = document.createElement('div');
-      pendingLabel.className = 'field-label';
-      pendingLabel.textContent = `Pending Decisions (${pending.length})`;
-      body.appendChild(pendingLabel);
+      const pendingRegion = document.createElement('div');
+      pendingRegion.id = 'inboxPendingRegion';
+      const logsRegion = document.createElement('div');
+      logsRegion.id = 'inboxLogsRegion';
+      body.appendChild(pendingRegion);
+      body.appendChild(logsRegion);
 
-      if (pending.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'field-hint';
-        empty.textContent = 'No pending approval cards waiting in the inbox.';
-        body.appendChild(empty);
-      } else {
-        for (const item of pending) {
-          const card = document.createElement('div');
-          card.className = 'inbox-item';
-          card.innerHTML = `
-            <div class="deck-route-top">
-              <strong class="rc-toggle-title"></strong>
-              <span class="badge ${item.checkout ? 'badge--err' : 'badge--warn'}">${item.checkout ? 'blocked-checkout' : escapeText(item.category || 'review')}</span>
-            </div>
-            <div class="field-hint"></div>
-            <div class="inline-actions inline-actions--tight">
-              <button type="button" class="btn btn--sm" data-dismiss="1">Dismiss</button>
-            </div>
-          `;
-          card.querySelector('strong').textContent = item.site || item.accountId;
-          card.querySelector('.field-hint').textContent = item.summary;
-          card.querySelector('[data-dismiss]').addEventListener('click', async () => {
-            await autoApproveApi.dismissPending(item.accountId, item.fingerprint);
-            close();
-            await refreshDeck();
-          });
-          body.appendChild(card);
+      const renderLiveInbox = (snapInput) => {
+        if (ctx.isClosed()) {
+          return;
         }
-      }
+        const snap = snapInput || {};
+        const pending = snap.pendingDecisions || [];
+        const logs = snap.autoApproveLogs || [];
 
-      const logLabel = document.createElement('div');
-      logLabel.className = 'field-label';
-      logLabel.textContent = `Recent Auto-Approve Log (${logs.length})`;
-      body.appendChild(logLabel);
+        pendingRegion.innerHTML = '';
+        const pendingLabel = document.createElement('div');
+        pendingLabel.className = 'field-label';
+        pendingLabel.textContent = `Pending Decisions (${pending.length})`;
+        pendingRegion.appendChild(pendingLabel);
 
-      if (logs.length === 0) {
-        const noLog = document.createElement('div');
-        noLog.className = 'field-hint';
-        noLog.textContent = 'No auto-approved clicks recorded.';
-        body.appendChild(noLog);
-      } else {
-        const clearBtn = document.createElement('button');
-        clearBtn.type = 'button';
-        clearBtn.className = 'btn btn--sm';
-        clearBtn.textContent = 'Clear Logs';
-        clearBtn.addEventListener('click', async () => {
-          await autoApproveApi.clearLogs();
-          close();
-          await refreshDeck();
-        });
-        body.appendChild(clearBtn);
-      }
+        if (pending.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'field-hint';
+          empty.textContent = 'No pending approval cards waiting in the inbox.';
+          pendingRegion.appendChild(empty);
+        } else {
+          for (const item of pending) {
+            const card = document.createElement('div');
+            card.className = 'inbox-item';
+            card.innerHTML = `
+              <div class="deck-route-top">
+                <strong class="rc-toggle-title"></strong>
+                <span class="badge ${item.checkout ? 'badge--err' : 'badge--warn'}">${item.checkout ? 'blocked-checkout' : escapeText(item.category || 'review')}</span>
+              </div>
+              <div class="field-hint"></div>
+              <div class="inline-actions inline-actions--tight">
+                <button type="button" class="btn btn--sm" data-dismiss="1">Dismiss</button>
+              </div>
+            `;
+            card.querySelector('strong').textContent = item.site || item.accountId;
+            card.querySelector('.field-hint').textContent = item.summary;
+            const dismissBtn = card.querySelector('[data-dismiss]');
+            dismissBtn.addEventListener('click', async () => {
+              if (dismissBtn.disabled || ctx.isClosed()) {
+                return;
+              }
+              dismissBtn.disabled = true;
+              try {
+                await autoApproveApi.dismissPending(item.accountId, item.fingerprint);
+                if (!ctx.isClosed()) {
+                  await refreshDeck();
+                }
+              } finally {
+                if (!ctx.isClosed()) {
+                  dismissBtn.disabled = false;
+                }
+              }
+            });
+            pendingRegion.appendChild(card);
+          }
+        }
+
+        logsRegion.innerHTML = '';
+        const logLabel = document.createElement('div');
+        logLabel.className = 'field-label';
+        logLabel.textContent = `Recent Auto-Approve Log (${logs.length})`;
+        logsRegion.appendChild(logLabel);
+
+        if (logs.length === 0) {
+          const noLog = document.createElement('div');
+          noLog.className = 'field-hint';
+          noLog.textContent = 'No auto-approved clicks recorded.';
+          logsRegion.appendChild(noLog);
+        } else {
+          const clearBtn = document.createElement('button');
+          clearBtn.type = 'button';
+          clearBtn.className = 'btn btn--sm';
+          clearBtn.textContent = 'Clear Logs';
+          clearBtn.addEventListener('click', async () => {
+            if (clearBtn.disabled || ctx.isClosed()) {
+              return;
+            }
+            clearBtn.disabled = true;
+            try {
+              await autoApproveApi.clearLogs();
+              if (!ctx.isClosed()) {
+                await refreshDeck();
+              }
+            } finally {
+              if (!ctx.isClosed()) {
+                clearBtn.disabled = false;
+              }
+            }
+          });
+          logsRegion.appendChild(clearBtn);
+        }
+      };
+
+      renderLiveInbox(initSnap);
+      let lastSnap = initSnap;
+      const unsub = subscribe((st) => {
+        if (ctx.isClosed() || st.deckSnapshot === lastSnap) {
+          return;
+        }
+        lastSnap = st.deckSnapshot;
+        renderLiveInbox(st.deckSnapshot);
+      });
+      ctx.onClose(unsub);
     }
   });
 }
@@ -1029,7 +1300,47 @@ function renderProjectsTab(listEl, snap) {
   }
 }
 
+function computeDeckListRenderKey(snap, st) {
+  return JSON.stringify({
+    tab: st.deckSidebarTab || 'accounts',
+    filter: st.deckFilter || 'all',
+    search: String(st.deckSearch || '').trim().toLowerCase(),
+    phase: snap.routeGlobal?.phase || 'off',
+    sideChatActive: Boolean(snap.sideChatActive),
+    folders: (snap.folders || []).map((f) => [f.id, f.name, Boolean(f.collapsed)]),
+    accounts: (snap.accounts || []).map((a) => [
+      a.id,
+      a.name,
+      a.email || '',
+      a.folderId || '',
+      Boolean(a.sleeping),
+      Boolean(a.pinned),
+      Boolean(a.active),
+      Boolean(a.routeOpen),
+      a.routeMode,
+      a.routeProfileLabel || '',
+      a.radarStatus || '',
+      a.weeklyUsedPct ?? null
+    ]),
+    projects:
+      st.deckSidebarTab === 'projects'
+        ? (snap.projects || []).map((p) => [
+            p.id,
+            p.name,
+            Boolean(p.collapsed),
+            (p.chats || []).map((c) => [c.id, c.title, c.url, c.accountId || '']),
+            (p.decisions || []).map((d) => [d.id, d.text])
+          ])
+        : []
+  });
+}
+
 function renderDeckListRegion(listEl, snap, st) {
+  const renderKey = computeDeckListRenderKey(snap, st);
+  if (listEl._lastRenderKey === renderKey && listEl.childNodes.length > 0) {
+    return;
+  }
+  listEl._lastRenderKey = renderKey;
   const prevScrollTop = listEl.scrollTop || 0;
   listEl.innerHTML = '';
   if (st.deckSidebarTab === 'projects') {

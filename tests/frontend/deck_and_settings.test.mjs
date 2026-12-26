@@ -721,3 +721,174 @@ test('2.0b UI polish: CustomSelect overlay guard & search, stepper clamping, mod
   assert.ok(compCss.includes('@keyframes rjRouteFadeIn'));
   assert.ok(compCss.includes('prefers-reduced-motion: reduce'));
 });
+
+test('2.0c concurrency: fetchSeq rejects stale snapshots, live modals update & guard superseded, LIFO Escape, renderContent throw cleanup, and Settings autosave races', async () => {
+  const { doc, pushListeners } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { flushPendingSettingsSaves } = await import('../../frontend/services/settings_autosave.js');
+  const { bumpSliceSeq, commitSliceIfCurrent, getState, nextSliceSeq, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P2R-03: Out-of-order fetchSeq rejects stale snapshot without overwriting newer connected state.
+  const staleSeq = nextSliceSeq('deckSnapshot');
+  const freshSeq = bumpSliceSeq('deckSnapshot');
+  const connectedSnap = {
+    ...getState().deckSnapshot,
+    routeGlobal: { scopeId: 'global', phase: 'connected', label: 'SG Proton', exitIp: '198.51.100.1', error: null }
+  };
+  assert.equal(commitSliceIfCurrent('deckSnapshot', freshSeq, connectedSnap), true);
+  const staleBlockedSnap = {
+    ...getState().deckSnapshot,
+    routeGlobal: { scopeId: 'global', phase: 'off', label: 'Blocked', error: null }
+  };
+  assert.equal(commitSliceIfCurrent('deckSnapshot', staleSeq, staleBlockedSnap), false);
+  assert.equal(getState().deckSnapshot.routeGlobal.phase, 'connected');
+
+  // P2R-04 & P2R-05: Open Network Drawer updates live on deckSnapshot change while keeping Quick Import text,
+  // and superseded: true does not show error toast or close modal.
+  const origConnectGlobal = globalThis.rjMusmul.network.connectGlobal;
+  let resolveSuperseded;
+  globalThis.rjMusmul.network.connectGlobal = () =>
+    new Promise((resolve) => {
+      resolveSuperseded = () => resolve({ scopeId: 'global', phase: 'failed', error: null, superseded: true });
+    });
+
+  doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+  const quickToggle = doc.getElementById('drawerQuickImportToggleBtn');
+  if (doc.getElementById('drawerQuickImportBody').hidden) {
+    quickToggle.dispatchEvent({ type: 'click' });
+  }
+  doc.getElementById('drawerWgLabel').value = 'Unsaved Draft';
+  setState({
+    deckSnapshot: {
+      ...getState().deckSnapshot,
+      routeGlobal: { scopeId: 'global', phase: 'off', label: 'Blocked', error: 'Route dropped' }
+    }
+  });
+  assert.ok(doc.getElementById('drawerGlobalMeta').textContent.includes('Route dropped'));
+  assert.equal(doc.getElementById('drawerWgLabel').value, 'Unsaved Draft');
+
+  const connectBtn = doc.querySelector('[data-connect]');
+  connectBtn.dispatchEvent({ type: 'click' });
+  const liveConnectBtn = doc.querySelector('[data-connect]');
+  assert.equal(liveConnectBtn.disabled, true);
+  assert.equal(liveConnectBtn.textContent, 'Connecting...');
+  resolveSuperseded();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(doc.querySelector('.rc-modal-backdrop'), 'Superseded call should not close drawer');
+  assert.equal(doc.body.textContent.includes('Verification failed'), false);
+  globalThis.rjMusmul.network.connectGlobal = origConnectGlobal;
+
+  // P2R-10 & P2R-11: Nested modal LIFO Escape closes only topmost modal; navigateTo closes modals; renderContent throw cleans overlayCount.
+  const startOverlay = getState().overlayCount;
+  openFormModal({
+    title: 'Second Modal',
+    size: 'sm',
+    onOpenChange: (open) => setState({ overlayCount: Math.max(0, getState().overlayCount + (open ? 1 : -1)) }),
+    renderContent: (body) => {
+      body.textContent = 'Top modal';
+    }
+  });
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 2);
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} });
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 1);
+
+  const beforeThrowOverlay = getState().overlayCount;
+  assert.throws(() => {
+    openFormModal({
+      title: 'Broken Modal',
+      size: 'sm',
+      onOpenChange: (open) => setState({ overlayCount: Math.max(0, getState().overlayCount + (open ? 1 : -1)) }),
+      renderContent: () => {
+        throw new Error('boom');
+      }
+    });
+  }, /boom/);
+  assert.equal(getState().overlayCount, beforeThrowOverlay);
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 1);
+
+  // navigateTo closes open Deck modals cleanly.
+  navigateTo('settings');
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 0);
+  closeAllModals({ immediate: true });
+  assert.equal(startOverlay >= 0, true);
+
+  // P2R-11: Switching CustomSelect A -> B never drops overlayCount to 0.
+  const selA = doc.createElement('select');
+  selA.innerHTML = '<option value="1">One</option>';
+  const selB = doc.createElement('select');
+  selB.innerHTML = '<option value="2">Two</option>';
+  const host = doc.createElement('div');
+  host.appendChild(selA);
+  host.appendChild(selB);
+  doc.body.appendChild(host);
+  const deltaLog = [];
+  CustomSelect.enhance(selA, { onOpenChange: (open) => deltaLog.push(open ? 1 : -1) });
+  CustomSelect.enhance(selB, { onOpenChange: (open) => deltaLog.push(open ? 1 : -1) });
+  CustomSelect.open(selA);
+  CustomSelect.open(selB);
+  assert.deepEqual(deltaLog, [1, 1, -1]);
+  CustomSelect.destroy(selA);
+  CustomSelect.destroy(selB);
+  host.remove();
+
+  // P2R-09: Settings auto-save keeps settingsDirty true when a second edit arrives in flight,
+  // merges pending patch over background pushes, and forwards { keepalive: true } on flush.
+  const origUpdateSettings = globalThis.rjMusmul.settings.update;
+  let updateCallCount = 0;
+  let releaseFirstSave;
+  const savedPayloads = [];
+  globalThis.rjMusmul.settings.update = (patch) => {
+    updateCallCount += 1;
+    savedPayloads.push(patch);
+    if (updateCallCount === 1) {
+      return new Promise((resolve) => {
+        releaseFirstSave = () =>
+          resolve({
+            ...(getState().settingsData || {}),
+            autoSleepMinutes: patch.autoSleepMinutes ?? 30
+          });
+      });
+    }
+    return Promise.resolve({
+      ...(getState().settingsData || {}),
+      ...patch
+    });
+  };
+
+  setState({ settingsPendingPatch: null, settingsDirty: false, settingsTab: 'workspace' });
+  navigateTo('settings');
+  const sleepInput = doc.getElementById('setAutoSleepInput');
+  sleepInput.value = '45';
+  sleepInput.dispatchEvent({ type: 'change' });
+  assert.equal(getState().settingsDirty, true);
+
+  // Flush first edit (in flight).
+  const firstFlush = flushPendingSettingsSaves();
+  await new Promise((r) => setTimeout(r, 10));
+  // Edit hotkey while first updateSettings is still in flight.
+  const hkSelect = doc.getElementById('setHotkeySelect');
+  hkSelect.value = 'alt+v';
+  hkSelect.dispatchEvent({ type: 'change' });
+
+  // Background deckChanged push arrives with old settings; pending patch must survive.
+  pushListeners.get('rjmm:deckChanged')({ reason: 'radar', ts: 2 });
+  await new Promise((r) => setTimeout(r, 10));
+  releaseFirstSave();
+  await firstFlush;
+  await new Promise((r) => setTimeout(r, 460));
+  assert.equal(getState().settingsData.autoSleepMinutes, 45);
+  assert.equal(getState().settingsData.globalHotkey, 'alt+v');
+  assert.equal(getState().settingsPendingPatch, null);
+  assert.equal(getState().settingsDirty, false);
+  assert.equal(savedPayloads.some((p) => p.globalHotkey === 'alt+v'), true);
+
+  globalThis.rjMusmul.settings.update = origUpdateSettings;
+  setState({ settingsPendingPatch: null, settingsDirty: false });
+  navigateTo('deck');
+});

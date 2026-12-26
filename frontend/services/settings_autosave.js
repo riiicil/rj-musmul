@@ -56,6 +56,7 @@ export function createDebouncedSaver({ delayMs = 400, getPayload, saveFn, onStat
 
   async function runSaveLoop() {
     while ((dirty || hasCapturedPayload) && !cancelled) {
+      clearTimer();
       let payload;
       if (hasCapturedPayload) {
         payload = capturedPayload;

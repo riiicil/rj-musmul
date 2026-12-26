@@ -57,7 +57,6 @@ import { manualRouteValid } from './network/routeGate';
 import {
   SidecarManager,
   cleanupOrphanSidecars,
-  cleanupStaleConfigs,
   installXrayBinary,
   resolveSidecarBinary
 } from './network/sidecarManager';
@@ -1433,7 +1432,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('network:deleteProfile', (_event, profileId: string) => {
+  ipcMain.handle('network:deleteProfile', async (_event, profileId: string) => {
     if (!database || !vault) {
       throw new Error('Storage is not ready.');
     }
@@ -1441,9 +1440,29 @@ function registerIpcHandlers(): void {
       .prepare('SELECT secret_ref FROM network_profiles WHERE id=?')
       .get(profileId) as { secret_ref: string | null } | undefined;
     if (row?.secret_ref) {
-      vault.delete(row.secret_ref);
+      await vault.delete(row.secret_ref);
+    }
+    const referencing = database
+      .prepare('SELECT id, route_mode FROM accounts WHERE route_profile_id=?')
+      .all(profileId) as Array<{ id: string; route_mode: string }>;
+    const nowSecs = Math.floor(Date.now() / 1000);
+    database
+      .prepare('UPDATE accounts SET route_profile_id=NULL, updated_at=? WHERE route_profile_id=?')
+      .run(nowSecs, profileId);
+    for (const acc of referencing) {
+      if (acc.route_mode === 'account_proxy') {
+        database
+          .prepare("UPDATE accounts SET route_mode='global_vpn', updated_at=? WHERE id=?")
+          .run(nowSecs, acc.id);
+        await hybridRouter?.disconnectScope(acc.id);
+        await hybridRouter?.setAccountMode(acc.id, 'global_vpn');
+      }
+    }
+    if (hybridRouter?.getStatus(GLOBAL_SCOPE_ID).profileId === profileId) {
+      await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
     }
     database.prepare('DELETE FROM network_profiles WHERE id=?').run(profileId);
+    syncActiveAccountViewport();
     emitDeckChanged('profile-deleted');
     return listProfilesSafe();
   });
@@ -1532,12 +1551,13 @@ function registerIpcHandlers(): void {
       if (!hybridRouter || !database || !deckManager) {
         throw new Error('Network router is not ready.');
       }
+      // Validate and decrypt profile before mutating DB or session route mode.
+      const spec = await resolveProfileSpec(profileId);
       const sess = deckManager.getSessionForAccount(accountId);
       await hybridRouter.registerAccountSession(accountId, sess, 'account_proxy');
       database
         .prepare("UPDATE accounts SET route_mode='account_proxy', route_profile_id=?, updated_at=? WHERE id=?")
         .run(profileId, Math.floor(Date.now() / 1000), accountId);
-      const spec = await resolveProfileSpec(profileId);
       const status = await hybridRouter.connectAccount(accountId, spec);
       syncActiveAccountViewport();
       emitDeckChanged('route-account');
@@ -1771,8 +1791,8 @@ app.whenReady().then(async () => {
     return;
   }
 
-  cleanupStaleConfigs(runtimeDirPath);
-  void cleanupOrphanSidecars(runtimeDirPath);
+  // Wait for orphan sidecar reaping and stale config cleanup before accepting network IPC.
+  await cleanupOrphanSidecars(runtimeDirPath);
 
   sidecarManager = new SidecarManager({
     runtimeDir: runtimeDirPath,

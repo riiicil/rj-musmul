@@ -260,8 +260,8 @@ export class RouteMachine {
 
 export type HealthAction = 'keep' | 'cross_check' | 'drop';
 
-/** Consecutive stale-pong ticks (2 s interval -> ~40 s) tolerated before TCP cross-check. */
-export const PONG_STALE_TICKS = 20;
+/** Consecutive stale-pong ticks (15 s interval -> ~45 s) tolerated before TCP cross-check. */
+export const PONG_STALE_TICKS = 3;
 
 export class HealthTracker {
   private staleTicks = 0;

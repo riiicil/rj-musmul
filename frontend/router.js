@@ -1,4 +1,5 @@
 import { CustomSelect } from './components/custom_select.js';
+import { closeAllModals } from './components/dialog_modal.js';
 import { notifyOverlayOpen, notifyRoute } from './services/ipc_bridge.js';
 import { flushPendingSettingsSaves } from './services/settings_autosave.js';
 import { getState, setState } from './state.js';
@@ -63,6 +64,9 @@ export function navigateTo(route) {
   const prevRoute = getState().route;
   if (prevRoute === 'settings' && route !== 'settings') {
     void flushPendingSettingsSaves({ captureNow: true });
+  }
+  if (prevRoute !== route) {
+    closeAllModals({ immediate: true });
   }
   CustomSelect.closeAll();
   setState({ route });
