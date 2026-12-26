@@ -25,11 +25,17 @@ function getSelectOptions(selectEl) {
 }
 
 function getSelectedIndex(selectEl, options) {
-  if (typeof selectEl.selectedIndex === 'number' && selectEl.selectedIndex >= 0 && selectEl.selectedIndex < options.length) {
+  if (
+    typeof selectEl.selectedIndex === 'number' &&
+    selectEl.selectedIndex >= 0 &&
+    selectEl.selectedIndex < options.length
+  ) {
     return selectEl.selectedIndex;
   }
   const val = String(selectEl.value ?? '');
-  const idx = options.findIndex((o) => String(o.value ?? o.getAttribute?.('value') ?? '') === val);
+  const idx = options.findIndex(
+    (o) => String(o.value ?? o.getAttribute?.('value') ?? '') === val
+  );
   return idx >= 0 ? idx : 0;
 }
 
@@ -45,6 +51,59 @@ function getOptionValue(opt) {
   }
   const attr = opt.getAttribute?.('value');
   return attr !== null && attr !== undefined ? String(attr) : getOptionText(opt);
+}
+
+function clearTimers(instance) {
+  if (!instance || !instance._timers) return;
+  for (const id of instance._timers) {
+    clearTimeout(id);
+  }
+  instance._timers.clear();
+}
+
+function scheduleTimer(instance, fn, ms = 0) {
+  if (!instance) return;
+  if (!instance._timers) {
+    instance._timers = new Set();
+  }
+  const id = setTimeout(() => {
+    instance._timers.delete(id);
+    fn();
+  }, ms);
+  instance._timers.add(id);
+}
+
+function syncTriggerLabel(selectEl, trigger) {
+  const explicitLabel = selectEl.getAttribute?.('aria-label');
+  if (explicitLabel) {
+    trigger.setAttribute('aria-label', explicitLabel);
+    return;
+  }
+  if (selectEl.id && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const labelEl = document.querySelector(`label[for="${selectEl.id}"]`);
+    if (labelEl?.textContent?.trim()) {
+      trigger.setAttribute('aria-label', labelEl.textContent.trim());
+    }
+  }
+}
+
+function updateSelectedVisual(instance, selectedIdx, options) {
+  const { dropdown, triggerText, trigger } = instance;
+  const optionNodes = dropdown.querySelectorAll('.rj-select-option');
+  optionNodes.forEach((node) => {
+    const idx = Number(node.dataset?.index);
+    const isSel = idx === selectedIdx;
+    node.classList.toggle('selected', isSel);
+    node.setAttribute('aria-selected', isSel ? 'true' : 'false');
+  });
+  const selectedOptMeta = options[selectedIdx];
+  const activeText = getOptionText(selectedOptMeta) || 'Select…';
+  triggerText.textContent = activeText;
+  trigger.title = activeText;
+  trigger.classList.toggle(
+    'is-mixed',
+    Boolean(selectedOptMeta && getOptionValue(selectedOptMeta) === '__mixed__')
+  );
 }
 
 export class CustomSelect {
@@ -100,6 +159,7 @@ export class CustomSelect {
     trigger.className = 'rj-select-trigger';
     trigger.setAttribute('aria-haspopup', 'listbox');
     trigger.setAttribute('aria-expanded', 'false');
+    syncTriggerLabel(selectEl, trigger);
     if (selectEl.disabled) trigger.disabled = true;
 
     const triggerText = document.createElement('span');
@@ -129,6 +189,7 @@ export class CustomSelect {
       searchInput: null,
       isOpen: false,
       overlayActive: false,
+      _timers: new Set(),
       onOpenChange: typeof opts.onOpenChange === 'function' ? opts.onOpenChange : null
     };
 
@@ -147,6 +208,27 @@ export class CustomSelect {
         e.preventDefault?.();
         e.stopPropagation?.();
         CustomSelect.toggle(selectEl);
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        const options = getSelectOptions(selectEl);
+        if (options.length === 0) return;
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        const startIdx = getSelectedIndex(selectEl, options);
+        let nextIdx = startIdx;
+        for (let step = 1; step <= options.length; step += 1) {
+          const candidate = (startIdx + delta * step + options.length) % options.length;
+          if (!options[candidate].disabled && !options[candidate].hasAttribute?.('disabled')) {
+            nextIdx = candidate;
+            break;
+          }
+        }
+        if (nextIdx !== startIdx) {
+          selectEl.selectedIndex = nextIdx;
+          selectEl.value = getOptionValue(options[nextIdx]);
+          dispatchDomEvent(selectEl, 'change');
+          updateSelectedVisual(instance, nextIdx, options);
+        }
       } else if (e.key === 'Escape' && instance.isOpen) {
         e.preventDefault?.();
         e.stopPropagation?.();
@@ -177,8 +259,10 @@ export class CustomSelect {
       searchInput = document.createElement('input');
       searchInput.type = 'text';
       searchInput.className = 'rj-select-search';
-      searchInput.placeholder = 'Search...';
+      searchInput.placeholder = 'Search…';
       searchInput.setAttribute('aria-label', 'Filter options');
+      searchInput.setAttribute('autocomplete', 'off');
+      searchInput.setAttribute('spellcheck', 'false');
       searchInput.addEventListener('click', (e) => e?.stopPropagation?.());
       searchInput.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
@@ -206,6 +290,7 @@ export class CustomSelect {
       optEl.setAttribute('aria-selected', idx === selectedIndex ? 'true' : 'false');
       optEl.title = optText;
       optEl.dataset.value = optVal;
+      optEl.dataset.index = String(idx);
       if (idx === selectedIndex) optEl.classList.add('selected');
       if (optDisabled) optEl.classList.add('disabled');
 
@@ -224,8 +309,8 @@ export class CustomSelect {
           e?.stopPropagation?.();
           selectEl.selectedIndex = idx;
           selectEl.value = optVal;
+          updateSelectedVisual(instance, idx, options);
           dispatchDomEvent(selectEl, 'change');
-          CustomSelect.refresh(selectEl);
           CustomSelect.close(selectEl);
           trigger.focus?.();
         });
@@ -247,10 +332,13 @@ export class CustomSelect {
     instance.searchInput = searchInput;
 
     const selectedOptMeta = options[selectedIndex];
-    const activeText = getOptionText(selectedOptMeta) || 'Select...';
+    const activeText = getOptionText(selectedOptMeta) || 'Select…';
     triggerText.textContent = activeText;
     trigger.title = activeText;
-    trigger.classList.toggle('is-mixed', Boolean(selectedOptMeta && getOptionValue(selectedOptMeta) === '__mixed__'));
+    trigger.classList.toggle(
+      'is-mixed',
+      Boolean(selectedOptMeta && getOptionValue(selectedOptMeta) === '__mixed__')
+    );
   }
 
   /**
@@ -261,6 +349,7 @@ export class CustomSelect {
     const instance = CustomSelect.instances.get(selectEl);
     if (!instance) return;
 
+    syncTriggerLabel(selectEl, instance.trigger);
     const isDisabled = Boolean(selectEl.disabled);
     instance.wrapper.classList.toggle('disabled', isDisabled);
     instance.trigger.disabled = isDisabled;
@@ -286,16 +375,17 @@ export class CustomSelect {
     if (!instance || selectEl.disabled || instance.isOpen) return;
 
     const { trigger, dropdown } = instance;
+    clearTimers(instance);
+    dropdown.classList.remove('dropup', 'align-right');
+    dropdown.style.maxHeight = '';
 
-    // Activate incoming select's overlay guard before closing peers so overlayCount never dips to 0.
-    dropdown.classList.remove('align-right');
-    instance.isOpen = true;
-    instance.wrapper.classList.add('open');
-    trigger.setAttribute('aria-expanded', 'true');
-    CustomSelect._setOverlayActive(instance, true);
-    CustomSelect.closeAll(selectEl);
-
+    // Measure dropup / horizontal alignment before adding .open so entrance animation never flips mid-frame.
     if (typeof window !== 'undefined' && trigger && dropdown) {
+      const prevDisplay = dropdown.style.display;
+      const prevVisibility = dropdown.style.visibility;
+      dropdown.style.visibility = 'hidden';
+      dropdown.style.display = 'block';
+
       const rect = trigger.getBoundingClientRect?.() || { top: 0, bottom: 0, left: 0, right: 0 };
       const viewportHeight = window.innerHeight || 590;
       const viewportWidth = window.innerWidth || 1200;
@@ -307,7 +397,6 @@ export class CustomSelect {
         const maxH = Math.min(220, Math.max(100, Math.floor(spaceAbove - 16)));
         dropdown.style.maxHeight = `${maxH}px`;
       } else {
-        dropdown.classList.remove('dropup');
         const maxH = Math.min(220, Math.max(100, Math.floor(spaceBelow - 16)));
         dropdown.style.maxHeight = `${maxH}px`;
       }
@@ -317,14 +406,24 @@ export class CustomSelect {
       if (ddWidth > 0 && rect.left + ddWidth > viewportWidth - 8 && rect.right >= ddWidth + 8) {
         dropdown.classList.add('align-right');
       }
+
+      dropdown.style.display = prevDisplay || '';
+      dropdown.style.visibility = prevVisibility || '';
     }
+
+    // Activate incoming select's overlay guard before closing peers so overlayCount never dips to 0.
+    instance.isOpen = true;
+    CustomSelect._setOverlayActive(instance, true);
+    CustomSelect.closeAll(selectEl);
+    instance.wrapper.classList.add('open');
+    trigger.setAttribute('aria-expanded', 'true');
 
     if (instance.searchInput) {
       instance.searchInput.value = '';
       dropdown.querySelectorAll('.rj-select-option').forEach((el) => {
         el.hidden = false;
       });
-      setTimeout(() => {
+      scheduleTimer(instance, () => {
         if (instance.isOpen) {
           instance.searchInput?.focus?.();
         }
@@ -333,7 +432,7 @@ export class CustomSelect {
 
     const selectedOpt = dropdown.querySelector('.rj-select-option.selected');
     if (selectedOpt) {
-      setTimeout(() => {
+      scheduleTimer(instance, () => {
         if (instance.isOpen && typeof selectedOpt.offsetTop === 'number') {
           dropdown.scrollTop = Math.max(
             0,
@@ -347,12 +446,14 @@ export class CustomSelect {
   static close(selectEl) {
     const instance = CustomSelect.instances.get(selectEl);
     if (!instance) return;
+    clearTimers(instance);
     if (!instance.isOpen && !instance.overlayActive) return;
     instance.isOpen = false;
     instance.wrapper.classList.remove('open');
     instance.trigger.setAttribute('aria-expanded', 'false');
     if (instance.dropdown) {
       instance.dropdown.classList.remove('dropup', 'align-right');
+      instance.dropdown.style.maxHeight = '';
     }
     CustomSelect._setOverlayActive(instance, false);
   }
@@ -360,12 +461,14 @@ export class CustomSelect {
   static closeAll(exceptSelectEl = null) {
     CustomSelect.instances.forEach((inst, sel) => {
       if (exceptSelectEl && sel === exceptSelectEl) return;
+      clearTimers(inst);
       if (!inst.isOpen && !inst.overlayActive) return;
       inst.isOpen = false;
       inst.wrapper.classList.remove('open');
       inst.trigger.setAttribute('aria-expanded', 'false');
       if (inst.dropdown) {
         inst.dropdown.classList.remove('dropup', 'align-right');
+        inst.dropdown.style.maxHeight = '';
       }
       CustomSelect._setOverlayActive(inst, false);
     });

@@ -23,6 +23,7 @@
     font-size: 18px;
     font-weight: 600;
     color: var(--text-ink);
+    text-wrap: balance;
   }
 
   .page-subtitle {
@@ -70,6 +71,19 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    min-width: 0;
+  }
+
+  .deck-route-top > .btn,
+  .deck-route-top > .badge,
+  .deck-route-top-actions {
+    flex-shrink: 0;
+  }
+
+  .deck-route-top-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .deck-route-title {
@@ -79,6 +93,11 @@
     font-size: 11.5px;
     font-weight: 600;
     color: var(--text-ink);
+    min-width: 0;
+    flex: 1;
+  }
+
+  .deck-route-title-text {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -114,9 +133,14 @@
   .deck-search-icon {
     position: absolute;
     left: 8px;
-    color: var(--text-disabled);
+    color: var(--text-muted);
     pointer-events: none;
     display: inline-flex;
+    transition: color var(--transition-fast);
+  }
+
+  .deck-search-wrap:focus-within .deck-search-icon {
+    color: var(--text-ink);
   }
 
   .deck-search-input {
@@ -161,13 +185,16 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    animation: rjRouteFadeIn 130ms ease-out;
   }
 
   .deck-folder-chevron {
     display: inline-flex;
     align-items: center;
     transition: transform var(--transition-fast);
+  }
+
+  .deck-folder-toggle[aria-expanded='true'] .deck-folder-chevron {
+    transform: rotate(90deg);
   }
 
   .deck-folder-header {
@@ -193,6 +220,10 @@
     font-weight: 500;
     cursor: pointer;
     min-width: 0;
+  }
+
+  .deck-folder-toggle:hover:not(:disabled) {
+    color: var(--text-primary);
   }
 
   .deck-folder-name {
@@ -290,6 +321,7 @@
     font-size: 11.5px;
     color: var(--text-secondary);
     cursor: pointer;
+    transition: border-color var(--transition-fast), color var(--transition-fast);
   }
 
   .deck-chat-row:hover {
@@ -340,7 +372,7 @@
   .deck-url-bar {
     flex: 1;
     min-width: 0;
-    height: 26px;
+    height: 28px;
     padding: 0 10px;
     border-radius: var(--radius-sm);
     background: var(--bg-input);
@@ -358,7 +390,7 @@
   .deck-zoom-bar {
     display: inline-flex;
     align-items: center;
-    height: 26px;
+    height: 28px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--rc-control-border);
     background: var(--bg-input);
@@ -379,7 +411,7 @@
     background: transparent;
     border: 0;
     cursor: pointer;
-    transition: background-color var(--transition-fast), color var(--transition-fast), transform 100ms ease;
+    transition: background-color var(--transition-fast), color var(--transition-fast), transform 100ms var(--ease-out);
   }
 
   .deck-zoom-btn svg {
@@ -444,23 +476,55 @@
 
   .drawer-quick-card {
     border-radius: var(--radius-md);
-    border: 1px solid var(--rc-control-border);
+    border: 1px solid var(--rc-border-subtle);
     background: var(--bg-elevated);
     overflow: hidden;
   }
 
-  .drawer-quick-header {
+  .drawer-quick-header-btn {
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 9px 11px;
+    padding: 10px 12px;
+    text-align: left;
+    color: var(--text-ink);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color var(--transition-fast);
+  }
+
+  .drawer-quick-header-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .drawer-quick-header-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .drawer-quick-chevron {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+    transition: transform var(--transition-fast);
+  }
+
+  .drawer-quick-header-btn[aria-expanded='true'] .drawer-quick-chevron {
+    transform: rotate(90deg);
   }
 
   .drawer-quick-body {
-    padding: 10px 11px 11px;
+    padding: 10px 12px 12px;
     border-top: 1px solid var(--rc-border-subtle);
-    animation: rjRouteFadeIn 130ms ease-out;
+  }
+
+  .drawer-quick-body.is-toggled-open {
+    animation: rjRouteFadeIn 140ms var(--ease-out) backwards;
   }
 
   .drawer-quick-actions {
@@ -484,7 +548,7 @@
     background: var(--bg-canvas);
   }
 
-  /* Settings — Centered Top-Tab Preferences Shell (adapted from RJ_Curator) */
+  /* Settings — Centered Top-Tab Preferences Shell */
   .rc-settings-shell {
     display: flex;
     flex-direction: column;
@@ -520,7 +584,7 @@
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    height: 30px;
+    height: 32px;
     padding: 0 13px;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
@@ -530,15 +594,15 @@
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast), transform 100ms ease;
+    transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast), transform 100ms var(--ease-out);
   }
 
-  .rc-settings-tab-btn:hover {
+  .rc-settings-tab-btn:hover:not(:disabled) {
     color: var(--text-primary);
     background: rgba(255, 255, 255, 0.04);
   }
 
-  .rc-settings-tab-btn:active {
+  .rc-settings-tab-btn:active:not(:disabled) {
     transform: scale(0.97);
   }
 
@@ -584,7 +648,7 @@
 
   .rc-settings-pane {
     width: 100%;
-    max-width: 760px;
+    max-width: 820px;
     display: none;
     flex-direction: column;
     gap: 14px;
@@ -592,7 +656,10 @@
 
   .rc-settings-pane.is-active {
     display: flex;
-    animation: rjRouteFadeIn 150ms ease-out;
+  }
+
+  .rc-settings-pane.is-tab-entering {
+    animation: rjRouteFadeIn 140ms var(--ease-out) backwards;
   }
 
   .rc-settings-section-head {
@@ -609,6 +676,7 @@
     font-size: 13.5px;
     font-weight: 600;
     color: var(--text-ink);
+    text-wrap: balance;
     display: inline-flex;
     align-items: center;
     gap: 7px;
@@ -622,8 +690,8 @@
 
   .rc-settings-panel {
     border-radius: var(--radius-md);
-    border: 1px solid var(--rc-control-border);
-    background: var(--bg-card);
+    border: 1px solid var(--rc-border-subtle);
+    background: var(--bg-surface);
     overflow: visible;
   }
 
@@ -634,6 +702,10 @@
     gap: 14px;
     padding: 12px 14px;
     border-bottom: 1px solid var(--rc-border-subtle);
+  }
+
+  .rc-settings-row > * {
+    min-width: 0;
   }
 
   .rc-settings-row:last-child {
@@ -684,6 +756,7 @@
     gap: 8px;
     font-size: 12px;
     color: var(--text-ink);
+    min-width: 0;
   }
 
   .rc-settings-sidecars {
@@ -691,6 +764,7 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .rc-settings-diag-pad {
@@ -705,7 +779,7 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    margin-top: 10px;
+    margin-top: 0;
   }
 
   .profile-row {
@@ -715,8 +789,18 @@
     gap: 10px;
     padding: 9px 11px;
     border-radius: var(--radius-md);
-    border: 1px solid var(--rc-control-border);
+    border: 1px solid var(--rc-border-subtle);
     background: var(--bg-elevated);
+  }
+
+  .profile-row.is-connected {
+    border-color: var(--status-green-border);
+    background: rgba(89, 212, 153, 0.05);
+  }
+
+  .profile-row.is-connecting {
+    border-color: var(--status-amber-border);
+    background: rgba(255, 197, 51, 0.05);
   }
 
   .profile-row-info {
@@ -730,12 +814,18 @@
     font-size: 12.5px;
     font-weight: 500;
     color: var(--text-ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .profile-row-meta {
     font-family: var(--font-mono);
     font-size: 10.5px;
     color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .profile-row-actions {
@@ -760,10 +850,10 @@
   }
 
   .inbox-item {
-    padding: 9px 10px;
+    padding: 10px 12px;
     border-radius: var(--radius-md);
     background: var(--bg-elevated);
-    border: 1px solid var(--rc-control-border);
+    border: 1px solid var(--rc-border-subtle);
     display: flex;
     flex-direction: column;
     gap: 6px;

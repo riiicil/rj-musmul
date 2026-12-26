@@ -90,9 +90,9 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Add monotonic per-slice `fetchSeq` + microtask burst coalescing, pending live-patch flush on `overlayCount === 0`, live-subscribing Deck modals with busy button gating and `superseded` guards, LIFO modal `Escape` stack, `renderContent` throw cleanup, `navigateTo` modal close, Select A -> B overlay continuity, Deck list render fingerprinting, `Ctrl+1..9` route guard, and delta/pending-overlay Settings auto-save (`P2R-03`, `P2R-04`, `P2R-05`, `P2R-09`, `P2R-10`, `P2R-11`, `P2R-12`).
 - [x] Gate: `scripts/check.ps1` (`96/96` core, `7/7` frontend, `[CHECK_OK]`) + headless Electron CDP smoke `[CDP_SMOKE_20C]`.
 
-##### Sub-Phase 2.0d — `fix(ui): eliminate animation glitches and refine raycast visual craft` `[PLANNED]`
-- [ ] Resolve `P2G-01`..`P2G-10` and `P2U-01`..`P2U-12` using the 3-skill playbook (`impeccable`, `emil-design-eng`, `web-design-guidelines`).
-- [ ] Gate: `scripts/check.ps1` + live Electron CDP visual/contrast/motion sweep -> awaiting `[OWNER CHECKPOINT 2.0]`.
+##### Sub-Phase 2.0d — `fix(ui): eliminate animation glitches and refine raycast visual craft` `[COMPLETE]`
+- [x] Resolve `P2G-01`..`P2G-10` and `P2U-01`..`P2U-12` using the 3-skill playbook (`impeccable`, `emil-design-eng`, `web-design-guidelines`).
+- [x] Gate: `scripts/check.ps1` (`96/96` core, `8/8` frontend, `[CHECK_OK]`) + live Electron CDP visual/contrast/motion sweep `[PASS]` -> awaiting `[OWNER CHECKPOINT 2.0]`.
 
 #### Feature Branch (`task/direct-gateway-workforce-studio`)
 

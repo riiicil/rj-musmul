@@ -79,6 +79,11 @@ export function navigateTo(route) {
   for (const btn of document.querySelectorAll('.nav-btn[data-route]')) {
     const isActive = btn.getAttribute('data-route') === route;
     btn.classList.toggle('is-active', isActive);
+    if (isActive) {
+      btn.setAttribute('aria-current', 'page');
+    } else {
+      btn.removeAttribute('aria-current');
+    }
   }
 
   const stage = document.getElementById('pageStage');

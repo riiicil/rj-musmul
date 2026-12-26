@@ -698,7 +698,8 @@ test('2.0b UI polish: CustomSelect overlay guard & search, stepper clamping, mod
   assert.equal(CustomSelect.hasOpen(), false);
   assert.ok(doc.querySelector('.rc-modal-backdrop'), 'Modal should remain open after closing dropdown');
 
-  // Shift+Tab from first focusable wraps to last
+  // Shift+Tab from first focusable wraps to last; initial focus lands inside body instead of close X
+  assert.equal(doc.activeElement, modalBackdrop.querySelector('.rj-select-trigger'));
   const closeX = modalBackdrop.querySelector('.rc-modal-close');
   closeX.focus();
   doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true, preventDefault() {} });
@@ -709,12 +710,13 @@ test('2.0b UI polish: CustomSelect overlay guard & search, stepper clamping, mod
   assert.equal(doc.querySelector('.rc-modal-backdrop'), null);
   assert.equal(doc.activeElement, triggerBtn);
 
-  // P1-04, P1-07, P1-12: CSS static check for motion keyframes, blur, scrollbars, user-select, and reduced-motion
+  // P1-04, P1-07, P2G-04: CSS static check for motion keyframes, solid overlay scrim, scrollbars, user-select, and reduced-motion
   const resetCss = fs.readFileSync(path.resolve('frontend/styles/reset.css'), 'utf8');
   const compCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
   assert.ok(resetCss.includes('::-webkit-scrollbar'));
   assert.ok(resetCss.includes('user-select: text'));
-  assert.ok(compCss.includes('backdrop-filter: blur(4px)'));
+  assert.ok(compCss.includes('background: var(--bg-overlay);'));
+  assert.equal(compCss.includes('backdrop-filter: blur(4px)'), false);
   assert.ok(compCss.includes('@keyframes rcModalBackdropIn'));
   assert.ok(compCss.includes('@keyframes rcModalPanelIn'));
   assert.ok(compCss.includes('@keyframes rjToastSlideIn'));
@@ -890,5 +892,231 @@ test('2.0c concurrency: fetchSeq rejects stale snapshots, live modals update & g
 
   globalThis.rjMusmul.settings.update = origUpdateSettings;
   setState({ settingsPendingPatch: null, settingsDirty: false });
+  navigateTo('deck');
+});
+
+test('2.0d visual craft & animation fixes: easing split, drawer, keyed tabs/chevrons, phaseTone, active profile rows, contrast, variable fonts, toast cap/dedup, and shell icons', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { showToast, dismissToast } = await import('../../frontend/components/toast.js');
+  const { phaseTone, phaseBadgeClass, formatGlobalSettingsStatus, isActiveGlobalProfile } =
+    await import('../../frontend/components/route_status.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P2U-12: index.html delegates shell icons to icons.js
+  assert.ok(doc.getElementById('navDeckBtn').innerHTML.includes('<svg'));
+  assert.ok(doc.getElementById('winCloseBtn').innerHTML.includes('<svg'));
+  assert.equal(/<svg/.test(INDEX_HTML), false, 'index.html should hydrate SVGs from icons.js');
+
+  // P2G-01, P2G-02, P2G-04, P2G-10, P2U-03, P2U-06, P2U-10, P2U-11 CSS checks
+  const tokensCss = fs.readFileSync(path.resolve('frontend/styles/tokens.css'), 'utf8');
+  const resetCss = fs.readFileSync(path.resolve('frontend/styles/reset.css'), 'utf8');
+  const compCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  const controlsJs = fs.readFileSync(path.resolve('frontend/components/custom_controls.js'), 'utf8');
+
+  assert.ok(tokensCss.includes('--ease-med: cubic-bezier'));
+  assert.ok(tokensCss.includes('--ease-out: cubic-bezier'));
+  assert.equal(compCss.includes('var(--transition-med)'), false, 'animation must use duration-free easing token');
+  assert.ok(compCss.includes('animation-delay: 0ms !important;'));
+  assert.ok(compCss.includes('.deck-zoom-btn:active:not(:disabled)'));
+  assert.ok(compCss.includes('pointer-events: none;'));
+  assert.ok(compCss.includes('color: var(--btn-primary-fg);'));
+  assert.ok(tokensCss.includes('--btn-primary-bg: #ffffff;'));
+  assert.ok(tokensCss.includes('--btn-primary-fg: #07080a;'));
+  assert.ok(compCss.includes('background: var(--bg-surface);'));
+  assert.ok(compCss.includes('z-index: 80;'));
+  assert.ok(compCss.includes('z-index: 200;'));
+  assert.ok(compCss.includes('z-index: 220;'));
+  assert.ok(compCss.includes('z-index: 300;'));
+  assert.ok(controlsJs.includes('new WeakMap()'));
+  assert.ok(resetCss.includes('::selection'));
+  assert.ok(pagesCss.includes('.deck-route-title-text'));
+  assert.ok(pagesCss.includes(".deck-folder-toggle[aria-expanded='true'] .deck-folder-chevron"));
+  assert.ok(pagesCss.includes('margin-top: 0;'));
+  assert.equal(pagesCss.includes('.deck-folder-items {\n    display: flex;\n    flex-direction: column;\n    gap: 3px;\n    animation:'), false);
+
+  // P2U-05: True variable offline WOFF2 fonts with fvar table index 47
+  const fontFiles = fs.readdirSync(path.resolve('frontend/assets/fonts'));
+  assert.deepEqual(
+    fontFiles.sort(),
+    ['inter-var.woff2', 'jetbrains-mono-var.woff2', 'plus-jakarta-sans-var.woff2']
+  );
+  for (const fname of fontFiles) {
+    const buf = fs.readFileSync(path.resolve('frontend/assets/fonts', fname));
+    assert.equal(buf.subarray(0, 4).toString('ascii'), 'wOF2');
+    const numTables = buf.readUInt16BE(12);
+    let off = 48;
+    let hasFvar = false;
+    for (let i = 0; i < numTables; i += 1) {
+      const flag = buf[off++];
+      const idx = flag & 0x3f;
+      if (idx === 47) hasFvar = true;
+      if (idx === 63) off += 4;
+      while (buf[off++] & 0x80) {}
+      if ((idx === 10 || idx === 11) && ((flag >> 6) & 3) === 0) {
+        while (buf[off++] & 0x80) {}
+      }
+    }
+    assert.equal(hasFvar, true, `${fname} must be a variable font with fvar table`);
+  }
+
+  // P2U-01 & P2U-02: Shared route phase helpers
+  assert.equal(phaseTone('connected'), 'ok');
+  assert.equal(phaseTone('connecting'), 'warn');
+  assert.equal(phaseTone('off'), 'err');
+  assert.equal(phaseBadgeClass('connecting'), 'badge badge--warn');
+  assert.equal(formatGlobalSettingsStatus({ phase: 'connecting', label: 'SG Proton' }).dotClass, 'status-dot status-dot--warn');
+  assert.equal(isActiveGlobalProfile({ id: 'p1', label: 'SG Proton' }, { phase: 'connected', profileId: 'p1', label: 'SG Proton' }), true);
+  assert.equal(isActiveGlobalProfile({ id: 'p2', label: 'JP' }, { phase: 'connected', profileId: 'p1', label: 'SG Proton' }), false);
+
+  // P2G-05 & P2G-06: In-place Deck tab switch preserves #deckLayout; keyed folder keeps element identity & single rotating chevron
+  const layoutEl = doc.getElementById('deckLayout');
+  const folderEl = doc.querySelector('[data-folder-id="f1"]');
+  assert.ok(folderEl);
+  doc.getElementById('deckTabProjects').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('deckLayout'), layoutEl);
+  assert.equal(doc.getElementById('deckFilterRow').hidden, true);
+  assert.ok(doc.getElementById('deckAddProjectBtn'));
+  doc.getElementById('deckTabAccounts').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('deckLayout'), layoutEl);
+  assert.ok(doc.getElementById('deckAddAccountBtn'));
+  const chevronAfter = doc.querySelector('[data-folder-id="f1"] .deck-folder-chevron');
+  assert.ok(chevronAfter && chevronAfter.innerHTML.includes('m9 18 6-6-6-6'));
+
+  // P2G-07: CustomSelect clears maxHeight on close
+  const tempSel = doc.createElement('select');
+  tempSel.innerHTML = '<option value="a">A</option><option value="b">B</option>';
+  const tempHost = doc.createElement('div');
+  tempHost.appendChild(tempSel);
+  doc.body.appendChild(tempHost);
+  const csInst = CustomSelect.enhance(tempSel);
+  CustomSelect.open(tempSel);
+  CustomSelect.close(tempSel);
+  assert.equal(csInst.dropdown.style.maxHeight, '');
+  CustomSelect.destroy(tempSel);
+  tempHost.remove();
+
+  // P2G-03: Modal exit keeps CustomSelect mounted until animationend/finalize; docked drawer variant renders cleanly
+  const prevGetComputed = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible' });
+  try {
+    doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+    assert.ok(doc.querySelector('.rc-modal-backdrop--drawer'));
+    assert.ok(doc.querySelector('.rc-modal--drawer'));
+    assert.ok(doc.getElementById('drawerQuickImportToggleBtn'));
+    doc.querySelector('.rc-modal-close').dispatchEvent({ type: 'click' });
+    closeAllModals({ immediate: true });
+
+    // Atomic modal-to-modal handoff on Delete Account never dips overlayCount to 0
+    const optBtn = doc.querySelectorAll('[data-account-id="a1"] .deck-account-actions button')[2];
+    const overlayHistory = [];
+    const { subscribe } = await import('../../frontend/state.js');
+    const unsubOv = subscribe((s) => overlayHistory.push(s.overlayCount));
+    optBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    doc.getElementById('deleteAccBtn').dispatchEvent({ type: 'click' });
+    unsubOv();
+    assert.equal(overlayHistory.includes(0), false, `overlayCount dipped to 0 during handoff: ${JSON.stringify(overlayHistory)}`);
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.getComputedStyle = prevGetComputed;
+  }
+
+  // P2G-03: Closing a modal with a CustomSelect keeps its wrapper until finalizeClose
+  closeAllModals({ immediate: true });
+  const closeModal = openFormModal({
+    title: 'Exit Check',
+    size: 'sm',
+    renderContent: (body) => {
+      body.innerHTML = '<select class="rj-select" id="exitSel"><option value="1">One</option></select>';
+      CustomSelect.initAll(body);
+    },
+    onSubmit: async () => true
+  });
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible' });
+  try {
+    closeModal();
+    const closingBackdrops = doc.querySelectorAll('.rc-modal-backdrop.is-closing');
+    const closingBackdrop = closingBackdrops[closingBackdrops.length - 1];
+    assert.ok(closingBackdrop);
+    assert.ok(closingBackdrop.querySelector('.rj-select-wrapper'), 'CustomSelect should survive exit animation');
+    closeModal({ immediate: true });
+    assert.equal(doc.querySelector('.rc-modal-backdrop'), null);
+  } finally {
+    globalThis.getComputedStyle = prevGetComputed;
+  }
+
+  // P2G-09: Structured toast with icon/title/message/close, dedup, and max cap of 4
+  const toastRegion = doc.getElementById('toastRegion');
+  toastRegion.innerHTML = '';
+  const t1 = showToast('Alpha', 'ok');
+  const t1Dup = showToast('Alpha', 'ok');
+  assert.equal(t1, t1Dup, 'Duplicate active toast should be deduplicated');
+  assert.ok(t1.querySelector('.toast-icon'));
+  assert.ok(t1.querySelector('.toast-title'));
+  assert.ok(t1.querySelector('.toast-message'));
+  assert.ok(t1.querySelector('.toast-close'));
+  showToast('Beta', 'info');
+  showToast('Gamma', 'warn');
+  showToast('Delta', 'err');
+  showToast('Epsilon', 'info');
+  assert.equal(toastRegion.querySelectorAll('.toast').length, 4, 'Toast stack must cap at 4');
+  for (const el of [...toastRegion.children]) {
+    dismissToast(el, { immediate: true });
+  }
+
+  // P2U-02, P2U-08, P2U-09, P2G-08: Connected Settings row, no orphaned disconnect, scoped autosave badge, inline Backup buttons
+  setState({
+    deckSnapshot: {
+      ...getState().deckSnapshot,
+      routeGlobal: {
+        scopeId: 'global',
+        phase: 'connected',
+        profileId: 'p1',
+        label: 'SG Proton',
+        exitIp: '198.51.100.1',
+        error: null
+      }
+    },
+    settingsTab: 'network'
+  });
+  navigateTo('settings');
+  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+  assert.equal(doc.getElementById('settingsGlobalDisconnectWrap'), null);
+  assert.ok(doc.querySelector('.profile-row.is-connected'));
+  assert.ok(doc.querySelector('.profile-row.is-connected [data-disconnect]'));
+  assert.equal(doc.getElementById('setImportWgBtn').classList.contains('btn--primary'), true);
+
+  doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, false);
+
+  doc.querySelector('[data-settings-tab="backup"]').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+  assert.equal(doc.getElementById('exportBackupBtn').textContent.trim(), 'Export Backup');
+  assert.equal(doc.getElementById('importBackupBtn').textContent.trim(), 'Import Backup');
+
+  // P2G-08: In-flight Install Xray button survives background settings live patch
+  doc.querySelector('[data-settings-tab="network"]').dispatchEvent({ type: 'click' });
+  let releaseInstall;
+  const origInstall = globalThis.rjMusmul.network.installXray;
+  globalThis.rjMusmul.network.installXray = () =>
+    new Promise((resolve) => {
+      releaseInstall = () => resolve({ installed: true, version: 'v26.11.9' });
+    });
+  doc.getElementById('installXrayBtn').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('installXrayBtn').disabled, true);
+  const { patchSettingsLiveStatus } = await import('../../frontend/pages/settings.js');
+  patchSettingsLiveStatus(getState().status, getState().deckSnapshot, getState().settingsData);
+  assert.equal(doc.getElementById('installXrayBtn').disabled, true);
+  assert.ok(doc.getElementById('installXrayBtn').textContent.includes('Installing Xray'));
+  releaseInstall();
+  await new Promise((r) => setTimeout(r, 20));
+  globalThis.rjMusmul.network.installXray = origInstall;
   navigateTo('deck');
 });

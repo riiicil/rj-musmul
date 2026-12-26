@@ -2,8 +2,11 @@ import { CustomSelect } from './custom_select.js';
 import { ICONS } from './icons.js';
 import { captureModalTrigger, installModalFocusTrap } from './modal_focus.js';
 
+const MODAL_EXIT_FALLBACK_MS = 180;
+
 let modalSeq = 0;
 const modalStack = [];
+const closingModals = new Set();
 let boundEscDoc = null;
 
 function onGlobalModalEscape(event) {
@@ -43,6 +46,11 @@ export function closeAllModals({ immediate = true } = {}) {
   for (const entry of [...modalStack].reverse()) {
     entry.close({ immediate });
   }
+  if (immediate) {
+    for (const entry of [...closingModals]) {
+      entry.close({ immediate: true });
+    }
+  }
 }
 
 function shouldAnimateExit() {
@@ -64,20 +72,25 @@ function resolveModalSize(size, wide) {
   return wide ? 'lg' : 'md';
 }
 
-function mountModal({ title, size, wide = false, onOpenChange }) {
+function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChange }) {
   ensureEscapeListener();
   modalSeq += 1;
   const titleId = `rcModalTitle_${modalSeq}`;
+  const isDrawer = variant === 'drawer';
   const tier = resolveModalSize(size, wide);
 
   const backdrop = document.createElement('div');
-  backdrop.className = 'rc-modal-backdrop';
+  backdrop.className = isDrawer
+    ? 'rc-modal-backdrop rc-modal-backdrop--drawer'
+    : 'rc-modal-backdrop';
   backdrop.setAttribute('role', 'dialog');
   backdrop.setAttribute('aria-modal', 'true');
   backdrop.setAttribute('aria-labelledby', titleId);
 
   const panel = document.createElement('div');
-  panel.className = `rc-modal rc-modal--${tier}`;
+  panel.className = isDrawer
+    ? 'rc-modal rc-modal--drawer'
+    : `rc-modal rc-modal--${tier}`;
 
   const headerEl = document.createElement('div');
   headerEl.className = 'rc-modal-header';
@@ -113,8 +126,10 @@ function mountModal({ title, size, wide = false, onOpenChange }) {
   const closeCallbacks = new Set();
   let releaseFocus = () => {};
   let closed = false;
+  let finalized = false;
   let openNotified = false;
   let exitTimer = null;
+  let onAnimEnd = null;
 
   const isClosed = () => closed;
   const onClose = (fn) => {
@@ -143,10 +158,20 @@ function mountModal({ title, size, wide = false, onOpenChange }) {
   };
 
   const finalizeClose = () => {
+    if (finalized) {
+      return;
+    }
+    finalized = true;
+    closingModals.delete(stackEntry);
     if (exitTimer !== null) {
       clearTimeout(exitTimer);
       exitTimer = null;
     }
+    if (onAnimEnd && typeof panel.removeEventListener === 'function') {
+      panel.removeEventListener('animationend', onAnimEnd);
+      onAnimEnd = null;
+    }
+    CustomSelect.destroyAll(backdrop);
     if (backdrop.parentNode) {
       backdrop.parentNode.removeChild(backdrop);
     }
@@ -156,7 +181,7 @@ function mountModal({ title, size, wide = false, onOpenChange }) {
 
   const close = ({ immediate = false } = {}) => {
     if (closed) {
-      if (immediate && exitTimer !== null) {
+      if (immediate && !finalized) {
         finalizeClose();
       }
       return;
@@ -174,10 +199,18 @@ function mountModal({ title, size, wide = false, onOpenChange }) {
         // Ignore listener cleanup errors.
       }
     }
-    CustomSelect.destroyAll(backdrop);
+    // Close open dropdown menus immediately without tearing down custom wrappers mid-exit.
+    CustomSelect.closeAll();
     if (!immediate && shouldAnimateExit()) {
+      closingModals.add(stackEntry);
       backdrop.classList.add('is-closing');
-      exitTimer = setTimeout(finalizeClose, 120);
+      onAnimEnd = (evt) => {
+        if (!evt || evt.target === panel) {
+          finalizeClose();
+        }
+      };
+      panel.addEventListener?.('animationend', onAnimEnd);
+      exitTimer = setTimeout(finalizeClose, MODAL_EXIT_FALLBACK_MS);
       return;
     }
     finalizeClose();
@@ -214,8 +247,8 @@ function mountModal({ title, size, wide = false, onOpenChange }) {
   };
 }
 
-export function openInfoModal({ title, body, size = 'sm', onOpenChange }) {
-  const modal = mountModal({ title, size, onOpenChange });
+export function openInfoModal({ title, body, size = 'sm', variant = 'dialog', onOpenChange }) {
+  const modal = mountModal({ title, size, variant, onOpenChange });
   modal.bodyEl.textContent = String(body || '');
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
@@ -232,12 +265,13 @@ export function openConfirmModal({
   title,
   body,
   size = 'sm',
+  variant = 'dialog',
   confirmLabel = 'Confirm',
   danger = false,
   onConfirm,
   onOpenChange
 }) {
-  const modal = mountModal({ title, size, onOpenChange });
+  const modal = mountModal({ title, size, variant, onOpenChange });
   modal.bodyEl.textContent = String(body || '');
 
   const cancelBtn = document.createElement('button');
@@ -268,6 +302,7 @@ export function openConfirmModal({
       if (!modal.isClosed()) {
         const errEl = document.createElement('div');
         errEl.className = 'field-error';
+        errEl.setAttribute('role', 'alert');
         errEl.textContent = String(err?.message || err);
         modal.bodyEl.appendChild(errEl);
       }
@@ -289,14 +324,16 @@ export function openFormModal({
   title,
   size,
   wide = false,
+  variant = 'dialog',
   submitLabel = 'Save',
   renderContent,
   onSubmit,
   onOpenChange
 }) {
-  const modal = mountModal({ title, size, wide, onOpenChange });
+  const modal = mountModal({ title, size, wide, variant, onOpenChange });
   const errorEl = document.createElement('div');
   errorEl.className = 'field-error';
+  errorEl.setAttribute('role', 'alert');
   errorEl.hidden = true;
 
   const ctx = {

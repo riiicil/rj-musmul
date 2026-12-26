@@ -3,7 +3,7 @@
  */
 import { ICONS } from './icons.js';
 
-const stepperInstances = new Map();
+const stepperInstances = new WeakMap();
 
 function dispatchDomEvent(el, type) {
   if (!el || typeof el.dispatchEvent !== 'function') return;

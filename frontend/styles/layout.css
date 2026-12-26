@@ -83,12 +83,12 @@
     height: 13px;
   }
 
-  .win-btn:hover {
+  .win-btn:hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.08);
     color: var(--text-primary);
   }
 
-  .win-btn--close:hover {
+  .win-btn--close:hover:not(:disabled) {
     background: var(--win-close-hover);
     color: var(--text-primary);
   }
@@ -130,11 +130,11 @@
     transition: background-color var(--transition-fast), color var(--transition-fast), transform 100ms ease;
   }
 
-  .nav-btn:active {
+  .nav-btn:active:not(:disabled) {
     transform: scale(0.95);
   }
 
-  .nav-btn:hover {
+  .nav-btn:hover:not(:disabled) {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
@@ -154,11 +154,11 @@
   }
 
   .page-stage > * {
-    animation: rjRouteFadeIn 150ms ease-out;
+    animation: rjRouteFadeIn 150ms var(--ease-out) backwards;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .nav-btn:active {
+    .nav-btn:active:not(:disabled) {
       transform: none;
     }
 

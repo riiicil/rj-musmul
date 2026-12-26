@@ -66,8 +66,38 @@ export function captureModalTrigger(modalRoot) {
   return active;
 }
 
+function pickInitialFocusElement(modalRoot, focusables) {
+  const bodyEl = modalRoot.querySelector?.('.rc-modal-body');
+  if (bodyEl && typeof bodyEl.querySelectorAll === 'function') {
+    const bodyControls = Array.from(
+      bodyEl.querySelectorAll('input, textarea, select, .rj-select-trigger')
+    ).filter((el) => focusables.includes(el));
+    if (bodyControls.length > 0) {
+      return bodyControls[0];
+    }
+    const bodyFocusable = focusables.find(
+      (el) =>
+        el.closest?.('.rc-modal-body') &&
+        !el.classList?.contains('rc-modal-close')
+    );
+    if (bodyFocusable) {
+      return bodyFocusable;
+    }
+  }
+  const preferredActions = ['submit', 'confirm', 'close', 'cancel'];
+  for (const action of preferredActions) {
+    const match = focusables.find(
+      (el) => el.getAttribute?.('data-action') === action
+    );
+    if (match) {
+      return match;
+    }
+  }
+  return focusables[0] || null;
+}
+
 /**
- * Focus the first modal control, trap Tab / Shift+Tab within modalRoot, and return a restore callback.
+ * Focus the first modal form control (or primary action), trap Tab / Shift+Tab within modalRoot, and return a restore callback.
  */
 export function installModalFocusTrap(modalRoot, { restoreFocusTo = null } = {}) {
   if (!modalRoot || typeof document === 'undefined') {
@@ -75,8 +105,9 @@ export function installModalFocusTrap(modalRoot, { restoreFocusTo = null } = {})
   }
 
   const focusables = getModalFocusableElements(modalRoot);
-  if (focusables.length > 0) {
-    focusables[0].focus?.();
+  const initialTarget = pickInitialFocusElement(modalRoot, focusables);
+  if (initialTarget) {
+    initialTarget.focus?.();
   } else {
     const dialogEl = modalRoot.querySelector?.('.rc-modal');
     if (dialogEl) {
@@ -88,7 +119,13 @@ export function installModalFocusTrap(modalRoot, { restoreFocusTo = null } = {})
   }
 
   const onKeyDown = (evt) => {
-    if (evt.key !== 'Tab' || evt.defaultPrevented || !modalRoot || modalRoot.hidden) {
+    if (
+      evt.key !== 'Tab' ||
+      evt.defaultPrevented ||
+      !modalRoot ||
+      modalRoot.hidden ||
+      modalRoot.classList?.contains('is-closing')
+    ) {
       return;
     }
     const current = getModalFocusableElements(modalRoot);

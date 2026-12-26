@@ -2,7 +2,7 @@
 
 *Last Updated: 2026-12-26*  
 *Active Branch: `task/deck-viewport-and-ui-polish`*  
-*Current Milestone: Phase 2 Entry Remediation — Sub-Phase `2.0a`–`2.0c` `[COMPLETE]` (Next: Sub-Phase `2.0d` -> `[OWNER CHECKPOINT 2.0]` -> `2.1`)*
+*Current Milestone: Phase 2 Entry Remediation — Sub-Phase `2.0a`–`2.0d` `[COMPLETE]` (Next: `[OWNER CHECKPOINT 2.0]` -> `2.1`)*
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **Phase 0 — Repository Bootstrap, Governance & Spikes**: `[COMPLETE]` (`Sub-Phase 0.1` `[COMPLETE]`, `Sub-Phase 0.2` `[COMPLETE]`, `Sub-Phase 0.3` `[COMPLETE]`)
 - **Phase 1 — Fail-Closed Hybrid Network & Interactive Deck**: `[COMPLETE]` (`Sub-Phase 1.1`–`1.5` + `bed53c7`, merged to `dev` at `a3ccb72`)
-- **Phase 2 — UI Polish & Race Hardening (`2.0a`–`2.0d`), Direct Muse Gateway, AI Workforce & Studio**: `[IN_PROGRESS]` (`Sub-Phase 2.0a` `[COMPLETE]`, `Sub-Phase 2.0b` `[COMPLETE]`, `Sub-Phase 2.0c` `[COMPLETE]`, `Sub-Phase 2.0d` `[PLANNED]`, `[OWNER CHECKPOINT 2.0]` pending, `Sub-Phase 2.1`–`2.4` `[PLANNED]`)
+- **Phase 2 — UI Polish & Race Hardening (`2.0a`–`2.0d`), Direct Muse Gateway, AI Workforce & Studio**: `[IN_PROGRESS]` (`Sub-Phase 2.0a` `[COMPLETE]`, `Sub-Phase 2.0b` `[COMPLETE]`, `Sub-Phase 2.0c` `[COMPLETE]`, `Sub-Phase 2.0d` `[COMPLETE]`, `[OWNER CHECKPOINT 2.0]` pending, `Sub-Phase 2.1`–`2.4` `[PLANNED]`)
 - **Phase 3 — Agent API, Muse Code Proxy & Analytics**: `[PLANNED]`
 - **Phase 4 — Gateway-Backed Group Chat & Mobile Relay**: `[PLANNED]` (`Sub-Phase 4.3` Supabase Room `[DEFERRED -> 0.2.x+]`)
 - **Phase 5 — Packaging, Hardening & `0.1.0` Release**: `[PLANNED]`
@@ -23,7 +23,7 @@
 | :--- | :--- | :--- |
 | `main` | Not created yet | Reserved for stable releases only (`v0.1.0`+) |
 | `dev` | Integration | Receives `--no-ff` merges of completed phase branches (`Phase 0` at `2239304`, `Phase 1` at `a3ccb72`) |
-| `task/deck-viewport-and-ui-polish` | Active | Phase 2 entry UI/UX, viewport, and concurrency remediation (`2.0a`–`2.0c` `[COMPLETE]`, `2.0d` `[PLANNED]`) |
+| `task/deck-viewport-and-ui-polish` | Active | Phase 2 entry UI/UX, viewport, and concurrency remediation (`2.0a`–`2.0d` `[COMPLETE]`, awaiting `[OWNER CHECKPOINT 2.0]`) |
 
 ---
 
@@ -35,7 +35,7 @@
 | **Governance & Design System** | `DESIGN.md` (`npx getdesign@latest add raycast` + RJ Musmul overrides), `AGENTS.md`, `CLAUDE.md`, `README.md`, `CHANGELOG.md`, `docs/{INDEX,DOCS_STYLE,GIT_POLICY,ARCHITECTURE,DECISIONS,ROADMAP,CURRENT_STATE,HANDOFF}.md`, `docs/agent-logs/2026-12-26.md` mirrored to `RJ_Auto_Metadata` standards | Full English zero-emoji governance suite + formal ADRs + spike records | `[COMPLETE]` |
 | **Electron 45 Shell (`electron/`)** | Electron `45.6.1` (`Node 24.23.0`), `app://rjmm/` protocol, `paths.ts` dev/packaged resolver (`frontend/` + `electron/resources/tools/`), hardened `preload.ts` (`window.rjMusmul`), 7 `electronFuses`, global hotkey (`globalShortcut`), async `safeStorage` | Hardened Electron 45 shell w/ async `safeStorage`, `WebContentsView` bounds manager & Fuses verification | `[COMPLETE]` |
 | **SQLite WAL Store & Vault** | `storage/db.ts` (Schema v2: `node:sqlite` WAL, `quick_check`, transactional migrations w/ `VACUUM INTO` rollback, 7-day daily backups), `storage/vault.ts` (`Vault` + mutex-serialized `AsyncVault` using Electron 45 `*Async` APIs), and `storage/backup.ts` (`scrypt` + `AES-256-GCM` export/import) | Production WAL schema covering accounts, routes, workforce, studio, API keys & analytics | `[COMPLETE]` |
-| **Minimal Progressive UI (`frontend/`)** | Raycast Dark Precision `@layer` CSS, offline fonts, `[icon RJ] Musmul` 36px titlebar, progressive 48px rail (`Deck`+`Settings`), minimal 46px HUD footer (3 pills), `CustomSelect` (overlay-guarded, searchable), `enhanceNumberStepper`, `.rj-switch`/`.rj-checkbox`/`.rj-segment-group`, dark scrollbars, LIFO Escape modals with blur backdrop & focus trap, live-subscribing Deck modals, monotonic `fetchSeq` + coalesced push updates, centered 4-tab Settings with race-safe delta auto-save, unified zoom bar, reduced-motion micro-interactions | Complete phased routes (`Deck`, `Settings`, `Workforce`, `Studio`, `Connect`, `Group Chat`) | `[COMPLETE]` |
+| **Minimal Progressive UI (`frontend/`)** | Raycast Dark Precision `@layer` CSS, true variable offline fonts (`Inter ss03` `fvar`, `JetBrains Mono`, `Plus Jakarta Sans`), `[icon RJ] Musmul` 36px titlebar (`ICONS`-hydrated), progressive 48px rail (`Deck`+`Settings`), minimal 46px HUD footer (3 pills), `CustomSelect` (pre-open measured, timer-cleaned, overlay-guarded, searchable), `enhanceNumberStepper` (`WeakMap`), `.rj-switch`/`.rj-checkbox`/monochrome `.rj-segment-group`, dark scrollbars, WCAG AA white primary CTA (`20.04:1`) + `#067a6e` accent, solid scrim modals & docked right Network Drawer with duration-free easing + `animationend` exit + smart focus, structured dedup/capped toasts, shared `phaseTone` route helpers, keyed Deck reconciliation with rotating chevrons, centered 820px 4-tab Settings with active-row `Disconnect`, inline Backup actions & scoped auto-save revert timer | Complete phased routes (`Deck`, `Settings`, `Workforce`, `Studio`, `Connect`, `Group Chat`) | `[COMPLETE]` |
 | **Hybrid Network & Sidecars** | `directConnection.ts`, `forwarder.ts`, `routeGate.ts` (`PONG_STALE_TICKS=3`), `wgconf.ts`, `altroute.ts`, `filePicker.ts`, `sidecarManager.ts` (early ledger registration, `AbortSignal`, async `taskkill`, active-excluding orphan cleanup, `installXrayBinary`), `hybridRouter.ts` (single-flight generation-locked `checkHealth`, parallel `probeDirectIp`, cold retries, `superseded` preemption, pre-open `pinSessions`), `ipProbe.ts`, wired into `main.ts` with awaited startup orphan cleanup & profile-delete cleanup | Fail-closed SOCKS5 forwarder, `RouteGate`, bundled `wireproxy` (ISC), on-demand `xray`/`cloudflared`, privacy isolation | `[COMPLETE]` |
 | **Interactive `WebContentsView` Deck** | `isolation.ts`, `preload-muse.ts` (zero shell IPC), `deck/{bounds,deckManager,downloadFinalizer,organize,radar,autoapprove}.ts` wired into `main.ts` with blocked-viewport guard (`#07080a` bg, `did-fail-load` detach/recovery, `onPrepareSession` route/navGen guard, `did-finish-load` re-attach), `Blocked` badge accuracy, Pin/Sleep active states, fingerprinted list patching, and dirty-Settings protection | Multi-account partitions, sleep/wake, Folders/Projects, Radar, Auto-approve, magic-byte downloads | `[COMPLETE]` |
 | **Direct Gateway & AI Workforce** | Not yet implemented | Verbatim `muse4ai` Noise XX + Protobuf channel, `AccountLease`, Employees, Swaps, Studio queue | `[PLANNED]` |
@@ -52,7 +52,7 @@
 - **Electron & Storage (`electron/`):** `package.json`, `tsconfig.json`, `src/main.ts`, `src/paths.ts`, `src/preload.ts`, `src/preload-muse.ts`, `src/storage/db.ts`, `src/storage/vault.ts`, `src/storage/backup.ts`.
 - **Network Core (`electron/src/network/`):** `directConnection.ts`, `forwarder.ts`, `routeGate.ts`, `wgconf.ts`, `altroute.ts`, `filePicker.ts`, `sidecarManager.ts`, `hybridRouter.ts`, `ipProbe.ts`, `isolation.ts`.
 - **Deck Core (`electron/src/deck/`):** `bounds.ts`, `deckManager.ts`, `downloadFinalizer.ts`, `organize.ts`, `radar.ts`, `autoapprove.ts`.
-- **Frontend (`frontend/`):** `index.html`, `app.js`, `router.js`, `state.js`, `assets/{logo_rj.png,fonts/*}`, `styles/{tokens,reset,layout,components,pages}.css`, `components/{icons,toast,dialog_modal,modal_focus,custom_select,custom_controls}.js`, `services/{ipc_bridge,settings_autosave}.js`, `pages/{deck,settings}.js`.
+- **Frontend (`frontend/`):** `index.html`, `app.js`, `router.js`, `state.js`, `assets/{logo_rj.png,fonts/{inter-var,jetbrains-mono-var,plus-jakarta-sans-var}.woff2}`, `styles/{tokens,reset,layout,components,pages}.css`, `components/{icons,route_status,toast,dialog_modal,modal_focus,custom_select,custom_controls}.js`, `services/{ipc_bridge,settings_autosave}.js`, `pages/{deck,settings}.js`.
 - **Resources, Scripts & Tests:** `resources/icons/{app.ico,app.png}`, `scripts/{check.ps1,check_no_emoji.mjs,sync_version.mjs,verify_electron_fuses.mjs,fetch-wireproxy.mjs,fetch-xray.mjs}`, `tests/core/{storage,backup,paths,ip_probe,forwarder,route_gate,wgconf,altroute,sidecar,isolation,bounds,download,organize,radar,autoapprove}.test.mjs`, `tests/frontend/{_dom_shim.mjs,shell_and_router.test.mjs,deck_and_settings.test.mjs}`.
 
 ---
@@ -68,8 +68,8 @@
 
 ## 6. Testing & Build Verification Status
 
-- **`scripts/check.ps1`**: `[CHECK_OK]` — `check_no_emoji.mjs` (`0` native emoji across 85 files), `sync_version.mjs --check` (`0.1.0-dev.0`), Electron `build` (`tsc -p tsconfig.json`, `0` errors), `tests/core/*.test.mjs` (`96/96` pass), `tests/frontend/*.test.mjs` (`7/7` pass).
-- **Live Headless Electron CDP Smoke (`app://rjmm/index.html`, Sub-Phase `2.0c`)**: `[PASS]` — Confirmed awaited `cleanupOrphanSidecars` removed stale config & `sidecars.json` before IPC readiness, `brand="Musmul"`, `route="Route: Blocked"`, and `0` console/page errors. Prior `2.0b` CDP smoke verified Deck `.rj-segment-group`, `.deck-zoom-bar`, `#07080a` viewport, `activeViews=0` blocked card, modal `backdrop-filter`/`CustomSelect`/focus trap, and centered 4-tab Settings.
+- **`scripts/check.ps1`**: `[CHECK_OK]` — `check_no_emoji.mjs` (`0` native emoji across 86 files), `sync_version.mjs --check` (`0.1.0-dev.0`), Electron `build` (`tsc -p tsconfig.json`, `0` errors), `tests/core/*.test.mjs` (`96/96` pass), `tests/frontend/*.test.mjs` (`8/8` pass).
+- **Live Headless Electron CDP Smoke (`app://rjmm/index.html`, Sub-Phase `2.0d`)**: `[PASS]` — Confirmed all 3 variable fonts loaded (`Inter 100 900`, `JetBrains Mono 400 700`, `Plus Jakarta Sans 500 700`), `.btn--primary` computed `rgb(255, 255, 255)` / `rgb(7, 8, 10)` (`28px`), docked right drawer & dialog `animationDelay: 0s`, `backdropFilter: none`, `z-index` `200`/`300`, `pointerEvents: none` during exit, smart focus landing on `#drawerWgLabel`/`#accNameInput` (not `.rc-modal-close`), `#deckRouteTitle` ellipsis (`minWidth: 0px`), in-place tab switch preserving `#deckLayout`, monochrome `.rj-segment-btn.is-active` (`boxShadow: none`), `820px` `#0d0d0d` Settings panel, scoped auto-save badge visibility, inline Backup buttons on same row, and `0` console/page errors. Prior `2.0c` CDP smoke verified awaited `cleanupOrphanSidecars`.
 - **Spikes (`scratch/spike_s01_s04.cjs` on Electron `45.6.1` / Node `24.23.0`)**:
   - `S-01` `[GO]`: `node:sqlite` (`journal_mode=wal`), `VACUUM INTO` backup, and `safeStorage` DPAPI round-trip passed.
   - `S-04` `[GO]`: `WebContentsView` clamped bounds and `0ms` detach/reattach passed.
@@ -79,4 +79,4 @@
 
 ## 7. Immediate Next Step
 
-- Execute Sub-Phase **`2.0d`** (`fix(ui): eliminate animation glitches and refine raycast visual craft`) on `task/deck-viewport-and-ui-polish` using the 3-skill playbook (`impeccable`, `emil-design-eng`, `web-design-guidelines`), then pause at **`[OWNER CHECKPOINT 2.0]`** before merging to `dev` and branching `task/direct-gateway-workforce-studio` for **`2.1`**.
+- Pause at **`[OWNER CHECKPOINT 2.0]`** for live owner verification across Sub-Phases `2.0a`–`2.0d` before merging `task/deck-viewport-and-ui-polish` to `dev` (`--no-ff`) and branching `task/direct-gateway-workforce-studio` for **`2.1`**.

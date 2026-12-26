@@ -1,4 +1,6 @@
 import { CustomSelect } from './components/custom_select.js';
+import { ICONS } from './components/icons.js';
+import { phaseDotClass } from './components/route_status.js';
 import { showToast } from './components/toast.js';
 import { openNetworkDrawerModal, patchDeckLive, renderDeckPage } from './pages/deck.js';
 import { patchSettingsLiveStatus, renderSettingsPage } from './pages/settings.js';
@@ -32,15 +34,27 @@ let pushRefreshScheduled = false;
 let pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
 let refreshEpoch = 0;
 
+function hydrateStaticIcons() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return;
+  }
+  for (const el of document.querySelectorAll('[data-icon]')) {
+    const key = el.getAttribute('data-icon');
+    if (key && ICONS[key]) {
+      el.innerHTML = ICONS[key];
+    }
+  }
+}
+
 function hudRouteMeta(status) {
   const phase = status?.routePhase || 'off';
   if (phase === 'connected') {
-    return { dot: 'status-dot status-dot--ok', label: status?.routeLabel || 'Connected' };
+    return { dot: phaseDotClass('connected'), label: status?.routeLabel || 'Connected' };
   }
   if (phase === 'connecting') {
-    return { dot: 'status-dot status-dot--warn', label: status?.routeLabel || 'Connecting...' };
+    return { dot: phaseDotClass('connecting'), label: status?.routeLabel || 'Connecting…' };
   }
-  return { dot: 'status-dot status-dot--err', label: status?.routeLabel || 'Blocked' };
+  return { dot: phaseDotClass('off'), label: status?.routeLabel || 'Blocked' };
 }
 
 export function updateHud(status) {
@@ -259,6 +273,7 @@ export async function bootstrapApp() {
     prevOverlayCount = nextOverlay;
   });
 
+  hydrateStaticIcons();
   registerRoute('deck', renderDeckPage);
   registerRoute('settings', renderSettingsPage);
   bindWindowControls();
@@ -294,7 +309,7 @@ export async function bootstrapApp() {
           hud?.globalPhase === 'connected'
             ? `${hud.countryHint || hud.globalLabel || 'VPN'} (Connected)`
             : hud?.globalPhase === 'connecting'
-              ? 'Connecting...'
+              ? 'Connecting…'
               : 'Blocked'
       };
       const seq = bumpSliceSeq('status');

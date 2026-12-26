@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#07080a" />
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'self' app://rjmm; img-src 'self' app://rjmm data: blob:; style-src 'self' app://rjmm 'unsafe-inline'; script-src 'self' app://rjmm; font-src 'self' app://rjmm data:; object-src 'none'; base-uri 'self';"
@@ -26,8 +27,8 @@
               width="18"
               height="18"
             />
-            <span class="titlebar-title" id="appTitleBrand">Musmul</span>
-            <span class="version-badge" id="appVersionTag" aria-label="Application version"></span>
+            <span class="titlebar-title" id="appTitleBrand" translate="no">Musmul</span>
+            <span class="version-badge" id="appVersionTag" aria-label="Application version" translate="no"></span>
           </div>
           <span class="route-breadcrumb" id="routeBreadcrumb">Deck</span>
         </div>
@@ -37,36 +38,26 @@
             type="button"
             class="win-btn"
             id="winMinimizeBtn"
+            data-icon="windowMinimize"
             title="Minimize"
             aria-label="Minimize window"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-              <path d="M5 12h14" />
-            </svg>
-          </button>
+          ></button>
           <button
             type="button"
             class="win-btn"
             id="winMaximizeBtn"
+            data-icon="windowMaximize"
             title="Maximize or Restore"
             aria-label="Maximize or restore window"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="5" y="5" width="14" height="14" rx="1.5" />
-            </svg>
-          </button>
+          ></button>
           <button
             type="button"
             class="win-btn win-btn--close"
             id="winCloseBtn"
+            data-icon="close"
             title="Close"
             aria-label="Close window"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M18 6 6 18" />
-              <path d="m6 6 12 12" />
-            </svg>
-          </button>
+          ></button>
         </div>
       </header>
 
@@ -78,15 +69,11 @@
               class="nav-btn is-active"
               id="navDeckBtn"
               data-route="deck"
+              data-icon="deck"
               title="Deck (Ctrl+1)"
               aria-label="Deck (Ctrl+1)"
-            >
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="3" y="3" width="7" height="18" rx="1.5" />
-                <rect x="13" y="3" width="8" height="8" rx="1.5" />
-                <rect x="13" y="13" width="8" height="8" rx="1.5" />
-              </svg>
-            </button>
+              aria-current="page"
+            ></button>
           </nav>
 
           <div class="sidebar-footer">
@@ -95,14 +82,10 @@
               class="nav-btn"
               id="navSettingsBtn"
               data-route="settings"
+              data-icon="settings"
               title="Settings (Ctrl+2)"
               aria-label="Settings (Ctrl+2)"
-            >
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="3" />
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z" />
-              </svg>
-            </button>
+            ></button>
           </div>
         </aside>
 
@@ -111,17 +94,17 @@
 
       <footer class="hud-footer" id="hudFooter" aria-label="Status bar">
         <div class="hud-group" id="hudLeftPills">
-          <span class="status-pill" id="hudRoutePill">
-            <span class="status-dot status-dot--ok" id="hudRouteDot"></span>
+          <button type="button" class="status-pill status-pill--interactive" id="hudRoutePill" title="Open Network Route Drawer">
+            <span class="status-dot status-dot--ok" id="hudRouteDot" aria-hidden="true"></span>
             <span id="hudRouteText">Route: Direct</span>
-          </span>
-          <span class="status-pill" id="hudViewsPill">
+          </button>
+          <span class="status-pill tabular-nums" id="hudViewsPill">
             <span id="hudViewsText">Views: 0/8</span>
           </span>
         </div>
         <div class="hud-group">
           <span class="status-pill" id="hudStoragePill">
-            <span class="status-dot status-dot--ok" id="hudStorageDot"></span>
+            <span class="status-dot status-dot--ok" id="hudStorageDot" aria-hidden="true"></span>
             <span id="hudStorageText">Store: Ready</span>
           </span>
         </div>
