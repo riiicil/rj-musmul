@@ -84,6 +84,7 @@ function fastTimings(overrides = {}) {
 function makeHarness({
   accounts = [{ id: 'acc-1', alias: 'Account A', state: 'ready', quotaBlocked: false, lastActiveAt: 0, maxConcurrent: 10 }],
   channelConfigs = {},
+  staffOf = undefined,
   shrinkImage = undefined,
   trashItem = undefined,
   openPath = undefined,
@@ -133,6 +134,7 @@ function makeHarness({
     },
     accounts: () => accountList,
     account: (id) => accountList.find((a) => a.id === id) ?? null,
+    staffOf,
     shrinkImage,
     trashItem:
       trashItem ??
@@ -844,6 +846,64 @@ test('end-to-end TaskService + StudioCoordinator: V-0001 assign, reply continuat
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(taskService.get(t2.code).state, 'cancelled');
     assert.equal(cfg.cancelled.length, 1);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('staffed Auto media rotation: busy stays queued, idle runs image and video only', async () => {
+  let busy = true;
+  const h = makeHarness({
+    staffOf: () => ({ busy, mediaWhenStaffed: true }),
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt, _items, turnIdx) => ({
+          text: 'Generated',
+          files: prompt.includes('Quiet courtyard at dawn')
+            ? [{ name: `out-${turnIdx}.png`, mime: 'image/png', bytes: makePng(turnIdx + 1) }]
+            : [{ name: `out-${turnIdx}.mp4`, mime: 'video/mp4', bytes: makeMp4(turnIdx + 1, 5_000) }]
+        })
+      }
+    }
+  });
+  try {
+    const [imgJobId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Quiet courtyard at dawn',
+      accountPref: 'auto'
+    });
+    const [vidJobId] = h.coord.createJobs({
+      kind: 'video',
+      mode: 'text',
+      prompt: 'Slow pan over courtyard',
+      accountPref: 'auto'
+    });
+    const chatJobId = h.coord.createChatJob({
+      prompt: 'Quick staffed chat check',
+      accountPref: 'auto'
+    });
+
+    h.coord.schedule();
+    assert.equal(h.coord.getJobDetail(imgJobId).job.state, 'queued');
+    assert.equal(h.coord.getJobDetail(vidJobId).job.state, 'queued');
+    assert.equal(h.coord.getJobDetail(chatJobId).job.state, 'queued');
+
+    busy = false;
+    h.coord.schedule();
+
+    await waitFor(
+      () =>
+        h.coord.getJobDetail(imgJobId).job.state === 'completed' &&
+        h.coord.getJobDetail(vidJobId).job.state === 'completed',
+      4_000,
+      'Auto image and video jobs completed on idle staffed account'
+    );
+    assert.equal(h.coord.getJobDetail(imgJobId).job.accountId, 'acc-1');
+    assert.equal(h.coord.getJobDetail(vidJobId).job.accountId, 'acc-1');
+    assert.equal(h.coord.getJobDetail(chatJobId).job.state, 'queued');
   } finally {
     await h.cleanup();
   }

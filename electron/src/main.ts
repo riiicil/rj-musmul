@@ -128,6 +128,7 @@ const ALLOWED_HOTKEYS: Record<string, string | null> = {
 };
 
 const VALID_ROUTE_MODES = new Set<string>(['global_vpn', 'account_proxy', 'direct']);
+const STUDIO_SOUND_ENABLED_KEY = 'studio_sound_enabled';
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -545,7 +546,8 @@ async function initWorkforceServices(): Promise<void> {
       const emp = empStore.employeeOfAccount(accountId);
       if (!emp) return null;
       const busy = empStore.openTasks(emp.id).length > 0;
-      return { busy, mediaWhenStaffed: false };
+      // Idle staffed accounts join Auto Image/Video rotation; busy employees remain excluded.
+      return { busy, mediaWhenStaffed: true };
     },
     shrinkImage: shrinkImageElectron,
     diskFree: async (dir) => {
@@ -961,6 +963,7 @@ function getSettingsSnapshot() {
     globalHotkey: registeredHotkey,
     autoSleepMinutes: Number(getSetting('auto_sleep_minutes', '0')) || 0,
     autoConnectRoute: getSetting(AUTO_CONNECT_ROUTE_KEY, '0') === '1',
+    studioSoundEnabled: getSetting(STUDIO_SOUND_ENABLED_KEY, '0') === '1',
     lastGlobalProfileId: lastGlobalProfileId || null,
     defaultIsolation: getDefaultIsolation(),
     places: PLACES.map((p) => ({ timezone: p.timezone, language: p.language })),
@@ -2058,6 +2061,7 @@ function registerIpcHandlers(): void {
         globalHotkey?: string;
         autoSleepMinutes?: number;
         autoConnectRoute?: boolean;
+        studioSoundEnabled?: boolean;
         defaultIsolation?: Partial<IsolationSettings>;
       }
     ) => {
@@ -2071,6 +2075,9 @@ function registerIpcHandlers(): void {
       }
       if (patch?.autoConnectRoute !== undefined) {
         setSetting(AUTO_CONNECT_ROUTE_KEY, patch.autoConnectRoute ? '1' : '0');
+      }
+      if (patch?.studioSoundEnabled !== undefined) {
+        setSetting(STUDIO_SOUND_ENABLED_KEY, patch.studioSoundEnabled ? '1' : '0');
       }
       if (patch?.defaultIsolation !== undefined) {
         const iso = sanitizeIsolationSettings(patch.defaultIsolation);
