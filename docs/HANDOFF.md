@@ -6,25 +6,27 @@
 
 ## 1. Immediate Operational State
 
-- **Current Milestone**: Phase 0 Complete (`Sub-Phase 0.1`-`0.3` `[COMPLETE]`, merging into `dev`)
-- **Active Branch**: `task/repo-bootstrap-governance` (owner-approved `--no-ff` merge & push to `origin/dev`)
-- **Latest Commit**: Sub-Phase `0.3` amended with full `RJ_Auto_Metadata`-mirrored governance docs & `.gitattributes`
-- **Working Tree**: Clean upon Phase 0 amend & merge
-- **Build / Test State**: `.\scripts\check.ps1` (`[CHECK_OK]`: `0` native emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc --noEmit`, `4/4` core tests, `2/2` frontend tests, Spikes `S-01` & `S-04` `[GO]`)
+- **Current Milestone**: Phase 1 In Progress (`Sub-Phase 1.1` `[COMPLETE]`)
+- **Active Branch**: `task/hybrid-network-interactive-deck`
+- **Latest Commit**: Sub-Phase `1.1` (`feat(network): implement fail-closed socks5 forwarder and route gate`)
+- **Working Tree**: Clean upon Sub-Phase `1.1` commit
+- **Build / Test State**: `.\scripts\check.ps1` (`[CHECK_OK]`: `0` native emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc -p tsconfig.json` build, `21/21` core tests, `2/2` frontend tests, Spikes `S-01` & `S-04` `[GO]`)
 
 ---
 
 ## 2. Active In-Flight Context
 
-Phase 0 (`0.1`, `0.2`, `0.3`) is complete and verified. All governance documents (`DOCS_STYLE.md`, `GIT_POLICY.md`, `INDEX.md`, `DECISIONS.md`, `ROADMAP.md`, `CURRENT_STATE.md`, `HANDOFF.md`, `ARCHITECTURE.md`, `CHANGELOG.md`) and `.gitattributes` now mirror `RJ_Auto_Metadata`'s full RJ Suite standard. With owner approval, Phase 0 is being merged (`--no-ff`) into `dev` and pushed to `origin/dev` (`https://github.com/riiicil/rj-musmul.git`).
+Sub-Phase `1.1` (`directConnection.ts`, `forwarder.ts`, `routeGate.ts`) is complete and verified on `task/hybrid-network-interactive-deck`. As a prior-phase audit fix, `scripts/check.ps1` was also updated to run `pnpm --filter @rj-musmul/electron run build` (`tsc -p tsconfig.json`) instead of `tsc --noEmit` so `tests/core/*.test.mjs` never executes against stale or missing `electron/dist/` artifacts.
+
+The local SOCKS5 forwarder starts strictly in `blocked` mode, supports `direct`, authenticated `socks5`/`http` upstreams, and `?front=host:port` chaining, preserves domain names unresolved, rejects crafted domains and `UDP ASSOCIATE`, enforces epoch-locked handshakes, and aborts all tracked live sockets on mode switch. `routeGate.ts` provides `RouteMachine`, `RouteGate` (sync and FIFO async serialized locking), `RouteGatePool` for hybrid global/per-account scoping, `HealthTracker`, `ReverifyTracker`, and canonical IPv4/IPv6/IPv4-mapped `sameIp`.
 
 ---
 
 ## 3. Actionable Next Steps for Incoming Agent
 
-1. **Step 1 (Start Phase 1 Branch)**: Ensure you are on updated `dev`, then run `git checkout -b task/hybrid-network-interactive-deck dev`.
-2. **Step 2 (Sub-Phase `1.1`)**: Implement `electron/src/network/directConnection.ts` (verbatim from `bahan/muse4ai/desktop/src/shared/directConnection.ts`), `electron/src/network/forwarder.ts` (porting `bahan/muse-deck/src-tauri/src/forwarder.rs` + `bahan/muse-switcher/windows/src-tauri/src/proxy_relay.rs` `?front=` chaining to Node `net`), and `electron/src/network/routeGate.ts` (porting `bahan/muse-deck/src-tauri/src/route.rs`).
-3. **Step 3 (Verify & Commit `1.1`)**: Add `tests/core/forwarder.test.mjs` and `tests/core/route_gate.test.mjs`, update inline docs, pass `.\scripts\check.ps1`, and commit atomically.
+1. **Step 1 (Stay on Active Branch)**: Continue on `task/hybrid-network-interactive-deck` for **Sub-Phase `1.2`**.
+2. **Step 2 (Sub-Phase `1.2`)**: Implement `electron/src/network/wgconf.ts`, `electron/src/network/altroute.ts`, `electron/src/network/sidecarManager.ts` (SHA-256 verification, `0600` configs, `GOMEMLIMIT=32MiB`, pipe draining, `taskkill /T /F`), `scripts/fetch-wireproxy.mjs`, `scripts/fetch-xray.mjs`, and `electron/src/network/hybridRouter.ts`.
+3. **Step 3 (Verify & Commit `1.2`)**: Add `tests/core/wgconf.test.mjs`, `tests/core/altroute.test.mjs`, and `tests/core/sidecar.test.mjs`, update inline docs, pass `.\scripts\check.ps1`, and commit atomically.
 
 ---
 
@@ -52,6 +54,7 @@ Phase 0 (`0.1`, `0.2`, `0.3`) is complete and verified. All governance documents
 
 | Session | Date | Branch | Commit | Summary | Next Focus |
 | :---: | :---: | :--- | :---: | :--- | :--- |
-| 03 | 2026-12-26 | `task/repo-bootstrap-governance` | *(amended)* | Electron `45.6.1` shell, `node:sqlite` WAL, `safeStorage` vault, progressive UI, Spikes `S-01`/`S-04` `[GO]`, mirrored `RJ_Auto_Metadata` docs & `.gitattributes`, merged `--no-ff` to `dev` & pushed | Phase 1 (`Sub-Phase 1.1`) |
+| 04 | 2026-12-26 | `task/hybrid-network-interactive-deck` | *(pending)* | Fixed `scripts/check.ps1` to emit `electron/dist`; implemented `directConnection.ts`, `forwarder.ts`, `routeGate.ts` + 17 new unit tests (`21/21` core, `2/2` frontend) | Sub-Phase `1.2` |
+| 03 | 2026-12-26 | `task/repo-bootstrap-governance` | `4f70a9f` | Electron `45.6.1` shell, `node:sqlite` WAL, `safeStorage` vault, progressive UI, Spikes `S-01`/`S-04` `[GO]`, mirrored `RJ_Auto_Metadata` docs & `.gitattributes`, merged `--no-ff` to `dev` (`2239304`) | Phase 1 (`Sub-Phase 1.1`) |
 | 02 | 2026-12-26 | `task/repo-bootstrap-governance` | `f42149b` | Installed Raycast `DESIGN.md` via `getdesign` and initial governance docs | Sub-Phase `0.3` |
 | 01 | 2026-12-26 | `task/repo-bootstrap-governance` | `a3d3156` | Repo init, `.gitignore`, MIT & third-party licenses, hygiene scripts | Sub-Phase `0.2` |
