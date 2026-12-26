@@ -23,15 +23,35 @@
     user-select: none;
   }
 
+  @media (pointer: fine) {
+    html {
+      overscroll-behavior: none;
+    }
+  }
+
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--text-primary);
+  }
+
   [hidden] {
     display: none !important;
   }
 
   button,
   input,
+  select,
   textarea {
     font: inherit;
     color: inherit;
+  }
+
+  button,
+  input,
+  select,
+  textarea,
+  a {
+    touch-action: manipulation;
   }
 
   button {
@@ -40,9 +60,55 @@
     cursor: pointer;
   }
 
-  button:focus-visible {
-    outline: 2px solid var(--accent-primary);
+  input,
+  textarea {
+    user-select: text;
+    caret-color: var(--accent-bright);
+  }
+
+  button:focus-visible,
+  input:not(.rj-stepper-input):not(.rj-select-search):focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  a:focus-visible,
+  [tabindex]:focus-visible,
+  .nav-btn:focus-visible {
+    outline: 2px solid var(--accent-bright);
     outline-offset: 2px;
+  }
+
+  .field-input:focus-visible,
+  .field-textarea:focus-visible,
+  .rj-select-trigger:focus-visible,
+  .rj-stepper-input:focus-visible,
+  .rj-select-search:focus-visible {
+    outline: none;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--rc-control-border);
+    border-radius: 999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--border-strong);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
   }
 
   svg {

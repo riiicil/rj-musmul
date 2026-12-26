@@ -1,90 +1,277 @@
-function mountModal({ title, wide = false, onOpenChange }) {
+import { CustomSelect } from './custom_select.js';
+import { ICONS } from './icons.js';
+import { captureModalTrigger, installModalFocusTrap } from './modal_focus.js';
+
+const MODAL_EXIT_FALLBACK_MS = 180;
+
+let modalSeq = 0;
+const modalStack = [];
+const closingModals = new Set();
+let boundEscDoc = null;
+
+function onGlobalModalEscape(event) {
+  if (event?.key !== 'Escape') {
+    return;
+  }
+  if (CustomSelect.hasOpen()) {
+    event.preventDefault?.();
+    event.stopImmediatePropagation?.();
+    CustomSelect.closeAll();
+    return;
+  }
+  const top = modalStack[modalStack.length - 1];
+  if (!top) {
+    return;
+  }
+  event.preventDefault?.();
+  event.stopImmediatePropagation?.();
+  top.close();
+}
+
+function ensureEscapeListener() {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+    return;
+  }
+  if (boundEscDoc === document) {
+    return;
+  }
+  if (boundEscDoc && typeof boundEscDoc.removeEventListener === 'function') {
+    boundEscDoc.removeEventListener('keydown', onGlobalModalEscape);
+  }
+  boundEscDoc = document;
+  document.addEventListener('keydown', onGlobalModalEscape);
+}
+
+export function closeAllModals({ immediate = true } = {}) {
+  for (const entry of [...modalStack].reverse()) {
+    entry.close({ immediate });
+  }
+  if (immediate) {
+    for (const entry of [...closingModals]) {
+      entry.close({ immediate: true });
+    }
+  }
+}
+
+function shouldAnimateExit() {
+  if (typeof globalThis.getComputedStyle !== 'function') {
+    return false;
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)')?.matches) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveModalSize(size, wide) {
+  if (size === 'sm' || size === 'md' || size === 'lg') {
+    return size;
+  }
+  return wide ? 'lg' : 'md';
+}
+
+function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChange }) {
+  ensureEscapeListener();
+  modalSeq += 1;
+  const titleId = `rcModalTitle_${modalSeq}`;
+  const isDrawer = variant === 'drawer';
+  const tier = resolveModalSize(size, wide);
+
   const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
+  backdrop.className = isDrawer
+    ? 'rc-modal-backdrop rc-modal-backdrop--drawer'
+    : 'rc-modal-backdrop';
   backdrop.setAttribute('role', 'dialog');
   backdrop.setAttribute('aria-modal', 'true');
+  backdrop.setAttribute('aria-labelledby', titleId);
 
   const panel = document.createElement('div');
-  panel.className = wide ? 'modal-panel modal-panel--wide' : 'modal-panel';
+  panel.className = isDrawer
+    ? 'rc-modal rc-modal--drawer'
+    : `rc-modal rc-modal--${tier}`;
 
-  const titleEl = document.createElement('div');
-  titleEl.className = 'modal-title';
+  const headerEl = document.createElement('div');
+  headerEl.className = 'rc-modal-header';
+
+  const titleEl = document.createElement('h2');
+  titleEl.className = 'rc-modal-title';
+  titleEl.id = titleId;
   titleEl.textContent = String(title || 'Notice');
 
+  const closeXBtn = document.createElement('button');
+  closeXBtn.type = 'button';
+  closeXBtn.className = 'rc-modal-close';
+  closeXBtn.setAttribute('data-action', 'close-x');
+  closeXBtn.setAttribute('aria-label', 'Close dialog');
+  closeXBtn.title = 'Close';
+  closeXBtn.innerHTML = ICONS.close;
+
+  headerEl.appendChild(titleEl);
+  headerEl.appendChild(closeXBtn);
+
   const bodyEl = document.createElement('div');
-  bodyEl.className = 'modal-body';
+  bodyEl.className = 'rc-modal-body';
 
   const actionsEl = document.createElement('div');
-  actionsEl.className = 'modal-actions';
+  actionsEl.className = 'rc-modal-footer';
 
-  panel.appendChild(titleEl);
+  panel.appendChild(headerEl);
   panel.appendChild(bodyEl);
   panel.appendChild(actionsEl);
   backdrop.appendChild(panel);
 
+  const restoreFocusTo = captureModalTrigger(backdrop);
+  const closeCallbacks = new Set();
+  let releaseFocus = () => {};
   let closed = false;
-  const onKeyDown = (event) => {
-    if (event.key === 'Escape') {
-      close();
+  let finalized = false;
+  let openNotified = false;
+  let exitTimer = null;
+  let onAnimEnd = null;
+
+  const isClosed = () => closed;
+  const onClose = (fn) => {
+    if (typeof fn !== 'function') {
+      return () => {};
+    }
+    if (closed) {
+      fn();
+      return () => {};
+    }
+    closeCallbacks.add(fn);
+    return () => closeCallbacks.delete(fn);
+  };
+
+  const stackEntry = {
+    close: (opts) => close(opts)
+  };
+
+  const notifyClose = () => {
+    if (openNotified) {
+      openNotified = false;
+      if (typeof onOpenChange === 'function') {
+        onOpenChange(false);
+      }
     }
   };
 
-  const close = () => {
-    if (closed) {
+  const finalizeClose = () => {
+    if (finalized) {
       return;
     }
-    closed = true;
-    if (typeof document.removeEventListener === 'function') {
-      document.removeEventListener('keydown', onKeyDown);
+    finalized = true;
+    closingModals.delete(stackEntry);
+    if (exitTimer !== null) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
     }
+    if (onAnimEnd && typeof panel.removeEventListener === 'function') {
+      panel.removeEventListener('animationend', onAnimEnd);
+      onAnimEnd = null;
+    }
+    CustomSelect.destroyAll(backdrop);
     if (backdrop.parentNode) {
       backdrop.parentNode.removeChild(backdrop);
     }
-    if (typeof onOpenChange === 'function') {
-      onOpenChange(false);
-    }
+    releaseFocus();
+    notifyClose();
   };
 
+  const close = ({ immediate = false } = {}) => {
+    if (closed) {
+      if (immediate && !finalized) {
+        finalizeClose();
+      }
+      return;
+    }
+    closed = true;
+    const idx = modalStack.indexOf(stackEntry);
+    if (idx !== -1) {
+      modalStack.splice(idx, 1);
+    }
+    for (const cb of [...closeCallbacks]) {
+      closeCallbacks.delete(cb);
+      try {
+        cb();
+      } catch {
+        // Ignore listener cleanup errors.
+      }
+    }
+    // Close open dropdown menus immediately without tearing down custom wrappers mid-exit.
+    CustomSelect.closeAll();
+    if (!immediate && shouldAnimateExit()) {
+      closingModals.add(stackEntry);
+      backdrop.classList.add('is-closing');
+      onAnimEnd = (evt) => {
+        if (!evt || evt.target === panel) {
+          finalizeClose();
+        }
+      };
+      panel.addEventListener?.('animationend', onAnimEnd);
+      exitTimer = setTimeout(finalizeClose, MODAL_EXIT_FALLBACK_MS);
+      return;
+    }
+    finalizeClose();
+  };
+
+  closeXBtn.addEventListener('click', () => close());
   backdrop.addEventListener('click', (event) => {
     if (event.target === backdrop) {
       close();
     }
   });
 
-  if (typeof document.addEventListener === 'function') {
-    document.addEventListener('keydown', onKeyDown);
-  }
-
   document.body.appendChild(backdrop);
+  modalStack.push(stackEntry);
   if (typeof onOpenChange === 'function') {
+    openNotified = true;
     onOpenChange(true);
   }
 
-  return { backdrop, panel, bodyEl, actionsEl, close };
+  const activateFocus = () => {
+    releaseFocus = installModalFocusTrap(backdrop, { restoreFocusTo });
+  };
+
+  return {
+    backdrop,
+    panel,
+    headerEl,
+    bodyEl,
+    actionsEl,
+    close,
+    isClosed,
+    onClose,
+    activateFocus
+  };
 }
 
-export function openInfoModal({ title, body, onOpenChange }) {
-  const modal = mountModal({ title, onOpenChange });
+export function openInfoModal({ title, body, size = 'sm', variant = 'dialog', onOpenChange }) {
+  const modal = mountModal({ title, size, variant, onOpenChange });
   modal.bodyEl.textContent = String(body || '');
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'btn btn--primary';
   closeBtn.setAttribute('data-action', 'close');
   closeBtn.textContent = 'Close';
-  closeBtn.addEventListener('click', modal.close);
+  closeBtn.addEventListener('click', () => modal.close());
   modal.actionsEl.appendChild(closeBtn);
+  modal.activateFocus();
   return modal.close;
 }
 
 export function openConfirmModal({
   title,
   body,
+  size = 'sm',
+  variant = 'dialog',
   confirmLabel = 'Confirm',
   danger = false,
   onConfirm,
   onOpenChange
 }) {
-  const modal = mountModal({ title, onOpenChange });
+  const modal = mountModal({ title, size, variant, onOpenChange });
   modal.bodyEl.textContent = String(body || '');
 
   const cancelBtn = document.createElement('button');
@@ -92,45 +279,75 @@ export function openConfirmModal({
   cancelBtn.className = 'btn';
   cancelBtn.setAttribute('data-action', 'cancel');
   cancelBtn.textContent = 'Cancel';
-  cancelBtn.addEventListener('click', modal.close);
+  cancelBtn.addEventListener('click', () => modal.close());
 
   const confirmBtn = document.createElement('button');
   confirmBtn.type = 'button';
   confirmBtn.className = danger ? 'btn btn--danger' : 'btn btn--primary';
   confirmBtn.setAttribute('data-action', 'confirm');
   confirmBtn.textContent = confirmLabel;
+  let confirming = false;
   confirmBtn.addEventListener('click', async () => {
+    if (confirming || modal.isClosed()) {
+      return;
+    }
+    confirming = true;
+    confirmBtn.disabled = true;
     try {
       await onConfirm?.();
-      modal.close();
+      if (!modal.isClosed()) {
+        modal.close();
+      }
     } catch (err) {
-      const errEl = document.createElement('div');
-      errEl.className = 'field-error';
-      errEl.textContent = String(err?.message || err);
-      modal.bodyEl.appendChild(errEl);
+      if (!modal.isClosed()) {
+        const errEl = document.createElement('div');
+        errEl.className = 'field-error';
+        errEl.setAttribute('role', 'alert');
+        errEl.textContent = String(err?.message || err);
+        modal.bodyEl.appendChild(errEl);
+      }
+    } finally {
+      confirming = false;
+      if (!modal.isClosed()) {
+        confirmBtn.disabled = false;
+      }
     }
   });
 
   modal.actionsEl.appendChild(cancelBtn);
   modal.actionsEl.appendChild(confirmBtn);
+  modal.activateFocus();
   return modal.close;
 }
 
 export function openFormModal({
   title,
+  size,
   wide = false,
+  variant = 'dialog',
   submitLabel = 'Save',
   renderContent,
   onSubmit,
   onOpenChange
 }) {
-  const modal = mountModal({ title, wide, onOpenChange });
+  const modal = mountModal({ title, size, wide, variant, onOpenChange });
   const errorEl = document.createElement('div');
   errorEl.className = 'field-error';
+  errorEl.setAttribute('role', 'alert');
   errorEl.hidden = true;
 
+  const ctx = {
+    isClosed: modal.isClosed,
+    onClose: modal.onClose
+  };
+
   if (typeof renderContent === 'function') {
-    renderContent(modal.bodyEl, modal.close);
+    try {
+      renderContent(modal.bodyEl, modal.close, ctx);
+    } catch (err) {
+      modal.close({ immediate: true });
+      throw err;
+    }
   }
   modal.bodyEl.appendChild(errorEl);
 
@@ -139,7 +356,7 @@ export function openFormModal({
   cancelBtn.className = 'btn';
   cancelBtn.setAttribute('data-action', 'cancel');
   cancelBtn.textContent = 'Cancel';
-  cancelBtn.addEventListener('click', modal.close);
+  cancelBtn.addEventListener('click', () => modal.close());
 
   const submitBtn = document.createElement('button');
   submitBtn.type = 'button';
@@ -147,17 +364,30 @@ export function openFormModal({
   submitBtn.setAttribute('data-action', 'submit');
   submitBtn.textContent = submitLabel;
 
+  let submitting = false;
   submitBtn.addEventListener('click', async () => {
+    if (submitting || modal.isClosed()) {
+      return;
+    }
+    submitting = true;
+    submitBtn.disabled = true;
     errorEl.hidden = true;
     errorEl.textContent = '';
     try {
-      const ok = await onSubmit?.(modal.bodyEl, modal.close);
-      if (ok !== false) {
+      const ok = await onSubmit?.(modal.bodyEl, modal.close, ctx);
+      if (!modal.isClosed() && ok !== false) {
         modal.close();
       }
     } catch (err) {
-      errorEl.textContent = String(err?.message || err);
-      errorEl.hidden = false;
+      if (!modal.isClosed()) {
+        errorEl.textContent = String(err?.message || err);
+        errorEl.hidden = false;
+      }
+    } finally {
+      submitting = false;
+      if (!modal.isClosed()) {
+        submitBtn.disabled = false;
+      }
     }
   });
 
@@ -168,5 +398,6 @@ export function openFormModal({
     cancelBtn.textContent = 'Close';
     modal.actionsEl.appendChild(cancelBtn);
   }
+  modal.activateFocus();
   return modal.close;
 }

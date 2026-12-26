@@ -1,28 +1,28 @@
 @layer reset, tokens, layout, components, pages, utilities;
 
-/* Bundled offline fonts (zero external CDN requests; strict offline CSP) */
+/* Bundled offline variable fonts (zero external CDN requests; strict offline CSP) */
 @font-face {
   font-family: 'Inter';
   font-style: normal;
   font-weight: 100 900;
   font-display: swap;
-  src: url('../assets/fonts/inter-500.woff2') format('woff2');
+  src: url('../assets/fonts/inter-var.woff2') format('woff2');
 }
 
 @font-face {
   font-family: 'JetBrains Mono';
   font-style: normal;
-  font-weight: 100 900;
+  font-weight: 400 700;
   font-display: swap;
-  src: url('../assets/fonts/jetbrains-mono-600.woff2') format('woff2');
+  src: url('../assets/fonts/jetbrains-mono-var.woff2') format('woff2');
 }
 
 @font-face {
   font-family: 'Plus Jakarta Sans';
   font-style: normal;
-  font-weight: 200 800;
+  font-weight: 500 700;
   font-display: swap;
-  src: url('../assets/fonts/plus-jakarta-sans-700.woff2') format('woff2');
+  src: url('../assets/fonts/plus-jakarta-sans-var.woff2') format('woff2');
 }
 
 @layer tokens {
@@ -34,7 +34,7 @@
     --bg-input: #0a0b0d;
     --bg-hover: #171819;
     --bg-active: rgba(255, 255, 255, 0.08);
-    --bg-overlay: rgba(4, 5, 7, 0.78);
+    --bg-overlay: rgba(4, 5, 7, 0.82);
 
     --rc-border-subtle: rgba(255, 255, 255, 0.06);
     --rc-control-border: #242728;
@@ -51,9 +51,16 @@
     --text-disabled: #6a6b6c;
     --text-inverse: #07080a;
 
+    --btn-primary-bg: #ffffff;
+    --btn-primary-hover: #e8e8e8;
+    --btn-primary-active: #d8d8d8;
+    --btn-primary-fg: #07080a;
+
     --accent-primary: #079183;
     --accent-bright: #14b8a6;
     --accent-hover: #08a394;
+    --accent-solid-bg: #067a6e;
+    --accent-solid-hover: #056b60;
     --accent-soft: rgba(7, 145, 131, 0.16);
     --accent-border: rgba(7, 145, 131, 0.55);
     --accent-text: #2dd4bf;
@@ -86,6 +93,12 @@
     --radius-pill: 999px;
 
     --shadow-elevated: 0 24px 64px rgba(0, 0, 0, 0.78), 0 0 0 1px var(--rc-control-border);
+    --shadow-dropdown: 0 12px 32px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--rc-control-border);
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-med: cubic-bezier(0.2, 0.8, 0.2, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
     --transition-fast: 140ms ease;
+    --transition-med: 180ms var(--ease-med);
   }
 }

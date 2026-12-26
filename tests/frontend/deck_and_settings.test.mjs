@@ -220,6 +220,27 @@ function makeFullMockBridge() {
     network: {
       listProfiles: async () => profiles,
       importWireguard: async () => profiles,
+      pickWireguardFile: async () => ({
+        canceled: false,
+        fileName: 'sg-proton.conf',
+        suggestedLabel: 'sg-proton',
+        content: '[Interface]\nPrivateKey = AAAA\n[Peer]\nPublicKey = BBBB\nEndpoint = 1.2.3.4:51820'
+      }),
+      pickSshKeyFile: async () => ({
+        canceled: false,
+        fileName: 'id_ed25519.pem',
+        content: '-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----'
+      }),
+      installXray: async () => {
+        savedSettings = {
+          ...savedSettings,
+          sidecars: {
+            ...savedSettings.sidecars,
+            xray: { available: true, source: 'local' }
+          }
+        };
+        return { installed: true, version: 'v26.11.9', source: 'local', settings: savedSettings };
+      },
       deleteProfile: async (id) => {
         profiles = profiles.filter((p) => p.id !== id);
         return profiles;
@@ -351,7 +372,7 @@ test('Deck page renders folders/accounts, filters, projects tab, modals with ove
   navigateTo('deck');
 });
 
-test('Settings page renders network profiles, isolation, hotkeys, backup modal, and diagnostics', async () => {
+test('Settings page renders tabbed preferences, auto-save, network profiles, backup modal, and diagnostics', async () => {
   const { doc, getSavedSettings } = setupDom();
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
@@ -360,28 +381,742 @@ test('Settings page renders network profiles, isolation, hotkeys, backup modal, 
   await new Promise((r) => setTimeout(r, 15));
   navigateTo('settings');
 
+  // Centered 4-tab preferences shell
+  const tabIds = doc
+    .querySelectorAll('[data-settings-tab]')
+    .map((el) => el.getAttribute('data-settings-tab'));
+  assert.deepEqual(tabIds, ['network', 'privacy', 'workspace', 'backup']);
+
   assert.ok(doc.getElementById('settingsProfileList').textContent.includes('SG Proton'));
   assert.equal(doc.getElementById('diagDb').textContent, 'WAL / v2');
 
-  // Save isolation defaults.
+  // Privacy tab: Custom Timezone & Custom Language start disabled in auto mode
+  doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
+  assert.ok(doc.querySelector('[data-settings-pane="privacy"]').classList.contains('is-active'));
+  assert.equal(doc.getElementById('isoCustomTz').disabled, true);
+  assert.equal(doc.getElementById('isoCustomLang').disabled, true);
+
+  // Switch Timezone/Language modes to custom -> enables controls
+  doc.getElementById('isoTzMode').value = 'custom';
+  doc.getElementById('isoTzMode').dispatchEvent({ type: 'change' });
+  assert.equal(doc.getElementById('isoCustomTz').disabled, false);
+
+  doc.getElementById('isoLangMode').value = 'custom';
+  doc.getElementById('isoLangMode').dispatchEvent({ type: 'change' });
+  assert.equal(doc.getElementById('isoCustomLang').disabled, false);
+
+  // Debounced auto-save persists isolation edits
   doc.getElementById('isoGeo').value = 'fake';
-  doc.getElementById('saveIsoBtn').dispatchEvent({ type: 'click' });
-  await new Promise((r) => setTimeout(r, 10));
+  doc.getElementById('isoGeo').dispatchEvent({ type: 'change' });
+  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Unsaved changes...');
+  await new Promise((r) => setTimeout(r, 480));
   assert.equal(getSavedSettings().defaultIsolation.geolocation, 'fake');
+  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Saved');
 
-  // Save hotkey and auto-sleep.
+  // Workspace tab: hotkey CustomSelect + auto-sleep stepper auto-save
+  doc.querySelector('[data-settings-tab="workspace"]').dispatchEvent({ type: 'click' });
   doc.getElementById('setHotkeySelect').value = 'ctrl+shift+v';
-  doc.getElementById('setAutoSleepSelect').value = '15';
-  doc.getElementById('saveHotkeyBtn').dispatchEvent({ type: 'click' });
-  await new Promise((r) => setTimeout(r, 10));
+  doc.getElementById('setHotkeySelect').dispatchEvent({ type: 'change' });
+  const sleepInput = doc.getElementById('setAutoSleepInput');
+  assert.equal(sleepInput.value, '30');
+  const sleepWrapper = sleepInput.parentNode;
+  sleepWrapper.querySelector('[data-step="-1"]').dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(sleepInput.value, '25');
+  await new Promise((r) => setTimeout(r, 480));
   assert.equal(getSavedSettings().globalHotkey, 'ctrl+shift+v');
-  assert.equal(getSavedSettings().autoSleepMinutes, 15);
+  assert.equal(getSavedSettings().autoSleepMinutes, 25);
 
-  // Encrypted backup modal rejects short passphrase.
+  // Backup tab: encrypted backup modal rejects short passphrase
+  doc.querySelector('[data-settings-tab="backup"]').dispatchEvent({ type: 'click' });
   doc.getElementById('exportBackupBtn').dispatchEvent({ type: 'click' });
   doc.getElementById('backupPassInput').value = 'short';
   doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(doc.body.textContent.includes('at least 8 characters'));
   doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+});
+
+test('2.0a UX regressions: Blocked badge, Pin/Sleep active states, search focus retention, dirty Settings preservation, pickers, Xray install, and loadError card', async () => {
+  const { doc, pushListeners } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P1-11: Awake account with routeOpen=false shows Blocked (badge--err), never Ready.
+  const firstRow = doc.querySelector('[data-account-id="a1"]');
+  const firstStateBadge = firstRow.querySelector('[data-role="state-badge"]');
+  assert.equal(firstStateBadge.textContent, 'Blocked');
+  assert.ok(firstStateBadge.className.includes('badge--err'));
+
+  // P1-03: Pin & Sleep active state, aria-pressed, icon swap, and .is-sleeping class.
+  const firstPin = firstRow.querySelector('[data-action="pin"]');
+  assert.ok(firstPin.classList.contains('is-active'));
+  assert.equal(firstPin.getAttribute('aria-pressed'), 'true');
+  const firstSleep = firstRow.querySelector('[data-action="sleep"]');
+  assert.ok(!firstSleep.classList.contains('is-active'));
+  assert.equal(firstSleep.getAttribute('aria-pressed'), 'false');
+  assert.ok(firstSleep.innerHTML.includes('M12 3a6 6'));
+
+  const secondRow = doc.querySelector('[data-account-id="a2"]');
+  assert.ok(secondRow.classList.contains('is-sleeping'));
+  const secondPin = secondRow.querySelector('[data-action="pin"]');
+  assert.ok(!secondPin.classList.contains('is-active'));
+  assert.equal(secondPin.getAttribute('aria-pressed'), 'false');
+  const secondSleep = secondRow.querySelector('[data-action="sleep"]');
+  assert.ok(secondSleep.classList.contains('is-active'));
+  assert.equal(secondSleep.getAttribute('aria-pressed'), 'true');
+  assert.ok(secondSleep.innerHTML.includes('polygon points="6 4 20 12 6 20 6 4"'));
+
+  // P1-01: Blocked active account shows dark recovery card with CTA buttons.
+  assert.ok(doc.getElementById('deckViewport').textContent.includes('Route Blocked (Fail-Closed)'));
+  assert.ok(doc.getElementById('vpConnectRouteBtn'));
+  assert.ok(doc.getElementById('vpOptInDirectBtn'));
+
+  // P1-01: loadError renders dark retry card when routeOpen=true.
+  const baseSnap = getState().deckSnapshot;
+  const errSnap = {
+    ...baseSnap,
+    accounts: baseSnap.accounts.map((a) =>
+      a.id === 'a1'
+        ? {
+            ...a,
+            routeOpen: true,
+            loadError: { errorCode: -130, errorDescription: 'ERR_PROXY_CONNECTION_FAILED', url: 'https://muse.ai/' }
+          }
+        : a
+    )
+  };
+  patchDeckLive(errSnap, { ...getState(), deckSnapshot: errSnap });
+  assert.ok(doc.getElementById('deckViewport').textContent.includes('Failed to load Muse'));
+  assert.ok(doc.getElementById('deckViewport').textContent.includes('ERR_PROXY_CONNECTION_FAILED'));
+  assert.ok(doc.getElementById('vpRetryLoadBtn'));
+  patchDeckLive(baseSnap, getState());
+
+  // P1-08: Typing in #deckSearchInput preserves the exact input node instance while filtering.
+  const searchInput = doc.getElementById('deckSearchInput');
+  searchInput.value = 'designer';
+  searchInput.dispatchEvent({ type: 'input' });
+  assert.equal(doc.getElementById('deckSearchInput'), searchInput);
+  assert.equal(doc.querySelectorAll('[data-account-id]').length, 1);
+  assert.equal(doc.querySelector('[data-account-id]').getAttribute('data-account-id'), 'a2');
+  searchInput.value = '';
+  searchInput.dispatchEvent({ type: 'input' });
+  assert.equal(doc.querySelectorAll('[data-account-id]').length, 2);
+
+  // P1-04: WireGuard file picker in Network Drawer populates config and label (expand toggle first when profiles exist).
+  doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+  const quickToggle = doc.getElementById('drawerQuickImportToggleBtn');
+  if (doc.getElementById('drawerQuickImportBody').hidden) {
+    quickToggle.dispatchEvent({ type: 'click' });
+  }
+  doc.getElementById('drawerPickWgBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.getElementById('drawerWgConf').value.includes('PrivateKey = AAAA'));
+  assert.equal(doc.getElementById('drawerWgLabel').value, 'sg-proton');
+  doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+
+  // P1-09: Dirty edits on Settings survive background deckChanged and routeStatus pushes.
+  navigateTo('settings');
+  doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
+  const isoGeo = doc.getElementById('isoGeo');
+  const isoLangMode = doc.getElementById('isoLangMode');
+  const isoCustomLang = doc.getElementById('isoCustomLang');
+  const hkSelect = doc.getElementById('setHotkeySelect');
+  isoLangMode.value = 'custom';
+  isoLangMode.dispatchEvent({ type: 'change' });
+  isoGeo.value = 'fake';
+  isoGeo.dispatchEvent({ type: 'change' });
+  isoCustomLang.value = 'id-ID';
+  isoCustomLang.dispatchEvent({ type: 'input' });
+  hkSelect.value = 'alt+v';
+  hkSelect.dispatchEvent({ type: 'change' });
+  assert.equal(getState().settingsDirty, true);
+
+  pushListeners.get('rjmm:routeStatus')({
+    hud: { globalPhase: 'connected', globalLabel: 'SG Proton', countryHint: 'SG', exitIp: '198.51.100.1' }
+  });
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: SG (Connected)');
+  pushListeners.get('rjmm:deckChanged')({ reason: 'radar', ts: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(doc.getElementById('isoGeo'), isoGeo);
+  assert.equal(isoGeo.value, 'fake');
+  assert.equal(isoCustomLang.value, 'id-ID');
+  assert.equal(hkSelect.value, 'alt+v');
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
+
+  // Switch back to Network tab for picker & Xray install checks.
+  doc.querySelector('[data-settings-tab="network"]').dispatchEvent({ type: 'click' });
+
+  // P1-04: WireGuard & SSH key file pickers in Settings modals.
+  doc.getElementById('setImportWgBtn').dispatchEvent({ type: 'click' });
+  doc.getElementById('wgPickFileBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.getElementById('wgConf').value.includes('PrivateKey = AAAA'));
+  assert.equal(doc.getElementById('wgLabel').value, 'sg-proton');
+  doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+
+  doc.getElementById('setAddSshBtn').dispatchEvent({ type: 'click' });
+  doc.getElementById('sshPickKeyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.getElementById('sshKey').value.includes('BEGIN OPENSSH PRIVATE KEY'));
+  doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+
+  // P1-04: Actionable Install Xray button updates badge to local and removes install button.
+  assert.ok(doc.getElementById('installXrayBtn'));
+  doc.getElementById('installXrayBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(doc.getElementById('settingsSidecarsRegion').textContent.includes('xray: local'));
+  assert.equal(doc.getElementById('installXrayBtn'), null);
+
+  setState({ settingsDirty: false });
+  navigateTo('deck');
+});
+
+test('2.0b UI polish: CustomSelect overlay guard & search, stepper clamping, modal tiers/focus trap, Deck polish, and CSS motion', async () => {
+  const { doc } = setupDom();
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { clampStepValue, enhanceNumberStepper } = await import('../../frontend/components/custom_controls.js');
+  const { openFormModal } = await import('../../frontend/components/dialog_modal.js');
+  const { bootstrapApp } = await import('../../frontend/app.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P1-02: Deck uses segmented tabs, unified zoom bar, and route meta tooltip
+  assert.ok(doc.querySelector('.rj-segment-group #deckTabAccounts'));
+  assert.ok(doc.querySelector('.rj-segment-group #deckTabProjects'));
+  assert.ok(doc.querySelector('.deck-zoom-bar #tbZoomOutBtn'));
+  assert.ok(doc.querySelector('.deck-zoom-bar #tbZoomResetBtn'));
+  assert.ok(doc.querySelector('.deck-zoom-bar #tbZoomInBtn'));
+  assert.ok(doc.getElementById('deckRouteMeta').getAttribute('title').includes('Fail-closed'));
+
+  // P1-06: Zero inline style="" attributes in deck.js and settings.js
+  const deckSrc = fs.readFileSync(path.resolve('frontend/pages/deck.js'), 'utf8');
+  const settingsSrc = fs.readFileSync(path.resolve('frontend/pages/settings.js'), 'utf8');
+  assert.equal(/style\s*=\s*["']/.test(deckSrc), false, 'deck.js should not contain inline style attributes');
+  assert.equal(/style\s*=\s*["']/.test(settingsSrc), false, 'settings.js should not contain inline style attributes');
+
+  // P1-04 & P1-10: CustomSelect searchable mode, change dispatch, Escape handling, and balanced overlay guard
+  const guardEvents = [];
+  const sel = doc.createElement('select');
+  for (let i = 0; i < 25; i += 1) {
+    const opt = doc.createElement('option');
+    opt.value = `v${i}`;
+    opt.textContent = i === 7 ? 'Tokyo Special' : `Option ${i}`;
+    sel.appendChild(opt);
+  }
+  let changedValue = null;
+  sel.addEventListener('change', () => {
+    changedValue = sel.value;
+  });
+  const host = doc.createElement('div');
+  host.appendChild(sel);
+  doc.body.appendChild(host);
+  const inst = CustomSelect.enhance(sel, { onOpenChange: (open) => guardEvents.push(open) });
+  assert.ok(inst.wrapper.querySelector('.rj-select-search'), 'Expected search input for 25+ options');
+  CustomSelect.open(sel);
+  assert.equal(CustomSelect.hasOpen(), true);
+  assert.deepEqual(guardEvents, [true]);
+  inst.searchInput.value = 'Tokyo';
+  inst.searchInput.dispatchEvent({ type: 'input' });
+  const visibleOpts = inst.wrapper.querySelectorAll('.rj-select-option').filter((o) => !o.hidden);
+  assert.equal(visibleOpts.length, 1);
+  visibleOpts[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(changedValue, 'v7');
+  assert.equal(CustomSelect.hasOpen(), false);
+  assert.deepEqual(guardEvents, [true, false]);
+
+  // Destroy while open also balances guard
+  CustomSelect.open(sel);
+  assert.deepEqual(guardEvents, [true, false, true]);
+  CustomSelect.destroy(sel);
+  assert.deepEqual(guardEvents, [true, false, true, false]);
+  host.remove();
+
+  // P1-04: Stepper clamping and boundary disabling
+  assert.equal(clampStepValue('999', 0, 100, 5), 100);
+  assert.equal(clampStepValue('-5', 0, 100, 5), 0);
+  assert.equal(clampStepValue('1.234', 0, 2, 0.1), 1.2);
+  const numInput = doc.createElement('input');
+  numInput.setAttribute('type', 'number');
+  numInput.setAttribute('min', '0');
+  numInput.setAttribute('max', '10');
+  numInput.setAttribute('step', '5');
+  numInput.value = '5';
+  const stepHost = doc.createElement('div');
+  stepHost.appendChild(numInput);
+  doc.body.appendChild(stepHost);
+  const stepInst = enhanceNumberStepper(numInput);
+  stepInst.incBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(numInput.value, '10');
+  assert.equal(stepInst.incBtn.disabled, true);
+  stepInst.decBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  stepInst.decBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(numInput.value, '0');
+  assert.equal(stepInst.decBtn.disabled, true);
+  stepHost.remove();
+
+  // P1-06 & P1-12: Modal sizing tiers, header/footer, Escape closes nested dropdown first, focus trap & restore
+  const triggerBtn = doc.getElementById('deckOpenNetworkBtn');
+  triggerBtn.focus();
+  assert.equal(doc.activeElement, triggerBtn);
+
+  openFormModal({
+    title: 'Tier Check',
+    size: 'lg',
+    renderContent: (body) => {
+      body.innerHTML = `
+        <select class="rj-select" id="modalTestSel">
+          <option value="a">Alpha</option>
+          <option value="b">Beta</option>
+        </select>
+        <input class="field-input" id="modalTestInput" type="text" />
+      `;
+      CustomSelect.initAll(body);
+    },
+    onSubmit: async () => true
+  });
+
+  const modalBackdrop = doc.querySelector('.rc-modal-backdrop');
+  assert.ok(modalBackdrop);
+  assert.ok(modalBackdrop.querySelector('.rc-modal--lg'));
+  assert.ok(modalBackdrop.querySelector('.rc-modal-header'));
+  assert.ok(modalBackdrop.querySelector('.rc-modal-body'));
+  assert.ok(modalBackdrop.querySelector('.rc-modal-footer'));
+  assert.ok(modalBackdrop.querySelector('.rc-modal-close'));
+  assert.ok(modalBackdrop.contains(doc.activeElement), 'Initial focus should enter modal');
+
+  // Escape closes nested CustomSelect before closing modal
+  const modalSel = doc.getElementById('modalTestSel');
+  CustomSelect.open(modalSel);
+  assert.equal(CustomSelect.hasOpen(), true);
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
+  assert.equal(CustomSelect.hasOpen(), false);
+  assert.ok(doc.querySelector('.rc-modal-backdrop'), 'Modal should remain open after closing dropdown');
+
+  // Shift+Tab from first focusable wraps to last; initial focus lands inside body instead of close X
+  assert.equal(doc.activeElement, modalBackdrop.querySelector('.rj-select-trigger'));
+  const closeX = modalBackdrop.querySelector('.rc-modal-close');
+  closeX.focus();
+  doc.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true, preventDefault() {} });
+  assert.equal(doc.activeElement, modalBackdrop.querySelector('[data-action="submit"]'));
+
+  // Escape now closes modal and restores focus to triggerBtn
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
+  assert.equal(doc.querySelector('.rc-modal-backdrop'), null);
+  assert.equal(doc.activeElement, triggerBtn);
+
+  // P1-04, P1-07, P2G-04: CSS static check for motion keyframes, solid overlay scrim, scrollbars, user-select, and reduced-motion
+  const resetCss = fs.readFileSync(path.resolve('frontend/styles/reset.css'), 'utf8');
+  const compCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  assert.ok(resetCss.includes('::-webkit-scrollbar'));
+  assert.ok(resetCss.includes('user-select: text'));
+  assert.ok(compCss.includes('background: var(--bg-overlay);'));
+  assert.equal(compCss.includes('backdrop-filter: blur(4px)'), false);
+  assert.ok(compCss.includes('@keyframes rcModalBackdropIn'));
+  assert.ok(compCss.includes('@keyframes rcModalPanelIn'));
+  assert.ok(compCss.includes('@keyframes rjToastSlideIn'));
+  assert.ok(compCss.includes('@keyframes rjRouteFadeIn'));
+  assert.ok(compCss.includes('prefers-reduced-motion: reduce'));
+});
+
+test('2.0c concurrency: fetchSeq rejects stale snapshots, live modals update & guard superseded, LIFO Escape, renderContent throw cleanup, and Settings autosave races', async () => {
+  const { doc, pushListeners } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { flushPendingSettingsSaves } = await import('../../frontend/services/settings_autosave.js');
+  const { bumpSliceSeq, commitSliceIfCurrent, getState, nextSliceSeq, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P2R-03: Out-of-order fetchSeq rejects stale snapshot without overwriting newer connected state.
+  const staleSeq = nextSliceSeq('deckSnapshot');
+  const freshSeq = bumpSliceSeq('deckSnapshot');
+  const connectedSnap = {
+    ...getState().deckSnapshot,
+    routeGlobal: { scopeId: 'global', phase: 'connected', label: 'SG Proton', exitIp: '198.51.100.1', error: null }
+  };
+  assert.equal(commitSliceIfCurrent('deckSnapshot', freshSeq, connectedSnap), true);
+  const staleBlockedSnap = {
+    ...getState().deckSnapshot,
+    routeGlobal: { scopeId: 'global', phase: 'off', label: 'Blocked', error: null }
+  };
+  assert.equal(commitSliceIfCurrent('deckSnapshot', staleSeq, staleBlockedSnap), false);
+  assert.equal(getState().deckSnapshot.routeGlobal.phase, 'connected');
+
+  // P2R-04 & P2R-05: Open Network Drawer updates live on deckSnapshot change while keeping Quick Import text,
+  // and superseded: true does not show error toast or close modal.
+  const origConnectGlobal = globalThis.rjMusmul.network.connectGlobal;
+  let resolveSuperseded;
+  globalThis.rjMusmul.network.connectGlobal = () =>
+    new Promise((resolve) => {
+      resolveSuperseded = () => resolve({ scopeId: 'global', phase: 'failed', error: null, superseded: true });
+    });
+
+  doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+  const quickToggle = doc.getElementById('drawerQuickImportToggleBtn');
+  if (doc.getElementById('drawerQuickImportBody').hidden) {
+    quickToggle.dispatchEvent({ type: 'click' });
+  }
+  doc.getElementById('drawerWgLabel').value = 'Unsaved Draft';
+  setState({
+    deckSnapshot: {
+      ...getState().deckSnapshot,
+      routeGlobal: { scopeId: 'global', phase: 'off', label: 'Blocked', error: 'Route dropped' }
+    }
+  });
+  assert.ok(doc.getElementById('drawerGlobalMeta').textContent.includes('Route dropped'));
+  assert.equal(doc.getElementById('drawerWgLabel').value, 'Unsaved Draft');
+
+  const connectBtn = doc.querySelector('[data-connect]');
+  connectBtn.dispatchEvent({ type: 'click' });
+  const liveConnectBtn = doc.querySelector('[data-connect]');
+  assert.equal(liveConnectBtn.disabled, true);
+  assert.equal(liveConnectBtn.textContent, 'Connecting...');
+  resolveSuperseded();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(doc.querySelector('.rc-modal-backdrop'), 'Superseded call should not close drawer');
+  assert.equal(doc.body.textContent.includes('Verification failed'), false);
+  globalThis.rjMusmul.network.connectGlobal = origConnectGlobal;
+
+  // P2R-10 & P2R-11: Nested modal LIFO Escape closes only topmost modal; navigateTo closes modals; renderContent throw cleans overlayCount.
+  const startOverlay = getState().overlayCount;
+  openFormModal({
+    title: 'Second Modal',
+    size: 'sm',
+    onOpenChange: (open) => setState({ overlayCount: Math.max(0, getState().overlayCount + (open ? 1 : -1)) }),
+    renderContent: (body) => {
+      body.textContent = 'Top modal';
+    }
+  });
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 2);
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} });
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 1);
+
+  const beforeThrowOverlay = getState().overlayCount;
+  assert.throws(() => {
+    openFormModal({
+      title: 'Broken Modal',
+      size: 'sm',
+      onOpenChange: (open) => setState({ overlayCount: Math.max(0, getState().overlayCount + (open ? 1 : -1)) }),
+      renderContent: () => {
+        throw new Error('boom');
+      }
+    });
+  }, /boom/);
+  assert.equal(getState().overlayCount, beforeThrowOverlay);
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 1);
+
+  // navigateTo closes open Deck modals cleanly.
+  navigateTo('settings');
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 0);
+  closeAllModals({ immediate: true });
+  assert.equal(startOverlay >= 0, true);
+
+  // P2R-11: Switching CustomSelect A -> B never drops overlayCount to 0.
+  const selA = doc.createElement('select');
+  selA.innerHTML = '<option value="1">One</option>';
+  const selB = doc.createElement('select');
+  selB.innerHTML = '<option value="2">Two</option>';
+  const host = doc.createElement('div');
+  host.appendChild(selA);
+  host.appendChild(selB);
+  doc.body.appendChild(host);
+  const deltaLog = [];
+  CustomSelect.enhance(selA, { onOpenChange: (open) => deltaLog.push(open ? 1 : -1) });
+  CustomSelect.enhance(selB, { onOpenChange: (open) => deltaLog.push(open ? 1 : -1) });
+  CustomSelect.open(selA);
+  CustomSelect.open(selB);
+  assert.deepEqual(deltaLog, [1, 1, -1]);
+  CustomSelect.destroy(selA);
+  CustomSelect.destroy(selB);
+  host.remove();
+
+  // P2R-09: Settings auto-save keeps settingsDirty true when a second edit arrives in flight,
+  // merges pending patch over background pushes, and forwards { keepalive: true } on flush.
+  const origUpdateSettings = globalThis.rjMusmul.settings.update;
+  let updateCallCount = 0;
+  let releaseFirstSave;
+  const savedPayloads = [];
+  globalThis.rjMusmul.settings.update = (patch) => {
+    updateCallCount += 1;
+    savedPayloads.push(patch);
+    if (updateCallCount === 1) {
+      return new Promise((resolve) => {
+        releaseFirstSave = () =>
+          resolve({
+            ...(getState().settingsData || {}),
+            autoSleepMinutes: patch.autoSleepMinutes ?? 30
+          });
+      });
+    }
+    return Promise.resolve({
+      ...(getState().settingsData || {}),
+      ...patch
+    });
+  };
+
+  setState({ settingsPendingPatch: null, settingsDirty: false, settingsTab: 'workspace' });
+  navigateTo('settings');
+  const sleepInput = doc.getElementById('setAutoSleepInput');
+  sleepInput.value = '45';
+  sleepInput.dispatchEvent({ type: 'change' });
+  assert.equal(getState().settingsDirty, true);
+
+  // Flush first edit (in flight).
+  const firstFlush = flushPendingSettingsSaves();
+  await new Promise((r) => setTimeout(r, 10));
+  // Edit hotkey while first updateSettings is still in flight.
+  const hkSelect = doc.getElementById('setHotkeySelect');
+  hkSelect.value = 'alt+v';
+  hkSelect.dispatchEvent({ type: 'change' });
+
+  // Background deckChanged push arrives with old settings; pending patch must survive.
+  pushListeners.get('rjmm:deckChanged')({ reason: 'radar', ts: 2 });
+  await new Promise((r) => setTimeout(r, 10));
+  releaseFirstSave();
+  await firstFlush;
+  await new Promise((r) => setTimeout(r, 460));
+  assert.equal(getState().settingsData.autoSleepMinutes, 45);
+  assert.equal(getState().settingsData.globalHotkey, 'alt+v');
+  assert.equal(getState().settingsPendingPatch, null);
+  assert.equal(getState().settingsDirty, false);
+  assert.equal(savedPayloads.some((p) => p.globalHotkey === 'alt+v'), true);
+
+  globalThis.rjMusmul.settings.update = origUpdateSettings;
+  setState({ settingsPendingPatch: null, settingsDirty: false });
+  navigateTo('deck');
+});
+
+test('2.0d visual craft & animation fixes: easing split, drawer, keyed tabs/chevrons, phaseTone, active profile rows, contrast, variable fonts, toast cap/dedup, and shell icons', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { showToast, dismissToast } = await import('../../frontend/components/toast.js');
+  const { phaseTone, phaseBadgeClass, formatGlobalSettingsStatus, isActiveGlobalProfile } =
+    await import('../../frontend/components/route_status.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P2U-12: index.html delegates shell icons to icons.js
+  assert.ok(doc.getElementById('navDeckBtn').innerHTML.includes('<svg'));
+  assert.ok(doc.getElementById('winCloseBtn').innerHTML.includes('<svg'));
+  assert.equal(/<svg/.test(INDEX_HTML), false, 'index.html should hydrate SVGs from icons.js');
+
+  // P2G-01, P2G-02, P2G-04, P2G-10, P2U-03, P2U-06, P2U-10, P2U-11 CSS checks
+  const tokensCss = fs.readFileSync(path.resolve('frontend/styles/tokens.css'), 'utf8');
+  const resetCss = fs.readFileSync(path.resolve('frontend/styles/reset.css'), 'utf8');
+  const compCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  const controlsJs = fs.readFileSync(path.resolve('frontend/components/custom_controls.js'), 'utf8');
+
+  assert.ok(tokensCss.includes('--ease-med: cubic-bezier'));
+  assert.ok(tokensCss.includes('--ease-out: cubic-bezier'));
+  assert.equal(compCss.includes('var(--transition-med)'), false, 'animation must use duration-free easing token');
+  assert.ok(compCss.includes('animation-delay: 0ms !important;'));
+  assert.ok(compCss.includes('.deck-zoom-btn:active:not(:disabled)'));
+  assert.ok(compCss.includes('pointer-events: none;'));
+  assert.ok(compCss.includes('color: var(--btn-primary-fg);'));
+  assert.ok(tokensCss.includes('--btn-primary-bg: #ffffff;'));
+  assert.ok(tokensCss.includes('--btn-primary-fg: #07080a;'));
+  assert.ok(compCss.includes('background: var(--bg-surface);'));
+  assert.ok(compCss.includes('z-index: 80;'));
+  assert.ok(compCss.includes('z-index: 200;'));
+  assert.ok(compCss.includes('z-index: 220;'));
+  assert.ok(compCss.includes('z-index: 300;'));
+  assert.ok(controlsJs.includes('new WeakMap()'));
+  assert.ok(resetCss.includes('::selection'));
+  assert.ok(pagesCss.includes('.deck-route-title-text'));
+  assert.ok(pagesCss.includes(".deck-folder-toggle[aria-expanded='true'] .deck-folder-chevron"));
+  assert.ok(pagesCss.includes('margin-top: 0;'));
+  assert.equal(pagesCss.includes('.deck-folder-items {\n    display: flex;\n    flex-direction: column;\n    gap: 3px;\n    animation:'), false);
+
+  // P2U-05: True variable offline WOFF2 fonts with fvar table index 47
+  const fontFiles = fs.readdirSync(path.resolve('frontend/assets/fonts'));
+  assert.deepEqual(
+    fontFiles.sort(),
+    ['inter-var.woff2', 'jetbrains-mono-var.woff2', 'plus-jakarta-sans-var.woff2']
+  );
+  for (const fname of fontFiles) {
+    const buf = fs.readFileSync(path.resolve('frontend/assets/fonts', fname));
+    assert.equal(buf.subarray(0, 4).toString('ascii'), 'wOF2');
+    const numTables = buf.readUInt16BE(12);
+    let off = 48;
+    let hasFvar = false;
+    for (let i = 0; i < numTables; i += 1) {
+      const flag = buf[off++];
+      const idx = flag & 0x3f;
+      if (idx === 47) hasFvar = true;
+      if (idx === 63) off += 4;
+      while (buf[off++] & 0x80) {}
+      if ((idx === 10 || idx === 11) && ((flag >> 6) & 3) === 0) {
+        while (buf[off++] & 0x80) {}
+      }
+    }
+    assert.equal(hasFvar, true, `${fname} must be a variable font with fvar table`);
+  }
+
+  // P2U-01 & P2U-02: Shared route phase helpers
+  assert.equal(phaseTone('connected'), 'ok');
+  assert.equal(phaseTone('connecting'), 'warn');
+  assert.equal(phaseTone('off'), 'err');
+  assert.equal(phaseBadgeClass('connecting'), 'badge badge--warn');
+  assert.equal(formatGlobalSettingsStatus({ phase: 'connecting', label: 'SG Proton' }).dotClass, 'status-dot status-dot--warn');
+  assert.equal(isActiveGlobalProfile({ id: 'p1', label: 'SG Proton' }, { phase: 'connected', profileId: 'p1', label: 'SG Proton' }), true);
+  assert.equal(isActiveGlobalProfile({ id: 'p2', label: 'JP' }, { phase: 'connected', profileId: 'p1', label: 'SG Proton' }), false);
+
+  // P2G-05 & P2G-06: In-place Deck tab switch preserves #deckLayout; keyed folder keeps element identity & single rotating chevron
+  const layoutEl = doc.getElementById('deckLayout');
+  const folderEl = doc.querySelector('[data-folder-id="f1"]');
+  assert.ok(folderEl);
+  doc.getElementById('deckTabProjects').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('deckLayout'), layoutEl);
+  assert.equal(doc.getElementById('deckFilterRow').hidden, true);
+  assert.ok(doc.getElementById('deckAddProjectBtn'));
+  doc.getElementById('deckTabAccounts').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('deckLayout'), layoutEl);
+  assert.ok(doc.getElementById('deckAddAccountBtn'));
+  const chevronAfter = doc.querySelector('[data-folder-id="f1"] .deck-folder-chevron');
+  assert.ok(chevronAfter && chevronAfter.innerHTML.includes('m9 18 6-6-6-6'));
+
+  // P2G-07: CustomSelect clears maxHeight on close
+  const tempSel = doc.createElement('select');
+  tempSel.innerHTML = '<option value="a">A</option><option value="b">B</option>';
+  const tempHost = doc.createElement('div');
+  tempHost.appendChild(tempSel);
+  doc.body.appendChild(tempHost);
+  const csInst = CustomSelect.enhance(tempSel);
+  CustomSelect.open(tempSel);
+  CustomSelect.close(tempSel);
+  assert.equal(csInst.dropdown.style.maxHeight, '');
+  CustomSelect.destroy(tempSel);
+  tempHost.remove();
+
+  // P2G-03: Modal exit keeps CustomSelect mounted until animationend/finalize; docked drawer variant renders cleanly
+  const prevGetComputed = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible' });
+  try {
+    doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+    assert.ok(doc.querySelector('.rc-modal-backdrop--drawer'));
+    assert.ok(doc.querySelector('.rc-modal--drawer'));
+    assert.ok(doc.getElementById('drawerQuickImportToggleBtn'));
+    doc.querySelector('.rc-modal-close').dispatchEvent({ type: 'click' });
+    closeAllModals({ immediate: true });
+
+    // Atomic modal-to-modal handoff on Delete Account never dips overlayCount to 0
+    const optBtn = doc.querySelectorAll('[data-account-id="a1"] .deck-account-actions button')[2];
+    const overlayHistory = [];
+    const { subscribe } = await import('../../frontend/state.js');
+    const unsubOv = subscribe((s) => overlayHistory.push(s.overlayCount));
+    optBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    doc.getElementById('deleteAccBtn').dispatchEvent({ type: 'click' });
+    unsubOv();
+    assert.equal(overlayHistory.includes(0), false, `overlayCount dipped to 0 during handoff: ${JSON.stringify(overlayHistory)}`);
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.getComputedStyle = prevGetComputed;
+  }
+
+  // P2G-03: Closing a modal with a CustomSelect keeps its wrapper until finalizeClose
+  closeAllModals({ immediate: true });
+  const closeModal = openFormModal({
+    title: 'Exit Check',
+    size: 'sm',
+    renderContent: (body) => {
+      body.innerHTML = '<select class="rj-select" id="exitSel"><option value="1">One</option></select>';
+      CustomSelect.initAll(body);
+    },
+    onSubmit: async () => true
+  });
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible' });
+  try {
+    closeModal();
+    const closingBackdrops = doc.querySelectorAll('.rc-modal-backdrop.is-closing');
+    const closingBackdrop = closingBackdrops[closingBackdrops.length - 1];
+    assert.ok(closingBackdrop);
+    assert.ok(closingBackdrop.querySelector('.rj-select-wrapper'), 'CustomSelect should survive exit animation');
+    closeModal({ immediate: true });
+    assert.equal(doc.querySelector('.rc-modal-backdrop'), null);
+  } finally {
+    globalThis.getComputedStyle = prevGetComputed;
+  }
+
+  // P2G-09: Structured toast with icon/title/message/close, dedup, and max cap of 4
+  const toastRegion = doc.getElementById('toastRegion');
+  toastRegion.innerHTML = '';
+  const t1 = showToast('Alpha', 'ok');
+  const t1Dup = showToast('Alpha', 'ok');
+  assert.equal(t1, t1Dup, 'Duplicate active toast should be deduplicated');
+  assert.ok(t1.querySelector('.toast-icon'));
+  assert.ok(t1.querySelector('.toast-title'));
+  assert.ok(t1.querySelector('.toast-message'));
+  assert.ok(t1.querySelector('.toast-close'));
+  showToast('Beta', 'info');
+  showToast('Gamma', 'warn');
+  showToast('Delta', 'err');
+  showToast('Epsilon', 'info');
+  assert.equal(toastRegion.querySelectorAll('.toast').length, 4, 'Toast stack must cap at 4');
+  for (const el of [...toastRegion.children]) {
+    dismissToast(el, { immediate: true });
+  }
+
+  // P2U-02, P2U-08, P2U-09, P2G-08: Connected Settings row, no orphaned disconnect, scoped autosave badge, inline Backup buttons
+  setState({
+    deckSnapshot: {
+      ...getState().deckSnapshot,
+      routeGlobal: {
+        scopeId: 'global',
+        phase: 'connected',
+        profileId: 'p1',
+        label: 'SG Proton',
+        exitIp: '198.51.100.1',
+        error: null
+      }
+    },
+    settingsTab: 'network'
+  });
+  navigateTo('settings');
+  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+  assert.equal(doc.getElementById('settingsGlobalDisconnectWrap'), null);
+  assert.ok(doc.querySelector('.profile-row.is-connected'));
+  assert.ok(doc.querySelector('.profile-row.is-connected [data-disconnect]'));
+  assert.equal(doc.getElementById('setImportWgBtn').classList.contains('btn--primary'), true);
+
+  doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, false);
+
+  doc.querySelector('[data-settings-tab="backup"]').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+  assert.equal(doc.getElementById('exportBackupBtn').textContent.trim(), 'Export Backup');
+  assert.equal(doc.getElementById('importBackupBtn').textContent.trim(), 'Import Backup');
+
+  // P2G-08: In-flight Install Xray button survives background settings live patch
+  doc.querySelector('[data-settings-tab="network"]').dispatchEvent({ type: 'click' });
+  let releaseInstall;
+  const origInstall = globalThis.rjMusmul.network.installXray;
+  globalThis.rjMusmul.network.installXray = () =>
+    new Promise((resolve) => {
+      releaseInstall = () => resolve({ installed: true, version: 'v26.11.9' });
+    });
+  doc.getElementById('installXrayBtn').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('installXrayBtn').disabled, true);
+  const { patchSettingsLiveStatus } = await import('../../frontend/pages/settings.js');
+  patchSettingsLiveStatus(getState().status, getState().deckSnapshot, getState().settingsData);
+  assert.equal(doc.getElementById('installXrayBtn').disabled, true);
+  assert.ok(doc.getElementById('installXrayBtn').textContent.includes('Installing Xray'));
+  releaseInstall();
+  await new Promise((r) => setTimeout(r, 20));
+  globalThis.rjMusmul.network.installXray = origInstall;
+  navigateTo('deck');
 });

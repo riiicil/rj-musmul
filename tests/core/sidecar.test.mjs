@@ -7,17 +7,21 @@ import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import {
+  SidecarAbortedError,
   SidecarHashMismatchError,
   SidecarManager,
   SidecarStartError,
   buildSidecarEnv,
   cleanupOrphanSidecars,
   cleanupStaleConfigs,
+  extractZipEntry as extractSidecarZipEntry,
   freePort,
+  installXrayBinary,
   sanitizeFirstLine,
   verifyBinarySha256,
   writeSecretConfig
 } from '../../electron/dist/network/sidecarManager.js';
+import { readPickedTextFile } from '../../electron/dist/network/filePicker.js';
 import { HybridNetworkRouter } from '../../electron/dist/network/hybridRouter.js';
 import { WIREPROXY_ASSETS, WIREPROXY_VERSION } from '../../scripts/fetch-wireproxy.mjs';
 import { XRAY_ASSETS, XRAY_VERSION, extractZipEntry } from '../../scripts/fetch-xray.mjs';
@@ -374,5 +378,346 @@ test('HybridNetworkRouter enforces fail-closed IP proof, opt-in direct, stale ge
   } finally {
     await router.shutdown();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readPickedTextFile reads valid text without exposing path and rejects empty, oversized, and binary files', () => {
+  const dir = makeTempDir('rjmm-picker-');
+  try {
+    const validPath = path.join(dir, 'sg-proton-01.conf');
+    fs.writeFileSync(validPath, '[Interface]\nPrivateKey = AAAA\n', 'utf8');
+    const picked = readPickedTextFile(validPath);
+    assert.equal(picked.fileName, 'sg-proton-01.conf');
+    assert.equal(picked.suggestedLabel, 'sg-proton-01');
+    assert.ok(picked.content.includes('PrivateKey = AAAA'));
+    assert.equal('filePath' in picked, false);
+    assert.equal('path' in picked, false);
+
+    const emptyPath = path.join(dir, 'empty.conf');
+    fs.writeFileSync(emptyPath, '', 'utf8');
+    assert.throws(() => readPickedTextFile(emptyPath), /empty/i);
+
+    const bigPath = path.join(dir, 'big.conf');
+    fs.writeFileSync(bigPath, 'a'.repeat(70 * 1024), 'utf8');
+    assert.throws(() => readPickedTextFile(bigPath), /limit/i);
+
+    const binPath = path.join(dir, 'bin.key');
+    fs.writeFileSync(binPath, Buffer.from([0x00, 0x01, 0x02]));
+    assert.throws(() => readPickedTextFile(binPath), /binary/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('installXrayBinary verifies archive SHA-256, rejects mismatches, and extracts exe with sidecar digest', async () => {
+  const dir = makeTempDir('rjmm-xray-install-');
+  try {
+    const mockExe = 'fake-xray-binary-content';
+    const zipBuf = makeMockZip('xray.exe', mockExe, 8);
+    assert.equal(extractSidecarZipEntry(zipBuf, 'xray.exe').toString('utf8'), mockExe);
+
+    const zipSha = crypto.createHash('sha256').update(zipBuf).digest('hex');
+    const exeSha = crypto.createHash('sha256').update(mockExe).digest('hex');
+
+    await assert.rejects(
+      () =>
+        installXrayBinary(dir, {
+          platform: 'win32',
+          arch: 'x64',
+          expectedArchiveSha256: '0'.repeat(64),
+          fetchFn: async () => new Response(zipBuf, { status: 200 })
+        }),
+      SidecarHashMismatchError
+    );
+    assert.equal(fs.existsSync(path.join(dir, 'xray.exe')), false);
+
+    const installed = await installXrayBinary(dir, {
+      platform: 'win32',
+      arch: 'x64',
+      expectedArchiveSha256: zipSha,
+      fetchFn: async () => new Response(zipBuf, { status: 200 })
+    });
+    assert.equal(installed.exe, 'xray.exe');
+    assert.equal(installed.sha256, exeSha);
+    assert.equal(installed.source, 'local');
+    assert.equal(fs.readFileSync(path.join(dir, 'xray.exe'), 'utf8'), mockExe);
+    assert.equal(
+      fs.readFileSync(path.join(dir, 'xray.exe.sha256'), 'utf8').trim(),
+      `${exeSha}  xray.exe`
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('2.0c: cleanupOrphanSidecars preserves excluded active sidecar ledger and config files', async () => {
+  const dir = makeTempDir('rjmm-sidecar-active-cleanup-');
+  const runtimeDir = path.join(dir, 'runtime');
+  const toolsDir = path.join(dir, 'tools');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.mkdirSync(toolsDir, { recursive: true });
+
+  const staleCfg = path.join(runtimeDir, 'wireproxy-stale.conf');
+  fs.writeFileSync(staleCfg, 'stale-secret', 'utf8');
+  const orphanEntry = {
+    id: 'orphan-1',
+    kind: 'wireproxy',
+    pid: 4444,
+    exe: 'C:\\app\\wireproxy.exe',
+    configPath: staleCfg,
+    startedAt: 1
+  };
+  fs.writeFileSync(path.join(runtimeDir, 'sidecars.json'), JSON.stringify([orphanEntry]));
+
+  const mockScript = path.join(dir, 'hold.cjs');
+  fs.writeFileSync(mockScript, 'setTimeout(() => {}, 60000);', 'utf8');
+
+  const killed = [];
+  const manager = new SidecarManager({
+    runtimeDir,
+    localToolsDir: toolsDir,
+    healthCheckFn: async () => true,
+    processPathFn: async (pid) => (pid === 4444 ? 'c:\\app\\wireproxy.exe' : null),
+    terminateFn: (pid) => {
+      killed.push(pid);
+    },
+    spawnFn: (_bin, _args, options) => spawn(process.execPath, [mockScript], options)
+  });
+
+  try {
+    const activeHandle = await manager.startWireproxy('[Interface]\n', {
+      binaryPath: process.execPath,
+      socksPort: await freePort(),
+      healthPort: await freePort(),
+      timeoutMs: 3000
+    });
+    // Rewrite ledger to contain both stale orphan and active entry.
+    const activeEntry = manager.listActive()[0];
+    fs.writeFileSync(
+      path.join(runtimeDir, 'sidecars.json'),
+      JSON.stringify([orphanEntry, activeEntry])
+    );
+
+    const res = await manager.cleanupOrphans();
+    assert.deepEqual(killed, [4444]);
+    assert.equal(res.killed, 1);
+    assert.equal(fs.existsSync(staleCfg), false);
+    assert.equal(fs.existsSync(activeHandle.configPath), true);
+    const remaining = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'sidecars.json'), 'utf8'));
+    assert.deepEqual(
+      remaining.map((e) => e.id),
+      [activeEntry.id]
+    );
+
+    await activeHandle.stop();
+    assert.equal(fs.existsSync(activeHandle.configPath), false);
+  } finally {
+    await manager.stopAll();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('2.0c: SidecarManager registers in-flight child immediately and aborts cleanly via AbortSignal', async () => {
+  const dir = makeTempDir('rjmm-sidecar-abort-');
+  const runtimeDir = path.join(dir, 'runtime');
+  const toolsDir = path.join(dir, 'tools');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.mkdirSync(toolsDir, { recursive: true });
+
+  const mockScript = path.join(dir, 'slow.cjs');
+  fs.writeFileSync(mockScript, 'setTimeout(() => {}, 60000);', 'utf8');
+
+  let seenActiveDuringReady = 0;
+  let seenLedgerDuringReady = 0;
+  const controller = new AbortController();
+  const terminated = [];
+
+  const manager = new SidecarManager({
+    runtimeDir,
+    localToolsDir: toolsDir,
+    healthCheckFn: async () => {
+      seenActiveDuringReady = manager.listActive().length;
+      const ledger = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'sidecars.json'), 'utf8'));
+      seenLedgerDuringReady = ledger.length;
+      controller.abort();
+      return false;
+    },
+    terminateFn: (pid) => {
+      terminated.push(pid);
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        // Ignore already-dead process.
+      }
+    },
+    spawnFn: (_bin, _args, options) => spawn(process.execPath, [mockScript], options)
+  });
+
+  try {
+    const sp = await freePort();
+    const hp = await freePort();
+    await assert.rejects(
+      () =>
+        manager.startWireproxy('[Interface]\n', {
+          binaryPath: process.execPath,
+          socksPort: sp,
+          healthPort: hp,
+          timeoutMs: 10_000,
+          signal: controller.signal
+        }),
+      (err) => err instanceof SidecarAbortedError && err.aborted === true
+    );
+    assert.equal(seenActiveDuringReady, 1);
+    assert.equal(seenLedgerDuringReady, 1);
+    assert.equal(manager.listActive().length, 0);
+    assert.equal(fs.existsSync(path.join(runtimeDir, 'sidecars.json')), false);
+    assert.equal(terminated.length, 1);
+  } finally {
+    await manager.stopAll();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('2.0c: HybridNetworkRouter guards stale checkHealth, runs parallel direct probe, retries cold probe, and returns superseded', async () => {
+  const priv = 'uCTIK+56CPyCvwJxmU5dBfuyJvPuSXAq1FzHdnIxe1Q=';
+  const pub = 'QP+A67Z2UBrMgvNIdHv8gPel5URWNLS4B3ZQ2hQIZlg=';
+  const wgConf = `[Interface]\nPrivateKey = ${priv}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = ${pub}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.159.157.131:51820\n`;
+
+  let nextId = 1;
+  const events = [];
+  const handles = [];
+  let directProbeStarted = false;
+  let sidecarSawDirectInFlight = false;
+  let resolveSlowStart = null;
+  let slowFirstStart = false;
+  let releaseStalePong = null;
+  let stalePongEnabled = false;
+  let forwarderProbeCount = 0;
+  let transientNulls = 2;
+
+  const fakeSidecars = {
+    async startWireproxy(_conf, opts) {
+      const id = `wp-${nextId++}`;
+      if (slowFirstStart) {
+        slowFirstStart = false;
+        await new Promise((resolve) => {
+          resolveSlowStart = resolve;
+          opts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      }
+      if (directProbeStarted) {
+        sidecarSawDirectInFlight = true;
+      }
+      let exited = false;
+      const handle = {
+        id,
+        kind: 'wireproxy',
+        pid: 5000 + nextId,
+        socksPort: opts?.socksPort ?? 10888,
+        configPath: '',
+        processExited: () => exited,
+        pongReady: async () => {
+          if (id === 'wp-1' && stalePongEnabled) {
+            return await new Promise((resolve) => {
+              releaseStalePong = () => resolve(false);
+            });
+          }
+          return true;
+        },
+        stop: async () => {
+          exited = true;
+        }
+      };
+      handles.push(handle);
+      return handle;
+    },
+    async stopAll() {}
+  };
+
+  let probeExitIp = '198.51.100.50';
+  const router = new HybridNetworkRouter({
+    sidecars: fakeSidecars,
+    probeRetryDelaysMs: [5, 5],
+    prober: {
+      probeDirectIp: async () => {
+        directProbeStarted = true;
+        await new Promise((r) => setTimeout(r, 15));
+        return '203.0.113.10';
+      },
+      probeThroughForwarder: async () => {
+        forwarderProbeCount += 1;
+        if (transientNulls > 0) {
+          transientNulls -= 1;
+          return null;
+        }
+        return probeExitIp;
+      }
+    }
+  });
+  router.onStatusChange((status) => events.push({ phase: status.phase, exitIp: status.exitIp, label: status.label }));
+
+  try {
+    const acc = makeFakeSession();
+    let sawConnectedDuringPin = false;
+    const origSetProxy = acc.setProxy.bind(acc);
+    acc.setProxy = async (cfg) => {
+      if (cfg.proxyRules.startsWith('socks5://')) {
+        sawConnectedDuringPin = router.getStatus('global').phase === 'connected';
+      }
+      await origSetProxy(cfg);
+    };
+    await router.registerAccountSession('a1', acc, 'global_vpn');
+
+    // Parallel direct probe + retry on transient nulls + session pinned BEFORE phase flips connected.
+    const ok1 = await router.connectGlobal({
+      kind: 'wireguard',
+      profileId: 'p1',
+      label: 'First WG',
+      confText: wgConf,
+      countryHint: 'SG'
+    });
+    assert.equal(ok1.phase, 'connected');
+    assert.equal(sidecarSawDirectInFlight, true);
+    assert.equal(forwarderProbeCount, 3);
+    assert.equal(sawConnectedDuringPin, false);
+
+    // Stale checkHealth started against wp-1 must NOT drop newly connected wp-2.
+    stalePongEnabled = true;
+    const staleHealthPromise = router.checkHealth('global');
+    await new Promise((r) => setTimeout(r, 10));
+    const dupHealth = await router.checkHealth('global');
+    assert.equal(dupHealth, 'keep');
+
+    const ok2 = await router.connectGlobal({
+      kind: 'wireguard',
+      profileId: 'p2',
+      label: 'Second WG',
+      confText: wgConf,
+      countryHint: 'JP'
+    });
+    assert.equal(ok2.phase, 'connected');
+    assert.equal(ok2.label, 'Second WG');
+
+    releaseStalePong?.();
+    assert.equal(await staleHealthPromise, 'keep');
+    assert.equal(router.getStatus('global').phase, 'connected');
+    assert.equal(router.getStatus('global').label, 'Second WG');
+
+    // Preempted connectGlobal returns superseded: true.
+    slowFirstStart = true;
+    const preemptedPromise = router.connectGlobal({
+      kind: 'wireguard',
+      profileId: 'p3',
+      label: 'Slow WG',
+      confText: wgConf
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    await router.disconnectScope('global');
+    resolveSlowStart?.();
+    const preempted = await preemptedPromise;
+    assert.equal(preempted.superseded, true);
+    assert.equal(router.getStatus('global').phase, 'failed');
+  } finally {
+    await router.shutdown();
   }
 });

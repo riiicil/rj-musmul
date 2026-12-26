@@ -1,6 +1,10 @@
-import { openNetworkDrawerModal, renderDeckPage } from './pages/deck.js';
-import { renderSettingsPage } from './pages/settings.js';
-import { navigateTo, registerRoute, rerenderCurrentRoute } from './router.js';
+import { CustomSelect } from './components/custom_select.js';
+import { ICONS } from './components/icons.js';
+import { phaseDotClass } from './components/route_status.js';
+import { showToast } from './components/toast.js';
+import { openNetworkDrawerModal, patchDeckLive, renderDeckPage } from './pages/deck.js';
+import { patchSettingsLiveStatus, renderSettingsPage } from './pages/settings.js';
+import { navigateTo, registerRoute, rerenderCurrentRoute, setModalOverlayDelta } from './router.js';
 import {
   activateAccount,
   bindWindowControls,
@@ -9,21 +13,48 @@ import {
   fetchSettings,
   subscribeEvents
 } from './services/ipc_bridge.js';
-import { getState, setState } from './state.js';
+import { flushPendingSettingsSaves } from './services/settings_autosave.js';
+import {
+  bumpSliceSeq,
+  commitSliceIfCurrent,
+  getState,
+  nextSliceSeq,
+  setState,
+  subscribe
+} from './state.js';
 
-let keyHandlerBound = false;
-let hudRouteClickBound = false;
+let boundKeyDoc = null;
+let boundRoutePill = null;
+let boundUnloadWin = null;
 let unsubscribePush = null;
+let unsubscribeOverlay = null;
+let pendingLivePatch = false;
+let prevOverlayCount = 0;
+let pushRefreshScheduled = false;
+let pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
+let refreshEpoch = 0;
+
+function hydrateStaticIcons() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return;
+  }
+  for (const el of document.querySelectorAll('[data-icon]')) {
+    const key = el.getAttribute('data-icon');
+    if (key && ICONS[key]) {
+      el.innerHTML = ICONS[key];
+    }
+  }
+}
 
 function hudRouteMeta(status) {
   const phase = status?.routePhase || 'off';
   if (phase === 'connected') {
-    return { dot: 'status-dot status-dot--ok', label: status?.routeLabel || 'Connected' };
+    return { dot: phaseDotClass('connected'), label: status?.routeLabel || 'Connected' };
   }
   if (phase === 'connecting') {
-    return { dot: 'status-dot status-dot--warn', label: status?.routeLabel || 'Connecting...' };
+    return { dot: phaseDotClass('connecting'), label: status?.routeLabel || 'Connecting…' };
   }
-  return { dot: 'status-dot status-dot--err', label: status?.routeLabel || 'Blocked' };
+  return { dot: phaseDotClass('off'), label: status?.routeLabel || 'Blocked' };
 }
 
 export function updateHud(status) {
@@ -64,8 +95,8 @@ function bindNavigation() {
   }
 
   const routePill = document.getElementById('hudRoutePill');
-  if (routePill && !hudRouteClickBound) {
-    hudRouteClickBound = true;
+  if (routePill && boundRoutePill !== routePill) {
+    boundRoutePill = routePill;
     routePill.classList.add('status-pill--interactive');
     routePill.setAttribute('title', 'Open Network Route Drawer');
     routePill.addEventListener('click', () => {
@@ -73,8 +104,8 @@ function bindNavigation() {
     });
   }
 
-  if (!keyHandlerBound) {
-    keyHandlerBound = true;
+  if (boundKeyDoc !== document) {
+    boundKeyDoc = document;
     document.addEventListener('keydown', (event) => {
       if (!event.ctrlKey || event.shiftKey || event.altKey) {
         return;
@@ -89,11 +120,19 @@ function bindNavigation() {
         const accounts = getState().deckSnapshot?.accounts || [];
         if (accounts.length > 0 && accounts[index]) {
           event.preventDefault();
-          navigateTo('deck');
-          void activateAccount(accounts[index].id).then((next) => {
-            setState({ deckSnapshot: next });
-            rerenderCurrentRoute();
-          });
+          if (getState().route !== 'deck') {
+            navigateTo('deck');
+          }
+          const seq = nextSliceSeq('deckSnapshot');
+          void activateAccount(accounts[index].id)
+            .then((next) => {
+              if (commitSliceIfCurrent('deckSnapshot', seq, next) && getState().route === 'deck') {
+                applyLiveRoutePatch();
+              }
+            })
+            .catch((err) => {
+              showToast(String(err?.message || err), 'err');
+            });
           return;
         }
         if (event.key === '1') {
@@ -108,19 +147,150 @@ function bindNavigation() {
   }
 }
 
+export function applyLiveRoutePatch() {
+  const st = getState();
+  if (st.overlayCount > 0) {
+    pendingLivePatch = true;
+    return;
+  }
+  pendingLivePatch = false;
+  if (st.route === 'deck') {
+    if (!patchDeckLive(st.deckSnapshot, st)) {
+      rerenderCurrentRoute();
+    }
+    return;
+  }
+  if (st.route === 'settings') {
+    if (!patchSettingsLiveStatus(st.status, st.deckSnapshot, st.settingsData)) {
+      rerenderCurrentRoute();
+    }
+  }
+}
+
+function schedulePushRefresh({ status = false, deckSnapshot = false, settingsData = false }) {
+  pushRefreshNeeds.status = pushRefreshNeeds.status || status;
+  pushRefreshNeeds.deckSnapshot = pushRefreshNeeds.deckSnapshot || deckSnapshot;
+  pushRefreshNeeds.settingsData = pushRefreshNeeds.settingsData || settingsData;
+  if (pushRefreshScheduled) {
+    return;
+  }
+  pushRefreshScheduled = true;
+  const epoch = refreshEpoch;
+  Promise.resolve().then(() => {
+    pushRefreshScheduled = false;
+    if (epoch !== refreshEpoch) {
+      return;
+    }
+    const needs = { ...pushRefreshNeeds };
+    pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
+
+    const tasks = [];
+    if (needs.status) {
+      const seq = nextSliceSeq('status');
+      tasks.push(
+        fetchAppStatus()
+          .then((nextStatus) => {
+            if (epoch === refreshEpoch && commitSliceIfCurrent('status', seq, nextStatus)) {
+              updateHud(nextStatus);
+            }
+          })
+          .catch(() => undefined)
+      );
+    }
+    if (needs.deckSnapshot) {
+      const seq = nextSliceSeq('deckSnapshot');
+      tasks.push(
+        fetchDeckSnapshot()
+          .then((nextSnap) => {
+            if (epoch === refreshEpoch) {
+              commitSliceIfCurrent('deckSnapshot', seq, nextSnap);
+            }
+          })
+          .catch(() => undefined)
+      );
+    }
+    if (needs.settingsData) {
+      const seq = nextSliceSeq('settingsData');
+      tasks.push(
+        fetchSettings()
+          .then((nextSettings) => {
+            if (epoch === refreshEpoch) {
+              commitSliceIfCurrent('settingsData', seq, nextSettings);
+            }
+          })
+          .catch(() => undefined)
+      );
+    }
+    void Promise.all(tasks).then(() => {
+      if (epoch === refreshEpoch) {
+        applyLiveRoutePatch();
+      }
+    });
+  });
+}
+
 export async function bootstrapApp() {
+  refreshEpoch += 1;
+  pushRefreshScheduled = false;
+  pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
+  pendingLivePatch = false;
+
+  CustomSelect.setDefaultOverlayGuard((open) => {
+    void setModalOverlayDelta(open ? 1 : -1);
+  });
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && boundUnloadWin !== window) {
+    boundUnloadWin = window;
+    window.addEventListener('beforeunload', () => {
+      void flushPendingSettingsSaves({ keepalive: true, captureNow: true });
+    });
+  }
+  if (typeof unsubscribeOverlay === 'function') {
+    unsubscribeOverlay();
+  }
+  prevOverlayCount = getState().overlayCount;
+  let prevDeckSnap = getState().deckSnapshot;
+  let prevStatusSnap = getState().status;
+  let prevSettingsSnap = getState().settingsData;
+  unsubscribeOverlay = subscribe((st) => {
+    const nextOverlay = st.overlayCount;
+    if (
+      nextOverlay > 0 &&
+      (st.deckSnapshot !== prevDeckSnap ||
+        st.status !== prevStatusSnap ||
+        st.settingsData !== prevSettingsSnap)
+    ) {
+      pendingLivePatch = true;
+    }
+    prevDeckSnap = st.deckSnapshot;
+    prevStatusSnap = st.status;
+    prevSettingsSnap = st.settingsData;
+    if (prevOverlayCount > 0 && nextOverlay === 0 && pendingLivePatch) {
+      pendingLivePatch = false;
+      prevOverlayCount = nextOverlay;
+      applyLiveRoutePatch();
+      return;
+    }
+    prevOverlayCount = nextOverlay;
+  });
+
+  hydrateStaticIcons();
   registerRoute('deck', renderDeckPage);
   registerRoute('settings', renderSettingsPage);
   bindWindowControls();
   bindNavigation();
 
+  const statusSeq = nextSliceSeq('status');
+  const deckSeq = nextSliceSeq('deckSnapshot');
+  const settingsSeq = nextSliceSeq('settingsData');
   const [status, deckSnapshot, settingsData] = await Promise.all([
     fetchAppStatus(),
     fetchDeckSnapshot(),
     fetchSettings()
   ]);
-  setState({ status, deckSnapshot, settingsData });
-  updateHud(status);
+  commitSliceIfCurrent('status', statusSeq, status);
+  commitSliceIfCurrent('deckSnapshot', deckSeq, deckSnapshot);
+  commitSliceIfCurrent('settingsData', settingsSeq, settingsData);
+  updateHud(getState().status);
   navigateTo('deck');
 
   if (typeof unsubscribePush === 'function') {
@@ -139,26 +309,16 @@ export async function bootstrapApp() {
           hud?.globalPhase === 'connected'
             ? `${hud.countryHint || hud.globalLabel || 'VPN'} (Connected)`
             : hud?.globalPhase === 'connecting'
-              ? 'Connecting...'
+              ? 'Connecting…'
               : 'Blocked'
       };
-      setState({ status: nextStatus });
+      const seq = bumpSliceSeq('status');
+      commitSliceIfCurrent('status', seq, nextStatus);
       updateHud(nextStatus);
-      void fetchDeckSnapshot().then((nextSnap) => {
-        setState({ deckSnapshot: nextSnap });
-        rerenderCurrentRoute();
-      });
+      schedulePushRefresh({ deckSnapshot: true });
     },
     onDeckChanged: () => {
-      void Promise.all([fetchAppStatus(), fetchDeckSnapshot(), fetchSettings()]).then(
-        ([nextStatus, nextSnap, nextSettings]) => {
-          setState({ status: nextStatus, deckSnapshot: nextSnap, settingsData: nextSettings });
-          updateHud(nextStatus);
-          if (getState().overlayCount === 0) {
-            rerenderCurrentRoute();
-          }
-        }
-      );
+      schedulePushRefresh({ status: true, deckSnapshot: true, settingsData: true });
     }
   });
 }

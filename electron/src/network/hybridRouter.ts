@@ -77,12 +77,14 @@ export interface ScopeStatus {
   phase: RoutePhase;
   label: string;
   kind: NetworkProfileSpec['kind'] | 'direct' | 'blocked';
+  profileId?: string | null;
   countryHint: string | null;
   exitIp: string | null;
   directIp: string | null;
   forwarderPort: number | null;
   error: string | null;
   updatedAt: number;
+  superseded?: boolean;
 }
 
 export interface HudRouteSummary {
@@ -107,6 +109,8 @@ interface ScopeState {
   reverify: ReverifyTracker;
   forwarder: Forwarder | null;
   sidecar: SidecarHandle | null;
+  profileId: string | null;
+  activeAbort: AbortController | null;
   directIp: string | null;
   exitIp: string | null;
   label: string;
@@ -140,25 +144,50 @@ function directConfig(): SessionProxyConfig {
   };
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export interface HybridNetworkRouterOptions {
   sidecars: SidecarManager;
   prober: IpProber;
   createForwarder?: () => Promise<Forwarder>;
+  probeRetryDelaysMs?: number[];
 }
 
 export class HybridNetworkRouter {
   private readonly sidecars: SidecarManager;
   private readonly prober: IpProber;
   private readonly createForwarder: () => Promise<Forwarder>;
+  private readonly probeRetryDelaysMs: number[];
   private readonly gates = new RouteGatePool();
   private readonly scopes = new Map<string, ScopeState>();
   private readonly accounts = new Map<string, AccountBinding>();
   private readonly listeners = new Set<(status: ScopeStatus) => void>();
+  private readonly healthInFlight = new Set<string>();
+  private shutdownRequested = false;
 
   constructor(opts: HybridNetworkRouterOptions) {
     this.sidecars = opts.sidecars;
     this.prober = opts.prober;
     this.createForwarder = opts.createForwarder ?? (() => Forwarder.start());
+    this.probeRetryDelaysMs = opts.probeRetryDelaysMs ?? [250, 600];
   }
 
   private ensureScope(scopeId: string): ScopeState {
@@ -171,6 +200,8 @@ export class HybridNetworkRouter {
         reverify: new ReverifyTracker(),
         forwarder: null,
         sidecar: null,
+        profileId: null,
+        activeAbort: null,
         directIp: null,
         exitIp: null,
         label: 'Blocked',
@@ -184,6 +215,14 @@ export class HybridNetworkRouter {
     return state;
   }
 
+  private cancelScopeInFlight(state: ScopeState): void {
+    if (state.activeAbort) {
+      const controller = state.activeAbort;
+      state.activeAbort = null;
+      controller.abort();
+    }
+  }
+
   private async ensureForwarder(state: ScopeState): Promise<Forwarder> {
     if (!state.forwarder) {
       state.forwarder = await this.createForwarder();
@@ -191,18 +230,20 @@ export class HybridNetworkRouter {
     return state.forwarder;
   }
 
-  private snapshot(state: ScopeState): ScopeStatus {
+  private snapshot(state: ScopeState, extra?: { superseded?: boolean }): ScopeStatus {
     return {
       scopeId: state.scopeId,
       phase: state.machine.phase,
       label: state.label,
       kind: state.kind,
+      profileId: state.profileId,
       countryHint: state.countryHint,
       exitIp: state.exitIp,
       directIp: state.directIp,
       forwarderPort: state.forwarder?.port ?? null,
       error: state.error,
-      updatedAt: state.updatedAt
+      updatedAt: state.updatedAt,
+      ...(extra?.superseded ? { superseded: true } : {})
     };
   }
 
@@ -344,11 +385,7 @@ export class HybridNetworkRouter {
   }
 
   async connectAccount(accountId: string, profile: NetworkProfileSpec): Promise<ScopeStatus> {
-    const binding = this.accounts.get(accountId);
-    if (binding) {
-      binding.mode = 'account_proxy';
-    }
-    return this.connectScope(accountId, profile);
+    return this.connectScope(accountId, profile, { setBindingMode: 'account_proxy' });
   }
 
   /**
@@ -358,9 +395,11 @@ export class HybridNetworkRouter {
   async connectAccountDirect(accountId: string): Promise<ScopeStatus> {
     const gate = this.gates.get(accountId);
     const state = this.ensureScope(accountId);
+    this.cancelScopeInFlight(state);
     const req = await gate.requestDecidedAsync(
-      () => true,
+      () => (this.shutdownRequested ? null : true),
       async () => {
+        this.cancelScopeInFlight(state);
         const binding = this.accounts.get(accountId);
         if (binding) {
           binding.mode = 'direct';
@@ -368,6 +407,7 @@ export class HybridNetworkRouter {
         state.machine.apply('begin_direct');
         state.label = 'Direct (Opt-In)';
         state.kind = 'direct';
+        state.profileId = null;
         state.countryHint = null;
         state.error = null;
         state.exitIp = null;
@@ -385,27 +425,32 @@ export class HybridNetworkRouter {
       }
     );
     if (!req) {
-      return this.snapshot(state);
+      return this.snapshot(state, { superseded: true });
     }
 
-    await gate.runIfCurrentAsync(req.generation, async () => {
+    const applied = await gate.runIfCurrentAsync(req.generation, async () => {
       const fwd = await this.ensureForwarder(state);
       fwd.setMode({ kind: 'direct' });
-      state.machine.apply('direct_ready');
       await this.pinSessions(this.affectedBindings(accountId), directConfig());
+      state.machine.apply('direct_ready');
       this.emit(state);
+      return true;
     });
+    if (applied === null) {
+      return this.snapshot(state, { superseded: true });
+    }
     return this.snapshot(state);
   }
 
   private async startProfileSidecar(
     profile: NetworkProfileSpec,
-    socksPort: number
+    socksPort: number,
+    signal?: AbortSignal
   ): Promise<{ upstream: Upstream; sidecar: SidecarHandle | null }> {
     if (profile.kind === 'wireguard') {
       const parsed = parseWireguardConf(profile.confText);
       const conf = buildWireproxyConf(parsed, socksPort);
-      const handle = await this.sidecars.startWireproxy(conf, { socksPort });
+      const handle = await this.sidecars.startWireproxy(conf, { socksPort, signal });
       return {
         upstream: { kind: 'socks5', host: '127.0.0.1', port: handle.socksPort },
         sidecar: handle
@@ -414,7 +459,7 @@ export class HybridNetworkRouter {
     if (profile.kind === 'vless' || profile.kind === 'vmess') {
       const link = parseXrayLink(profile.linkText);
       const configJson = JSON.stringify(buildXrayConfig(link, socksPort));
-      const handle = await this.sidecars.startXray(configJson, { socksPort });
+      const handle = await this.sidecars.startXray(configJson, { socksPort, signal });
       return {
         upstream: { kind: 'socks5', host: '127.0.0.1', port: handle.socksPort },
         sidecar: handle
@@ -428,7 +473,8 @@ export class HybridNetworkRouter {
         username: profile.username,
         socksPort,
         privateKeyPem: profile.privateKeyPem,
-        knownHostsEntry: profile.knownHostsEntry
+        knownHostsEntry: profile.knownHostsEntry,
+        signal
       });
       return {
         upstream: { kind: 'socks5', host: '127.0.0.1', port: handle.socksPort },
@@ -454,6 +500,9 @@ export class HybridNetworkRouter {
     message: string,
     sidecarToStop?: SidecarHandle | null
   ): Promise<void> {
+    if (sidecarToStop && state.sidecar === sidecarToStop) {
+      state.sidecar = null;
+    }
     if (sidecarToStop) {
       await sidecarToStop.stop();
     }
@@ -465,6 +514,7 @@ export class HybridNetworkRouter {
     if (state.forwarder) {
       state.forwarder.setMode({ kind: 'blocked' });
     }
+    state.profileId = null;
     state.exitIp = null;
     state.error = message;
     state.machine.apply('failed');
@@ -472,16 +522,32 @@ export class HybridNetworkRouter {
     this.emit(state);
   }
 
-  private async connectScope(scopeId: string, profile: NetworkProfileSpec): Promise<ScopeStatus> {
+  private async connectScope(
+    scopeId: string,
+    profile: NetworkProfileSpec,
+    opts?: { setBindingMode?: AccountRouteMode }
+  ): Promise<ScopeStatus> {
     const gate = this.gates.get(scopeId);
     const state = this.ensureScope(scopeId);
+    const abortController = new AbortController();
+
+    this.cancelScopeInFlight(state);
 
     const req = await gate.requestDecidedAsync(
-      () => profile,
+      () => (this.shutdownRequested ? null : profile),
       async (chosen) => {
+        this.cancelScopeInFlight(state);
+        state.activeAbort = abortController;
+        if (opts?.setBindingMode) {
+          const binding = this.accounts.get(scopeId);
+          if (binding) {
+            binding.mode = opts.setBindingMode;
+          }
+        }
         state.machine.apply('begin_connect');
         state.label = chosen.label;
         state.kind = chosen.kind;
+        state.profileId = chosen.profileId;
         state.countryHint = chosen.countryHint ?? null;
         state.error = null;
         state.exitIp = null;
@@ -500,8 +566,14 @@ export class HybridNetworkRouter {
     );
 
     if (!req) {
-      return this.snapshot(state);
+      return this.snapshot(state, { superseded: true });
     }
+
+    const isSuperseded = (): boolean =>
+      this.shutdownRequested || abortController.signal.aborted || !gate.isCurrent(req.generation);
+
+    // Probe baseline direct IP in parallel with cold sidecar startup to cut handshake latency.
+    const directIpPromise = this.prober.probeDirectIp().catch(() => null);
 
     let launchedSidecar: SidecarHandle | null = null;
     let upstream: Upstream;
@@ -513,46 +585,70 @@ export class HybridNetworkRouter {
         profile.kind === 'ssh'
           ? await freePort()
           : 0;
-      const started = await this.startProfileSidecar(profile, allocatedPort);
+      if (isSuperseded()) {
+        return this.snapshot(state, { superseded: true });
+      }
+      const started = await this.startProfileSidecar(profile, allocatedPort, abortController.signal);
       launchedSidecar = started.sidecar;
       upstream = started.upstream;
     } catch (err) {
-      if (!gate.isCurrent(req.generation)) {
-        return this.snapshot(state);
+      if (isSuperseded()) {
+        return this.snapshot(state, { superseded: true });
       }
-      await gate.runIfCurrentAsync(req.generation, async () => {
+      const applied = await gate.runIfCurrentAsync(req.generation, async () => {
+        if (state.activeAbort === abortController) {
+          state.activeAbort = null;
+        }
         await this.failScope(state, err instanceof Error ? err.message : String(err), null);
+        return true;
       });
-      return this.snapshot(state);
-    }
-
-    if (!gate.isCurrent(req.generation)) {
-      if (launchedSidecar) {
-        await launchedSidecar.stop();
+      if (applied === null) {
+        return this.snapshot(state, { superseded: true });
       }
       return this.snapshot(state);
     }
 
-    const directIp = await this.prober.probeDirectIp().catch(() => null);
-    if (!gate.isCurrent(req.generation)) {
+    if (isSuperseded()) {
       if (launchedSidecar) {
         await launchedSidecar.stop();
       }
-      return this.snapshot(state);
+      return this.snapshot(state, { superseded: true });
+    }
+
+    const directIp = await directIpPromise;
+    if (isSuperseded()) {
+      if (launchedSidecar) {
+        await launchedSidecar.stop();
+      }
+      return this.snapshot(state, { superseded: true });
     }
 
     const fwd = await this.ensureForwarder(state);
     fwd.setMode(upstream);
-    const exitIp = await this.prober.probeThroughForwarder(fwd.proxyUrl()).catch(() => null);
 
-    if (!gate.isCurrent(req.generation)) {
+    let exitIp = await this.prober.probeThroughForwarder(fwd.proxyUrl()).catch(() => null);
+    for (const delayMs of this.probeRetryDelaysMs) {
+      if (exitIp !== null || isSuperseded()) {
+        break;
+      }
+      await sleepAbortable(delayMs, abortController.signal);
+      if (isSuperseded()) {
+        break;
+      }
+      exitIp = await this.prober.probeThroughForwarder(fwd.proxyUrl()).catch(() => null);
+    }
+
+    if (isSuperseded()) {
       if (launchedSidecar) {
         await launchedSidecar.stop();
       }
-      return this.snapshot(state);
+      return this.snapshot(state, { superseded: true });
     }
 
-    await gate.runIfCurrentAsync(req.generation, async () => {
+    const applied = await gate.runIfCurrentAsync(req.generation, async () => {
+      if (state.activeAbort === abortController) {
+        state.activeAbort = null;
+      }
       if (!exitIp || !ipProvesRouteChange(directIp, exitIp)) {
         const reason = !directIp
           ? 'Could not determine baseline direct IP to verify the route changed.'
@@ -561,17 +657,34 @@ export class HybridNetworkRouter {
             : 'Route exit IP matches the direct IP; traffic remains blocked.';
         state.directIp = directIp;
         await this.failScope(state, reason, launchedSidecar);
-        return;
+        return 'failed';
       }
 
+      try {
+        await this.pinSessions(this.affectedBindings(scopeId), forwarderConfig(fwd.port));
+      } catch (err) {
+        await this.failScope(
+          state,
+          err instanceof Error ? err.message : String(err),
+          launchedSidecar
+        );
+        return 'failed';
+      }
       state.sidecar = launchedSidecar;
       state.directIp = directIp;
       state.exitIp = exitIp;
       state.error = null;
       state.machine.apply('verified');
-      await this.pinSessions(this.affectedBindings(scopeId), forwarderConfig(fwd.port));
       this.emit(state);
+      return 'connected';
     });
+
+    if (applied === null) {
+      if (launchedSidecar) {
+        await launchedSidecar.stop();
+      }
+      return this.snapshot(state, { superseded: true });
+    }
 
     return this.snapshot(state);
   }
@@ -580,9 +693,12 @@ export class HybridNetworkRouter {
   async disconnectScope(scopeId: string = GLOBAL_SCOPE_ID): Promise<ScopeStatus> {
     const gate = this.gates.get(scopeId);
     const state = this.ensureScope(scopeId);
+    // Abort any in-flight startup immediately so disconnect does not wait on sidecar timeout.
+    this.cancelScopeInFlight(state);
     await gate.requestDecidedAsync(
       () => true,
       async () => {
+        this.cancelScopeInFlight(state);
         if (state.sidecar) {
           const oldSidecar = state.sidecar;
           state.sidecar = null;
@@ -591,6 +707,7 @@ export class HybridNetworkRouter {
         if (state.forwarder) {
           state.forwarder.setMode({ kind: 'blocked' });
         }
+        state.profileId = null;
         state.exitIp = null;
         state.label = 'Blocked';
         state.kind = 'blocked';
@@ -611,46 +728,92 @@ export class HybridNetworkRouter {
    * Never drops a tunnel on stale ICMP pong alone without a TCP exit-IP cross-check.
    */
   async checkHealth(scopeId: string = GLOBAL_SCOPE_ID): Promise<'keep' | 'cross_check' | 'drop'> {
+    if (this.healthInFlight.has(scopeId)) {
+      return 'keep';
+    }
     const state = this.scopes.get(scopeId);
     if (!state || state.machine.phase !== 'connected') {
       return 'keep';
     }
-    if (state.sidecar && state.sidecar.processExited()) {
-      state.health.observeProcessExited();
-      await this.failScope(state, 'Route engine process exited unexpectedly.', state.sidecar);
-      state.sidecar = null;
-      return 'drop';
-    }
 
-    const pongReady = state.sidecar ? await state.sidecar.pongReady() : true;
-    const action = state.health.observePong(pongReady);
-    if (action === 'drop') {
-      await this.failScope(state, 'Route health check failed.', state.sidecar);
-      state.sidecar = null;
-      return 'drop';
-    }
-    if (action === 'cross_check' && state.forwarder) {
-      const probeIp = await this.prober.probeThroughForwarder(state.forwarder.proxyUrl()).catch(() => null);
-      const outcome = !probeIp
-        ? 'failed'
-        : state.directIp && sameIp(state.directIp, probeIp)
-          ? 'direct'
-          : 'changed';
-      const reverifyAction = state.reverify.observe(outcome);
-      if (reverifyAction === 'drop') {
-        await this.failScope(state, 'Exit IP reverted to direct IP; route blocked.', state.sidecar);
-        state.sidecar = null;
+    this.healthInFlight.add(scopeId);
+    try {
+      const gate = this.gates.get(scopeId);
+      const gen = gate.current();
+      const sidecarRef = state.sidecar;
+      const forwarderRef = state.forwarder;
+
+      if (sidecarRef && sidecarRef.processExited()) {
+        const dropped = await gate.runIfCurrentAsync(gen, async () => {
+          if (state.machine.phase !== 'connected' || state.sidecar !== sidecarRef) {
+            return false;
+          }
+          state.health.observeProcessExited();
+          await this.failScope(state, 'Route engine process exited unexpectedly.', sidecarRef);
+          return true;
+        });
+        return dropped ? 'drop' : 'keep';
+      }
+
+      const pongReady = sidecarRef ? await sidecarRef.pongReady().catch(() => false) : true;
+      const action = await gate.runIfCurrentAsync(gen, async () => {
+        if (state.machine.phase !== 'connected' || state.sidecar !== sidecarRef) {
+          return null;
+        }
+        const nextAction = state.health.observePong(pongReady);
+        if (nextAction === 'drop') {
+          await this.failScope(state, 'Route health check failed.', sidecarRef);
+        }
+        return nextAction;
+      });
+      if (action === null) {
+        return 'keep';
+      }
+      if (action === 'drop') {
         return 'drop';
       }
-      if (outcome === 'changed' && probeIp) {
-        state.exitIp = probeIp;
+      if (action === 'cross_check' && forwarderRef) {
+        const probeIp = await this.prober.probeThroughForwarder(forwarderRef.proxyUrl()).catch(() => null);
+        const reverifyAction = await gate.runIfCurrentAsync(gen, async () => {
+          if (
+            state.machine.phase !== 'connected' ||
+            state.sidecar !== sidecarRef ||
+            state.forwarder !== forwarderRef
+          ) {
+            return null;
+          }
+          const outcome = !probeIp
+            ? 'failed'
+            : state.directIp && sameIp(state.directIp, probeIp)
+              ? 'direct'
+              : 'changed';
+          const decision = state.reverify.observe(outcome);
+          if (decision === 'drop') {
+            await this.failScope(state, 'Exit IP reverted to direct IP; route blocked.', sidecarRef);
+            return 'drop' as const;
+          }
+          if (outcome === 'changed' && probeIp) {
+            const ipChanged = !state.exitIp || !sameIp(state.exitIp, probeIp);
+            state.exitIp = probeIp;
+            if (ipChanged) {
+              this.emit(state);
+            }
+          }
+          return decision;
+        });
+        return reverifyAction ?? 'keep';
       }
-      return reverifyAction;
+      return action;
+    } finally {
+      this.healthInFlight.delete(scopeId);
     }
-    return action;
   }
 
   async shutdown(): Promise<void> {
+    this.shutdownRequested = true;
+    for (const state of this.scopes.values()) {
+      this.cancelScopeInFlight(state);
+    }
     for (const state of this.scopes.values()) {
       if (state.sidecar) {
         const s = state.sidecar;

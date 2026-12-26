@@ -50,6 +50,12 @@ export const MAX_ZOOM_FACTOR = 2.0;
 export const DEFAULT_ZOOM_FACTOR = 1.0;
 export const ZOOM_STEP = 0.1;
 
+export interface DeckLoadError {
+  errorCode: number;
+  errorDescription: string;
+  url: string;
+}
+
 export interface DeckAccountRecord {
   id: string;
   name?: string;
@@ -60,6 +66,7 @@ export interface DeckAccountRecord {
   profileHint?: ProfileLocationHint | null;
   isolation?: EffectiveIsolation;
   autoApproveEnabled?: boolean;
+  routeOpen?: boolean;
 }
 
 export interface DeckManagerOptions {
@@ -69,6 +76,7 @@ export interface DeckManagerOptions {
   maxActiveViews?: number;
   preloadPath?: string;
   testHomeActive?: boolean;
+  electronLoader?: () => typeof import('electron');
   onPrepareSession?: (accountId: string, sess: Electron.Session) => Promise<void> | void;
   getMediaPermissions?: () => readonly MediaPermission[];
   onOpenExternal?: (url: string) => void;
@@ -78,6 +86,8 @@ export interface DeckManagerOptions {
   onDownloadEvent?: (accountId: string, event: DownloadEvent) => void;
   onActiveCountChange?: (count: number) => void;
   onUrlChange?: (accountId: string, url: string) => void;
+  onLoadFailed?: (accountId: string, error: DeckLoadError) => void;
+  onLoadRecovered?: (accountId: string) => void;
   onViewClosed?: (accountId: string) => void;
 }
 
@@ -88,6 +98,11 @@ interface ManagedAccountView {
   popups: Set<Electron.BrowserWindow>;
   zoomFactor: number;
   lastActiveAt: number;
+  loadFailed: boolean;
+  lastLoadError: DeckLoadError | null;
+  needsReloadOnResume: boolean;
+  routeOpen: boolean;
+  navGen: number;
 }
 
 export function clampZoomFactor(factor: number): number {
@@ -146,6 +161,7 @@ export class DeckManager {
   private readonly maxActiveViews: number;
   private readonly preloadPath: string;
   private readonly testHomeActive: boolean;
+  private readonly electronLoader: () => typeof import('electron');
   private readonly onPrepareSession?: (accountId: string, sess: Electron.Session) => Promise<void> | void;
   private readonly getMediaPermissions: () => readonly MediaPermission[];
   private readonly onOpenExternal?: (url: string) => void;
@@ -159,6 +175,8 @@ export class DeckManager {
   private readonly onDownloadEvent?: (accountId: string, event: DownloadEvent) => void;
   private readonly onActiveCountChange?: (count: number) => void;
   private readonly onUrlChange?: (accountId: string, url: string) => void;
+  private readonly onLoadFailed?: (accountId: string, error: DeckLoadError) => void;
+  private readonly onLoadRecovered?: (accountId: string) => void;
   private readonly onViewClosed?: (accountId: string) => void;
 
   private readonly views = new Map<string, ManagedAccountView>();
@@ -172,6 +190,7 @@ export class DeckManager {
     this.maxActiveViews = Math.max(1, Math.floor(opts.maxActiveViews ?? 8));
     this.preloadPath = opts.preloadPath ?? path.resolve(__dirname, '..', 'preload-muse.js');
     this.testHomeActive = Boolean(opts.testHomeActive);
+    this.electronLoader = opts.electronLoader ?? loadElectron;
     this.onPrepareSession = opts.onPrepareSession;
     this.getMediaPermissions = opts.getMediaPermissions ?? (() => []);
     this.onOpenExternal = opts.onOpenExternal;
@@ -181,6 +200,8 @@ export class DeckManager {
     this.onDownloadEvent = opts.onDownloadEvent;
     this.onActiveCountChange = opts.onActiveCountChange;
     this.onUrlChange = opts.onUrlChange;
+    this.onLoadFailed = opts.onLoadFailed;
+    this.onLoadRecovered = opts.onLoadRecovered;
     this.onViewClosed = opts.onViewClosed;
   }
 
@@ -211,7 +232,7 @@ export class DeckManager {
   }
 
   private ensureSessionConfigured(accountId: string): Electron.Session {
-    const { session } = loadElectron();
+    const { session } = this.electronLoader();
     const sess = session.fromPartition(partitionForAccount(accountId));
     if (this.configuredSessions.has(sess)) {
       return sess;
@@ -347,7 +368,7 @@ export class DeckManager {
     sess: Electron.Session,
     popupUrl: string
   ): void {
-    const { BrowserWindow } = loadElectron();
+    const { BrowserWindow } = this.electronLoader();
     const popup = new BrowserWindow({
       width: 520,
       height: 700,
@@ -396,8 +417,27 @@ export class DeckManager {
     void popup.loadURL(popupUrl);
   }
 
+  private reloadEntryToTarget(entry: ManagedAccountView): void {
+    const wc = entry.view.webContents;
+    if (wc.isDestroyed()) {
+      return;
+    }
+    const startUrl =
+      entry.record.lastUrl &&
+      navigationOutcome(entry.record.lastUrl, this.testHomeActive) === 'allow_in_app'
+        ? entry.record.lastUrl
+        : MUSE_HOME_URL;
+    const currentUrl = wc.getURL();
+    entry.navGen += 1;
+    if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('chrome-error://')) {
+      void wc.loadURL(startUrl);
+    } else {
+      wc.reload();
+    }
+  }
+
   private createViewEntry(record: DeckAccountRecord): ManagedAccountView {
-    const { WebContentsView } = loadElectron();
+    const { WebContentsView } = this.electronLoader();
     const sess = this.ensureSessionConfigured(record.id);
     const eff = this.resolveEffectiveIsolation(record);
 
@@ -413,6 +453,9 @@ export class DeckManager {
         additionalArguments: [`--rj-isolation=${encodeIsolationArg(eff)}`]
       }
     });
+    if (typeof view.setBackgroundColor === 'function') {
+      view.setBackgroundColor('#07080a');
+    }
 
     const entry: ManagedAccountView = {
       accountId: record.id,
@@ -420,7 +463,12 @@ export class DeckManager {
       view,
       popups: new Set(),
       zoomFactor: DEFAULT_ZOOM_FACTOR,
-      lastActiveAt: Date.now()
+      lastActiveAt: Date.now(),
+      loadFailed: false,
+      lastLoadError: null,
+      needsReloadOnResume: false,
+      routeOpen: true,
+      navGen: 1
     };
 
     const wc = view.webContents;
@@ -441,6 +489,38 @@ export class DeckManager {
         this.onOpenExternal?.(ext);
       }
       return { action: 'deny' };
+    });
+
+    wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) {
+        return;
+      }
+      const err: DeckLoadError = {
+        errorCode,
+        errorDescription: String(errorDescription || 'Load failed'),
+        url: String(validatedURL || '')
+      };
+      entry.loadFailed = true;
+      entry.lastLoadError = err;
+      if (this.activeAccountId === entry.accountId) {
+        this.bounds.setActiveView(null);
+      }
+      this.onLoadFailed?.(entry.accountId, err);
+    });
+
+    wc.on('did-finish-load', () => {
+      const currentUrl = wc.getURL();
+      if (currentUrl.startsWith('chrome-error://')) {
+        return;
+      }
+      if (entry.loadFailed || entry.lastLoadError) {
+        entry.loadFailed = false;
+        entry.lastLoadError = null;
+        if (this.activeAccountId === entry.accountId && entry.routeOpen && !entry.needsReloadOnResume) {
+          this.bounds.setActiveView(entry.view);
+        }
+        this.onLoadRecovered?.(entry.accountId);
+      }
     });
 
     wc.on('dom-ready', () => {
@@ -478,14 +558,35 @@ export class DeckManager {
       record.lastUrl && navigationOutcome(record.lastUrl, this.testHomeActive) === 'allow_in_app'
         ? record.lastUrl
         : MUSE_HOME_URL;
+    const initGen = entry.navGen;
     if (this.onPrepareSession) {
       Promise.resolve(this.onPrepareSession(record.id, sess))
         .then(() => {
-          if (this.views.get(record.id) === entry && !wc.isDestroyed()) {
+          if (
+            this.views.get(record.id) === entry &&
+            !wc.isDestroyed() &&
+            entry.routeOpen &&
+            !entry.needsReloadOnResume &&
+            entry.navGen === initGen
+          ) {
             void wc.loadURL(startUrl);
           }
         })
-        .catch(() => undefined);
+        .catch((err) => {
+          if (this.views.get(record.id) === entry && !wc.isDestroyed()) {
+            const errObj: DeckLoadError = {
+              errorCode: -1,
+              errorDescription: err instanceof Error ? err.message : String(err),
+              url: startUrl
+            };
+            entry.loadFailed = true;
+            entry.lastLoadError = errObj;
+            if (this.activeAccountId === entry.accountId) {
+              this.bounds.setActiveView(null);
+            }
+            this.onLoadFailed?.(entry.accountId, errObj);
+          }
+        });
     } else {
       void wc.loadURL(startUrl);
     }
@@ -523,13 +624,35 @@ export class DeckManager {
     return false;
   }
 
-  reloadAccount(accountId: string): boolean {
+  reloadAccount(accountId: string, opts?: { routeOpen?: boolean }): boolean {
     const entry = this.views.get(accountId);
+    if (opts?.routeOpen === false) {
+      if (entry) {
+        entry.routeOpen = false;
+        entry.needsReloadOnResume = true;
+      }
+      if (this.activeAccountId === accountId) {
+        this.bounds.setActiveView(null);
+      }
+      return false;
+    }
     if (!entry || entry.view.webContents.isDestroyed()) {
       return false;
     }
-    entry.view.webContents.reload();
+    entry.routeOpen = true;
+    entry.loadFailed = false;
+    entry.lastLoadError = null;
+    entry.needsReloadOnResume = false;
+    if (this.activeAccountId === accountId) {
+      this.bounds.setActiveView(entry.view);
+    }
+    this.reloadEntryToTarget(entry);
     return true;
+  }
+
+  getLoadError(accountId: string): DeckLoadError | null {
+    const err = this.views.get(accountId)?.lastLoadError;
+    return err ? { ...err } : null;
   }
 
   loadAccountUrl(accountId: string, url: string): boolean {
@@ -540,6 +663,7 @@ export class DeckManager {
     if (navigationOutcome(url, this.testHomeActive) !== 'allow_in_app') {
       return false;
     }
+    entry.navGen += 1;
     void entry.view.webContents.loadURL(url);
     return true;
   }
@@ -564,17 +688,73 @@ export class DeckManager {
     };
   }
 
-  activateAccount(record: DeckAccountRecord): void {
+  activateAccount(record: DeckAccountRecord, opts?: { routeOpen?: boolean }): boolean {
+    const routeOpen = opts?.routeOpen ?? record.routeOpen ?? true;
+    this.activeAccountId = record.id;
+
+    if (!routeOpen) {
+      const existing = this.views.get(record.id);
+      if (existing) {
+        existing.record = { ...existing.record, ...record };
+        existing.routeOpen = false;
+        existing.needsReloadOnResume = true;
+      }
+      this.bounds.setActiveView(null);
+      return false;
+    }
+
     let entry = this.views.get(record.id);
     if (!entry) {
       this.evictIfNeeded(record.id);
       entry = this.createViewEntry(record);
     } else {
       entry.record = { ...entry.record, ...record };
+      entry.routeOpen = true;
+      if (entry.loadFailed || entry.needsReloadOnResume) {
+        entry.loadFailed = false;
+        entry.lastLoadError = null;
+        entry.needsReloadOnResume = false;
+        this.reloadEntryToTarget(entry);
+      }
     }
     entry.lastActiveAt = Date.now();
-    this.activeAccountId = record.id;
     this.bounds.setActiveView(entry.view);
+    return true;
+  }
+
+  syncAccountRouteOpen(record: DeckAccountRecord, routeOpen: boolean): boolean {
+    if (!routeOpen) {
+      const existing = this.views.get(record.id);
+      if (existing) {
+        existing.routeOpen = false;
+        existing.needsReloadOnResume = true;
+      }
+      if (this.activeAccountId === record.id) {
+        this.bounds.setActiveView(null);
+      }
+      return false;
+    }
+    const existing = this.views.get(record.id);
+    if (existing) {
+      existing.routeOpen = true;
+    }
+    if (this.activeAccountId === record.id) {
+      return this.activateAccount(record, { routeOpen: true });
+    }
+    return true;
+  }
+
+  markScopeViewsNeedReload(accountIds: readonly string[]): void {
+    for (const id of accountIds) {
+      const entry = this.views.get(id);
+      if (entry) {
+        entry.routeOpen = false;
+        entry.needsReloadOnResume = true;
+      }
+      if (this.activeAccountId === id) {
+        this.bounds.setActiveView(null);
+      }
+    }
   }
 
   wakeAccount(record: DeckAccountRecord): void {
@@ -585,6 +765,11 @@ export class DeckManager {
   }
 
   sleepAccount(accountId: string): boolean {
+    if (this.activeAccountId === accountId) {
+      this.activeAccountId = null;
+      this.bounds.setActiveView(null);
+    }
+
     const entry = this.views.get(accountId);
     if (!entry) {
       return false;
@@ -595,11 +780,6 @@ export class DeckManager {
       }
     }
     entry.popups.clear();
-
-    if (this.activeAccountId === accountId) {
-      this.activeAccountId = null;
-      this.bounds.setActiveView(null);
-    }
 
     this.views.delete(accountId);
     try {

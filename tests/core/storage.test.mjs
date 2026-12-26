@@ -288,3 +288,55 @@ test('AsyncVault supports async init, shouldReEncrypt rotation, protectPlain, ex
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('2.0c: AsyncVault serializes concurrent set, delete, and protectPlain mutations without lost writes', async () => {
+  const dir = makeTempDir('rjmm-avault-mutex-');
+  try {
+    const file = path.join(dir, 'vault.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ 'legacy:1': 'plain:' + Buffer.from('legacy-secret').toString('base64') }),
+      'utf8'
+    );
+
+    const delays = new Map([
+      ['k1', 40],
+      ['k2', 5],
+      ['k3', 20]
+    ]);
+    const cipher = {
+      available: async () => true,
+      encrypt: async (v) => {
+        const ms = delays.get(v) ?? 10;
+        await new Promise((r) => setTimeout(r, ms));
+        return Buffer.from(`enc:${v}`, 'utf8');
+      },
+      decrypt: async (b) => {
+        const s = b.toString('utf8');
+        return { result: s.slice(4), shouldReEncrypt: false };
+      }
+    };
+
+    const vault = new AsyncVault(file, cipher, 'dpapi');
+    await vault.init();
+    const pSet1 = vault.set('net:1', 'k1');
+    const pSet2 = vault.set('net:2', 'k2');
+    const pProtect = vault.protectPlain();
+    const pDel = vault.delete('net:1');
+    const pSet3 = vault.set('net:3', 'k3');
+    await Promise.all([pSet1, pSet2, pProtect, pDel, pSet3]);
+
+    assert.equal(await vault.get('net:1'), null);
+    assert.equal(await vault.get('net:2'), 'k2');
+    assert.equal(await vault.get('net:3'), 'k3');
+    assert.equal(await vault.get('legacy:1'), 'legacy-secret');
+
+    const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal('net:1' in disk, false);
+    assert.ok(disk['net:2'].startsWith('dpapi:'));
+    assert.ok(disk['net:3'].startsWith('dpapi:'));
+    assert.ok(disk['legacy:1'].startsWith('dpapi:'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

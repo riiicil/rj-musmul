@@ -672,9 +672,9 @@ The only "imagery" in the system is in-product Raycast UI screenshots and small 
 
 These product-specific overrides align the Raycast marketing design tokens above with the **RJ Suite** desktop workstation chrome (`RJ_Auto_Metadata`, `RJ_Curator`):
 
-- **Interactive Accent Override:** Use teal `#079183` (primary) / `#14b8a6` (bright) / `#2dd4bf` (text) for active states, focus halos (`0 0 0 3px rgba(7, 145, 131, 0.22)`), and primary controls.
-- **Offline Bundled Fonts:** Ship local `Inter` (`ss03`), `JetBrains Mono`, and `Plus Jakarta Sans` under `frontend/assets/fonts/` — zero external font CDN calls.
-- **Titlebar (36px):** Render `[icon RJ] Musmul` (logo `assets/logo_rj.png` + text `Musmul`, never `RJ Musmul`), dynamic SemVer badge, breadcrumb, and frameless window controls.
+- **White Primary CTA vs. Teal Interactive Accent:** Reserve high-contrast white primary buttons (`.btn--primary`: `#ffffff` fill / `#07080a` ink, `20.04:1`) sparingly for the single primary action per fold. Use RJ Suite teal (`#079183` / `#14b8a6` / `#2dd4bf`) for active borders, focus halos (`0 0 0 3px rgba(7, 145, 131, 0.22)`), toggles, and status accents. When a solid teal accent button is required (`.btn--accent`), use darkened `#067a6e` with `#ffffff` ink (`5.23:1` WCAG AA contrast).
+- **Offline Bundled Fonts:** Ship local variable `Inter` (`inter-var.woff2`, `100 900`, `ss03` + `fvar`), `JetBrains Mono` (`jetbrains-mono-var.woff2`, `400 700`), and `Plus Jakarta Sans` (`plus-jakarta-sans-var.woff2`, `500 700`) under `frontend/assets/fonts/` — zero external font CDN calls.
+- **Titlebar (36px):** Render `[icon RJ] Musmul` (logo `frontend/assets/logo_rj.png` + text `Musmul`, never `RJ Musmul`), dynamic SemVer badge, breadcrumb, and frameless window controls.
 - **Progressive Left Icon Rail (48px):** Render only routes implemented in the active phase (`Deck` and `Settings` in Phase 0–1; no placeholder tabs).
 - **Minimal HUD Footer (46px):** Keep uncluttered with only 2–3 essential live status pills (`Route`, `Views` / `Queue`). Extra badges appear only when enabled in later phases.
 - **Strict Zero Native Emoji:** Use inline Lucide SVG icons (`frontend/components/icons.js`) across all UI elements.
