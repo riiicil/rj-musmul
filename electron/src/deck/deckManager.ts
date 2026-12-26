@@ -1,0 +1,547 @@
+// Multi-account WebContentsView deck lifecycle manager.
+// Resolves R-01 (bounds/overlay detach via DeckBoundsController) and R-02 (isolated
+// partitions, untrusted preload-muse.js with zero shell IPC, disable_non_proxied_udp,
+// strict navigation allowlist, and tracked auth popups).
+//
+// Electron APIs are loaded lazily inside runtime methods so pure helpers remain
+// directly importable under Node's test runner without an Electron runtime.
+
+import path from 'node:path';
+import {
+  buildIsolationReassertScript,
+  buildIsolationUpdateAndReloadScript,
+  computeEffectiveIsolation,
+  encodeIsolationArg,
+  externalTarget,
+  hostMayPromptMedia,
+  isAuthPopupHost,
+  isExternalSignal,
+  lookupMediaPermission,
+  mediaScriptState,
+  navigationOutcome,
+  parseExternalSignal,
+  parseSwitchSignal,
+  signalHostAllowed,
+  type EffectiveIsolation,
+  type IsolationSettings,
+  type MediaPermission,
+  type ProfileLocationHint
+} from '../network/isolation';
+import type { DeckBoundsController } from './bounds';
+import type { DownloadEvent, DownloadFinalizer } from './downloadFinalizer';
+
+export const MUSE_HOME_URL = 'https://muse.ai/';
+export const MIN_ZOOM_FACTOR = 0.5;
+export const MAX_ZOOM_FACTOR = 2.0;
+export const DEFAULT_ZOOM_FACTOR = 1.0;
+export const ZOOM_STEP = 0.1;
+
+export interface DeckAccountRecord {
+  id: string;
+  name?: string;
+  pinned?: boolean;
+  lastUrl?: string | null;
+  lastActiveAt?: number | null;
+  isolationSettings?: Partial<IsolationSettings> | null;
+  profileHint?: ProfileLocationHint | null;
+  isolation?: EffectiveIsolation;
+}
+
+export interface DeckManagerOptions {
+  bounds: DeckBoundsController;
+  downloads: DownloadFinalizer;
+  downloadDir: string;
+  maxActiveViews?: number;
+  preloadPath?: string;
+  testHomeActive?: boolean;
+  getMediaPermissions?: () => readonly MediaPermission[];
+  onOpenExternal?: (url: string) => void;
+  onSwitchSignal?: (target: string) => void;
+  onDownloadEvent?: (accountId: string, event: DownloadEvent) => void;
+  onActiveCountChange?: (count: number) => void;
+  onUrlChange?: (accountId: string, url: string) => void;
+  onViewClosed?: (accountId: string) => void;
+}
+
+interface ManagedAccountView {
+  accountId: string;
+  record: DeckAccountRecord;
+  view: Electron.WebContentsView;
+  popups: Set<Electron.BrowserWindow>;
+  zoomFactor: number;
+  lastActiveAt: number;
+}
+
+export function clampZoomFactor(factor: number): number {
+  if (typeof factor !== 'number' || !Number.isFinite(factor)) {
+    return DEFAULT_ZOOM_FACTOR;
+  }
+  const clamped = Math.min(MAX_ZOOM_FACTOR, Math.max(MIN_ZOOM_FACTOR, factor));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function partitionForAccount(accountId: string): string {
+  const safe = String(accountId ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9_-]/g, '_');
+  if (!safe) {
+    throw new Error('Account ID must not be empty.');
+  }
+  return `persist:acc-${safe}`;
+}
+
+export function shouldAutoSleep(
+  lastActiveAt: number | null | undefined,
+  now: number,
+  idleTimeoutMs: number,
+  isActive: boolean,
+  pinned: boolean
+): boolean {
+  if (isActive || pinned) {
+    return false;
+  }
+  if (typeof idleTimeoutMs !== 'number' || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+    return false;
+  }
+  if (typeof lastActiveAt !== 'number' || !Number.isFinite(lastActiveAt)) {
+    return false;
+  }
+  return now - lastActiveAt >= idleTimeoutMs;
+}
+
+function loadElectron(): typeof import('electron') {
+  return require('electron') as typeof import('electron');
+}
+
+function safeHostOf(rawUrl: string): string | null {
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return null;
+  }
+}
+
+export class DeckManager {
+  private readonly bounds: DeckBoundsController;
+  private readonly downloads: DownloadFinalizer;
+  private readonly downloadDir: string;
+  private readonly maxActiveViews: number;
+  private readonly preloadPath: string;
+  private readonly testHomeActive: boolean;
+  private readonly getMediaPermissions: () => readonly MediaPermission[];
+  private readonly onOpenExternal?: (url: string) => void;
+  private readonly onSwitchSignal?: (target: string) => void;
+  private readonly onDownloadEvent?: (accountId: string, event: DownloadEvent) => void;
+  private readonly onActiveCountChange?: (count: number) => void;
+  private readonly onUrlChange?: (accountId: string, url: string) => void;
+  private readonly onViewClosed?: (accountId: string) => void;
+
+  private readonly views = new Map<string, ManagedAccountView>();
+  private readonly configuredSessions = new WeakSet<Electron.Session>();
+  private activeAccountId: string | null = null;
+
+  constructor(opts: DeckManagerOptions) {
+    this.bounds = opts.bounds;
+    this.downloads = opts.downloads;
+    this.downloadDir = opts.downloadDir;
+    this.maxActiveViews = Math.max(1, Math.floor(opts.maxActiveViews ?? 8));
+    this.preloadPath = opts.preloadPath ?? path.resolve(__dirname, '..', 'preload-muse.js');
+    this.testHomeActive = Boolean(opts.testHomeActive);
+    this.getMediaPermissions = opts.getMediaPermissions ?? (() => []);
+    this.onOpenExternal = opts.onOpenExternal;
+    this.onSwitchSignal = opts.onSwitchSignal;
+    this.onDownloadEvent = opts.onDownloadEvent;
+    this.onActiveCountChange = opts.onActiveCountChange;
+    this.onUrlChange = opts.onUrlChange;
+    this.onViewClosed = opts.onViewClosed;
+  }
+
+  getActiveViewCount(): number {
+    return this.views.size;
+  }
+
+  getActiveAccountId(): string | null {
+    return this.activeAccountId;
+  }
+
+  hasView(accountId: string): boolean {
+    return this.views.has(accountId);
+  }
+
+  resolveEffectiveIsolation(record: DeckAccountRecord): EffectiveIsolation {
+    if (record.isolation) {
+      return record.isolation;
+    }
+    const perms = this.getMediaPermissions();
+    const allowLoopback = this.testHomeActive;
+    const microphone = mediaScriptState(perms, record.id, 'microphone', allowLoopback);
+    const camera = mediaScriptState(perms, record.id, 'camera', allowLoopback);
+    return computeEffectiveIsolation(record.isolationSettings, record.profileHint, {
+      microphone,
+      camera
+    });
+  }
+
+  private ensureSessionConfigured(accountId: string): Electron.Session {
+    const { session } = loadElectron();
+    const sess = session.fromPartition(partitionForAccount(accountId));
+    if (this.configuredSessions.has(sess)) {
+      return sess;
+    }
+    this.configuredSessions.add(sess);
+
+    sess.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
+      if (permission !== 'media') {
+        return false;
+      }
+      const host = safeHostOf(requestingOrigin);
+      if (!host || !hostMayPromptMedia(host)) {
+        return false;
+      }
+      const perms = this.getMediaPermissions();
+      return (
+        lookupMediaPermission(perms, accountId, host, 'microphone') === 'allow' ||
+        lookupMediaPermission(perms, accountId, host, 'camera') === 'allow'
+      );
+    });
+
+    sess.setPermissionRequestHandler((_wc, permission, callback, details) => {
+      if (permission !== 'media') {
+        callback(false);
+        return;
+      }
+      const requestingUrl = details.requestingUrl || '';
+      const host = safeHostOf(requestingUrl);
+      if (!host || !hostMayPromptMedia(host)) {
+        callback(false);
+        return;
+      }
+      const mediaTypes = 'mediaTypes' in details && Array.isArray(details.mediaTypes) ? details.mediaTypes : [];
+      if (mediaTypes.length === 0) {
+        callback(false);
+        return;
+      }
+      const perms = this.getMediaPermissions();
+      const allowed = mediaTypes.every((type) => {
+        if (type === 'audio') {
+          return lookupMediaPermission(perms, accountId, host, 'microphone') === 'allow';
+        }
+        if (type === 'video') {
+          return lookupMediaPermission(perms, accountId, host, 'camera') === 'allow';
+        }
+        return false;
+      });
+      callback(allowed);
+    });
+
+    this.downloads.attachToSession(sess, this.downloadDir, (event) => {
+      this.onDownloadEvent?.(accountId, event);
+    });
+
+    return sess;
+  }
+
+  private evictIfNeeded(incomingId: string): void {
+    while (this.views.size >= this.maxActiveViews) {
+      let victim: ManagedAccountView | null = null;
+      for (const entry of this.views.values()) {
+        if (entry.accountId === incomingId || entry.accountId === this.activeAccountId || entry.record.pinned) {
+          continue;
+        }
+        if (!victim || entry.lastActiveAt < victim.lastActiveAt) {
+          victim = entry;
+        }
+      }
+      if (!victim) {
+        break;
+      }
+      this.sleepAccount(victim.accountId);
+    }
+  }
+
+  private handleWillNavigate(
+    entry: ManagedAccountView,
+    event: Electron.Event,
+    targetUrl: string
+  ): void {
+    const wc = entry.view.webContents;
+    const currentUrl = wc.getURL();
+
+    if (isExternalSignal(targetUrl)) {
+      event.preventDefault();
+      if (signalHostAllowed(currentUrl, this.testHomeActive)) {
+        const ext = parseExternalSignal(targetUrl);
+        if (ext) {
+          this.onOpenExternal?.(ext);
+        }
+      }
+      return;
+    }
+
+    const switchTarget = parseSwitchSignal(targetUrl);
+    if (switchTarget !== null) {
+      event.preventDefault();
+      if (signalHostAllowed(currentUrl, this.testHomeActive)) {
+        this.onSwitchSignal?.(switchTarget);
+      }
+      return;
+    }
+
+    if (navigationOutcome(targetUrl, this.testHomeActive) !== 'allow_in_app') {
+      event.preventDefault();
+    }
+  }
+
+  private createAuthPopup(
+    entry: ManagedAccountView,
+    sess: Electron.Session,
+    popupUrl: string
+  ): void {
+    const { BrowserWindow } = loadElectron();
+    const popup = new BrowserWindow({
+      width: 520,
+      height: 700,
+      autoHideMenuBar: true,
+      backgroundColor: '#07080a',
+      webPreferences: {
+        session: sess,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        spellcheck: false,
+        preload: this.preloadPath,
+        additionalArguments: [`--rj-isolation=${encodeIsolationArg(this.resolveEffectiveIsolation(entry.record))}`]
+      }
+    });
+
+    popup.setMenu(null);
+    popup.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    popup.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    popup.webContents.on('will-navigate', (event, targetUrl) => {
+      const currentUrl = popup.webContents.getURL();
+      if (isExternalSignal(targetUrl)) {
+        event.preventDefault();
+        if (signalHostAllowed(currentUrl, this.testHomeActive)) {
+          const ext = parseExternalSignal(targetUrl);
+          if (ext) {
+            this.onOpenExternal?.(ext);
+          }
+        }
+        return;
+      }
+      if (navigationOutcome(targetUrl, this.testHomeActive) !== 'allow_in_app') {
+        event.preventDefault();
+      }
+    });
+
+    entry.popups.add(popup);
+    popup.on('closed', () => {
+      entry.popups.delete(popup);
+    });
+    void popup.loadURL(popupUrl);
+  }
+
+  private createViewEntry(record: DeckAccountRecord): ManagedAccountView {
+    const { WebContentsView } = loadElectron();
+    const sess = this.ensureSessionConfigured(record.id);
+    const eff = this.resolveEffectiveIsolation(record);
+
+    const view = new WebContentsView({
+      webPreferences: {
+        session: sess,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        spellcheck: false,
+        preload: this.preloadPath,
+        additionalArguments: [`--rj-isolation=${encodeIsolationArg(eff)}`]
+      }
+    });
+
+    const entry: ManagedAccountView = {
+      accountId: record.id,
+      record,
+      view,
+      popups: new Set(),
+      zoomFactor: DEFAULT_ZOOM_FACTOR,
+      lastActiveAt: Date.now()
+    };
+
+    const wc = view.webContents;
+    wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+
+    wc.on('will-navigate', (event, targetUrl) => {
+      this.handleWillNavigate(entry, event, targetUrl);
+    });
+
+    wc.setWindowOpenHandler(({ url }) => {
+      const host = safeHostOf(url);
+      if (host && url.startsWith('https://') && isAuthPopupHost(host)) {
+        this.createAuthPopup(entry, sess, url);
+        return { action: 'deny' };
+      }
+      const ext = externalTarget(url);
+      if (ext) {
+        this.onOpenExternal?.(ext);
+      }
+      return { action: 'deny' };
+    });
+
+    wc.on('dom-ready', () => {
+      const latestEff = this.resolveEffectiveIsolation(entry.record);
+      void wc.executeJavaScript(buildIsolationReassertScript(latestEff), false).catch(() => undefined);
+    });
+
+    wc.on('did-navigate', (_event, url) => {
+      entry.record.lastUrl = url;
+      this.onUrlChange?.(entry.accountId, url);
+    });
+
+    wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+      if (isMainFrame) {
+        entry.record.lastUrl = url;
+        this.onUrlChange?.(entry.accountId, url);
+      }
+    });
+
+    wc.on('render-process-gone', () => {
+      this.sleepAccount(entry.accountId);
+    });
+
+    this.views.set(record.id, entry);
+    this.onActiveCountChange?.(this.views.size);
+
+    const startUrl =
+      record.lastUrl && navigationOutcome(record.lastUrl, this.testHomeActive) === 'allow_in_app'
+        ? record.lastUrl
+        : MUSE_HOME_URL;
+    void wc.loadURL(startUrl);
+
+    return entry;
+  }
+
+  activateAccount(record: DeckAccountRecord): void {
+    let entry = this.views.get(record.id);
+    if (!entry) {
+      this.evictIfNeeded(record.id);
+      entry = this.createViewEntry(record);
+    } else {
+      entry.record = { ...entry.record, ...record };
+    }
+    entry.lastActiveAt = Date.now();
+    this.activeAccountId = record.id;
+    this.bounds.setActiveView(entry.view);
+  }
+
+  wakeAccount(record: DeckAccountRecord): void {
+    if (!this.views.has(record.id)) {
+      this.evictIfNeeded(record.id);
+      this.createViewEntry(record);
+    }
+  }
+
+  sleepAccount(accountId: string): boolean {
+    const entry = this.views.get(accountId);
+    if (!entry) {
+      return false;
+    }
+    for (const popup of entry.popups) {
+      if (!popup.isDestroyed()) {
+        popup.destroy();
+      }
+    }
+    entry.popups.clear();
+
+    if (this.activeAccountId === accountId) {
+      this.activeAccountId = null;
+      this.bounds.setActiveView(null);
+    }
+
+    this.views.delete(accountId);
+    try {
+      const wc = entry.view.webContents;
+      if (!wc.isDestroyed()) {
+        (wc as unknown as { close?: () => void }).close?.();
+      }
+    } catch {
+      // Ignore teardown errors on already-destroyed webContents.
+    }
+    this.onActiveCountChange?.(this.views.size);
+    this.onViewClosed?.(accountId);
+    return true;
+  }
+
+  sleepIdleAccounts(idleTimeoutMs: number, now: number = Date.now()): string[] {
+    const slept: string[] = [];
+    for (const entry of Array.from(this.views.values())) {
+      if (
+        shouldAutoSleep(
+          entry.lastActiveAt,
+          now,
+          idleTimeoutMs,
+          entry.accountId === this.activeAccountId,
+          Boolean(entry.record.pinned)
+        )
+      ) {
+        if (this.sleepAccount(entry.accountId)) {
+          slept.push(entry.accountId);
+        }
+      }
+    }
+    return slept;
+  }
+
+  setZoom(accountId: string, factor: number): number | null {
+    const entry = this.views.get(accountId);
+    if (!entry) {
+      return null;
+    }
+    const clamped = clampZoomFactor(factor);
+    entry.zoomFactor = clamped;
+    entry.view.webContents.setZoomFactor(clamped);
+    return clamped;
+  }
+
+  zoomIn(accountId: string): number | null {
+    const entry = this.views.get(accountId);
+    if (!entry) {
+      return null;
+    }
+    return this.setZoom(accountId, entry.zoomFactor + ZOOM_STEP);
+  }
+
+  zoomOut(accountId: string): number | null {
+    const entry = this.views.get(accountId);
+    if (!entry) {
+      return null;
+    }
+    return this.setZoom(accountId, entry.zoomFactor - ZOOM_STEP);
+  }
+
+  resetZoom(accountId: string): number | null {
+    return this.setZoom(accountId, DEFAULT_ZOOM_FACTOR);
+  }
+
+  updateIsolation(accountId: string, updated: Partial<DeckAccountRecord>): void {
+    const entry = this.views.get(accountId);
+    if (!entry) {
+      return;
+    }
+    entry.record = { ...entry.record, ...updated };
+    const eff = this.resolveEffectiveIsolation(entry.record);
+    void entry.view.webContents
+      .executeJavaScript(buildIsolationUpdateAndReloadScript(eff), false)
+      .catch(() => undefined);
+  }
+
+  disposeAll(): void {
+    this.bounds.detachAll();
+    this.bounds.setActiveView(null);
+    for (const id of Array.from(this.views.keys())) {
+      this.sleepAccount(id);
+    }
+    this.activeAccountId = null;
+  }
+}

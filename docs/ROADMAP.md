@@ -53,9 +53,9 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Port `wgconf.ts`, `altroute.ts`, `sidecarManager.ts` (SHA-256 verification, `0600` configs, `GOMEMLIMIT=32MiB`, pipe draining, `taskkill /T /F`), `scripts/fetch-wireproxy.mjs`, `scripts/fetch-xray.mjs`, and `hybridRouter.ts`.
 - [x] Gate: `node --test tests/core/wgconf.test.mjs tests/core/altroute.test.mjs tests/core/sidecar.test.mjs`.
 
-#### Sub-Phase 1.3 — `feat(deck): build isolated multi-account webcontentsview deck and bounds guard` `[PLANNED]`
-- [ ] Implement `network/isolation.ts`, `preload-muse.ts` (zero shell IPC, timezone/lang/geo/WebRTC isolation), `deck/bounds.ts`, `deck/deckManager.ts` (sleep/wake, auth popups, zoom), and `deck/downloadFinalizer.ts`.
-- [ ] Gate: `node --test tests/core/bounds.test.mjs tests/core/download.test.mjs tests/core/isolation.test.mjs` + `tsc --noEmit`.
+#### Sub-Phase 1.3 — `feat(deck): build isolated multi-account deck and bounds guard` `[COMPLETE]`
+- [x] Implement `network/isolation.ts`, `preload-muse.ts` (zero shell IPC, timezone/lang/geo/WebRTC isolation), `deck/bounds.ts`, `deck/deckManager.ts` (sleep/wake, auth popups, zoom), and `deck/downloadFinalizer.ts`.
+- [x] Gate: `node --test tests/core/bounds.test.mjs tests/core/download.test.mjs tests/core/isolation.test.mjs` + `tsc --noEmit`.
 
 #### Sub-Phase 1.4 — `feat(deck): add folders, projects, agent radar, and trusted auto-approve` `[PLANNED]`
 - [ ] Port `deck/organize.ts`, `deck/radar.ts` (30-min stuck floor, `UsageHalf`), and `deck/autoapprove.ts` (opt-in, `CHECKOUT_KEYWORDS` blocklist, Decision Inbox).

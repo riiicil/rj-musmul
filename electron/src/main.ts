@@ -2,6 +2,15 @@ import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, shell } fro
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  DeckBoundsController,
+  HUD_FOOTER_HEIGHT,
+  ICON_RAIL_WIDTH,
+  TITLEBAR_HEIGHT,
+  type ManagedView
+} from './deck/bounds';
+import { DeckManager } from './deck/deckManager';
+import { DownloadFinalizer } from './deck/downloadFinalizer';
+import {
   dailyBackup,
   loadNodeSqlite,
   openDatabase,
@@ -46,6 +55,9 @@ const MIME_TYPES: Record<string, string> = {
 let mainWindow: BrowserWindow | null = null;
 let database: SqliteDatabase | null = null;
 let vault: Vault | null = null;
+let boundsController: DeckBoundsController | null = null;
+let downloadFinalizer: DownloadFinalizer | null = null;
+let deckManager: DeckManager | null = null;
 let overlayOpen = false;
 let dataDirPath = '';
 
@@ -161,12 +173,13 @@ function registerIpcHandlers(): void {
       ? vault.status()
       : { level: 'plain', backend: 'unavailable', unreadable: 0, entryCount: 0 },
     routeLabel: 'Direct',
-    activeViews: 0,
+    activeViews: deckManager ? deckManager.getActiveViewCount() : 0,
     maxViews: MAX_ACTIVE_VIEWS
   }));
 
   ipcMain.handle('deck:setOverlayOpen', (_event, open: boolean) => {
     overlayOpen = Boolean(open);
+    boundsController?.setOverlayOpen(overlayOpen);
     return overlayOpen;
   });
 
@@ -236,7 +249,14 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
+  win.on('resize', () => boundsController?.syncBounds());
+  win.on('maximize', () => boundsController?.syncBounds());
+  win.on('unmaximize', () => boundsController?.syncBounds());
+  win.on('enter-full-screen', () => boundsController?.syncBounds());
+  win.on('leave-full-screen', () => boundsController?.syncBounds());
+
   win.on('closed', () => {
+    boundsController?.setHost(null);
     mainWindow = null;
   });
 
@@ -264,9 +284,52 @@ app.whenReady().then(() => {
   registerAppProtocol(resolveFrontendDir());
   registerIpcHandlers();
   mainWindow = createMainWindow();
+
+  downloadFinalizer = new DownloadFinalizer();
+  boundsController = new DeckBoundsController({
+    titlebarHeight: TITLEBAR_HEIGHT,
+    railWidth: ICON_RAIL_WIDTH,
+    sidebarWidth: 0,
+    toolbarHeight: 0,
+    footerHeight: HUD_FOOTER_HEIGHT
+  });
+  boundsController.setHost({
+    getContentBounds: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { width: 0, height: 0 };
+      }
+      const bounds = mainWindow.getContentBounds();
+      return { width: bounds.width, height: bounds.height };
+    },
+    addChildView: (view: ManagedView) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.contentView.addChildView(view as unknown as Electron.View);
+      }
+    },
+    removeChildView: (view: ManagedView) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.contentView.removeChildView(view as unknown as Electron.View);
+      }
+    }
+  });
+  boundsController.setOverlayOpen(overlayOpen);
+
+  deckManager = new DeckManager({
+    bounds: boundsController,
+    downloads: downloadFinalizer,
+    downloadDir: path.join(app.getPath('downloads'), 'RJ Musmul'),
+    maxActiveViews: MAX_ACTIVE_VIEWS,
+    onOpenExternal: (url) => {
+      if (isAllowedExternalUrl(url)) {
+        void shell.openExternal(url);
+      }
+    }
+  });
 });
 
 app.on('before-quit', () => {
+  deckManager?.disposeAll();
+  boundsController?.detachAll();
   if (database) {
     try {
       database.close();
