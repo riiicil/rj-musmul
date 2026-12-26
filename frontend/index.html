@@ -95,18 +95,18 @@
       <footer class="hud-footer" id="hudFooter" aria-label="Status bar">
         <div class="hud-group" id="hudLeftPills">
           <button type="button" class="status-pill status-pill--interactive" id="hudRoutePill" title="Open Network Route Drawer">
-            <span class="status-dot status-dot--ok" id="hudRouteDot" aria-hidden="true"></span>
-            <span id="hudRouteText">Route: Direct</span>
+            <span class="status-dot status-dot--err" id="hudRouteDot" aria-hidden="true"></span>
+            <span id="hudRouteText">Route: Blocked</span>
           </button>
-          <span class="status-pill tabular-nums" id="hudViewsPill">
-            <span id="hudViewsText">Views: 0/8</span>
+          <span class="status-pill tabular-nums" id="hudViewsPill" title="Simultaneously awake Muse views (total accounts unlimited; inactive unpinned views auto-sleep via LRU; pinned accounts bypass LRU).">
+            <span id="hudViewsText">Awake: 0/8</span>
           </span>
         </div>
         <div class="hud-group">
-          <span class="status-pill" id="hudStoragePill">
+          <button type="button" class="status-pill status-pill--interactive" id="hudStoragePill" hidden title="Open Backup &amp; Diagnostics">
             <span class="status-dot status-dot--ok" id="hudStorageDot" aria-hidden="true"></span>
             <span id="hudStorageText">Store: Ready</span>
-          </span>
+          </button>
         </div>
       </footer>
     </div>

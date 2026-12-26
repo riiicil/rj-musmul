@@ -1997,6 +1997,28 @@ function renderInboxButton(btn, pendingCount) {
       : ICONS.inbox;
 }
 
+export function patchDeckRouteCard(routeGlobal) {
+  const dotEl = document.getElementById('deckRouteDot');
+  const titleEl = document.getElementById('deckRouteTitle');
+  const metaEl = document.getElementById('deckRouteMeta');
+  if (!dotEl && !titleEl) {
+    return false;
+  }
+  const routeMeta = globalPhaseMeta(routeGlobal);
+  if (dotEl) {
+    dotEl.className = routeMeta.dot;
+  }
+  if (titleEl) {
+    titleEl.textContent = routeMeta.title;
+    titleEl.title = routeMeta.title;
+  }
+  if (metaEl) {
+    metaEl.textContent = routeMeta.meta;
+    metaEl.title = routeMeta.fullMeta;
+  }
+  return true;
+}
+
 export function patchDeckLive(snapInput, stateInput) {
   const layout = document.getElementById('deckLayout');
   if (!layout) {
@@ -2015,21 +2037,7 @@ export function patchDeckLive(snapInput, stateInput) {
     profiles: []
   };
 
-  const routeMeta = globalPhaseMeta(snap.routeGlobal);
-  const dotEl = document.getElementById('deckRouteDot');
-  if (dotEl) {
-    dotEl.className = routeMeta.dot;
-  }
-  const titleEl = document.getElementById('deckRouteTitle');
-  if (titleEl) {
-    titleEl.textContent = routeMeta.title;
-    titleEl.title = routeMeta.title;
-  }
-  const metaEl = document.getElementById('deckRouteMeta');
-  if (metaEl) {
-    metaEl.textContent = routeMeta.meta;
-    metaEl.title = routeMeta.fullMeta;
-  }
+  patchDeckRouteCard(snap.routeGlobal);
 
   const listEl = document.getElementById('deckListRegion');
   if (listEl) {

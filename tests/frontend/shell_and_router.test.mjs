@@ -59,17 +59,112 @@ test('titlebar displays Musmul, nav is progressive (deck+settings only), and HUD
 
   const hudPills = doc.querySelectorAll('#hudFooter .status-pill');
   assert.ok(hudPills.length <= 3, `Expected <= 3 HUD pills, got ${hudPills.length}`);
+
+  // 2.2 initial fail-closed HTML fallbacks
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
+  assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--err');
+  assert.equal(doc.getElementById('hudViewsText').textContent, 'Awake: 0/8');
+  assert.ok(doc.getElementById('hudViewsPill').getAttribute('title').includes('LRU'));
+  const storagePill = doc.getElementById('hudStoragePill');
+  assert.equal(storagePill.tagName, 'BUTTON');
+  assert.equal(storagePill.hidden, true);
+  assert.equal(storagePill.hasAttribute('hidden'), true);
 });
 
 test('router switches routes cleanly and notifies overlay state for non-deck views', async () => {
   const { doc, overlayEvents } = setupDom();
-  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { bootstrapApp, updateHud } = await import('../../frontend/app.js');
   const { navigateTo, setModalOverlayDelta } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
   await bootstrapApp();
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(doc.getElementById('appVersionTag').textContent, 'v0.1.0-dev.0');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Deck');
+
+  // 2.2 HUD route, awake/LRU/overflow/detached tooltips, and degraded storage pill lifecycle
+  updateHud({
+    version: '0.1.0-dev.0',
+    dbMode: 'WAL',
+    vault: { level: 'os', unreadable: 0 },
+    routePhase: 'connected',
+    routeCountryHint: 'SG',
+    routeLabel: 'SG Proton (Connected)',
+    routeExitIp: '198.51.100.42',
+    activeViews: 10,
+    maxViews: 8,
+    detachedBlockedViews: 2
+  });
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'VPN: SG');
+  assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--ok');
+  assert.ok(doc.getElementById('hudRoutePill').getAttribute('title').includes('Exit IP: 198.51.100.42'));
+  assert.equal(doc.getElementById('hudViewsText').textContent, 'Awake: 10/8');
+  const viewsTip = doc.getElementById('hudViewsPill').getAttribute('title');
+  assert.ok(viewsTip.includes('LRU'));
+  assert.ok(viewsTip.includes('Pinned accounts currently exceed the default awake cap.'));
+  assert.ok(viewsTip.includes('Includes 2 detached blocked view(s) awaiting route resume.'));
+  assert.equal(doc.getElementById('hudStoragePill').hidden, true);
+
+  updateHud({
+    dbMode: 'WAL',
+    vault: { level: 'plain', unreadable: 0 },
+    routePhase: 'connecting',
+    activeViews: 1,
+    maxViews: 8
+  });
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Connecting…');
+  assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--warn');
+  assert.equal(doc.getElementById('hudStoragePill').hidden, false);
+  assert.equal(doc.getElementById('hudStorageText').textContent, 'Vault: Plaintext');
+  assert.equal(doc.getElementById('hudStorageDot').className, 'status-dot status-dot--warn');
+
+  updateHud({
+    dbMode: 'WAL',
+    vault: { level: 'os', unreadable: 2 },
+    routePhase: 'off',
+    activeViews: 0,
+    maxViews: 8
+  });
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
+  assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--err');
+  assert.equal(doc.getElementById('hudStoragePill').hidden, false);
+  assert.equal(doc.getElementById('hudStorageText').textContent, 'Vault: 2 unreadable');
+  assert.equal(doc.getElementById('hudStorageDot').className, 'status-dot status-dot--err');
+
+  updateHud({
+    dbMode: 'OFFLINE',
+    vault: { level: 'os', unreadable: 0 },
+    routePhase: 'off',
+    activeViews: 0,
+    maxViews: 8
+  });
+  assert.equal(doc.getElementById('hudStoragePill').hidden, false);
+  assert.equal(doc.getElementById('hudStorageText').textContent, 'Storage: Offline');
+  assert.equal(doc.getElementById('hudStorageDot').className, 'status-dot status-dot--err');
+
+  // Clicking #hudStoragePill from Deck opens Settings backup tab
+  doc.getElementById('hudStoragePill').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');
+  assert.equal(getState().settingsTab, 'backup');
+  assert.ok(doc.querySelector('[data-settings-pane="backup"]').classList.contains('is-active'));
+
+  // Clicking #hudStoragePill while already on Settings switches back to backup tab
+  setState({ settingsTab: 'network' });
+  navigateTo('settings');
+  doc.getElementById('hudStoragePill').dispatchEvent({ type: 'click' });
+  assert.equal(getState().settingsTab, 'backup');
+  assert.ok(doc.querySelector('[data-settings-pane="backup"]').classList.contains('is-active'));
+
+  // Healthy status re-hides #hudStoragePill
+  updateHud({
+    dbMode: 'WAL',
+    vault: { level: 'os', unreadable: 0 },
+    routePhase: 'off',
+    activeViews: 0,
+    maxViews: 8
+  });
+  assert.equal(doc.getElementById('hudStoragePill').hidden, true);
+  assert.equal(doc.getElementById('hudStoragePill').hasAttribute('hidden'), true);
 
   navigateTo('settings');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');

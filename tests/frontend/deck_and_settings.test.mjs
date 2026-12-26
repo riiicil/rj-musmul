@@ -368,7 +368,7 @@ test('Deck page renders folders/accounts, filters, projects tab, modals with ove
       failedScopes: 0
     }
   });
-  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: SG (Connected)');
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'VPN: SG');
   assert.ok(doc.getElementById('hudRouteDot').className.includes('status-dot--ok'));
 
   navigateTo('deck');
@@ -541,14 +541,14 @@ test('2.0a UX regressions: Blocked badge, Pin/Sleep active states, search focus 
   pushListeners.get('rjmm:routeStatus')({
     hud: { globalPhase: 'connected', globalLabel: 'SG Proton', countryHint: 'SG', exitIp: '198.51.100.1' }
   });
-  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: SG (Connected)');
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'VPN: SG');
   pushListeners.get('rjmm:deckChanged')({ reason: 'radar', ts: 1 });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(doc.getElementById('isoGeo'), isoGeo);
   assert.equal(isoGeo.value, 'fake');
   assert.equal(isoCustomLang.value, 'id-ID');
   assert.equal(hkSelect.value, 'alt+v');
-  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'VPN: SG');
 
   // Switch back to Network tab for picker & Xray install checks.
   doc.querySelector('[data-settings-tab="network"]').dispatchEvent({ type: 'click' });
@@ -1340,4 +1340,122 @@ test('2.1 UI polish: calibrated CTA tokens, read-only drawer card, split empty s
   assert.equal(backupPane.classList.contains('is-tab-entering'), false);
 
   navigateTo('deck');
+});
+
+test('2.2 live route card behind overlay and scoped push refreshes', async () => {
+  const { doc, pushListeners } = setupDom();
+  const { applyLiveRoutePatch, bootstrapApp, shouldRefreshSettingsForReason } =
+    await import('../../frontend/app.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { formatHudRoute } = await import('../../frontend/components/route_status.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // formatHudRoute strips any trailing (Connected) suffix
+  const fmt = formatHudRoute({
+    routePhase: 'connected',
+    routeCountryHint: '',
+    routeLabel: 'JP Tokyo (Connected)',
+    routeExitIp: '203.0.113.9'
+  });
+  assert.equal(fmt.text, 'VPN: JP Tokyo');
+  assert.equal(fmt.dotClass, 'status-dot status-dot--ok');
+  assert.ok(fmt.tooltip.includes('Exit IP: 203.0.113.9'));
+
+  // P2D-10: Network Drawer open (overlayCount > 0) still updates #deckRouteDot, #deckRouteTitle, #deckRouteMeta
+  doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+  assert.ok(getState().overlayCount > 0);
+  const origGetSnap = globalThis.rjMusmul.deck.getSnapshot;
+  const connectedGlobal = {
+    scopeId: 'global',
+    phase: 'connected',
+    label: 'SG Proton',
+    countryHint: 'SG',
+    exitIp: '198.51.100.77',
+    error: null
+  };
+  globalThis.rjMusmul.deck.getSnapshot = async () => ({
+    ...(await origGetSnap()),
+    routeGlobal: connectedGlobal
+  });
+  pushListeners.get('rjmm:routeStatus')({
+    global: connectedGlobal,
+    hud: {
+      globalPhase: 'connected',
+      globalLabel: 'SG Proton',
+      countryHint: 'SG',
+      exitIp: '198.51.100.77'
+    }
+  });
+  assert.equal(doc.getElementById('deckRouteDot').className, 'status-dot status-dot--ok');
+  assert.equal(doc.getElementById('deckRouteTitle').textContent, 'VPN: SG (SG Proton)');
+  assert.equal(doc.getElementById('deckRouteMeta').textContent, 'Exit 198.51.100.77');
+
+  // applyLiveRoutePatch behind overlay also patches #deckRouteCard immediately
+  setState({
+    deckSnapshot: {
+      ...getState().deckSnapshot,
+      routeGlobal: {
+        scopeId: 'global',
+        phase: 'connecting',
+        label: 'JP Edge',
+        countryHint: 'JP',
+        exitIp: null,
+        error: null
+      }
+    }
+  });
+  applyLiveRoutePatch();
+  assert.equal(doc.getElementById('deckRouteDot').className, 'status-dot status-dot--warn');
+  assert.equal(doc.getElementById('deckRouteTitle').textContent, 'Connecting: JP Edge');
+  assert.equal(doc.getElementById('deckRouteMeta').textContent, 'Verifying exit IP…');
+  globalThis.rjMusmul.deck.getSnapshot = origGetSnap;
+  closeAllModals({ immediate: true });
+
+  // P2D-11: shouldRefreshSettingsForReason and onDeckChanged reason filtering
+  let settingsCalls = 0;
+  let statusCalls = 0;
+  const origGetSettings = globalThis.rjMusmul.settings.get;
+  const origGetStatus = globalThis.rjMusmul.getAppStatus;
+  globalThis.rjMusmul.settings.get = async () => {
+    settingsCalls += 1;
+    return origGetSettings();
+  };
+  globalThis.rjMusmul.getAppStatus = async () => {
+    statusCalls += 1;
+    return origGetStatus();
+  };
+  try {
+    const onDeckChanged = pushListeners.get('rjmm:deckChanged');
+    for (const reason of ['radar', 'url-change', 'active-count', 'route-global']) {
+      assert.equal(shouldRefreshSettingsForReason(reason), false);
+      settingsCalls = 0;
+      statusCalls = 0;
+      onDeckChanged({ reason, ts: Date.now() });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(settingsCalls, 0, `Expected 0 getSettings() calls for reason=${reason}`);
+      const expectedStatus = reason === 'radar' || reason === 'url-change' ? 0 : 1;
+      assert.equal(statusCalls, expectedStatus, `Unexpected getAppStatus() count for reason=${reason}`);
+    }
+    for (const reason of [
+      'settings-updated',
+      'sidecar-installed',
+      'backup-imported',
+      'profile-added',
+      'profile-deleted'
+    ]) {
+      assert.equal(shouldRefreshSettingsForReason(reason), true);
+      settingsCalls = 0;
+      statusCalls = 0;
+      onDeckChanged({ reason, ts: Date.now() });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(settingsCalls, 1, `Expected 1 getSettings() call for reason=${reason}`);
+      assert.equal(statusCalls, 1, `Expected 1 getAppStatus() call for reason=${reason}`);
+    }
+  } finally {
+    globalThis.rjMusmul.settings.get = origGetSettings;
+    globalThis.rjMusmul.getAppStatus = origGetStatus;
+  }
 });

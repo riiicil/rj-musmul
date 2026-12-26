@@ -178,6 +178,7 @@ let isQuitting = false;
 let healthTimer: ReturnType<typeof setInterval> | null = null;
 let autoSleepTimer: ReturnType<typeof setInterval> | null = null;
 let sideChatTimer: ReturnType<typeof setInterval> | null = null;
+const lastReportedUrls = new Map<string, string>();
 let xrayInstallPromise: Promise<{ version: string; exe: string; sha256: string; source: 'local' }> | null =
   null;
 
@@ -319,14 +320,10 @@ function formatRouteLabel(hud: HudRouteSummary | null): string {
     return 'Blocked';
   }
   if (hud.globalPhase === 'connected') {
-    const target = hud.countryHint || hud.globalLabel || 'VPN';
-    return `${target} (Connected)`;
+    return `${hud.countryHint || hud.globalLabel || 'VPN'}`;
   }
   if (hud.globalPhase === 'connecting') {
-    return 'Connecting...';
-  }
-  if (hud.globalPhase === 'failed') {
-    return 'Blocked';
+    return 'Connecting…';
   }
   return 'Blocked';
 }
@@ -524,6 +521,9 @@ function buildDeckRecord(row: AccountDbRow): DeckAccountRecord {
 
 function buildAppStatus() {
   const hud = hybridRouter ? hybridRouter.getHudSummary() : null;
+  const accounting = deckManager
+    ? deckManager.getViewAccounting()
+    : { totalViews: 0, pinnedViews: 0, detachedBlockedViews: 0, maxActiveViews: MAX_ACTIVE_VIEWS };
   return {
     version: resolveAppVersion(),
     platform: process.platform,
@@ -539,7 +539,9 @@ function buildAppStatus() {
     routeCountryHint: hud?.countryHint ?? null,
     pendingDecisions: decisionInbox ? decisionInbox.listPending().length : 0,
     globalHotkey: registeredHotkey,
-    activeViews: deckManager ? deckManager.getActiveViewCount() : 0,
+    activeViews: accounting.totalViews,
+    pinnedViews: accounting.pinnedViews,
+    detachedBlockedViews: accounting.detachedBlockedViews,
     maxViews: MAX_ACTIVE_VIEWS
   };
 }
@@ -903,6 +905,12 @@ function registerIpcHandlers(): void {
           : existing.route_mode;
       const routeProfileId =
         patch?.routeProfileId !== undefined ? patch.routeProfileId || null : existing.route_profile_id;
+      const routeProfileChanged =
+        patch?.routeProfileId !== undefined && routeProfileId !== existing.route_profile_id;
+      let resolvedSpec: NetworkProfileSpec | null = null;
+      if (routeMode === 'account_proxy' && routeProfileChanged && routeProfileId && hybridRouter) {
+        resolvedSpec = await resolveProfileSpec(routeProfileId);
+      }
       const isoJson =
         patch?.isolation !== undefined
           ? JSON.stringify(sanitizeIsolationSettings(patch.isolation))
@@ -915,8 +923,24 @@ function registerIpcHandlers(): void {
         )
         .run(name, folderId, email, pinned, routeMode, routeProfileId, isoJson, nowSecs, accountId);
 
-      if (patch?.routeMode !== undefined && hybridRouter) {
-        await hybridRouter.setAccountMode(accountId, routeMode as AccountRouteMode);
+      if (hybridRouter && (patch?.routeMode !== undefined || routeProfileChanged)) {
+        if (patch?.routeMode !== undefined) {
+          await hybridRouter.setAccountMode(accountId, routeMode as AccountRouteMode);
+        }
+        if (routeMode === 'account_proxy' && routeProfileChanged) {
+          if (resolvedSpec) {
+            if (deckManager) {
+              await hybridRouter.registerAccountSession(
+                accountId,
+                deckManager.getSessionForAccount(accountId),
+                'account_proxy'
+              );
+            }
+            await hybridRouter.connectAccount(accountId, resolvedSpec);
+          } else {
+            await hybridRouter.disconnectScope(accountId);
+          }
+        }
         syncActiveAccountViewport();
       }
       if (patch?.isolation !== undefined && deckManager?.hasView(accountId)) {
@@ -940,6 +964,7 @@ function registerIpcHandlers(): void {
     deckManager?.sleepAccount(accountId);
     await hybridRouter?.disconnectScope(accountId);
     database.prepare('DELETE FROM accounts WHERE id=?').run(accountId);
+    lastReportedUrls.delete(accountId);
     radarTracker?.forget(accountId);
     decisionInbox?.forgetAccount(accountId);
     emitDeckChanged('account-deleted');
@@ -1693,6 +1718,7 @@ function registerIpcHandlers(): void {
           await hybridRouter.disconnectScope(scopeId);
         }
       }
+      lastReportedUrls.clear();
       radarTracker?.clear();
       decisionInbox?.clearLog();
 
@@ -1915,6 +1941,10 @@ app.whenReady().then(async () => {
       emitDeckChanged('active-count');
     },
     onUrlChange: (accountId, url) => {
+      if (lastReportedUrls.get(accountId) === url) {
+        return;
+      }
+      lastReportedUrls.set(accountId, url);
       if (database) {
         database
           .prepare('UPDATE accounts SET last_url=?, updated_at=? WHERE id=?')

@@ -1,8 +1,13 @@
 import { CustomSelect } from './components/custom_select.js';
 import { ICONS } from './components/icons.js';
-import { phaseDotClass } from './components/route_status.js';
+import { formatHudRoute } from './components/route_status.js';
 import { showToast } from './components/toast.js';
-import { openNetworkDrawerModal, patchDeckLive, renderDeckPage } from './pages/deck.js';
+import {
+  openNetworkDrawerModal,
+  patchDeckLive,
+  patchDeckRouteCard,
+  renderDeckPage
+} from './pages/deck.js';
 import { patchSettingsLiveStatus, renderSettingsPage } from './pages/settings.js';
 import { navigateTo, registerRoute, rerenderCurrentRoute, setModalOverlayDelta } from './router.js';
 import {
@@ -25,6 +30,7 @@ import {
 
 let boundKeyDoc = null;
 let boundRoutePill = null;
+let boundStoragePill = null;
 let boundUnloadWin = null;
 let unsubscribePush = null;
 let unsubscribeOverlay = null;
@@ -46,15 +52,24 @@ function hydrateStaticIcons() {
   }
 }
 
-function hudRouteMeta(status) {
-  const phase = status?.routePhase || 'off';
-  if (phase === 'connected') {
-    return { dot: phaseDotClass('connected'), label: status?.routeLabel || 'Connected' };
-  }
-  if (phase === 'connecting') {
-    return { dot: phaseDotClass('connecting'), label: status?.routeLabel || 'Connecting…' };
-  }
-  return { dot: phaseDotClass('off'), label: status?.routeLabel || 'Blocked' };
+function deriveRouteGlobalFromStatus(status) {
+  return {
+    phase: status?.routePhase || 'off',
+    label: status?.routeLabel || 'Blocked',
+    exitIp: status?.routeExitIp ?? null,
+    countryHint: status?.routeCountryHint ?? null,
+    error: null
+  };
+}
+
+export function shouldRefreshSettingsForReason(reason) {
+  return (
+    !reason ||
+    reason === 'settings-updated' ||
+    reason === 'sidecar-installed' ||
+    reason === 'backup-imported' ||
+    String(reason).startsWith('profile-')
+  );
 }
 
 export function updateHud(status) {
@@ -62,25 +77,69 @@ export function updateHud(status) {
   if (versionTag && status?.version) {
     versionTag.textContent = `v${status.version}`;
   }
+  const routePill = document.getElementById('hudRoutePill');
   const routeText = document.getElementById('hudRouteText');
   const routeDot = document.getElementById('hudRouteDot');
-  const meta = hudRouteMeta(status);
+  const route = formatHudRoute(status);
   if (routeText) {
-    routeText.textContent = `Route: ${meta.label}`;
+    routeText.textContent = route.text;
   }
   if (routeDot) {
-    routeDot.className = meta.dot;
+    routeDot.className = route.dotClass;
   }
+  if (routePill) {
+    routePill.setAttribute('title', route.tooltip);
+  }
+  const viewsPill = document.getElementById('hudViewsPill');
   const viewsText = document.getElementById('hudViewsText');
   if (viewsText) {
-    viewsText.textContent = `Views: ${status?.activeViews ?? 0}/${status?.maxViews ?? 8}`;
+    const active = Number(status?.activeViews ?? 0);
+    const max = Number(status?.maxViews ?? 8);
+    viewsText.textContent = `Awake: ${active}/${max}`;
+    let viewsTip =
+      'Simultaneously awake Muse views (total accounts unlimited; inactive unpinned views auto-sleep via LRU; pinned accounts bypass LRU).';
+    if (active > max) {
+      viewsTip += ' Pinned accounts currently exceed the default awake cap.';
+    }
+    const detachedBlocked = Number(status?.detachedBlockedViews || 0);
+    if (detachedBlocked > 0) {
+      viewsTip += ` Includes ${detachedBlocked} detached blocked view(s) awaiting route resume.`;
+    }
+    (viewsPill || viewsText).setAttribute('title', viewsTip);
   }
+  const storagePill = document.getElementById('hudStoragePill');
   const storageText = document.getElementById('hudStorageText');
   const storageDot = document.getElementById('hudStorageDot');
-  if (storageText && storageDot) {
-    const ok = status?.dbMode === 'WAL';
-    storageText.textContent = ok ? 'Store: Ready' : 'Store: Offline';
-    storageDot.className = `status-dot ${ok ? 'status-dot--ok' : 'status-dot--warn'}`;
+  const healthy =
+    status?.dbMode === 'WAL' &&
+    status?.vault?.level === 'os' &&
+    Number(status?.vault?.unreadable || 0) === 0;
+  if (healthy) {
+    if (storagePill) {
+      storagePill.hidden = true;
+      storagePill.setAttribute('hidden', '');
+    }
+  } else {
+    if (storagePill) {
+      storagePill.hidden = false;
+      storagePill.removeAttribute('hidden');
+      storagePill.setAttribute(
+        'title',
+        'Storage or vault degraded — Click to open Backup & Diagnostics'
+      );
+    }
+    if (storageText && storageDot) {
+      if (status?.dbMode !== 'WAL') {
+        storageText.textContent = 'Storage: Offline';
+        storageDot.className = 'status-dot status-dot--err';
+      } else if (Number(status?.vault?.unreadable || 0) > 0) {
+        storageText.textContent = `Vault: ${status.vault.unreadable} unreadable`;
+        storageDot.className = 'status-dot status-dot--err';
+      } else {
+        storageText.textContent = 'Vault: Plaintext';
+        storageDot.className = 'status-dot status-dot--warn';
+      }
+    }
   }
 }
 
@@ -101,6 +160,19 @@ function bindNavigation() {
     routePill.setAttribute('title', 'Open Network Route Drawer');
     routePill.addEventListener('click', () => {
       openNetworkDrawerModal(getState().deckSnapshot);
+    });
+  }
+
+  const storagePill = document.getElementById('hudStoragePill');
+  if (storagePill && boundStoragePill !== storagePill) {
+    boundStoragePill = storagePill;
+    storagePill.addEventListener('click', () => {
+      setState({ settingsTab: 'backup' });
+      if (getState().route === 'settings') {
+        rerenderCurrentRoute();
+      } else {
+        navigateTo('settings');
+      }
     });
   }
 
@@ -155,6 +227,9 @@ export function applyLiveRoutePatch() {
   const st = getState();
   if (st.overlayCount > 0) {
     pendingLivePatch = true;
+    if (st.route === 'deck') {
+      patchDeckRouteCard(st.deckSnapshot?.routeGlobal || deriveRouteGlobalFromStatus(st.status));
+    }
     return;
   }
   pendingLivePatch = false;
@@ -311,7 +386,7 @@ export async function bootstrapApp() {
         routeCountryHint: hud?.countryHint ?? null,
         routeLabel:
           hud?.globalPhase === 'connected'
-            ? `${hud.countryHint || hud.globalLabel || 'VPN'} (Connected)`
+            ? hud.countryHint || hud.globalLabel || 'VPN'
             : hud?.globalPhase === 'connecting'
               ? 'Connecting…'
               : 'Blocked'
@@ -319,10 +394,16 @@ export async function bootstrapApp() {
       const seq = bumpSliceSeq('status');
       commitSliceIfCurrent('status', seq, nextStatus);
       updateHud(nextStatus);
+      if (getState().route === 'deck') {
+        patchDeckRouteCard(payload?.global || deriveRouteGlobalFromStatus(nextStatus));
+      }
       schedulePushRefresh({ deckSnapshot: true });
     },
-    onDeckChanged: () => {
-      schedulePushRefresh({ status: true, deckSnapshot: true, settingsData: true });
+    onDeckChanged: (payload) => {
+      const reason = typeof payload === 'string' ? payload : payload?.reason || '';
+      const needsStatus = reason !== 'url-change' && reason !== 'radar';
+      const needsSettings = shouldRefreshSettingsForReason(reason);
+      schedulePushRefresh({ status: needsStatus, deckSnapshot: true, settingsData: needsSettings });
     }
   });
 }
