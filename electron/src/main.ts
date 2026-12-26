@@ -73,6 +73,11 @@ import {
   readSchemaVersion,
   type SqliteDatabase
 } from './storage/db';
+import {
+  resolveExtraResourcesDir,
+  resolveFrontendDir,
+  resolveIconPath
+} from './paths';
 import { AsyncVault } from './storage/vault';
 
 export const APP_PROTOCOL_SCHEME = 'app';
@@ -182,16 +187,12 @@ function resolveDataDir(): string {
   return path.join(base, '.rjmusmul');
 }
 
-function resolveFrontendDir(): string {
-  return path.resolve(__dirname, '..', 'frontend');
-}
-
-function resolveIconPath(): string | undefined {
-  const candidates = [
-    path.join(process.resourcesPath || '', 'icons', 'app.ico'),
-    path.resolve(__dirname, '..', '..', 'resources', 'icons', 'app.ico')
-  ];
-  return candidates.find((p) => p && fs.existsSync(p));
+function getExtraResourcesDir(): string | undefined {
+  return resolveExtraResourcesDir({
+    baseDir: __dirname,
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath
+  });
 }
 
 function resolveAppVersion(): string {
@@ -586,12 +587,13 @@ function buildDeckSnapshot() {
 }
 
 function getSettingsSnapshot() {
+  const extraResourcesDir = getExtraResourcesDir();
   const wireproxyPath = resolveSidecarBinary('wireproxy', {
-    extraResourcesDir: process.resourcesPath || undefined,
+    extraResourcesDir,
     localToolsDir: localToolsDirPath
   });
   const xrayPath = resolveSidecarBinary('xray', {
-    extraResourcesDir: process.resourcesPath || undefined,
+    extraResourcesDir,
     localToolsDir: localToolsDirPath
   });
   const sourceOf = (binPath: string | null): string => {
@@ -1599,7 +1601,10 @@ function createMainWindow(): BrowserWindow {
     frame: false,
     show: false,
     backgroundColor: '#07080a',
-    icon: resolveIconPath(),
+    icon: resolveIconPath({
+      baseDir: __dirname,
+      resourcesPath: process.resourcesPath
+    }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       sandbox: true,
@@ -1667,7 +1672,7 @@ app.whenReady().then(async () => {
   sidecarManager = new SidecarManager({
     runtimeDir: runtimeDirPath,
     localToolsDir: localToolsDirPath,
-    extraResourcesDir: process.resourcesPath || undefined
+    extraResourcesDir: getExtraResourcesDir()
   });
 
   hybridRouter = new HybridNetworkRouter({
@@ -1682,7 +1687,13 @@ app.whenReady().then(async () => {
     });
   });
 
-  registerAppProtocol(resolveFrontendDir());
+  registerAppProtocol(
+    resolveFrontendDir({
+      baseDir: __dirname,
+      isPackaged: app.isPackaged,
+      appPath: app.getAppPath()
+    })
+  );
   registerIpcHandlers();
   mainWindow = createMainWindow();
 

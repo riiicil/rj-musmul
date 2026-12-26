@@ -8,9 +8,9 @@
 
 - **Current Milestone**: Phase 1 Complete (`Sub-Phase 1.5` `[COMPLETE]`, awaiting `[OWNER CHECKPOINT 1]`)
 - **Active Branch**: `task/hybrid-network-interactive-deck`
-- **Latest Commit**: Sub-Phase `1.5` (`feat(ui): implement raycast dark deck, network drawer, and settings pages`)
-- **Working Tree**: Clean upon Sub-Phase `1.5` commit
-- **Build / Test State**: `.\scripts\check.ps1` (`[CHECK_OK]`: `0` native emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc -p tsconfig.json` build, `83/83` core tests, `4/4` frontend tests, Spikes `S-01` & `S-04` `[GO]`)
+- **Latest Commit**: Dev-mode path fix (`fix(electron): resolve root frontend and dev resources paths`) after `c26c1ca`
+- **Working Tree**: Clean upon commit
+- **Build / Test State**: `.\scripts\check.ps1` (`[CHECK_OK]`: `0` native emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc -p tsconfig.json` build, `88/88` core tests, `4/4` frontend tests, live headless Electron dev smoke `[PASS]`, Spikes `S-01` & `S-04` `[GO]`)
 
 ---
 
@@ -56,7 +56,8 @@ Sub-Phase `1.5` completes Phase 1 on `task/hybrid-network-interactive-deck`. `As
 
 | Session | Date | Branch | Commit | Summary | Next Focus |
 | :---: | :---: | :--- | :---: | :--- | :--- |
-| 08 | 2026-12-26 | `task/hybrid-network-interactive-deck` | *(pending)* | Added `AsyncVault`, `ipProbe.ts`, `backup.ts`, wired `HybridNetworkRouter`/hotkeys/IPC into `main.ts`/`preload.ts`, built `deck.js` & upgraded `settings.js` + 7 core & 2 frontend tests (`83/83` core, `4/4` frontend) | `[OWNER CHECKPOINT 1]` |
+| 09 | 2026-12-26 | `task/hybrid-network-interactive-deck` | *(pending)* | Fixed dev-mode `frontend/` (`404 Not Found`) and `electron/resources/tools/` (`wireproxy.exe`) lookup via `electron/src/paths.ts`, added 5 unit tests (`88/88` core, `4/4` frontend), verified live headless Electron dev boot (`0` errors) | `[OWNER CHECKPOINT 1]` |
+| 08 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `c26c1ca` | Added `AsyncVault`, `ipProbe.ts`, `backup.ts`, wired `HybridNetworkRouter`/hotkeys/IPC into `main.ts`/`preload.ts`, built `deck.js` & upgraded `settings.js` + 7 core & 2 frontend tests (`83/83` core, `4/4` frontend) | `[OWNER CHECKPOINT 1]` |
 | 07 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `3347f80` | Added SQLite schema v2, `organize.ts`, `radar.ts`, `autoapprove.ts`, wired `DeckManager`/`main.ts` + 22 new unit tests (`76/76` core, `2/2` frontend) | Sub-Phase `1.5` |
 | 06 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `39c94b9` | Implemented `isolation.ts`, sandboxed `preload-muse.ts`, `bounds.ts`, `downloadFinalizer.ts`, `deckManager.ts`, wired `main.ts` + 16 new unit tests (`54/54` core, `2/2` frontend) | Sub-Phase `1.4` |
 | 05 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `2717385` | Implemented `wgconf.ts`, `altroute.ts`, `sidecarManager.ts`, `hybridRouter.ts`, `scripts/fetch-{wireproxy,xray}.mjs` + 17 new unit tests (`38/38` core, `2/2` frontend) | Sub-Phase `1.3` |
