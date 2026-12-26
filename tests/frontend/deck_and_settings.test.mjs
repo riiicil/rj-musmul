@@ -300,7 +300,10 @@ test('Deck page renders folders/accounts, filters, projects tab, modals with ove
   await bootstrapApp();
   await new Promise((r) => setTimeout(r, 15));
 
-  assert.equal(doc.querySelectorAll('#hudFooter .status-pill').length, 3);
+  const visibleHudPills = doc
+    .querySelectorAll('#hudFooter .status-pill')
+    .filter((el) => !el.hidden && !el.hasAttribute('hidden'));
+  assert.equal(visibleHudPills.length, 2);
   assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
   assert.equal(doc.querySelectorAll('[data-account-id]').length, 2);
 

@@ -9,6 +9,16 @@ import {
   renderDeckPage
 } from './pages/deck.js';
 import { patchSettingsLiveStatus, renderSettingsPage } from './pages/settings.js';
+import {
+  patchStudioLive,
+  refreshStudioState,
+  renderStudioPage
+} from './pages/studio.js';
+import {
+  patchWorkforceLive,
+  refreshWorkforceState,
+  renderWorkforcePage
+} from './pages/workforce.js';
 import { navigateTo, registerRoute, rerenderCurrentRoute, setModalOverlayDelta } from './router.js';
 import {
   activateAccount,
@@ -16,7 +26,9 @@ import {
   fetchAppStatus,
   fetchDeckSnapshot,
   fetchSettings,
-  subscribeEvents
+  studioApi,
+  subscribeEvents,
+  workforceApi
 } from './services/ipc_bridge.js';
 import { flushPendingSettingsSaves } from './services/settings_autosave.js';
 import {
@@ -30,6 +42,7 @@ import {
 
 let boundKeyDoc = null;
 let boundRoutePill = null;
+let boundQueuePill = null;
 let boundStoragePill = null;
 let boundUnloadWin = null;
 let unsubscribePush = null;
@@ -37,7 +50,13 @@ let unsubscribeOverlay = null;
 let pendingLivePatch = false;
 let prevOverlayCount = 0;
 let pushRefreshScheduled = false;
-let pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
+let pushRefreshNeeds = {
+  status: false,
+  deckSnapshot: false,
+  settingsData: false,
+  workforce: false,
+  studio: false
+};
 let refreshEpoch = 0;
 
 function hydrateStaticIcons() {
@@ -143,6 +162,42 @@ export function updateHud(status) {
   }
 }
 
+export function updateHudQueue(studioSnapshot) {
+  const queuePill = document.getElementById('hudQueuePill');
+  const queueText = document.getElementById('hudQueueText');
+  const queueDot = document.getElementById('hudQueueDot');
+  if (!queuePill) {
+    return;
+  }
+  const counts = studioSnapshot?.counts;
+  const running = Number(counts?.running || 0);
+  const unfinished = Number(counts?.unfinished || 0);
+  const review = Number(counts?.review || 0);
+  if (running === 0 && unfinished === 0 && review === 0) {
+    queuePill.hidden = true;
+    queuePill.setAttribute('hidden', '');
+    return;
+  }
+  queuePill.hidden = false;
+  queuePill.removeAttribute('hidden');
+  if (review > 0) {
+    if (queueText) queueText.textContent = `Queue: ${review} review`;
+    if (queueDot) queueDot.className = 'status-dot status-dot--err';
+    queuePill.setAttribute('title', `Studio queue needs review (${review}) — Click to open`);
+  } else if (running > 0) {
+    if (queueText) queueText.textContent = `Queue: ${running} running`;
+    if (queueDot) queueDot.className = 'status-dot status-dot--warn';
+    queuePill.setAttribute(
+      'title',
+      `Studio running ${running} job(s), ${unfinished} unfinished — Click to open Queue`
+    );
+  } else {
+    if (queueText) queueText.textContent = `Queue: ${unfinished} queued`;
+    if (queueDot) queueDot.className = 'status-dot status-dot--warn';
+    queuePill.setAttribute('title', `Studio has ${unfinished} queued job(s) — Click to open Queue`);
+  }
+}
+
 function bindNavigation() {
   for (const btn of document.querySelectorAll('.nav-btn[data-route]')) {
     btn.addEventListener('click', () => {
@@ -163,6 +218,19 @@ function bindNavigation() {
     });
   }
 
+  const queuePill = document.getElementById('hudQueuePill');
+  if (queuePill && boundQueuePill !== queuePill) {
+    boundQueuePill = queuePill;
+    queuePill.addEventListener('click', () => {
+      setState({ studioTab: 'queue' });
+      if (getState().route === 'studio') {
+        patchStudioLive(getState());
+      } else {
+        navigateTo('studio');
+      }
+    });
+  }
+
   const storagePill = document.getElementById('hudStoragePill');
   if (storagePill && boundStoragePill !== storagePill) {
     boundStoragePill = storagePill;
@@ -179,6 +247,22 @@ function bindNavigation() {
   if (boundKeyDoc !== document) {
     boundKeyDoc = document;
     document.addEventListener('keydown', (event) => {
+      if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey) {
+        if (event.key === '1') {
+          event.preventDefault();
+          navigateTo('deck');
+        } else if (event.key === '2') {
+          event.preventDefault();
+          navigateTo('workforce');
+        } else if (event.key === '3') {
+          event.preventDefault();
+          navigateTo('studio');
+        } else if (event.key === '4') {
+          event.preventDefault();
+          navigateTo('settings');
+        }
+        return;
+      }
       if (!event.ctrlKey || event.shiftKey || event.altKey) {
         return;
       }
@@ -216,6 +300,12 @@ function bindNavigation() {
           navigateTo('deck');
         } else if (event.key === '2') {
           event.preventDefault();
+          navigateTo('workforce');
+        } else if (event.key === '3') {
+          event.preventDefault();
+          navigateTo('studio');
+        } else if (event.key === '4') {
+          event.preventDefault();
           navigateTo('settings');
         }
       }
@@ -225,6 +315,7 @@ function bindNavigation() {
 
 export function applyLiveRoutePatch() {
   const st = getState();
+  updateHudQueue(st.studioSnapshot);
   if (st.overlayCount > 0) {
     pendingLivePatch = true;
     if (st.route === 'deck') {
@@ -239,6 +330,14 @@ export function applyLiveRoutePatch() {
     }
     return;
   }
+  if (st.route === 'workforce') {
+    patchWorkforceLive(st);
+    return;
+  }
+  if (st.route === 'studio') {
+    patchStudioLive(st);
+    return;
+  }
   if (st.route === 'settings') {
     if (!patchSettingsLiveStatus(st.status, st.deckSnapshot, st.settingsData)) {
       rerenderCurrentRoute();
@@ -246,10 +345,18 @@ export function applyLiveRoutePatch() {
   }
 }
 
-function schedulePushRefresh({ status = false, deckSnapshot = false, settingsData = false }) {
+function schedulePushRefresh({
+  status = false,
+  deckSnapshot = false,
+  settingsData = false,
+  workforce = false,
+  studio = false
+}) {
   pushRefreshNeeds.status = pushRefreshNeeds.status || status;
   pushRefreshNeeds.deckSnapshot = pushRefreshNeeds.deckSnapshot || deckSnapshot;
   pushRefreshNeeds.settingsData = pushRefreshNeeds.settingsData || settingsData;
+  pushRefreshNeeds.workforce = pushRefreshNeeds.workforce || workforce;
+  pushRefreshNeeds.studio = pushRefreshNeeds.studio || studio;
   if (pushRefreshScheduled) {
     return;
   }
@@ -261,7 +368,13 @@ function schedulePushRefresh({ status = false, deckSnapshot = false, settingsDat
       return;
     }
     const needs = { ...pushRefreshNeeds };
-    pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
+    pushRefreshNeeds = {
+      status: false,
+      deckSnapshot: false,
+      settingsData: false,
+      workforce: false,
+      studio: false
+    };
 
     const tasks = [];
     if (needs.status) {
@@ -300,6 +413,26 @@ function schedulePushRefresh({ status = false, deckSnapshot = false, settingsDat
           .catch(() => undefined)
       );
     }
+    if (needs.workforce) {
+      tasks.push(
+        refreshWorkforceState({ includeTasks: getState().route === 'workforce' }).catch(
+          () => undefined
+        )
+      );
+    }
+    if (needs.studio) {
+      tasks.push(
+        refreshStudioState({
+          includeAssets: getState().route === 'studio' && getState().studioTab === 'library'
+        })
+          .then(() => {
+            if (epoch === refreshEpoch) {
+              updateHudQueue(getState().studioSnapshot);
+            }
+          })
+          .catch(() => undefined)
+      );
+    }
     void Promise.all(tasks).then(() => {
       if (epoch === refreshEpoch) {
         applyLiveRoutePatch();
@@ -311,7 +444,13 @@ function schedulePushRefresh({ status = false, deckSnapshot = false, settingsDat
 export async function bootstrapApp() {
   refreshEpoch += 1;
   pushRefreshScheduled = false;
-  pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
+  pushRefreshNeeds = {
+    status: false,
+    deckSnapshot: false,
+    settingsData: false,
+    workforce: false,
+    studio: false
+  };
   pendingLivePatch = false;
 
   CustomSelect.setDefaultOverlayGuard((open) => {
@@ -330,19 +469,25 @@ export async function bootstrapApp() {
   let prevDeckSnap = getState().deckSnapshot;
   let prevStatusSnap = getState().status;
   let prevSettingsSnap = getState().settingsData;
+  let prevWfEmps = getState().workforceEmployees;
+  let prevStudioSnap = getState().studioSnapshot;
   unsubscribeOverlay = subscribe((st) => {
     const nextOverlay = st.overlayCount;
     if (
       nextOverlay > 0 &&
       (st.deckSnapshot !== prevDeckSnap ||
         st.status !== prevStatusSnap ||
-        st.settingsData !== prevSettingsSnap)
+        st.settingsData !== prevSettingsSnap ||
+        st.workforceEmployees !== prevWfEmps ||
+        st.studioSnapshot !== prevStudioSnap)
     ) {
       pendingLivePatch = true;
     }
     prevDeckSnap = st.deckSnapshot;
     prevStatusSnap = st.status;
     prevSettingsSnap = st.settingsData;
+    prevWfEmps = st.workforceEmployees;
+    prevStudioSnap = st.studioSnapshot;
     if (prevOverlayCount > 0 && nextOverlay === 0 && pendingLivePatch) {
       pendingLivePatch = false;
       prevOverlayCount = nextOverlay;
@@ -354,6 +499,8 @@ export async function bootstrapApp() {
 
   hydrateStaticIcons();
   registerRoute('deck', renderDeckPage);
+  registerRoute('workforce', renderWorkforcePage);
+  registerRoute('studio', renderStudioPage);
   registerRoute('settings', renderSettingsPage);
   bindWindowControls();
   bindNavigation();
@@ -361,15 +508,24 @@ export async function bootstrapApp() {
   const statusSeq = nextSliceSeq('status');
   const deckSeq = nextSliceSeq('deckSnapshot');
   const settingsSeq = nextSliceSeq('settingsData');
-  const [status, deckSnapshot, settingsData] = await Promise.all([
+  const wfSeq = nextSliceSeq('workforceEmployees');
+  const studioSeq = nextSliceSeq('studioSnapshot');
+  const [status, deckSnapshot, settingsData, wfEmps, studioSnap] = await Promise.all([
     fetchAppStatus(),
     fetchDeckSnapshot(),
-    fetchSettings()
+    fetchSettings(),
+    workforceApi.listEmployees().catch(() => []),
+    studioApi.getSnapshot().catch(() => null)
   ]);
   commitSliceIfCurrent('status', statusSeq, status);
   commitSliceIfCurrent('deckSnapshot', deckSeq, deckSnapshot);
   commitSliceIfCurrent('settingsData', settingsSeq, settingsData);
+  commitSliceIfCurrent('workforceEmployees', wfSeq, Array.isArray(wfEmps) ? wfEmps : []);
+  if (studioSnap) {
+    commitSliceIfCurrent('studioSnapshot', studioSeq, studioSnap);
+  }
   updateHud(getState().status);
+  updateHudQueue(getState().studioSnapshot);
   navigateTo('deck');
 
   if (typeof unsubscribePush === 'function') {
@@ -404,6 +560,21 @@ export async function bootstrapApp() {
       const needsStatus = reason !== 'url-change' && reason !== 'radar';
       const needsSettings = shouldRefreshSettingsForReason(reason);
       schedulePushRefresh({ status: needsStatus, deckSnapshot: true, settingsData: needsSettings });
+    },
+    onWorkforceChanged: (payload) => {
+      if (payload?.type === 'notify' && payload?.payload?.title) {
+        const body = payload.payload.body ? `: ${payload.payload.body}` : '';
+        showToast(`${payload.payload.title}${body}`, 'info');
+      }
+      schedulePushRefresh({ workforce: true });
+    },
+    onStudioChanged: (payload) => {
+      if (payload?.type === 'notify' && payload?.payload?.title) {
+        const body = payload.payload.body ? `: ${payload.payload.body}` : '';
+        const tone = payload.payload.kind === 'review' ? 'warn' : 'ok';
+        showToast(`${payload.payload.title}${body}`, tone);
+      }
+      schedulePushRefresh({ studio: true });
     }
   });
 }

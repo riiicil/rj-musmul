@@ -1,0 +1,858 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { ShimDocument } from './_dom_shim.mjs';
+
+const INDEX_HTML = fs.readFileSync(path.resolve('frontend/index.html'), 'utf8');
+const BODY_MATCH = INDEX_HTML.match(/<body>([\s\S]*)<\/body>/i);
+const BODY_HTML = BODY_MATCH ? BODY_MATCH[1] : '';
+
+function b64Utf8(str) {
+  return Buffer.from(str, 'utf8').toString('base64');
+}
+
+function fromB64Utf8(b64) {
+  return Buffer.from(b64, 'base64').toString('utf8');
+}
+
+async function flush(ms = 20) {
+  await new Promise((r) => setTimeout(r, ms));
+}
+
+function createWorkforceStudioMock() {
+  const pushListeners = new Map();
+  const overlayEvents = [];
+  const calls = {
+    createEmployee: [],
+    createEmployeeFromAccount: [],
+    writeEmployeeFile: [],
+    previewSwap: [],
+    swapAccount: [],
+    retrySwap: [],
+    undoSwap: [],
+    restoreSnapshot: [],
+    assignTask: [],
+    replyTask: [],
+    rerunTask: [],
+    cancelTask: [],
+    deleteTask: [],
+    createJobs: [],
+    prioritizeJob: [],
+    cancelJob: [],
+    retryJob: [],
+    resolveReview: [],
+    saveBatchDraft: [],
+    startBatch: [],
+    pauseBatch: [],
+    resumeBatch: [],
+    cancelBatchRemaining: [],
+    retryBatchFailed: [],
+    cancelChain: [],
+    continueChain: [],
+    favoriteAsset: [],
+    referenceFromAsset: [],
+    startExtend: [],
+    trashAssets: [],
+    rescanLibrary: []
+  };
+
+  const accounts = [
+    {
+      id: 'acc-1',
+      name: '@alpha',
+      routeMode: 'global_vpn',
+      routeOpen: true,
+      sleeping: false,
+      pinned: false,
+      radarStatus: 'idle',
+      active: true,
+      awake: true
+    },
+    {
+      id: 'acc-2',
+      name: '@beta',
+      routeMode: 'global_vpn',
+      routeOpen: true,
+      sleeping: false,
+      pinned: false,
+      radarStatus: 'idle',
+      active: false,
+      awake: false
+    }
+  ];
+
+  const employees = [
+    {
+      id: 'em_1',
+      name: 'Scriptwriter',
+      handle: 'scriptwriter',
+      description: 'Writes short-form scripts',
+      avatar: 0,
+      accountId: 'acc-1',
+      accountAlias: '@alpha',
+      swapMode: 'merge',
+      autoSwap: false,
+      syncedAt: Date.now() - 120_000,
+      syncError: null,
+      syncErrorAt: null,
+      skipped: [],
+      createdAt: Date.now() - 600_000,
+      updatedAt: Date.now() - 120_000,
+      rev: 1,
+      status: 'idle',
+      accountTrouble: null,
+      progress: null,
+      fileCount: 2,
+      totalBytes: 120,
+      currentTask: { code: 'V-0001', title: 'Draft launch hook', state: 'done' },
+      openTasks: 0,
+      runningTasks: 0,
+      suggestion: null
+    }
+  ];
+
+  const files = new Map([
+    ['em_1:IDENTITY.md', '# Identity\nInitial'],
+    ['em_1:SOUL.md', '# Soul\nDirect'],
+    ['em_1:MEMORY.md', '# Memory\nEmpty'],
+    ['em_1:skills/hooks/SKILL.md', '---\nname: Hooks\ndescription: Short hooks\n---\nWrite crisp hooks.']
+  ]);
+
+  const tasks = [
+    {
+      seq: 1,
+      code: 'V-0001',
+      employeeId: 'em_1',
+      employeeName: 'Scriptwriter',
+      employeeHandle: 'scriptwriter',
+      title: 'Draft launch hook',
+      prompt: 'Draft 3 hooks',
+      state: 'done',
+      ownerId: null,
+      ownerLabel: null,
+      turnCount: 1,
+      autonomous: false,
+      autoReplyCount: 0,
+      accountId: 'acc-1',
+      conversationId: 'conv-1',
+      jobId: 'job-chat-1',
+      error: null,
+      note: null,
+      createdAt: Date.now() - 90_000,
+      updatedAt: Date.now() - 30_000,
+      startedAt: Date.now() - 80_000,
+      endedAt: Date.now() - 30_000,
+      rev: 2
+    }
+  ];
+
+  const jobs = [
+    {
+      seq: 1,
+      id: 'job-1',
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Neon studio microphone on obsidian desk',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      boundAccountId: null,
+      state: 'queued',
+      priority: 1,
+      errorClass: null,
+      errorMessage: null,
+      clientRequestId: 'req-1',
+      createdAt: Date.now() - 60_000,
+      updatedAt: Date.now() - 60_000,
+      rev: 1,
+      assets: []
+    },
+    {
+      seq: 2,
+      id: 'job-2',
+      batchId: null,
+      kind: 'video',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Slow pan over rain-lit window',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      boundAccountId: null,
+      state: 'needs_review',
+      priority: 1,
+      errorClass: 'AMBIGUOUS_SUBMIT',
+      errorMessage: 'Could not confirm acceptance',
+      clientRequestId: 'req-2',
+      createdAt: Date.now() - 50_000,
+      updatedAt: Date.now() - 40_000,
+      rev: 2,
+      assets: []
+    },
+    {
+      seq: 3,
+      id: 'job-3',
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Policy refused prompt',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      boundAccountId: null,
+      state: 'failed',
+      priority: 1,
+      errorClass: 'CONTENT_REFUSED',
+      errorMessage: 'Muse refused this prompt',
+      clientRequestId: 'req-3',
+      createdAt: Date.now() - 45_000,
+      updatedAt: Date.now() - 35_000,
+      rev: 2,
+      assets: []
+    }
+  ];
+
+  const batches = [
+    {
+      id: 'b-1',
+      name: 'Launch Pack',
+      createdAt: Date.now() - 100_000,
+      state: 'running',
+      settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: [],
+      counts: { total: 4, queued: 1, held: 0, running: 1, completed: 1, failed: 1, needsReview: 0, cancelled: 0 },
+      rev: 1
+    }
+  ];
+
+  const chains = [
+    {
+      id: 'ch-1',
+      accountId: 'acc-1',
+      rootAssetId: 'ast-vid-1',
+      mode: 'directive',
+      directive: 'Zoom slowly into neon sign',
+      plan: { type: 'steps', value: 3 },
+      maxSteps: 6,
+      stepsDone: 1,
+      status: 'stopped',
+      reason: 'Muse did not extend duration.',
+      lastAssetId: 'ast-vid-1',
+      lastDurationMs: 10_000,
+      currentJobId: null,
+      createdAt: Date.now() - 40_000,
+      updatedAt: Date.now() - 20_000,
+      rev: 2
+    }
+  ];
+
+  const assets = [
+    {
+      id: 'ast-img-1',
+      jobId: 'job-1',
+      batchId: null,
+      path: 'C:\\data\\library\\img1.png',
+      sha256: 'a'.repeat(64),
+      kind: 'image',
+      mime: 'image/png',
+      filename: 'img1.png',
+      width: 1024,
+      height: 1024,
+      durationMs: null,
+      bytes: 120_000,
+      favorite: false,
+      trashedAt: null,
+      missing: false,
+      zoneMarked: false,
+      accountAlias: '@alpha',
+      prompt: 'Neon microphone still',
+      hasMuseSource: false,
+      createdAt: Date.now() - 30_000,
+      rev: 1
+    },
+    {
+      id: 'ast-vid-1',
+      jobId: 'job-2',
+      batchId: null,
+      path: 'C:\\data\\library\\vid1.mp4',
+      sha256: 'b'.repeat(64),
+      kind: 'video',
+      mime: 'video/mp4',
+      filename: 'vid1.mp4',
+      width: 1280,
+      height: 720,
+      durationMs: 10_000,
+      bytes: 2_000_000,
+      favorite: true,
+      trashedAt: null,
+      missing: false,
+      zoneMarked: false,
+      accountAlias: '@alpha',
+      prompt: 'Rain-lit window pan',
+      hasMuseSource: true,
+      createdAt: Date.now() - 20_000,
+      rev: 1
+    }
+  ];
+
+  const studioSnapshot = () => ({
+    jobs,
+    batches,
+    chains,
+    counts: {
+      unfinished: jobs.filter((j) => ['queued', 'needs_review'].includes(j.state)).length,
+      review: jobs.filter((j) => j.state === 'needs_review').length,
+      failedUnseen: jobs.filter((j) => j.state === 'failed').length,
+      running: 1,
+      assets: assets.length
+    },
+    diskState: 'ok',
+    diskFreeBytes: 10_000_000_000,
+    compat: 'ok',
+    busyConversations: {},
+    rev: 1
+  });
+
+  const bridge = {
+    getAppStatus: async () => ({
+      version: '0.1.0-dev.0',
+      platform: 'win32',
+      dataDir: 'C:\\Users\\test\\.rjmusmul',
+      dbSchemaVersion: 4,
+      dbMode: 'WAL',
+      vault: { level: 'os', backend: 'dpapi', unreadable: 0, entryCount: 0 },
+      routeLabel: 'SG',
+      routePhase: 'connected',
+      activeViews: 1,
+      maxViews: 8
+    }),
+    setOverlayOpen: async (open) => {
+      overlayEvents.push(Boolean(open));
+      return Boolean(open);
+    },
+    setRoute: async (r) => r,
+    setInsets: async (i) => i,
+    deck: {
+      getSnapshot: async () => ({
+        accounts,
+        activeAccountId: 'acc-1',
+        navigation: null,
+        folders: [],
+        projects: [],
+        pendingDecisions: [],
+        autoApproveLogs: [],
+        autoApproveConfig: null,
+        sideChatActive: false,
+        routeGlobal: { phase: 'connected', label: 'SG', exitIp: '198.51.100.1', error: null },
+        routeAccounts: {},
+        routeHud: { globalPhase: 'connected', globalLabel: 'SG', countryHint: 'SG', exitIp: '198.51.100.1' },
+        profiles: []
+      })
+    },
+    settings: {
+      get: async () => ({
+        globalHotkey: 'ctrl+alt+v',
+        autoSleepMinutes: 0,
+        defaultIsolation: {
+          timezoneMode: 'auto',
+          customTimezone: 'UTC',
+          languageMode: 'auto',
+          customLanguage: 'en-US',
+          geolocation: 'block',
+          blockWebrtc: true
+        },
+        places: [],
+        sidecars: {
+          wireproxy: { available: true, source: 'bundled' },
+          xray: { available: false, source: 'missing' }
+        }
+      }),
+      update: async (p) => p
+    },
+    workforce: {
+      listEmployees: async () => employees,
+      getEmployee: async (id) => employees.find((e) => e.id === id),
+      getEmployeeDetail: async (id) => ({
+        employee: employees.find((e) => e.id === id),
+        files: [
+          { path: 'IDENTITY.md', size: 20, sha256: '1'.repeat(64), group: 'home', restorable: true },
+          { path: 'skills/hooks/SKILL.md', size: 60, sha256: '2'.repeat(64), group: 'skills', restorable: true }
+        ],
+        skills: [
+          { dir: 'hooks', name: 'Hooks', description: 'Short hooks', path: 'skills/hooks/SKILL.md', files: 1 }
+        ],
+        snapshots: [
+          { id: 'sn-1', employeeId: id, kind: 'profile', reason: 'Backup', accountId: 'acc-1', accountAlias: '@alpha', fileCount: 2, totalBytes: 80, swapId: null, createdAt: Date.now() - 60_000 }
+        ],
+        swaps: [
+          { id: 'sw-1', employeeId: id, fromAccountId: 'acc-1', fromAlias: '@alpha', toAccountId: 'acc-2', toAlias: '@beta', mode: 'merge', reason: 'manual', state: 'failed', step: 4, written: 1, deleted: 0, matched: 1, kept: 0, error: 'Temporary drop', errorPath: 'SOUL.md', startedAt: Date.now() - 50_000, endedAt: Date.now() - 40_000, undoneAt: null, rev: 2 }
+        ],
+        cards: []
+      }),
+      createEmployee: async (input) => {
+        calls.createEmployee.push(input);
+        const created = {
+          ...employees[0],
+          id: `em_${employees.length + 1}`,
+          name: input.name,
+          handle: input.handle || input.name.toLowerCase(),
+          accountId: null,
+          accountAlias: null,
+          status: 'needs_account'
+        };
+        employees.push(created);
+        return created;
+      },
+      createEmployeeFromAccount: async (input) => {
+        calls.createEmployeeFromAccount.push(input);
+        const created = { ...employees[0], id: `em_${employees.length + 1}`, name: input.name, accountId: input.accountId };
+        employees.push(created);
+        return created;
+      },
+      updateEmployee: async (id, patch) => ({ ...employees.find((e) => e.id === id), ...patch }),
+      deleteEmployee: async () => ({ ok: true }),
+      detachEmployee: async (id) => employees.find((e) => e.id === id),
+      syncEmployee: async () => ({ changed: true, changedFiles: 1, read: 1, files: 2, snapshotId: 'sn-2' }),
+      readEmployeeFile: async (id, filePath) => {
+        const key = `${id}:${filePath}`;
+        if (!files.has(key)) throw new Error('File does not exist in employee profile.');
+        const txt = files.get(key);
+        return { path: filePath, size: txt.length, sha256: '3'.repeat(64), contentBase64: b64Utf8(txt) };
+      },
+      writeEmployeeFile: async (id, filePath, contentBase64) => {
+        calls.writeEmployeeFile.push({ id, filePath, text: fromB64Utf8(contentBase64) });
+        files.set(`${id}:${filePath}`, fromB64Utf8(contentBase64));
+        return { ok: true };
+      },
+      restoreSnapshot: async (id, snapId) => {
+        calls.restoreSnapshot.push({ id, snapId });
+        return { ok: true };
+      },
+      exportZip: async () => ({ fileName: 'scriptwriter.zip', files: 2, ageMs: 0, zipBase64: b64Utf8('PK') }),
+      importZip: async () => employees[0],
+      previewSwap: async (id, toAccountId, mode) => {
+        calls.previewSwap.push({ id, toAccountId, mode });
+        return { toAccountId, toAlias: '@beta', mode, written: 2, deleted: 1, matched: 0, kept: 0, deletePaths: ['old.md'], skipped: [] };
+      },
+      swapAccount: async (id, toAccountId, opts) => {
+        calls.swapAccount.push({ id, toAccountId, opts });
+        return { id: 'sw-2', state: 'done', toAlias: '@beta' };
+      },
+      retrySwap: async (swapId) => {
+        calls.retrySwap.push(swapId);
+        return { id: swapId, state: 'done' };
+      },
+      undoSwap: async (swapId) => {
+        calls.undoSwap.push(swapId);
+        return { id: swapId, state: 'undone' };
+      },
+      listTasks: async () => tasks,
+      getTaskDetail: async (code) => ({
+        task: tasks.find((t) => t.code === code),
+        turns: [
+          {
+            no: 1,
+            origin: 'user',
+            message: 'Draft 3 hooks',
+            state: 'done',
+            answer: { text: 'Hook 1, Hook 2, Hook 3', truncated: false, choices: [] },
+            files: []
+          }
+        ],
+        events: [{ id: 1, taskSeq: 1, at: Date.now() - 30_000, kind: 'answered', data: { files: 0 } }]
+      }),
+      assignTask: async (input) => {
+        calls.assignTask.push(input);
+        const created = { ...tasks[0], seq: 2, code: 'V-0002', title: input.title || input.prompt, state: 'queued' };
+        tasks.unshift(created);
+        return created;
+      },
+      replyTask: async (code, message) => {
+        calls.replyTask.push({ code, message });
+        return tasks[0];
+      },
+      rerunTask: async (code) => {
+        calls.rerunTask.push(code);
+        return tasks[0];
+      },
+      cancelTask: async (code) => {
+        calls.cancelTask.push(code);
+        return tasks[0];
+      },
+      deleteTask: async (code) => {
+        calls.deleteTask.push(code);
+        return { ok: true };
+      }
+    },
+    studio: {
+      getSnapshot: async () => studioSnapshot(),
+      createJobs: async (input) => {
+        calls.createJobs.push(input);
+        return ['job-new-1'];
+      },
+      createChatJob: async () => ({}),
+      queryJobs: async () => ({ items: jobs, total: jobs.length }),
+      getJobDetail: async (id) => ({
+        job: jobs.find((j) => j.id === id),
+        attempts: [{ id: 'att-1', phase: 'generate', outcome: 'queued', accountId: 'acc-1', note: null }],
+        assets: []
+      }),
+      jobStateCounts: async () => ({}),
+      cancelJob: async (id, opts) => {
+        calls.cancelJob.push({ id, opts });
+        return jobs[0];
+      },
+      retryJob: async (id) => {
+        calls.retryJob.push(id);
+        return jobs[0];
+      },
+      retryNow: async () => jobs[0],
+      prioritizeJob: async (id) => {
+        calls.prioritizeJob.push(id);
+        return jobs[0];
+      },
+      changeJobAccount: async () => jobs[0],
+      resolveReview: async (id, resolution) => {
+        calls.resolveReview.push({ id, resolution });
+        return jobs[1];
+      },
+      markFailedSeen: async () => ({ ok: true }),
+      conversationView: async () => ({}),
+      pickReferenceFile: async () => ({
+        id: 'ref-1',
+        filename: 'style.png',
+        kind: 'image',
+        width: 512,
+        height: 512,
+        bytes: 40_000
+      }),
+      addReferenceBytes: async () => ({}),
+      pickChatAttachment: async () => null,
+      referenceFromAsset: async (assetId) => {
+        calls.referenceFromAsset.push(assetId);
+        return { id: `ref-${assetId}`, filename: 'img1.png', kind: 'image', width: 1024, height: 1024, bytes: 120_000 };
+      },
+      parseBatch: async (text) => ({
+        rows: text
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((prompt, idx) => ({ line: idx + 1, prompt, kind: 'image', mode: 'text', reference: null, repeat: 1, error: null })),
+        validCount: text.split('\n').filter((l) => l.trim()).length,
+        errorCount: 0,
+        totalJobs: text.split('\n').filter((l) => l.trim()).length,
+        batchError: null
+      }),
+      saveBatchDraft: async (input) => {
+        calls.saveBatchDraft.push(input);
+        return { id: 'b-new', name: input.name, state: 'draft', counts: { total: 1, completed: 0, failed: 0, needsReview: 0 } };
+      },
+      startBatch: async (id) => {
+        calls.startBatch.push(id);
+        return batches[0];
+      },
+      pauseBatch: async (id) => {
+        calls.pauseBatch.push(id);
+        return batches[0];
+      },
+      resumeBatch: async (id) => {
+        calls.resumeBatch.push(id);
+        return batches[0];
+      },
+      cancelBatchRemaining: async (id) => {
+        calls.cancelBatchRemaining.push(id);
+        return batches[0];
+      },
+      retryBatchFailed: async (id) => {
+        calls.retryBatchFailed.push(id);
+        return batches[0];
+      },
+      deleteBatchDraft: async () => ({ ok: true }),
+      listBatches: async () => batches,
+      batchFromAssets: async () => batches[0],
+      exportBatchCsv: async () => ({ canceled: false }),
+      getExtendEligibility: async () => ({ ok: true, reason: null, waitNote: null }),
+      startExtend: async (input) => {
+        calls.startExtend.push(input);
+        return { chain: chains[0], jobIds: ['job-ext-1'], replayed: false };
+      },
+      cancelChain: async (id) => {
+        calls.cancelChain.push(id);
+        return chains[0];
+      },
+      continueChain: async (id) => {
+        calls.continueChain.push(id);
+        return chains[0];
+      },
+      getChainDetail: async () => ({
+        chain: chains[0],
+        steps: [{ step: 1, jobId: 'job-s1', state: 'completed', durationMs: 10_000, at: Date.now() }],
+        root: assets[1]
+      }),
+      listChains: async () => chains,
+      queryAssets: async () => ({ items: assets, total: assets.length }),
+      favoriteAsset: async (id, val) => {
+        calls.favoriteAsset.push({ id, val });
+        return { ...assets[0], favorite: val };
+      },
+      trashAssets: async (ids) => {
+        calls.trashAssets.push(ids);
+        return { trashed: ids.length, failed: 0 };
+      },
+      rescanLibrary: async () => {
+        calls.rescanLibrary.push(true);
+        return { missing: 0, restored: 0, thumbs: 1 };
+      },
+      openAssetFolder: () => true,
+      openAssetFile: async () => true,
+      readChatText: async () => ({ text: 'Hello', filename: 'note.txt' })
+    },
+    windowControls: {
+      minimize: async () => {},
+      maximizeOrRestore: async () => false,
+      close: async () => {}
+    },
+    on: (channel, listener) => {
+      pushListeners.set(channel, listener);
+      return () => pushListeners.delete(channel);
+    }
+  };
+
+  return { bridge, calls, pushListeners, overlayEvents };
+}
+
+function setupDom() {
+  const doc = new ShimDocument();
+  doc.body.innerHTML = BODY_HTML;
+  const mock = createWorkforceStudioMock();
+  globalThis.document = doc;
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 820,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    rjMusmul: mock.bridge
+  };
+  globalThis.rjMusmul = mock.bridge;
+  return { doc, ...mock };
+}
+
+test('Workforce page renders employees, guards dirty markdown on push, edits skills, previews/runs swap, and manages tasks', async () => {
+  const { doc, calls, pushListeners, overlayEvents } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await flush();
+  navigateTo('workforce');
+  await flush();
+
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Workforce');
+  assert.equal(doc.getElementById('wfEmployeeCount').textContent, 'EMPLOYEES (1)');
+  assert.equal(doc.getElementById('wfHeaderName').textContent, 'Scriptwriter');
+  assert.equal(overlayEvents[overlayEvents.length - 1], true);
+
+  // Search retains input instance while filtering
+  const searchEl = doc.getElementById('wfSearchInput');
+  searchEl.value = 'no-match';
+  searchEl.dispatchEvent({ type: 'input' });
+  assert.equal(doc.getElementById('wfSearchInput'), searchEl);
+  assert.ok(doc.getElementById('wfEmployeeList').textContent.includes('No matching employees'));
+  searchEl.value = '';
+  searchEl.dispatchEvent({ type: 'input' });
+
+  // Open task detail, reply to done task, assign a new task
+  doc.querySelector('[data-wf-task-code="V-0001"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.ok(doc.getElementById('wfTaskDetail').textContent.includes('Hook 1, Hook 2, Hook 3'));
+
+  doc.getElementById('wfTaskReplyInput').value = 'Make them punchier';
+  doc.getElementById('wfTaskReplyBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.deepEqual(calls.replyTask, [{ code: 'V-0001', message: 'Make them punchier' }]);
+
+  doc.getElementById('wfTaskPrompt').value = 'Draft launch thread';
+  doc.getElementById('wfTaskAutonomous').checked = true;
+  doc.getElementById('wfAssignTaskBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(calls.assignTask.length, 1);
+  assert.equal(calls.assignTask[0].autonomous, true);
+
+  // Markdown editor UTF-8 base64 round-trip & dirty push protection
+  doc.querySelector('[data-wf-tab="identity"]').dispatchEvent({ type: 'click' });
+  await flush();
+  const editor = doc.getElementById('wfMarkdownEditor');
+  assert.equal(editor.value, '# Identity\nInitial');
+  editor.value = '# Identity\nEdited UTF-8: cafe';
+  editor.dispatchEvent({ type: 'input' });
+  assert.equal(getState().workforceEditorDirty, true);
+
+  // Push event must NOT wipe dirty markdown editor
+  pushListeners.get('rjmm:workforceChanged')({ type: 'employee', payload: {} });
+  await flush();
+  assert.equal(doc.getElementById('wfMarkdownEditor').value, '# Identity\nEdited UTF-8: cafe');
+
+  doc.getElementById('wfEditorSaveBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(calls.writeEmployeeFile.length, 1);
+  assert.equal(calls.writeEmployeeFile[0].filePath, 'IDENTITY.md');
+  assert.equal(calls.writeEmployeeFile[0].text, '# Identity\nEdited UTF-8: cafe');
+  assert.equal(getState().workforceEditorDirty, false);
+
+  // Skills pane and New Skill modal
+  doc.querySelector('[data-wf-tab="skills"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.ok(doc.getElementById('wfTabBody').textContent.includes('Hooks'));
+  doc.getElementById('wfNewSkillBtn').dispatchEvent({ type: 'click' });
+  doc.getElementById('wfSkillSlug').value = 'launch-copy';
+  doc.getElementById('wfSkillName').value = 'Launch Copy';
+  doc.getElementById('wfSkillBody').value = 'Be concise.';
+  doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(calls.writeEmployeeFile[1].filePath, 'skills/launch-copy/SKILL.md');
+
+  // Backups pane: retry failed swap
+  doc.querySelector('[data-wf-tab="backups"]').dispatchEvent({ type: 'click' });
+  await flush();
+  const retryBtn = doc.querySelectorAll('#wfTabBody button').find((b) => b.textContent === 'Retry Swap');
+  assert.ok(retryBtn);
+  retryBtn.dispatchEvent({ type: 'click' });
+  await flush();
+  assert.deepEqual(calls.retrySwap, ['sw-1']);
+
+  // Swap Account modal: preview + start swap
+  doc.getElementById('wfSwapBtn').dispatchEvent({ type: 'click' });
+  doc.getElementById('wfPreviewSwapBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.ok(doc.getElementById('wfSwapPreviewResult').textContent.includes('Write: 2'));
+  doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(calls.swapAccount.length, 1);
+  assert.equal(calls.swapAccount[0].toAccountId, 'acc-2');
+
+  // Create Employee modal (blank)
+  doc.getElementById('wfCreateBtn').dispatchEvent({ type: 'click' });
+  doc.getElementById('wfCreateName').value = 'Designer';
+  doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(calls.createEmployee.length, 1);
+  assert.equal(calls.createEmployee[0].name, 'Designer');
+});
+
+test('Studio page handles 5 tabs, composer, queue actions, batches, chains, library handoff, extend modal, and HUD queue pill', async () => {
+  const { doc, calls, pushListeners } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await flush();
+  // HUD queue pill prioritizes review count when a studio job needs review
+  assert.equal(doc.getElementById('hudQueuePill').hidden, false);
+  assert.equal(doc.getElementById('hudQueueText').textContent, 'Queue: 1 review');
+
+  navigateTo('studio');
+  await flush();
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Studio');
+
+  // Composer: switch to video + reference, pick ref, queue job
+  doc.querySelector('[data-studio-kind="video"]').dispatchEvent({ type: 'click' });
+  doc.querySelector('[data-studio-mode="reference"]').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('studioRefPanel').hidden, false);
+  doc.getElementById('studioAddRefBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.ok(doc.getElementById('studioRefList').textContent.includes('style.png'));
+  doc.getElementById('studioPromptInput').value = 'Animate neon microphone';
+  doc.getElementById('studioGenerateBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(calls.createJobs.length, 1);
+  assert.equal(calls.createJobs[0].kind, 'video');
+  assert.equal(calls.createJobs[0].mode, 'reference');
+  assert.deepEqual(calls.createJobs[0].referenceIds, ['ref-1']);
+
+  // Queue tab: filter, prioritize queued, resolve review, CONTENT_REFUSED has no Retry
+  doc.querySelector('[data-studio-tab="queue"]').dispatchEvent({ type: 'click' });
+  await flush();
+  const refusedRow = doc.querySelector('[data-studio-job-id="job-3"]');
+  assert.ok(refusedRow);
+  const refusedButtons = refusedRow.querySelectorAll('button').map((b) => b.textContent);
+  assert.ok(!refusedButtons.includes('Retry'), 'CONTENT_REFUSED must not show Retry');
+
+  const queuedRow = doc.querySelector('[data-studio-job-id="job-1"]');
+  queuedRow.querySelectorAll('button').find((b) => b.textContent === 'Prioritize').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.deepEqual(calls.prioritizeJob, ['job-1']);
+
+  const reviewRow = doc.querySelector('[data-studio-job-id="job-2"]');
+  reviewRow.querySelectorAll('button').find((b) => b.textContent === 'Import').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.deepEqual(calls.resolveReview, [{ id: 'job-2', resolution: 'import' }]);
+
+  // Live push preserves queue search input
+  const qSearch = doc.getElementById('studioQueueSearch');
+  qSearch.value = 'neon';
+  qSearch.dispatchEvent({ type: 'input' });
+  pushListeners.get('rjmm:studioChanged')({ type: 'job', payload: {} });
+  await flush();
+  assert.equal(doc.getElementById('studioQueueSearch'), qSearch);
+  assert.equal(qSearch.value, 'neon');
+
+  // Batches tab: pause running batch + create new batch modal
+  doc.querySelector('[data-studio-tab="batches"]').dispatchEvent({ type: 'click' });
+  await flush();
+  doc.querySelectorAll('#studioBatchList button').find((b) => b.textContent === 'Pause').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.deepEqual(calls.pauseBatch, ['b-1']);
+
+  doc.getElementById('studioNewBatchBtn').dispatchEvent({ type: 'click' });
+  doc.getElementById('studioBatchName').value = 'Night Pack';
+  doc.getElementById('studioBatchText').value = 'Prompt A\nPrompt B';
+  doc.getElementById('studioParseBatchBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.ok(doc.getElementById('studioBatchPreview').textContent.includes('Valid: 2'));
+  doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(calls.saveBatchDraft.length, 1);
+  assert.equal(calls.startBatch.length, 1);
+
+  // Chains tab: continue stopped chain + open details modal
+  doc.querySelector('[data-studio-tab="chains"]').dispatchEvent({ type: 'click' });
+  await flush();
+  doc.querySelectorAll('#studioChainList button').find((b) => b.textContent === 'Continue').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.deepEqual(calls.continueChain, ['ch-1']);
+
+  // Library tab: favorite, rescan, extend modal, use-as-ref handoff to composer
+  doc.querySelector('[data-studio-tab="library"]').dispatchEvent({ type: 'click' });
+  await flush();
+  doc.getElementById('studioRescanBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(calls.rescanLibrary.length, 1);
+
+  const imgCard = doc.querySelector('[data-studio-asset-id="ast-img-1"]');
+  imgCard.querySelector('[aria-label="Favorite"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.deepEqual(calls.favoriteAsset, [{ id: 'ast-img-1', val: true }]);
+
+  const vidCard = doc.querySelector('[data-studio-asset-id="ast-vid-1"]');
+  vidCard.querySelectorAll('button').find((b) => b.textContent === 'Extend').dispatchEvent({ type: 'click' });
+  await flush();
+  doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(calls.startExtend.length, 1);
+  assert.equal(calls.startExtend[0].assetId, 'ast-vid-1');
+
+  // Switch back to library and test Use as Ref -> Composer handoff
+  doc.querySelector('[data-studio-tab="library"]').dispatchEvent({ type: 'click' });
+  await flush();
+  doc.querySelector('[data-studio-asset-id="ast-img-1"]').querySelectorAll('button').find((b) => b.textContent === 'Use as Ref').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(getState().studioTab, 'composer');
+  assert.equal(getState().studioComposerMode, 'reference');
+  assert.deepEqual(calls.referenceFromAsset, ['ast-img-1']);
+});

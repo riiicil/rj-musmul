@@ -46,7 +46,7 @@ function setupDom() {
   return { doc, overlayEvents };
 }
 
-test('titlebar displays Musmul, nav is progressive (deck+settings only), and HUD stays minimal', () => {
+test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+settings), and HUD stays minimal', () => {
   const { doc } = setupDom();
   const brand = doc.getElementById('appTitleBrand');
   assert.ok(brand);
@@ -55,10 +55,16 @@ test('titlebar displays Musmul, nav is progressive (deck+settings only), and HUD
   const navRoutes = doc
     .querySelectorAll('.nav-btn[data-route]')
     .map((el) => el.getAttribute('data-route'));
-  assert.deepEqual(navRoutes, ['deck', 'settings']);
+  assert.deepEqual(navRoutes, ['deck', 'workforce', 'studio', 'settings']);
 
   const hudPills = doc.querySelectorAll('#hudFooter .status-pill');
-  assert.ok(hudPills.length <= 3, `Expected <= 3 HUD pills, got ${hudPills.length}`);
+  const visibleHudPills = hudPills.filter((el) => !el.hidden && !el.hasAttribute('hidden'));
+  assert.ok(visibleHudPills.length <= 3, `Expected <= 3 visible HUD pills at rest, got ${visibleHudPills.length}`);
+
+  const queuePill = doc.getElementById('hudQueuePill');
+  assert.equal(queuePill.tagName, 'BUTTON');
+  assert.equal(queuePill.hidden, true);
+  assert.equal(queuePill.hasAttribute('hidden'), true);
 
   // 2.2 initial fail-closed HTML fallbacks
   assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
@@ -73,7 +79,7 @@ test('titlebar displays Musmul, nav is progressive (deck+settings only), and HUD
 
 test('router switches routes cleanly and notifies overlay state for non-deck views', async () => {
   const { doc, overlayEvents } = setupDom();
-  const { bootstrapApp, updateHud } = await import('../../frontend/app.js');
+  const { bootstrapApp, updateHud, updateHudQueue } = await import('../../frontend/app.js');
   const { navigateTo, setModalOverlayDelta } = await import('../../frontend/router.js');
   const { getState, setState } = await import('../../frontend/state.js');
 
@@ -165,6 +171,22 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
   });
   assert.equal(doc.getElementById('hudStoragePill').hidden, true);
   assert.equal(doc.getElementById('hudStoragePill').hasAttribute('hidden'), true);
+
+  // 2.6 HUD queue pill lifecycle and workforce/studio route switching
+  updateHudQueue({ counts: { running: 0, unfinished: 0, review: 0 } });
+  assert.equal(doc.getElementById('hudQueuePill').hidden, true);
+  updateHudQueue({ counts: { running: 1, unfinished: 3, review: 0 } });
+  assert.equal(doc.getElementById('hudQueuePill').hidden, false);
+  assert.equal(doc.getElementById('hudQueueText').textContent, 'Queue: 1 running');
+  assert.equal(doc.getElementById('hudQueueDot').className, 'status-dot status-dot--warn');
+  doc.getElementById('hudQueuePill').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Studio');
+  assert.equal(getState().studioTab, 'queue');
+  assert.equal(overlayEvents[overlayEvents.length - 1], true);
+
+  navigateTo('workforce');
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Workforce');
+  assert.equal(overlayEvents[overlayEvents.length - 1], true);
 
   navigateTo('settings');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');

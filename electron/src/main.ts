@@ -881,13 +881,81 @@ function getSettingsSnapshot() {
   };
 }
 
+const SAFE_MEDIA_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime'
+};
+
 function registerAppProtocol(frontendRoot: string): void {
   const normalizedRoot = path.resolve(frontendRoot);
-  protocol.handle(APP_PROTOCOL_SCHEME, (request) => {
+  protocol.handle(APP_PROTOCOL_SCHEME, async (request) => {
     try {
       const url = new URL(request.url);
       if (url.hostname !== APP_PROTOCOL_HOST) {
         return new Response('Forbidden', { status: 403 });
+      }
+      if (url.pathname.startsWith('/__media/')) {
+        const parts = url.pathname.slice('/__media/'.length).split('/');
+        if (parts.length !== 2) {
+          return new Response('Bad Request', { status: 400 });
+        }
+        const [kind, encodedId] = parts;
+        if (kind !== 'thumb' && kind !== 'asset') {
+          return new Response('Not Found', { status: 404 });
+        }
+        let assetId = '';
+        try {
+          assetId = decodeURIComponent(encodedId);
+        } catch {
+          return new Response('Bad Request', { status: 400 });
+        }
+        if (
+          !assetId ||
+          assetId.includes('/') ||
+          assetId.includes('\\') ||
+          assetId.includes('..') ||
+          assetId.includes('\0')
+        ) {
+          return new Response('Bad Request', { status: 400 });
+        }
+        if (!studioCoordinator || !dataDirPath) {
+          return new Response('Not Found', { status: 404 });
+        }
+        const targetFile =
+          kind === 'thumb'
+            ? await studioCoordinator.getAssetThumbPath(assetId)
+            : studioCoordinator.getAssetFilePath(assetId);
+        if (!targetFile) {
+          return new Response('Not Found', { status: 404 });
+        }
+        const resolvedData = path.resolve(dataDirPath);
+        const resolvedFile = path.resolve(targetFile);
+        if (!resolvedFile.startsWith(resolvedData + path.sep)) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        const ext = path.extname(resolvedFile).toLowerCase();
+        const mediaMime = SAFE_MEDIA_MIME[ext];
+        if (!mediaMime) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        if (!fs.existsSync(resolvedFile) || !fs.statSync(resolvedFile).isFile()) {
+          return new Response('Not Found', { status: 404 });
+        }
+        const body = fs.readFileSync(resolvedFile);
+        return new Response(body, {
+          status: 200,
+          headers: {
+            'Content-Type': mediaMime,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff'
+          }
+        });
       }
       const rawPath = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
       const safeRelative = rawPath.replace(/^\/+/, '');

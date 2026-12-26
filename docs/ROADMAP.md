@@ -120,14 +120,15 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Built `workforce/{blobs,zip,employeeRules,museFiles,employeeStore,employeeService,taskService}.ts` (`V-0001..` turns, idempotency, 30-snapshot retention, strict ZIP export/import, 7-step verified Account Swap with retry/`undoSwap`, autonomous cap of `6`) and wired `25` `workforce:*` IPC methods in `main.ts`/`preload.ts`.
 - [x] Gate: `node --test tests/core/employee_service.test.mjs tests/core/employee_swap.test.mjs tests/core/task_service.test.mjs` (`15/15`), `scripts/check.ps1` (`138/138` core, `10/10` frontend, `[CHECK_OK]`), CDP smoke `[PASS]`.
 
-#### Sub-Phase 2.5 — `feat(studio): add image 2 and video 2 queue, batches, chains, library` `[COMPLETE]`
+#### Sub-Phase 2.5 — `feat(studio): add image 2 and video 2 queue, batches, chains, library` `[COMPLETE]` (`1f05728`)
 - [x] Bumped SQLite schema to v4 (`batches`, `jobs`, `attempts`, `refs`, `remote_sources`, `assets`, `extend_chains`, `muse_conversations`) and added shared `runInTransaction` SAVEPOINT helper in `storage/db.ts`.
 - [x] Built `workforce/{studioRules,studioMedia,imageFitElectron,studioStore,studioCoordinator}.ts` (Image 2 / Video 2 queue, image fit <= 2 MiB, chunked `file_ref` uploads, no-ack reconcile, batches, cumulative video extend chains, OS Trash, local library with `RISKY_EXT` guard), replaced `TaskService` host stubs in `main.ts`, and wired `42` `studio:*` IPC methods & `'rjmm:studioChanged'`.
 - [x] Gate: `node --test tests/core/studio_coordinator.test.mjs` (`7/7`), `scripts/check.ps1` (`145/145` core, `10/10` frontend, `[CHECK_OK]`), CDP smoke `[PASS]`.
 
-#### Sub-Phase 2.6 — `feat(ui): build workforce and studio vanilla esm pages` `[PLANNED]`
-- [ ] Add `Workforce` and `Studio` routes to the progressive left rail and implement `frontend/pages/{workforce,studio}.js`.
-- [ ] Gate: `node --test tests/frontend/*.test.mjs` + `scripts/check.ps1` + `[OWNER CHECKPOINT 2]`.
+#### Sub-Phase 2.6 — `feat(ui): build workforce and studio vanilla esm pages` `[COMPLETE]`
+- [x] Added safe read-only `app://rjmm/__media/{thumb,asset}/<id>` route in `electron/src/main.ts` with traversal guard, `dataDirPath` containment, safe media MIME whitelist, `no-store`, and `nosniff`.
+- [x] Added `Workforce` and `Studio` routes to the progressive left rail, idle-hidden `#hudQueuePill` in the HUD footer, Lucide icons, `gatewayApi`/`workforceApi`/`studioApi` wrappers in `ipc_bridge.js`, and built `frontend/pages/{workforce,studio}.js` plus Raycast Dark Precision styles.
+- [x] Gate: `node --test tests/frontend/*.test.mjs` (`12/12`), `scripts/check.ps1` (`145/145` core, `12/12` frontend, `127` emoji-scan files, `[CHECK_OK]`), headless CDP smoke (`--remote-debugging-port=9226`) `[PASS]` — awaiting `[OWNER CHECKPOINT 2]`.
 
 ---
 

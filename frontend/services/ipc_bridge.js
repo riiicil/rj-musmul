@@ -262,7 +262,149 @@ export async function importEncryptedBackup(opts) {
   throw new Error('Desktop backend is unavailable.');
 }
 
-export function subscribeEvents({ onRouteStatus, onDeckChanged } = {}) {
+function requireBridgeFn(fn) {
+  if (typeof fn !== 'function') {
+    throw new Error('Desktop backend is unavailable.');
+  }
+  return fn;
+}
+
+export function emptyStudioSnapshot() {
+  return {
+    jobs: [],
+    batches: [],
+    chains: [],
+    counts: {
+      unfinished: 0,
+      review: 0,
+      failedUnseen: 0,
+      running: 0,
+      assets: 0
+    },
+    diskState: 'ok',
+    diskFreeBytes: null,
+    compat: 'unknown',
+    busyConversations: {},
+    rev: 0
+  };
+}
+
+export const gatewayApi = {
+  probe: (accountId) => requireBridgeFn(getBridge()?.gateway?.probe)(accountId),
+  getState: (accountId) =>
+    getBridge()?.gateway?.getState ? getBridge().gateway.getState(accountId) : null
+};
+
+export const workforceApi = {
+  listEmployees: async () =>
+    getBridge()?.workforce?.listEmployees ? getBridge().workforce.listEmployees() : [],
+  getEmployee: (id) => requireBridgeFn(getBridge()?.workforce?.getEmployee)(id),
+  getEmployeeDetail: (id) => requireBridgeFn(getBridge()?.workforce?.getEmployeeDetail)(id),
+  createEmployee: (input) => requireBridgeFn(getBridge()?.workforce?.createEmployee)(input),
+  createEmployeeFromAccount: (input) =>
+    requireBridgeFn(getBridge()?.workforce?.createEmployeeFromAccount)(input),
+  updateEmployee: (id, patch) =>
+    requireBridgeFn(getBridge()?.workforce?.updateEmployee)(id, patch),
+  deleteEmployee: (id, confirmName) =>
+    requireBridgeFn(getBridge()?.workforce?.deleteEmployee)(id, confirmName),
+  detachEmployee: (id) => requireBridgeFn(getBridge()?.workforce?.detachEmployee)(id),
+  syncEmployee: (id) => requireBridgeFn(getBridge()?.workforce?.syncEmployee)(id),
+  readEmployeeFile: (id, filePath) =>
+    requireBridgeFn(getBridge()?.workforce?.readEmployeeFile)(id, filePath),
+  writeEmployeeFile: (id, filePath, contentBase64) =>
+    requireBridgeFn(getBridge()?.workforce?.writeEmployeeFile)(id, filePath, contentBase64),
+  restoreSnapshot: (id, snapshotId) =>
+    requireBridgeFn(getBridge()?.workforce?.restoreSnapshot)(id, snapshotId),
+  exportZip: (id, snapshotId) =>
+    requireBridgeFn(getBridge()?.workforce?.exportZip)(id, snapshotId),
+  importZip: (zipBase64, name) =>
+    requireBridgeFn(getBridge()?.workforce?.importZip)(zipBase64, name),
+  previewSwap: (id, toAccountId, mode) =>
+    requireBridgeFn(getBridge()?.workforce?.previewSwap)(id, toAccountId, mode),
+  swapAccount: (id, toAccountId, opts) =>
+    requireBridgeFn(getBridge()?.workforce?.swapAccount)(id, toAccountId, opts),
+  retrySwap: (swapId) => requireBridgeFn(getBridge()?.workforce?.retrySwap)(swapId),
+  undoSwap: (swapId) => requireBridgeFn(getBridge()?.workforce?.undoSwap)(swapId),
+  listTasks: async (query) =>
+    getBridge()?.workforce?.listTasks ? getBridge().workforce.listTasks(query) : [],
+  getTaskDetail: (code) => requireBridgeFn(getBridge()?.workforce?.getTaskDetail)(code),
+  assignTask: (input) => requireBridgeFn(getBridge()?.workforce?.assignTask)(input),
+  replyTask: (code, message) => requireBridgeFn(getBridge()?.workforce?.replyTask)(code, message),
+  rerunTask: (code) => requireBridgeFn(getBridge()?.workforce?.rerunTask)(code),
+  cancelTask: (code) => requireBridgeFn(getBridge()?.workforce?.cancelTask)(code),
+  deleteTask: (code) => requireBridgeFn(getBridge()?.workforce?.deleteTask)(code)
+};
+
+export const studioApi = {
+  getSnapshot: async () =>
+    getBridge()?.studio?.getSnapshot ? getBridge().studio.getSnapshot() : emptyStudioSnapshot(),
+  createJobs: (input) => requireBridgeFn(getBridge()?.studio?.createJobs)(input),
+  createChatJob: (input) => requireBridgeFn(getBridge()?.studio?.createChatJob)(input),
+  queryJobs: async (query) =>
+    getBridge()?.studio?.queryJobs ? getBridge().studio.queryJobs(query) : { items: [], total: 0 },
+  getJobDetail: (jobId) => requireBridgeFn(getBridge()?.studio?.getJobDetail)(jobId),
+  jobStateCounts: async (batchId, search) =>
+    getBridge()?.studio?.jobStateCounts
+      ? getBridge().studio.jobStateCounts(batchId, search)
+      : {},
+  cancelJob: (jobId, opts) => requireBridgeFn(getBridge()?.studio?.cancelJob)(jobId, opts),
+  retryJob: (jobId) => requireBridgeFn(getBridge()?.studio?.retryJob)(jobId),
+  retryNow: (jobId) => requireBridgeFn(getBridge()?.studio?.retryNow)(jobId),
+  prioritizeJob: (jobId) => requireBridgeFn(getBridge()?.studio?.prioritizeJob)(jobId),
+  changeJobAccount: (jobId, accountPref) =>
+    requireBridgeFn(getBridge()?.studio?.changeJobAccount)(jobId, accountPref),
+  resolveReview: (jobId, resolution) =>
+    requireBridgeFn(getBridge()?.studio?.resolveReview)(jobId, resolution),
+  markFailedSeen: () => requireBridgeFn(getBridge()?.studio?.markFailedSeen)(),
+  conversationView: (conversationId) =>
+    requireBridgeFn(getBridge()?.studio?.conversationView)(conversationId),
+  pickReferenceFile: () => requireBridgeFn(getBridge()?.studio?.pickReferenceFile)(),
+  addReferenceBytes: (contentBase64, name) =>
+    requireBridgeFn(getBridge()?.studio?.addReferenceBytes)(contentBase64, name),
+  pickChatAttachment: () => requireBridgeFn(getBridge()?.studio?.pickChatAttachment)(),
+  referenceFromAsset: (assetId) =>
+    requireBridgeFn(getBridge()?.studio?.referenceFromAsset)(assetId),
+  parseBatch: (text, defaults, fileName) =>
+    requireBridgeFn(getBridge()?.studio?.parseBatch)(text, defaults, fileName),
+  saveBatchDraft: (input) => requireBridgeFn(getBridge()?.studio?.saveBatchDraft)(input),
+  startBatch: (batchId) => requireBridgeFn(getBridge()?.studio?.startBatch)(batchId),
+  pauseBatch: (batchId) => requireBridgeFn(getBridge()?.studio?.pauseBatch)(batchId),
+  resumeBatch: (batchId) => requireBridgeFn(getBridge()?.studio?.resumeBatch)(batchId),
+  cancelBatchRemaining: (batchId) =>
+    requireBridgeFn(getBridge()?.studio?.cancelBatchRemaining)(batchId),
+  retryBatchFailed: (batchId) => requireBridgeFn(getBridge()?.studio?.retryBatchFailed)(batchId),
+  deleteBatchDraft: (batchId) => requireBridgeFn(getBridge()?.studio?.deleteBatchDraft)(batchId),
+  listBatches: async () =>
+    getBridge()?.studio?.listBatches ? getBridge().studio.listBatches() : [],
+  batchFromAssets: (assetIds) => requireBridgeFn(getBridge()?.studio?.batchFromAssets)(assetIds),
+  exportBatchCsv: (batchId) => requireBridgeFn(getBridge()?.studio?.exportBatchCsv)(batchId),
+  getExtendEligibility: (assetId) =>
+    requireBridgeFn(getBridge()?.studio?.getExtendEligibility)(assetId),
+  startExtend: (input) => requireBridgeFn(getBridge()?.studio?.startExtend)(input),
+  cancelChain: (chainId) => requireBridgeFn(getBridge()?.studio?.cancelChain)(chainId),
+  continueChain: (chainId) => requireBridgeFn(getBridge()?.studio?.continueChain)(chainId),
+  getChainDetail: (chainId) => requireBridgeFn(getBridge()?.studio?.getChainDetail)(chainId),
+  listChains: async () =>
+    getBridge()?.studio?.listChains ? getBridge().studio.listChains() : [],
+  queryAssets: async (query) =>
+    getBridge()?.studio?.queryAssets
+      ? getBridge().studio.queryAssets(query)
+      : { items: [], total: 0 },
+  favoriteAsset: (assetId, value) =>
+    requireBridgeFn(getBridge()?.studio?.favoriteAsset)(assetId, value),
+  trashAssets: (assetIds) => requireBridgeFn(getBridge()?.studio?.trashAssets)(assetIds),
+  rescanLibrary: () => requireBridgeFn(getBridge()?.studio?.rescanLibrary)(),
+  openAssetFolder: (assetId) => requireBridgeFn(getBridge()?.studio?.openAssetFolder)(assetId),
+  openAssetFile: (assetId) => requireBridgeFn(getBridge()?.studio?.openAssetFile)(assetId),
+  readChatText: (assetId) => requireBridgeFn(getBridge()?.studio?.readChatText)(assetId)
+};
+
+export function subscribeEvents({
+  onRouteStatus,
+  onDeckChanged,
+  onWorkforceChanged,
+  onStudioChanged
+} = {}) {
   const bridge = getBridge();
   if (!bridge || typeof bridge.on !== 'function') {
     return () => {};
@@ -273,6 +415,12 @@ export function subscribeEvents({ onRouteStatus, onDeckChanged } = {}) {
   }
   if (typeof onDeckChanged === 'function') {
     unsubs.push(bridge.on('rjmm:deckChanged', onDeckChanged));
+  }
+  if (typeof onWorkforceChanged === 'function') {
+    unsubs.push(bridge.on('rjmm:workforceChanged', onWorkforceChanged));
+  }
+  if (typeof onStudioChanged === 'function') {
+    unsubs.push(bridge.on('rjmm:studioChanged', onStudioChanged));
   }
   return () => {
     for (const unsub of unsubs) {

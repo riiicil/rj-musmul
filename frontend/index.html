@@ -74,6 +74,24 @@
               aria-label="Deck (Ctrl+1)"
               aria-current="page"
             ></button>
+            <button
+              type="button"
+              class="nav-btn"
+              id="navWorkforceBtn"
+              data-route="workforce"
+              data-icon="users"
+              title="Workforce"
+              aria-label="Workforce"
+            ></button>
+            <button
+              type="button"
+              class="nav-btn"
+              id="navStudioBtn"
+              data-route="studio"
+              data-icon="sparkles"
+              title="Studio"
+              aria-label="Studio"
+            ></button>
           </nav>
 
           <div class="sidebar-footer">
@@ -83,8 +101,8 @@
               id="navSettingsBtn"
               data-route="settings"
               data-icon="settings"
-              title="Settings (Ctrl+2)"
-              aria-label="Settings (Ctrl+2)"
+              title="Settings (Ctrl+,)"
+              aria-label="Settings (Ctrl+,)"
             ></button>
           </div>
         </aside>
@@ -103,6 +121,10 @@
           </span>
         </div>
         <div class="hud-group">
+          <button type="button" class="status-pill status-pill--interactive tabular-nums" id="hudQueuePill" hidden title="Open Studio Queue">
+            <span class="status-dot status-dot--warn" id="hudQueueDot" aria-hidden="true"></span>
+            <span id="hudQueueText">Queue: 0</span>
+          </button>
           <button type="button" class="status-pill status-pill--interactive" id="hudStoragePill" hidden title="Open Backup &amp; Diagnostics">
             <span class="status-dot status-dot--ok" id="hudStorageDot" aria-hidden="true"></span>
             <span id="hudStorageText">Store: Ready</span>
