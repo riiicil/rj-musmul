@@ -14,10 +14,12 @@ const {
   MIN_ZOOM_FACTOR,
   MAX_ZOOM_FACTOR,
   DEFAULT_ZOOM_FACTOR,
+  DeckManager,
   clampZoomFactor,
   partitionForAccount,
   shouldAutoSleep
 } = require('../../electron/dist/deck/deckManager.js');
+const { DownloadFinalizer } = require('../../electron/dist/deck/downloadFinalizer.js');
 
 function makeFakeHost(width, height) {
   const events = [];
@@ -140,4 +142,150 @@ test('DeckManager pure helpers clamp zoom, sanitize partitions, and evaluate aut
   assert.equal(shouldAutoSleep(now - 60_000, now, 30_000, false, true), false);
   assert.equal(shouldAutoSleep(now - 60_000, now, 0, false, false), false);
   assert.equal(shouldAutoSleep(null, now, 30_000, false, false), false);
+});
+
+function makeFakeElectron() {
+  const createdViews = [];
+  const sessions = new Map();
+  const makeSession = (partition) => {
+    if (!sessions.has(partition)) {
+      sessions.set(partition, {
+        partition,
+        setPermissionCheckHandler() {},
+        setPermissionRequestHandler() {},
+        on() {}
+      });
+    }
+    return sessions.get(partition);
+  };
+  class FakeWebContentsView {
+    constructor(opts) {
+      this.opts = opts;
+      this.backgroundColor = null;
+      this.listeners = new Map();
+      this.loads = [];
+      this.reloads = 0;
+      this.currentUrl = '';
+      const self = this;
+      this.webContents = {
+        navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+        setWebRTCIPHandlingPolicy() {},
+        setWindowOpenHandler() {},
+        on(event, fn) {
+          const list = self.listeners.get(event) || [];
+          list.push(fn);
+          self.listeners.set(event, list);
+        },
+        emit(event, ...args) {
+          for (const fn of self.listeners.get(event) || []) {
+            fn(...args);
+          }
+        },
+        getURL: () => self.currentUrl,
+        loadURL: async (url) => {
+          self.loads.push(url);
+          self.currentUrl = url;
+        },
+        reload: () => {
+          self.reloads += 1;
+        },
+        executeJavaScript: async () => undefined,
+        setZoomFactor() {},
+        isDestroyed: () => false,
+        close() {}
+      };
+      createdViews.push(this);
+    }
+    setBackgroundColor(color) {
+      this.backgroundColor = color;
+    }
+    setBounds() {}
+  }
+  return {
+    createdViews,
+    loader: () => ({
+      session: { fromPartition: makeSession },
+      WebContentsView: FakeWebContentsView,
+      BrowserWindow: class {}
+    })
+  };
+}
+
+test('DeckManager guards blocked viewport, sets #07080a background, handles did-fail-load, and clears blocked activeAccountId on sleep', () => {
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+  const loadErrors = [];
+  const recovered = [];
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: fake.loader,
+    onLoadFailed: (id, err) => loadErrors.push({ id, err }),
+    onLoadRecovered: (id) => recovered.push(id)
+  });
+
+  // Activating while blocked selects account without creating or attaching any view.
+  const openedBlocked = mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: false });
+  assert.equal(openedBlocked, false);
+  assert.equal(mgr.getActiveAccountId(), 'a1');
+  assert.equal(mgr.getActiveViewCount(), 0);
+  assert.equal(bounds.getState().attached, false);
+  assert.equal(fake.createdViews.length, 0);
+
+  // Sleeping a blocked active account with no view clears activeAccountId cleanly.
+  mgr.sleepAccount('a1');
+  assert.equal(mgr.getActiveAccountId(), null);
+
+  // Re-activate while blocked, then transition to routeOpen=true.
+  mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: false });
+  assert.equal(mgr.getActiveViewCount(), 0);
+  assert.equal(mgr.syncAccountRouteOpen({ id: 'a1', name: 'A1' }, true), true);
+  assert.equal(mgr.getActiveViewCount(), 1);
+  assert.equal(bounds.getState().attached, true);
+  const view = fake.createdViews[0];
+  assert.equal(view.backgroundColor, '#07080a');
+
+  // Subframe or ERR_ABORTED (-3) must not detach the active view.
+  view.webContents.emit('did-fail-load', {}, -130, 'ERR_PROXY_CONNECTION_FAILED', 'https://muse.ai/', false);
+  view.webContents.emit('did-fail-load', {}, -3, 'ERR_ABORTED', 'https://muse.ai/', true);
+  assert.equal(bounds.getState().attached, true);
+  assert.equal(mgr.getLoadError('a1'), null);
+
+  // Main-frame load error detaches immediately and records error.
+  view.webContents.emit('did-fail-load', {}, -130, 'ERR_PROXY_CONNECTION_FAILED', 'https://muse.ai/', true);
+  assert.equal(bounds.getState().attached, false);
+  assert.equal(loadErrors.length, 1);
+  assert.equal(mgr.getLoadError('a1')?.errorCode, -130);
+
+  // Reloading when routeOpen=true clears error and re-attaches; did-finish-load clears recovery state.
+  assert.equal(mgr.reloadAccount('a1', { routeOpen: false }), false);
+  assert.equal(bounds.getState().attached, false);
+  assert.equal(mgr.reloadAccount('a1', { routeOpen: true }), true);
+  assert.equal(bounds.getState().attached, true);
+  assert.equal(mgr.getLoadError('a1'), null);
+  assert.equal(view.reloads, 1);
+
+  // Route drop detaches and marks reload-on-resume; re-opening reloads.
+  assert.equal(mgr.syncAccountRouteOpen({ id: 'a1', name: 'A1' }, false), false);
+  assert.equal(bounds.getState().attached, false);
+  assert.equal(mgr.syncAccountRouteOpen({ id: 'a1', name: 'A1' }, true), true);
+  assert.equal(bounds.getState().attached, true);
+  assert.equal(view.reloads, 2);
+
+  // Verify did-finish-load recovery event clears error and ignores chrome-error://.
+  view.webContents.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://muse.ai/', true);
+  view.currentUrl = 'chrome-error://chromewebdata/';
+  view.webContents.emit('did-finish-load');
+  assert.ok(mgr.getLoadError('a1'));
+  view.currentUrl = 'https://muse.ai/';
+  view.webContents.emit('did-finish-load');
+  assert.equal(mgr.getLoadError('a1'), null);
+  assert.deepEqual(recovered, ['a1']);
+
+  mgr.disposeAll();
 });

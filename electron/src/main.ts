@@ -43,6 +43,7 @@ import {
   type HudRouteSummary,
   type NetworkProfileSpec
 } from './network/hybridRouter';
+import { readPickedTextFile } from './network/filePicker';
 import { createIpProber } from './network/ipProbe';
 import {
   PLACES,
@@ -57,6 +58,7 @@ import {
   SidecarManager,
   cleanupOrphanSidecars,
   cleanupStaleConfigs,
+  installXrayBinary,
   resolveSidecarBinary
 } from './network/sidecarManager';
 import { parseWireguardConf } from './network/wgconf';
@@ -177,6 +179,8 @@ let isQuitting = false;
 let healthTimer: ReturnType<typeof setInterval> | null = null;
 let autoSleepTimer: ReturnType<typeof setInterval> | null = null;
 let sideChatTimer: ReturnType<typeof setInterval> | null = null;
+let xrayInstallPromise: Promise<{ version: string; exe: string; sha256: string; source: 'local' }> | null =
+  null;
 
 function resolveDataDir(): string {
   const override = (process.env.RJ_MUSMUL_DATA_DIR || '').trim();
@@ -284,6 +288,31 @@ function readMediaPermissionsFromDb(): MediaPermission[] {
     kind: r.kind,
     decision: r.decision
   }));
+}
+
+function isRowRouteOpen(row: Pick<AccountDbRow, 'id' | 'route_mode'>): boolean {
+  const mode = (VALID_ROUTE_MODES.has(row.route_mode)
+    ? row.route_mode
+    : 'global_vpn') as AccountRouteMode;
+  return Boolean(hybridRouter?.isAccountRouteOpen(row.id, mode));
+}
+
+function syncActiveAccountViewport(): void {
+  const activeId = deckManager?.getActiveAccountId();
+  if (!activeId || !database || !deckManager) {
+    boundsController?.setActiveView(null);
+    return;
+  }
+  const row = database
+    .prepare(
+      'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
+    )
+    .get(activeId) as AccountDbRow | undefined;
+  if (!row || row.sleeping) {
+    boundsController?.setActiveView(null);
+    return;
+  }
+  deckManager.syncAccountRouteOpen(buildDeckRecord(row), isRowRouteOpen(row));
 }
 
 function formatRouteLabel(hud: HudRouteSummary | null): string {
@@ -561,6 +590,7 @@ function buildDeckSnapshot() {
       awake: isViewAwake,
       active: activeId === row.id,
       zoomFactor: deckManager ? deckManager.getZoom(row.id) : 1.0,
+      loadError: deckManager ? deckManager.getLoadError(row.id) : null,
       isolation: parseAccountIsolation(row.isolation_json)
     };
   });
@@ -888,6 +918,7 @@ function registerIpcHandlers(): void {
 
       if (patch?.routeMode !== undefined && hybridRouter) {
         await hybridRouter.setAccountMode(accountId, routeMode as AccountRouteMode);
+        syncActiveAccountViewport();
       }
       if (patch?.isolation !== undefined && deckManager?.hasView(accountId)) {
         const updatedRow = database
@@ -932,7 +963,10 @@ function registerIpcHandlers(): void {
     database
       .prepare('UPDATE accounts SET sleeping=0, last_active_at=?, updated_at=? WHERE id=?')
       .run(nowSecs, nowSecs, accountId);
-    deckManager.activateAccount(buildDeckRecord({ ...row, sleeping: 0, last_active_at: nowSecs }));
+    const updatedRow = { ...row, sleeping: 0, last_active_at: nowSecs };
+    deckManager.activateAccount(buildDeckRecord(updatedRow), {
+      routeOpen: isRowRouteOpen(updatedRow)
+    });
     radarTracker?.markViewed(accountId, nowSecs);
     emitDeckChanged('account-activated');
     return buildDeckSnapshot();
@@ -956,6 +990,10 @@ function registerIpcHandlers(): void {
       if (!deckManager) {
         return false;
       }
+      const row = database
+        ?.prepare('SELECT id, route_mode FROM accounts WHERE id=?')
+        .get(accountId) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
+      const routeOpen = row ? isRowRouteOpen(row) : false;
       if (action === 'back') {
         return deckManager.navigateBack(accountId);
       }
@@ -963,9 +1001,14 @@ function registerIpcHandlers(): void {
         return deckManager.navigateForward(accountId);
       }
       if (action === 'reload') {
-        return deckManager.reloadAccount(accountId);
+        const ok = deckManager.reloadAccount(accountId, { routeOpen });
+        emitDeckChanged('reload');
+        return ok;
       }
       if (action === 'url' && url) {
+        if (!routeOpen) {
+          return false;
+        }
         return deckManager.loadAccountUrl(accountId, url);
       }
       return false;
@@ -1405,12 +1448,70 @@ function registerIpcHandlers(): void {
     return listProfilesSafe();
   });
 
+  ipcMain.handle('network:pickWireguardFile', async () => {
+    const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+      title: 'Select WireGuard Configuration (.conf)',
+      properties: ['openFile'],
+      filters: [
+        { name: 'WireGuard Config', extensions: ['conf', 'txt'] },
+        { name: 'All Files', extensions: ['*'] }
+      ]
+    });
+    if (res.canceled || !res.filePaths[0]) {
+      return { canceled: true };
+    }
+    const picked = readPickedTextFile(res.filePaths[0]);
+    return {
+      canceled: false,
+      fileName: picked.fileName,
+      suggestedLabel: picked.suggestedLabel,
+      content: picked.content
+    };
+  });
+
+  ipcMain.handle('network:pickSshKeyFile', async () => {
+    const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+      title: 'Select SSH Private Key',
+      properties: ['openFile'],
+      filters: [
+        { name: 'SSH Key', extensions: ['pem', 'key'] },
+        { name: 'All Files', extensions: ['*'] }
+      ]
+    });
+    if (res.canceled || !res.filePaths[0]) {
+      return { canceled: true };
+    }
+    const picked = readPickedTextFile(res.filePaths[0]);
+    return {
+      canceled: false,
+      fileName: picked.fileName,
+      content: picked.content
+    };
+  });
+
+  ipcMain.handle('network:installXray', async () => {
+    if (!xrayInstallPromise) {
+      xrayInstallPromise = installXrayBinary(localToolsDirPath).finally(() => {
+        xrayInstallPromise = null;
+      });
+    }
+    const res = await xrayInstallPromise;
+    emitDeckChanged('sidecar-installed');
+    return {
+      installed: true,
+      version: res.version,
+      source: res.source,
+      settings: getSettingsSnapshot()
+    };
+  });
+
   ipcMain.handle('network:connectGlobal', async (_event, profileId: string) => {
     if (!hybridRouter) {
       throw new Error('Network router is not ready.');
     }
     const spec = await resolveProfileSpec(profileId);
     const status = await hybridRouter.connectGlobal(spec);
+    syncActiveAccountViewport();
     emitDeckChanged('route-global');
     return status;
   });
@@ -1420,6 +1521,7 @@ function registerIpcHandlers(): void {
       throw new Error('Network router is not ready.');
     }
     const status = await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
+    syncActiveAccountViewport();
     emitDeckChanged('route-global');
     return status;
   });
@@ -1437,6 +1539,7 @@ function registerIpcHandlers(): void {
         .run(profileId, Math.floor(Date.now() / 1000), accountId);
       const spec = await resolveProfileSpec(profileId);
       const status = await hybridRouter.connectAccount(accountId, spec);
+      syncActiveAccountViewport();
       emitDeckChanged('route-account');
       return status;
     }
@@ -1452,6 +1555,7 @@ function registerIpcHandlers(): void {
       .prepare("UPDATE accounts SET route_mode='direct', updated_at=? WHERE id=?")
       .run(Math.floor(Date.now() / 1000), accountId);
     const status = await hybridRouter.connectAccountDirect(accountId);
+    syncActiveAccountViewport();
     emitDeckChanged('route-account');
     return status;
   });
@@ -1466,6 +1570,7 @@ function registerIpcHandlers(): void {
       .prepare("UPDATE accounts SET route_mode='global_vpn', updated_at=? WHERE id=?")
       .run(Math.floor(Date.now() / 1000), accountId);
     await hybridRouter.registerAccountSession(accountId, sess, 'global_vpn');
+    syncActiveAccountViewport();
     emitDeckChanged('route-account');
     return hybridRouter.getStatus(GLOBAL_SCOPE_ID);
   });
@@ -1681,6 +1786,19 @@ app.whenReady().then(async () => {
   });
 
   hybridRouter.onStatusChange((status) => {
+    if (status.scopeId === GLOBAL_SCOPE_ID && status.phase !== 'connected' && database && deckManager) {
+      const rows = database
+        .prepare("SELECT id FROM accounts WHERE route_mode='global_vpn'")
+        .all() as Array<{ id: string }>;
+      deckManager.markScopeViewsNeedReload(rows.map((r) => r.id));
+    } else if (
+      status.scopeId !== GLOBAL_SCOPE_ID &&
+      status.phase !== 'connected' &&
+      status.kind !== 'direct'
+    ) {
+      deckManager?.markScopeViewsNeedReload([status.scopeId]);
+    }
+    syncActiveAccountViewport();
     emitToRenderer('rjmm:routeStatus', {
       status,
       hud: hybridRouter?.getHudSummary() ?? null
@@ -1770,6 +1888,12 @@ app.whenReady().then(async () => {
           .run(url, Math.floor(Date.now() / 1000), accountId);
       }
       emitDeckChanged('url-change');
+    },
+    onLoadFailed: () => {
+      emitDeckChanged('load-failed');
+    },
+    onLoadRecovered: () => {
+      emitDeckChanged('load-recovered');
     },
     onRadarSignal: (accountId, signal) => {
       if (!radarTracker) {

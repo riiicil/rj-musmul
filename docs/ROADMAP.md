@@ -10,7 +10,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | :---: | :--- | :--- | :---: |
 | **Phase 0** | `task/repo-bootstrap-governance` | Repo bootstrap, `.gitignore`, licenses, Raycast `DESIGN.md`, governance docs, Electron 45 shell, `node:sqlite`, `safeStorage` vault, spikes `S-01`/`S-04` | `[COMPLETE]` |
 | **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[COMPLETE]` |
-| **Phase 2** | `task/direct-gateway-workforce-studio` | Verbatim `muse4ai` Noise XX + Protobuf Direct Gateway, `AccountLease`, AI Employees, snapshots, Account Swap, Studio Image 2 / Video 2 queue | `[PLANNED]` |
+| **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish (`2.0a`–`2.0b`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway, `AccountLease`, AI Employees, snapshots, Account Swap, Studio Image 2 / Video 2 queue | `[IN_PROGRESS]` |
 | **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics | `[PLANNED]` |
 | **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio, E2EE Mobile Companion PWA Relay (`4.3` Supabase Room deferred to `0.2.x+`) | `[PLANNED]` |
 | **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, `verify_electron_fuses.mjs` gate, CDP smoke test, `v0.1.0` release | `[PLANNED]` |
@@ -67,7 +67,22 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ---
 
-### Phase 2: Direct Muse Gateway, AI Workforce & Studio Queue (`task/direct-gateway-workforce-studio`) `[PLANNED]`
+### Phase 2: UI Polish (`2.0a`–`2.0b`), Direct Muse Gateway, AI Workforce & Studio Queue `[IN_PROGRESS]`
+
+#### Entry Remediation (`task/deck-viewport-and-ui-polish`)
+
+##### Sub-Phase 2.0a — `fix(deck): guard blocked viewport, add pickers, and fix state ux` `[COMPLETE]`
+- [x] Guard blocked viewport (`P1-01`): skip creating/attaching `WebContentsView` when `!routeOpen`, set `#07080a` background, detach and show dark retry card on main-frame `did-fail-load`, clear `activeAccountId` when sleeping blocked account without view.
+- [x] Add native OS `.conf`/SSH key file pickers (`electron/src/network/filePicker.ts`, zero path leakage) and on-demand `installXrayBinary` with pinned SHA-256 verification and Settings `Install Xray` action (`P1-04` picker slice).
+- [x] Fix Pin/Sleep active states (`.btn--ghost.is-active`, `aria-pressed`, icon swap, `.is-sleeping`) and `Blocked` (`badge--err`) badge (`P1-03`, `P1-11`).
+- [x] Preserve `#deckSearchInput` focus via `#deckListRegion` patching and protect dirty Settings edits via `patchSettingsLiveStatus` (`P1-08`, `P1-09`); ignore `electron/resources/tools/*` in `.gitignore` (`P1-13`).
+- [x] Gate: `scripts/check.ps1` (`91/91` core, `5/5` frontend) + headless CDP smoke `[CDP_SMOKE_20A_OK]`.
+
+##### Sub-Phase 2.0b — `feat(ui): port rj custom components, tabbed settings, and motion` `[PLANNED]`
+- [ ] Port RJ Suite `CustomSelect` (with overlay guard), `enhanceNumberStepper`, `.rj-switch`, `.rj-checkbox`, `.rj-segment-group`, dark scrollbars, centered top-tab Settings with debounced auto-save, structured modal tiers + focus trap, and micro-interactions (`P1-02`, `P1-04`, `P1-05`, `P1-06`, `P1-07`, `P1-10`, `P1-12`).
+- [ ] Gate: `node --test tests/frontend/*.test.mjs` + `scripts/check.ps1` + `[OWNER CHECKPOINT 2.0]`.
+
+#### Feature Branch (`task/direct-gateway-workforce-studio`)
 
 #### Sub-Phase 2.1 — `feat(gateway): port noise xx protobuf direct channel and hidden light page` `[PLANNED]`
 - [ ] Copy/adapt `proto.ts`, `noise.ts`, `vmState.ts`, `events.ts`, `upload.ts`, `profileFs.ts`, `client.ts`, `gatewayPage.ts`, `httpChannel.ts`, and `workforce/lease.ts` (`AccountLease`).

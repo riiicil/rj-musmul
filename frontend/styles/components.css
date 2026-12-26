@@ -101,6 +101,18 @@
     color: var(--text-primary);
   }
 
+  .btn--ghost.is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+
+  .btn--ghost.is-active:hover {
+    background: rgba(7, 145, 131, 0.24);
+    border-color: var(--accent-bright);
+    color: var(--text-primary);
+  }
+
   .btn--icon {
     width: 26px;
     height: 26px;

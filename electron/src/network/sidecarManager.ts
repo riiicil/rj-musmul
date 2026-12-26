@@ -15,6 +15,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import * as path from 'node:path';
+import * as zlib from 'node:zlib';
 import { buildSshTunnelArgs } from './altroute';
 
 export type SidecarKind = 'wireproxy' | 'xray' | 'ssh' | 'cloudflared';
@@ -178,6 +179,133 @@ export async function verifyBinarySha256(
     }
     throw new SidecarHashMismatchError(expected, actual, filePath);
   }
+}
+
+export function extractZipEntry(buf: Buffer, wantedName: string): Buffer {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0 && i >= buf.length - 22 - 65536; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) {
+    throw new Error('Not a zip file (no end-of-directory record).');
+  }
+  const entries = buf.readUInt16LE(eocd + 10);
+  let offset = buf.readUInt32LE(eocd + 16);
+  for (let n = 0; n < entries; n += 1) {
+    if (buf.readUInt32LE(offset) !== 0x02014b50) {
+      throw new Error('Corrupt zip central directory.');
+    }
+    const method = buf.readUInt16LE(offset + 10);
+    const compressedSize = buf.readUInt32LE(offset + 20);
+    const nameLength = buf.readUInt16LE(offset + 28);
+    const extraLength = buf.readUInt16LE(offset + 30);
+    const commentLength = buf.readUInt16LE(offset + 32);
+    const localOffset = buf.readUInt32LE(offset + 42);
+    const name = buf.toString('utf8', offset + 46, offset + 46 + nameLength);
+    if (name === wantedName) {
+      if (buf.readUInt32LE(localOffset) !== 0x04034b50) {
+        throw new Error('Corrupt zip local header.');
+      }
+      const localNameLength = buf.readUInt16LE(localOffset + 26);
+      const localExtraLength = buf.readUInt16LE(localOffset + 28);
+      const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+      const compressed = buf.subarray(dataStart, dataStart + compressedSize);
+      if (method === 0) {
+        return Buffer.from(compressed);
+      }
+      if (method === 8) {
+        return zlib.inflateRawSync(compressed);
+      }
+      throw new Error(`Unsupported zip compression method ${method}.`);
+    }
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  throw new Error(`${wantedName} was not found inside the release zip.`);
+}
+
+export type XrayTargetTriple = keyof typeof PINNED_SIDECARS.xray.archives;
+
+export function hostSidecarTriple(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch
+): XrayTargetTriple {
+  const key = `${platform}-${arch}`;
+  const map: Record<string, XrayTargetTriple> = {
+    'win32-x64': 'x86_64-pc-windows-msvc',
+    'darwin-x64': 'x86_64-apple-darwin',
+    'darwin-arm64': 'aarch64-apple-darwin',
+    'linux-x64': 'x86_64-unknown-linux-gnu',
+    'linux-arm64': 'aarch64-unknown-linux-gnu'
+  };
+  const triple = map[key];
+  if (!triple) {
+    throw new SidecarStartError(`Unsupported host platform for Xray install: ${key}`);
+  }
+  return triple;
+}
+
+export async function installXrayBinary(
+  localToolsDir: string,
+  opts?: {
+    platform?: NodeJS.Platform;
+    arch?: string;
+    fetchFn?: typeof fetch;
+    expectedArchiveSha256?: string;
+  }
+): Promise<{ version: string; exe: string; sha256: string; source: 'local' }> {
+  const platform = opts?.platform ?? process.platform;
+  const triple = hostSidecarTriple(platform, opts?.arch ?? process.arch);
+  const asset = PINNED_SIDECARS.xray.archives[triple];
+  const expected = (opts?.expectedArchiveSha256 ?? asset.sha256).trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expected)) {
+    throw new SidecarStartError('Pinned Xray archive SHA-256 digest is invalid.');
+  }
+  const fetchFn = opts?.fetchFn ?? globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    throw new SidecarStartError('HTTP fetch is unavailable for Xray installation.');
+  }
+
+  const url = `https://github.com/${PINNED_SIDECARS.xray.repo}/releases/download/${PINNED_SIDECARS.xray.version}/${asset.file}`;
+  const res = await fetchFn(url, { redirect: 'follow' });
+  if (!res.ok) {
+    throw new SidecarStartError(`Xray download failed (HTTP ${res.status}).`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  const actual = createHash('sha256').update(buf).digest('hex').toLowerCase();
+  if (actual !== expected) {
+    throw new SidecarHashMismatchError(expected, actual, asset.file);
+  }
+
+  const extracted = extractZipEntry(buf, asset.exe);
+  fs.mkdirSync(localToolsDir, { recursive: true });
+  const destExe = path.join(localToolsDir, asset.exe);
+  const tmpExe = `${destExe}.tmp-${randomUUID().replace(/-/g, '')}`;
+  const tmpDigest = `${destExe}.sha256.tmp-${randomUUID().replace(/-/g, '')}`;
+  const exeDigest = createHash('sha256').update(extracted).digest('hex');
+
+  try {
+    fs.writeFileSync(tmpExe, extracted);
+    if (platform !== 'win32') {
+      fs.chmodSync(tmpExe, 0o755);
+    }
+    fs.renameSync(tmpExe, destExe);
+    fs.writeFileSync(tmpDigest, `${exeDigest}  ${asset.exe}\n`, 'utf8');
+    fs.renameSync(tmpDigest, `${destExe}.sha256`);
+  } catch (err) {
+    fs.rmSync(tmpExe, { force: true });
+    fs.rmSync(tmpDigest, { force: true });
+    throw err;
+  }
+
+  return {
+    version: PINNED_SIDECARS.xray.version,
+    exe: asset.exe,
+    sha256: exeDigest,
+    source: 'local'
+  };
 }
 
 export function freePort(): Promise<number> {

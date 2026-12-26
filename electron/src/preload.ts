@@ -95,6 +95,9 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     saveManualProxy: (input: unknown) => ipcRenderer.invoke('network:saveManualProxy', input),
     saveSshProfile: (input: unknown) => ipcRenderer.invoke('network:saveSshProfile', input),
     deleteProfile: (profileId: string) => ipcRenderer.invoke('network:deleteProfile', profileId),
+    pickWireguardFile: () => ipcRenderer.invoke('network:pickWireguardFile'),
+    pickSshKeyFile: () => ipcRenderer.invoke('network:pickSshKeyFile'),
+    installXray: () => ipcRenderer.invoke('network:installXray'),
     connectGlobal: (profileId: string) => ipcRenderer.invoke('network:connectGlobal', profileId),
     disconnectGlobal: () => ipcRenderer.invoke('network:disconnectGlobal'),
     connectAccount: (accountId: string, profileId: string) =>

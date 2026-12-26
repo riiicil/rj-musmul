@@ -220,6 +220,27 @@ function makeFullMockBridge() {
     network: {
       listProfiles: async () => profiles,
       importWireguard: async () => profiles,
+      pickWireguardFile: async () => ({
+        canceled: false,
+        fileName: 'sg-proton.conf',
+        suggestedLabel: 'sg-proton',
+        content: '[Interface]\nPrivateKey = AAAA\n[Peer]\nPublicKey = BBBB\nEndpoint = 1.2.3.4:51820'
+      }),
+      pickSshKeyFile: async () => ({
+        canceled: false,
+        fileName: 'id_ed25519.pem',
+        content: '-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----'
+      }),
+      installXray: async () => {
+        savedSettings = {
+          ...savedSettings,
+          sidecars: {
+            ...savedSettings.sidecars,
+            xray: { available: true, source: 'local' }
+          }
+        };
+        return { installed: true, version: 'v26.11.9', source: 'local', settings: savedSettings };
+      },
       deleteProfile: async (id) => {
         profiles = profiles.filter((p) => p.id !== id);
         return profiles;
@@ -384,4 +405,133 @@ test('Settings page renders network profiles, isolation, hotkeys, backup modal, 
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(doc.body.textContent.includes('at least 8 characters'));
   doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+});
+
+test('2.0a UX regressions: Blocked badge, Pin/Sleep active states, search focus retention, dirty Settings preservation, pickers, Xray install, and loadError card', async () => {
+  const { doc, pushListeners } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P1-11: Awake account with routeOpen=false shows Blocked (badge--err), never Ready.
+  const firstRow = doc.querySelector('[data-account-id="a1"]');
+  const firstStateBadge = firstRow.querySelector('[data-role="state-badge"]');
+  assert.equal(firstStateBadge.textContent, 'Blocked');
+  assert.ok(firstStateBadge.className.includes('badge--err'));
+
+  // P1-03: Pin & Sleep active state, aria-pressed, icon swap, and .is-sleeping class.
+  const firstPin = firstRow.querySelector('[data-action="pin"]');
+  assert.ok(firstPin.classList.contains('is-active'));
+  assert.equal(firstPin.getAttribute('aria-pressed'), 'true');
+  const firstSleep = firstRow.querySelector('[data-action="sleep"]');
+  assert.ok(!firstSleep.classList.contains('is-active'));
+  assert.equal(firstSleep.getAttribute('aria-pressed'), 'false');
+  assert.ok(firstSleep.innerHTML.includes('M12 3a6 6'));
+
+  const secondRow = doc.querySelector('[data-account-id="a2"]');
+  assert.ok(secondRow.classList.contains('is-sleeping'));
+  const secondPin = secondRow.querySelector('[data-action="pin"]');
+  assert.ok(!secondPin.classList.contains('is-active'));
+  assert.equal(secondPin.getAttribute('aria-pressed'), 'false');
+  const secondSleep = secondRow.querySelector('[data-action="sleep"]');
+  assert.ok(secondSleep.classList.contains('is-active'));
+  assert.equal(secondSleep.getAttribute('aria-pressed'), 'true');
+  assert.ok(secondSleep.innerHTML.includes('polygon points="6 4 20 12 6 20 6 4"'));
+
+  // P1-01: Blocked active account shows dark recovery card with CTA buttons.
+  assert.ok(doc.getElementById('deckViewport').textContent.includes('Route Blocked (Fail-Closed)'));
+  assert.ok(doc.getElementById('vpConnectRouteBtn'));
+  assert.ok(doc.getElementById('vpOptInDirectBtn'));
+
+  // P1-01: loadError renders dark retry card when routeOpen=true.
+  const baseSnap = getState().deckSnapshot;
+  const errSnap = {
+    ...baseSnap,
+    accounts: baseSnap.accounts.map((a) =>
+      a.id === 'a1'
+        ? {
+            ...a,
+            routeOpen: true,
+            loadError: { errorCode: -130, errorDescription: 'ERR_PROXY_CONNECTION_FAILED', url: 'https://muse.ai/' }
+          }
+        : a
+    )
+  };
+  patchDeckLive(errSnap, { ...getState(), deckSnapshot: errSnap });
+  assert.ok(doc.getElementById('deckViewport').textContent.includes('Failed to load Muse'));
+  assert.ok(doc.getElementById('deckViewport').textContent.includes('ERR_PROXY_CONNECTION_FAILED'));
+  assert.ok(doc.getElementById('vpRetryLoadBtn'));
+  patchDeckLive(baseSnap, getState());
+
+  // P1-08: Typing in #deckSearchInput preserves the exact input node instance while filtering.
+  const searchInput = doc.getElementById('deckSearchInput');
+  searchInput.value = 'designer';
+  searchInput.dispatchEvent({ type: 'input' });
+  assert.equal(doc.getElementById('deckSearchInput'), searchInput);
+  assert.equal(doc.querySelectorAll('[data-account-id]').length, 1);
+  assert.equal(doc.querySelector('[data-account-id]').getAttribute('data-account-id'), 'a2');
+  searchInput.value = '';
+  searchInput.dispatchEvent({ type: 'input' });
+  assert.equal(doc.querySelectorAll('[data-account-id]').length, 2);
+
+  // P1-04: WireGuard file picker in Network Drawer populates config and label.
+  doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+  doc.getElementById('drawerPickWgBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.getElementById('drawerWgConf').value.includes('PrivateKey = AAAA'));
+  assert.equal(doc.getElementById('drawerWgLabel').value, 'sg-proton');
+  doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+
+  // P1-09: Dirty edits on Settings survive background deckChanged and routeStatus pushes.
+  navigateTo('settings');
+  const isoGeo = doc.getElementById('isoGeo');
+  const isoCustomLang = doc.getElementById('isoCustomLang');
+  const hkSelect = doc.getElementById('setHotkeySelect');
+  isoGeo.value = 'fake';
+  isoGeo.dispatchEvent({ type: 'change' });
+  isoCustomLang.value = 'id-ID';
+  isoCustomLang.dispatchEvent({ type: 'input' });
+  hkSelect.value = 'alt+v';
+  hkSelect.dispatchEvent({ type: 'change' });
+  assert.equal(getState().settingsDirty, true);
+
+  pushListeners.get('rjmm:routeStatus')({
+    hud: { globalPhase: 'connected', globalLabel: 'SG Proton', countryHint: 'SG', exitIp: '198.51.100.1' }
+  });
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: SG (Connected)');
+  pushListeners.get('rjmm:deckChanged')({ reason: 'radar', ts: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(doc.getElementById('isoGeo'), isoGeo);
+  assert.equal(isoGeo.value, 'fake');
+  assert.equal(isoCustomLang.value, 'id-ID');
+  assert.equal(hkSelect.value, 'alt+v');
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
+
+  // P1-04: WireGuard & SSH key file pickers in Settings modals.
+  doc.getElementById('setImportWgBtn').dispatchEvent({ type: 'click' });
+  doc.getElementById('wgPickFileBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.getElementById('wgConf').value.includes('PrivateKey = AAAA'));
+  assert.equal(doc.getElementById('wgLabel').value, 'sg-proton');
+  doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+
+  doc.getElementById('setAddSshBtn').dispatchEvent({ type: 'click' });
+  doc.getElementById('sshPickKeyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.getElementById('sshKey').value.includes('BEGIN OPENSSH PRIVATE KEY'));
+  doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+
+  // P1-04: Actionable Install Xray button updates badge to local and removes install button.
+  assert.ok(doc.getElementById('installXrayBtn'));
+  doc.getElementById('installXrayBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(doc.getElementById('settingsSidecarsRegion').textContent.includes('xray: local'));
+  assert.equal(doc.getElementById('installXrayBtn'), null);
+
+  setState({ settingsDirty: false });
+  navigateTo('deck');
 });

@@ -37,12 +37,7 @@ logs/
 # Sidecar binaries & transient configs
 /tools/
 /runtime/
-electron/resources/tools/wireproxy.exe
-electron/resources/tools/wireproxy
-electron/resources/tools/xray.exe
-electron/resources/tools/xray
-electron/resources/tools/cloudflared.exe
-electron/resources/tools/cloudflared
+electron/resources/tools/*
 
 # OS & editor noise
 .DS_Store

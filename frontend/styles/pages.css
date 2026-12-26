@@ -197,6 +197,18 @@
     border-color: var(--accent-border);
   }
 
+  .deck-account-row.is-sleeping {
+    opacity: 0.62;
+  }
+
+  .deck-account-row.is-sleeping:hover {
+    opacity: 0.85;
+  }
+
+  .deck-account-row.is-sleeping .deck-account-name {
+    color: var(--text-muted);
+  }
+
   .deck-account-top {
     display: flex;
     align-items: center;

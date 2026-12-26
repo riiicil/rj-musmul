@@ -6,27 +6,27 @@
 
 ## 1. Immediate Operational State
 
-- **Current Milestone**: Phase 1 Complete (`Sub-Phase 1.5` `[COMPLETE]`, awaiting `[OWNER CHECKPOINT 1]`)
-- **Active Branch**: `task/hybrid-network-interactive-deck`
-- **Latest Commit**: Dev-mode path fix (`fix(electron): resolve root frontend and dev resources paths`) after `c26c1ca`
+- **Current Milestone**: Phase 2 Entry Remediation (`Sub-Phase 2.0a` `[COMPLETE]`, Next: `2.0b`)
+- **Active Branch**: `task/deck-viewport-and-ui-polish`
+- **Latest Commit**: `fix(deck): guard blocked viewport, add pickers, and fix state ux` (after `dev` merge `a3ccb72`)
 - **Working Tree**: Clean upon commit
-- **Build / Test State**: `.\scripts\check.ps1` (`[CHECK_OK]`: `0` native emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc -p tsconfig.json` build, `88/88` core tests, `4/4` frontend tests, live headless Electron dev smoke `[PASS]`, Spikes `S-01` & `S-04` `[GO]`)
+- **Build / Test State**: `.\scripts\check.ps1` (`[CHECK_OK]`: `0` native emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc -p tsconfig.json` build, `91/91` core tests, `5/5` frontend tests, live headless Electron CDP smoke `[PASS]`, Spikes `S-01` & `S-04` `[GO]`)
 
 ---
 
 ## 2. Active In-Flight Context
 
-Sub-Phase `1.5` completes Phase 1 on `task/hybrid-network-interactive-deck`. `AsyncVault` (`electron/src/storage/vault.ts`) migrates Electron main-process secret storage to Electron 45 `safeStorage.*Async` (`isAsyncEncryptionAvailable`, `encryptStringAsync`, `decryptStringAsync` with transparent `shouldReEncrypt` rotation). `electron/src/network/ipProbe.ts` implements zero-dependency direct and SOCKS5 `ATYP=0x03` public IP probing. `electron/src/storage/backup.ts` implements `scrypt` + `AES-256-GCM` encrypted backup export/import that excludes browser cookies, forces imported `auto_approve_rules` to `enabled: false, smart: false`, strips `download_dir`, and retains only `block` media permissions.
+Sub-Phase `2.0a` resolves findings `P1-01`, `P1-03`, `P1-04` (file pickers + actionable Xray install), `P1-08`, `P1-09`, `P1-11`, and `P1-13` on `task/deck-viewport-and-ui-polish` (branched from `dev` after Phase 1 merge `a3ccb72`). `DeckManager` now skips creating/attaching native `WebContentsView` instances when `!routeOpen`, sets `#07080a` background on views, detaches and records errors on main-frame `did-fail-load` (ignoring subframes and `-3`), clears `activeAccountId` when sleeping a blocked account without a view, and exposes `syncAccountRouteOpen`/`markScopeViewsNeedReload` wired into `main.ts` (`hybridRouter.onStatusChange`, `account:activate`, `account:navigate`, `network:*`).
 
-`HybridNetworkRouter` (`isAccountRouteOpen`, `setAccountMode`, `listAccountStatuses`, and auto-pinning in `registerAccountSession`) and `SidecarManager` are now wired into `electron/src/main.ts`, replacing the temporary `row.route_mode === 'direct'` check in `onApproveSignal` with live `hybridRouter.isAccountRouteOpen(accountId, mode)` verification. `DeckManager` defers `loadURL()` until `onPrepareSession` finishes pinning the account partition fail-closed. The Raycast Dark Precision frontend (`frontend/pages/deck.js`, upgraded `frontend/pages/settings.js`, `components/{icons,dialog_modal,toast}.js`, `styles/{components,pages}.css`, `services/ipc_bridge.js`, `router.js`, `state.js`, `app.js`) ships the full multi-account Deck, Network Route Drawer, Folders/Projects/Side-Chat tracker, Decision Inbox (`U-02 [UNVERIFIED]` notice), Privacy Isolation defaults, global hotkey (`globalShortcut`) and in-app shortcuts (`Ctrl+1..9`, `Ctrl+,`), and encrypted backup UI while preserving the 3-pill HUD footer and progressive left rail (`Deck`, `Settings`).
+`electron/src/network/filePicker.ts` reads `.conf` and SSH key files strictly in Main Process without leaking absolute paths, and `installXrayBinary` in `electron/src/network/sidecarManager.ts` downloads pinned Xray releases with pre-extraction SHA-256 verification and sidecar `.sha256` digests. On the frontend, `deck.js` renders `Blocked` (`badge--err`) instead of `Ready` when `!routeOpen`, toggles `.is-active`/`aria-pressed`/icon swap on Pin and Sleep with `.is-sleeping` row dimming, adds a dark `loadError` retry card, adds `.conf` file picking, and patches `#deckListRegion` in place so `#deckSearchInput` keeps focus. `settings.js` adds `.conf`/SSH key pickers, actionable `Install Xray`, `settingsDirty` tracking, and in-place `patchSettingsLiveStatus` so background IPC pushes never wipe unsaved form inputs. `.gitignore` now ignores `electron/resources/tools/*` so downloaded `.sha256` digests stay untracked.
 
 ---
 
 ## 3. Actionable Next Steps for Incoming Agent
 
-1. **Step 1 (`[OWNER CHECKPOINT 1]`)**: Wait for owner live Windows verification of Phase 1 MVP (multi-account login, WireGuard/per-account proxy fail-closed, sleep/wake, downloads, modal z-order) and approval to merge `task/hybrid-network-interactive-deck` into `dev` via `--no-ff`.
-2. **Step 2 (Pre-Phase 2 Spike `S-02`)**: Confirm concurrent interactive tab + hidden `robots.txt` Noise XX coexistence (`U-01`) and check structured quota/approval endpoints (`U-03`, `U-06`).
-3. **Step 3 (Begin Phase 2)**: Branch `task/direct-gateway-workforce-studio` from `dev` and start Sub-Phase `2.1` (`gateway/` Noise XX + Protobuf channel and `workforce/lease.ts`).
+1. **Step 1 (Sub-Phase `2.0b`)**: Implement `feat(ui): port rj custom components, tabbed settings, and motion` on `task/deck-viewport-and-ui-polish` (covering `P1-02`, `P1-04` custom controls + dark scrollbars, `P1-05`, `P1-06`, `P1-07`, `P1-10`, `P1-12`).
+2. **Step 2 (`[OWNER CHECKPOINT 2.0]`)**: Pause for live visual sign-off on dark fail-closed viewport, `muse.ai` login, custom controls, tabbed Settings, and micro-interactions before merging `task/deck-viewport-and-ui-polish` into `dev`.
+3. **Step 3 (Pre-Phase 2 Spike `S-02` & Sub-Phase `2.1`)**: Branch `task/direct-gateway-workforce-studio` from `dev` and port the `muse4ai` Noise XX + Protobuf Direct Gateway (`gateway/` + `workforce/lease.ts`).
 
 ---
 
@@ -56,7 +56,8 @@ Sub-Phase `1.5` completes Phase 1 on `task/hybrid-network-interactive-deck`. `As
 
 | Session | Date | Branch | Commit | Summary | Next Focus |
 | :---: | :---: | :--- | :---: | :--- | :--- |
-| 09 | 2026-12-26 | `task/hybrid-network-interactive-deck` | *(pending)* | Fixed dev-mode `frontend/` (`404 Not Found`) and `electron/resources/tools/` (`wireproxy.exe`) lookup via `electron/src/paths.ts`, added 5 unit tests (`88/88` core, `4/4` frontend), verified live headless Electron dev boot (`0` errors) | `[OWNER CHECKPOINT 1]` |
+| 10 | 2026-12-26 | `task/deck-viewport-and-ui-polish` | *(pending)* | Sub-Phase `2.0a`: guarded blocked viewport (`#07080a`, `did-fail-load`), added OS `.conf`/SSH key pickers + `installXrayBinary`, fixed Pin/Sleep active states & `Blocked` badge, preserved `#deckSearchInput` focus & dirty Settings edits, ignored `electron/resources/tools/*` (`91/91` core, `5/5` frontend, CDP smoke `[PASS]`) | Sub-Phase `2.0b` |
+| 09 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `bed53c7` | Fixed dev-mode `frontend/` (`404 Not Found`) and `electron/resources/tools/` (`wireproxy.exe`) lookup via `electron/src/paths.ts`, merged Phase 1 to `dev` at `a3ccb72` | Sub-Phase `2.0a` |
 | 08 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `c26c1ca` | Added `AsyncVault`, `ipProbe.ts`, `backup.ts`, wired `HybridNetworkRouter`/hotkeys/IPC into `main.ts`/`preload.ts`, built `deck.js` & upgraded `settings.js` + 7 core & 2 frontend tests (`83/83` core, `4/4` frontend) | `[OWNER CHECKPOINT 1]` |
 | 07 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `3347f80` | Added SQLite schema v2, `organize.ts`, `radar.ts`, `autoapprove.ts`, wired `DeckManager`/`main.ts` + 22 new unit tests (`76/76` core, `2/2` frontend) | Sub-Phase `1.5` |
 | 06 | 2026-12-26 | `task/hybrid-network-interactive-deck` | `39c94b9` | Implemented `isolation.ts`, sandboxed `preload-muse.ts`, `bounds.ts`, `downloadFinalizer.ts`, `deckManager.ts`, wired `main.ts` + 16 new unit tests (`54/54` core, `2/2` frontend) | Sub-Phase `1.4` |

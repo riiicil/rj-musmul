@@ -22,7 +22,181 @@ async function refreshSettingsAndDeck() {
     fetchDeckSnapshot()
   ]);
   setState({ settingsData, deckSnapshot });
-  rerenderCurrentRoute();
+  if (!patchSettingsLiveStatus(getState().status, deckSnapshot, settingsData)) {
+    rerenderCurrentRoute();
+  }
+}
+
+function renderSettingsSidecars(sidecarsEl, settingsData) {
+  sidecarsEl.innerHTML = '';
+  const wp = settingsData?.sidecars?.wireproxy;
+  const xr = settingsData?.sidecars?.xray;
+
+  const wpBadge = document.createElement('span');
+  wpBadge.className = `badge ${wp?.available ? 'badge--ok' : 'badge--warn'}`;
+  wpBadge.textContent = `wireproxy: ${wp?.source || 'missing'}`;
+  sidecarsEl.appendChild(wpBadge);
+
+  const xrBadge = document.createElement('span');
+  xrBadge.className = `badge ${xr?.available ? 'badge--ok' : ''}`;
+  xrBadge.textContent = `xray: ${xr?.source || 'on-demand'}`;
+  sidecarsEl.appendChild(xrBadge);
+
+  if (!xr?.available) {
+    const installBtn = document.createElement('button');
+    installBtn.type = 'button';
+    installBtn.className = 'btn btn--sm';
+    installBtn.id = 'installXrayBtn';
+    installBtn.innerHTML = `${ICONS.download} Install Xray`;
+    installBtn.addEventListener('click', async () => {
+      installBtn.disabled = true;
+      installBtn.textContent = 'Installing Xray...';
+      try {
+        const res = await networkApi.installXray();
+        showToast(
+          `Xray ${res?.version || ''} verified and installed locally.`,
+          'ok'
+        );
+        await refreshSettingsAndDeck();
+      } catch (err) {
+        installBtn.disabled = false;
+        installBtn.innerHTML = `${ICONS.download} Install Xray`;
+        showToast(
+          `${String(err?.message || err)} (Manual fallback: node scripts/fetch-xray.mjs)`,
+          'err'
+        );
+      }
+    });
+    sidecarsEl.appendChild(installBtn);
+  }
+}
+
+function renderSettingsProfiles(profList, profiles) {
+  profList.innerHTML = '';
+  if (!profiles || profiles.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'field-hint';
+    empty.textContent = 'No network profiles saved. Secrets are stored strictly in the encrypted vault.';
+    profList.appendChild(empty);
+    return;
+  }
+  for (const prof of profiles) {
+    const row = document.createElement('div');
+    row.className = 'profile-row';
+    row.innerHTML = `
+      <div class="profile-row-info">
+        <div class="profile-row-name"></div>
+        <div class="profile-row-meta"></div>
+      </div>
+      <div class="profile-row-actions">
+        <button type="button" class="btn btn--primary btn--sm" data-connect="1">Connect Global</button>
+        <button type="button" class="btn btn--danger btn--sm" data-delete="1">Delete</button>
+      </div>
+    `;
+    row.querySelector('.profile-row-name').textContent = prof.label;
+    row.querySelector('.profile-row-meta').textContent = `${prof.kind.toUpperCase()} - ${prof.host}:${prof.port}${prof.country_hint ? ` (${prof.country_hint})` : ''}`;
+    row.querySelector('[data-connect]').addEventListener('click', async () => {
+      try {
+        const res = await networkApi.connectGlobal(prof.id);
+        showToast(
+          res?.phase === 'connected' ? `Connected: ${prof.label}` : `Blocked: ${res?.error || 'Failed'}`,
+          res?.phase === 'connected' ? 'ok' : 'err'
+        );
+        await refreshSettingsAndDeck();
+      } catch (err) {
+        showToast(String(err?.message || err), 'err');
+      }
+    });
+    row.querySelector('[data-delete]').addEventListener('click', () => {
+      openConfirmModal({
+        title: 'Delete Network Profile',
+        body: `Delete "${prof.label}" and its encrypted vault secret?`,
+        confirmLabel: 'Delete',
+        danger: true,
+        onOpenChange: overlayHook,
+        onConfirm: async () => {
+          await networkApi.deleteProfile(prof.id);
+          showToast(`Deleted ${prof.label}.`, 'warn');
+          await refreshSettingsAndDeck();
+        }
+      });
+    });
+    profList.appendChild(row);
+  }
+}
+
+function renderGlobalDisconnectButton(wrap, routeGlobal) {
+  wrap.innerHTML = '';
+  if (routeGlobal?.phase === 'connected' || routeGlobal?.phase === 'connecting') {
+    const discBtn = document.createElement('button');
+    discBtn.type = 'button';
+    discBtn.className = 'btn btn--danger btn--sm';
+    discBtn.id = 'settingsDisconnectGlobalBtn';
+    discBtn.style.marginTop = '8px';
+    discBtn.textContent = 'Disconnect Global Route';
+    discBtn.addEventListener('click', async () => {
+      await networkApi.disconnectGlobal();
+      showToast('Global route disconnected (Blocked).', 'warn');
+      await refreshSettingsAndDeck();
+    });
+    wrap.appendChild(discBtn);
+  }
+}
+
+export function patchSettingsLiveStatus(statusInput, deckSnapshotInput, settingsDataInput) {
+  const profList = document.getElementById('settingsProfileList');
+  if (!profList) {
+    return false;
+  }
+  const st = getState();
+  const status = statusInput || st.status || {};
+  const snap = deckSnapshotInput || st.deckSnapshot || { profiles: [], routeGlobal: null };
+  const settingsData = settingsDataInput || st.settingsData || {};
+  const routeGlobal = snap.routeGlobal || { phase: 'off', label: 'Blocked' };
+  const vault = status.vault || {};
+
+  const globalDot = document.getElementById('settingsGlobalDot');
+  if (globalDot) {
+    globalDot.className = `status-dot ${routeGlobal.phase === 'connected' ? 'status-dot--ok' : 'status-dot--err'}`;
+  }
+  const globalText = document.getElementById('setGlobalStatusText');
+  if (globalText) {
+    globalText.textContent =
+      routeGlobal.phase === 'connected'
+        ? `Global VPN Connected: ${routeGlobal.label}${routeGlobal.exitIp ? ` (${routeGlobal.exitIp})` : ''}`
+        : 'Global Route: Blocked (Fail-Closed)';
+  }
+  const sidecarsEl = document.getElementById('settingsSidecarsRegion');
+  if (sidecarsEl) {
+    renderSettingsSidecars(sidecarsEl, settingsData);
+  }
+  renderSettingsProfiles(profList, snap.profiles || []);
+  const discWrap = document.getElementById('settingsGlobalDisconnectWrap');
+  if (discWrap) {
+    renderGlobalDisconnectButton(discWrap, routeGlobal);
+  }
+
+  const diagVersion = document.getElementById('diagVersion');
+  if (diagVersion) {
+    diagVersion.textContent = String(status.version || '0.1.0-dev.0');
+  }
+  const diagPlatform = document.getElementById('diagPlatform');
+  if (diagPlatform) {
+    diagPlatform.textContent = String(status.platform || 'unknown');
+  }
+  const diagDataDir = document.getElementById('diagDataDir');
+  if (diagDataDir) {
+    diagDataDir.textContent = String(status.dataDir || 'unavailable');
+  }
+  const diagDb = document.getElementById('diagDb');
+  if (diagDb) {
+    diagDb.textContent = `${status.dbMode || 'offline'} / v${status.dbSchemaVersion || 0}`;
+  }
+  const diagVault = document.getElementById('diagVault');
+  if (diagVault) {
+    diagVault.textContent = `${vault.level || 'plain'} (${vault.backend || 'unknown'}, entries: ${vault.entryCount || 0})`;
+  }
+  return true;
 }
 
 function openImportWireguardModal() {
@@ -43,10 +217,29 @@ function openImportWireguardModal() {
           </div>
         </div>
         <div class="field-group">
-          <label class="field-label" for="wgConf">WireGuard Configuration</label>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <label class="field-label" for="wgConf">WireGuard Configuration</label>
+            <button type="button" class="btn btn--sm" id="wgPickFileBtn">${ICONS.file} Load .conf File</button>
+          </div>
           <textarea class="field-textarea" id="wgConf" placeholder="[Interface]\nPrivateKey = ...\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = ...\nEndpoint = 1.2.3.4:51820"></textarea>
         </div>
       `;
+      body.querySelector('#wgPickFileBtn').addEventListener('click', async () => {
+        try {
+          const picked = await networkApi.pickWireguardFile();
+          if (!picked || picked.canceled) {
+            return;
+          }
+          body.querySelector('#wgConf').value = picked.content || '';
+          const labelInput = body.querySelector('#wgLabel');
+          if (!labelInput.value.trim() && picked.suggestedLabel) {
+            labelInput.value = picked.suggestedLabel;
+          }
+          showToast(`Loaded ${picked.fileName}.`, 'ok');
+        } catch (err) {
+          showToast(String(err?.message || err), 'err');
+        }
+      });
     },
     onSubmit: async (body) => {
       const label = body.querySelector('#wgLabel').value.trim();
@@ -198,10 +391,25 @@ function openSshProfileModal() {
           <input class="field-input" id="sshKnownHosts" type="text" placeholder="vps.example.com ssh-ed25519 AAAA..." />
         </div>
         <div class="field-group">
-          <label class="field-label" for="sshKey">Private Key PEM (optional if ssh-agent used)</label>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <label class="field-label" for="sshKey">Private Key PEM (optional if ssh-agent used)</label>
+            <button type="button" class="btn btn--sm" id="sshPickKeyBtn">${ICONS.file} Load Key File</button>
+          </div>
           <textarea class="field-textarea" id="sshKey" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
         </div>
       `;
+      body.querySelector('#sshPickKeyBtn').addEventListener('click', async () => {
+        try {
+          const picked = await networkApi.pickSshKeyFile();
+          if (!picked || picked.canceled) {
+            return;
+          }
+          body.querySelector('#sshKey').value = picked.content || '';
+          showToast(`Loaded ${picked.fileName}.`, 'ok');
+        } catch (err) {
+          showToast(String(err?.message || err), 'err');
+        }
+      });
     },
     onSubmit: async (body) => {
       await networkApi.saveSshProfile({
@@ -305,6 +513,8 @@ export function renderSettingsPage(container, stateInput) {
   const stack = document.createElement('div');
   stack.className = 'settings-stack';
 
+  setState({ settingsDirty: false });
+
   // 1. Network Profiles & Hybrid Routing
   const netCard = document.createElement('section');
   netCard.className = 'card';
@@ -320,15 +530,13 @@ export function renderSettingsPage(container, stateInput) {
     </div>
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
       <div style="display:flex;align-items:center;gap:8px;font-size:12px;">
-        <span class="status-dot ${routeGlobal.phase === 'connected' ? 'status-dot--ok' : 'status-dot--err'}"></span>
+        <span class="status-dot ${routeGlobal.phase === 'connected' ? 'status-dot--ok' : 'status-dot--err'}" id="settingsGlobalDot"></span>
         <span id="setGlobalStatusText"></span>
       </div>
-      <div style="display:flex;gap:6px;">
-        <span class="badge ${settingsData.sidecars?.wireproxy?.available ? 'badge--ok' : 'badge--warn'}">wireproxy: ${settingsData.sidecars?.wireproxy?.source || 'missing'}</span>
-        <span class="badge ${settingsData.sidecars?.xray?.available ? 'badge--ok' : ''}">xray: ${settingsData.sidecars?.xray?.source || 'on-demand'}</span>
-      </div>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;" id="settingsSidecarsRegion"></div>
     </div>
     <div class="profile-list" id="settingsProfileList"></div>
+    <div id="settingsGlobalDisconnectWrap"></div>
   `;
   netCard.querySelector('#setGlobalStatusText').textContent =
     routeGlobal.phase === 'connected'
@@ -340,70 +548,9 @@ export function renderSettingsPage(container, stateInput) {
   netCard.querySelector('#setAddProxyBtn').addEventListener('click', openManualProxyModal);
   netCard.querySelector('#setAddSshBtn').addEventListener('click', openSshProfileModal);
 
-  const profList = netCard.querySelector('#settingsProfileList');
-  if (profiles.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'field-hint';
-    empty.textContent = 'No network profiles saved. Secrets are stored strictly in the encrypted vault.';
-    profList.appendChild(empty);
-  } else {
-    for (const prof of profiles) {
-      const row = document.createElement('div');
-      row.className = 'profile-row';
-      row.innerHTML = `
-        <div class="profile-row-info">
-          <div class="profile-row-name"></div>
-          <div class="profile-row-meta"></div>
-        </div>
-        <div class="profile-row-actions">
-          <button type="button" class="btn btn--primary btn--sm" data-connect="1">Connect Global</button>
-          <button type="button" class="btn btn--danger btn--sm" data-delete="1">Delete</button>
-        </div>
-      `;
-      row.querySelector('.profile-row-name').textContent = prof.label;
-      row.querySelector('.profile-row-meta').textContent = `${prof.kind.toUpperCase()} - ${prof.host}:${prof.port}${prof.country_hint ? ` (${prof.country_hint})` : ''}`;
-      row.querySelector('[data-connect]').addEventListener('click', async () => {
-        try {
-          const res = await networkApi.connectGlobal(prof.id);
-          showToast(
-            res?.phase === 'connected' ? `Connected: ${prof.label}` : `Blocked: ${res?.error || 'Failed'}`,
-            res?.phase === 'connected' ? 'ok' : 'err'
-          );
-          await refreshSettingsAndDeck();
-        } catch (err) {
-          showToast(String(err?.message || err), 'err');
-        }
-      });
-      row.querySelector('[data-delete]').addEventListener('click', () => {
-        openConfirmModal({
-          title: 'Delete Network Profile',
-          body: `Delete "${prof.label}" and its encrypted vault secret?`,
-          confirmLabel: 'Delete',
-          danger: true,
-          onOpenChange: overlayHook,
-          onConfirm: async () => {
-            await networkApi.deleteProfile(prof.id);
-            showToast(`Deleted ${prof.label}.`, 'warn');
-            await refreshSettingsAndDeck();
-          }
-        });
-      });
-      profList.appendChild(row);
-    }
-  }
-  if (routeGlobal.phase === 'connected' || routeGlobal.phase === 'connecting') {
-    const discBtn = document.createElement('button');
-    discBtn.type = 'button';
-    discBtn.className = 'btn btn--danger btn--sm';
-    discBtn.style.marginTop = '8px';
-    discBtn.textContent = 'Disconnect Global Route';
-    discBtn.addEventListener('click', async () => {
-      await networkApi.disconnectGlobal();
-      showToast('Global route disconnected (Blocked).', 'warn');
-      await refreshSettingsAndDeck();
-    });
-    netCard.appendChild(discBtn);
-  }
+  renderSettingsSidecars(netCard.querySelector('#settingsSidecarsRegion'), settingsData);
+  renderSettingsProfiles(netCard.querySelector('#settingsProfileList'), profiles);
+  renderGlobalDisconnectButton(netCard.querySelector('#settingsGlobalDisconnectWrap'), routeGlobal);
   stack.appendChild(netCard);
 
   // 2. Privacy Isolation Defaults
@@ -472,6 +619,13 @@ export function renderSettingsPage(container, stateInput) {
   isoCard.querySelector('#isoGeo').value = iso.geolocation || 'block';
   isoCard.querySelector('#isoWebrtc').checked = iso.blockWebrtc !== false;
 
+  const markDirty = () => setState({ settingsDirty: true });
+  for (const id of ['#isoTzMode', '#isoCustomTz', '#isoLangMode', '#isoCustomLang', '#isoGeo', '#isoWebrtc']) {
+    const el = isoCard.querySelector(id);
+    el?.addEventListener('change', markDirty);
+    el?.addEventListener('input', markDirty);
+  }
+
   isoCard.querySelector('#saveIsoBtn').addEventListener('click', async () => {
     const updated = await updateSettings({
       defaultIsolation: {
@@ -483,7 +637,7 @@ export function renderSettingsPage(container, stateInput) {
         blockWebrtc: isoCard.querySelector('#isoWebrtc').checked
       }
     });
-    setState({ settingsData: updated });
+    setState({ settingsData: updated, settingsDirty: false });
     showToast('Isolation defaults saved.', 'ok');
   });
   stack.appendChild(isoCard);
@@ -536,12 +690,14 @@ export function renderSettingsPage(container, stateInput) {
   const sleepSel = hkCard.querySelector('#setAutoSleepSelect');
   sleepSel.value = String(settingsData.autoSleepMinutes || 0);
   hkCard.querySelector('#hkActiveBadge').textContent = hkSel.value.toUpperCase();
+  hkSel.addEventListener('change', markDirty);
+  sleepSel.addEventListener('change', markDirty);
   hkCard.querySelector('#saveHotkeyBtn').addEventListener('click', async () => {
     const updated = await updateSettings({
       globalHotkey: hkSel.value,
       autoSleepMinutes: Number(sleepSel.value) || 0
     });
-    setState({ settingsData: updated });
+    setState({ settingsData: updated, settingsDirty: false });
     hkCard.querySelector('#hkActiveBadge').textContent = (updated.globalHotkey || 'off').toUpperCase();
     showToast('Hotkeys and auto-sleep updated.', 'ok');
   });

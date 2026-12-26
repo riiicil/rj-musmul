@@ -1,5 +1,5 @@
-import { openNetworkDrawerModal, renderDeckPage } from './pages/deck.js';
-import { renderSettingsPage } from './pages/settings.js';
+import { openNetworkDrawerModal, patchDeckLive, renderDeckPage } from './pages/deck.js';
+import { patchSettingsLiveStatus, renderSettingsPage } from './pages/settings.js';
 import { navigateTo, registerRoute, rerenderCurrentRoute } from './router.js';
 import {
   activateAccount,
@@ -108,6 +108,24 @@ function bindNavigation() {
   }
 }
 
+function applyLiveRoutePatch() {
+  const st = getState();
+  if (st.overlayCount > 0) {
+    return;
+  }
+  if (st.route === 'deck') {
+    if (!patchDeckLive(st.deckSnapshot, st)) {
+      rerenderCurrentRoute();
+    }
+    return;
+  }
+  if (st.route === 'settings') {
+    if (!patchSettingsLiveStatus(st.status, st.deckSnapshot, st.settingsData)) {
+      rerenderCurrentRoute();
+    }
+  }
+}
+
 export async function bootstrapApp() {
   registerRoute('deck', renderDeckPage);
   registerRoute('settings', renderSettingsPage);
@@ -146,7 +164,7 @@ export async function bootstrapApp() {
       updateHud(nextStatus);
       void fetchDeckSnapshot().then((nextSnap) => {
         setState({ deckSnapshot: nextSnap });
-        rerenderCurrentRoute();
+        applyLiveRoutePatch();
       });
     },
     onDeckChanged: () => {
@@ -154,9 +172,7 @@ export async function bootstrapApp() {
         ([nextStatus, nextSnap, nextSettings]) => {
           setState({ status: nextStatus, deckSnapshot: nextSnap, settingsData: nextSettings });
           updateHud(nextStatus);
-          if (getState().overlayCount === 0) {
-            rerenderCurrentRoute();
-          }
+          applyLiveRoutePatch();
         }
       );
     }

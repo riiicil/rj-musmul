@@ -6,7 +6,8 @@ const state = {
   deckFilter: 'all',
   deckSearch: '',
   deckSidebarTab: 'accounts',
-  settingsData: null
+  settingsData: null,
+  settingsDirty: false
 };
 
 const listeners = new Set();
