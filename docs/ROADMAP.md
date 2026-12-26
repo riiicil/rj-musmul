@@ -115,14 +115,15 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Ported `proto.ts`, `noise.ts`, `vmState.ts`, `museChoices.ts`, `events.ts`, `upload.ts`, `profileFs.ts`, `client.ts`, `httpProtocol.ts`, zero-dep `bridge.ts`, `gatewayPage.ts` (bundled by `esbuild` via `scripts/build_gateway_page.mjs`), `httpChannel.ts` (`GatewayChannelManager`, fail-closed route guard), `workforce/profileScope.ts`, and `workforce/lease.ts` (`AccountLeaseCoordinator`); wired `gateway:probe`/`gateway:getState` IPC and lease cleanup into `main.ts`/`preload.ts`/`deckManager.ts`.
 - [x] Gate: Offline `FakeHttpChannel` & `FakeMuseFs` suites pass 100% (`23/23` gateway, `123/123` core, `10/10` frontend, `[CHECK_OK]`) + headless CDP smoke `[PASS]` (`U-04` live `muse.ai` SPA `wc.getURL()` deferred to `[OWNER CHECKPOINT 2]`).
 
-#### Sub-Phase 2.4 — `feat(workforce): implement ai employees, snapshots, account swap, and tasks` `[COMPLETE]`
+#### Sub-Phase 2.4 — `feat(workforce): add employees, snapshots, account swap, and tasks` `[COMPLETE]` (`fba4518`)
 - [x] Bumped SQLite schema to v3 (`employees`, `employee_files`, `employee_snapshots`, `employee_swaps`, `employee_tasks`, `employee_task_turns`, `employee_task_events`).
 - [x] Built `workforce/{blobs,zip,employeeRules,museFiles,employeeStore,employeeService,taskService}.ts` (`V-0001..` turns, idempotency, 30-snapshot retention, strict ZIP export/import, 7-step verified Account Swap with retry/`undoSwap`, autonomous cap of `6`) and wired `25` `workforce:*` IPC methods in `main.ts`/`preload.ts`.
 - [x] Gate: `node --test tests/core/employee_service.test.mjs tests/core/employee_swap.test.mjs tests/core/task_service.test.mjs` (`15/15`), `scripts/check.ps1` (`138/138` core, `10/10` frontend, `[CHECK_OK]`), CDP smoke `[PASS]`.
 
-#### Sub-Phase 2.5 — `feat(studio): implement image 2 and video 2 queue, batches, chains, and library` `[PLANNED]`
-- [ ] Build `workforce/studioCoordinator.ts` (image fit <= 2 MiB, video extend chains, OS Trash, library).
-- [ ] Gate: `node --test tests/core/studio_coordinator.test.mjs`.
+#### Sub-Phase 2.5 — `feat(studio): add image 2 and video 2 queue, batches, chains, library` `[COMPLETE]`
+- [x] Bumped SQLite schema to v4 (`batches`, `jobs`, `attempts`, `refs`, `remote_sources`, `assets`, `extend_chains`, `muse_conversations`) and added shared `runInTransaction` SAVEPOINT helper in `storage/db.ts`.
+- [x] Built `workforce/{studioRules,studioMedia,imageFitElectron,studioStore,studioCoordinator}.ts` (Image 2 / Video 2 queue, image fit <= 2 MiB, chunked `file_ref` uploads, no-ack reconcile, batches, cumulative video extend chains, OS Trash, local library with `RISKY_EXT` guard), replaced `TaskService` host stubs in `main.ts`, and wired `42` `studio:*` IPC methods & `'rjmm:studioChanged'`.
+- [x] Gate: `node --test tests/core/studio_coordinator.test.mjs` (`7/7`), `scripts/check.ps1` (`145/145` core, `10/10` frontend, `[CHECK_OK]`), CDP smoke `[PASS]`.
 
 #### Sub-Phase 2.6 — `feat(ui): build workforce and studio vanilla esm pages` `[PLANNED]`
 - [ ] Add `Workforce` and `Studio` routes to the progressive left rail and implement `frontend/pages/{workforce,studio}.js`.

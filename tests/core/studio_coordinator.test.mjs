@@ -1,0 +1,850 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+
+const require = createRequire(import.meta.url);
+const sqlite = require('node:sqlite');
+const { openDatabase } = require('../../electron/dist/storage/db.js');
+const { FakeHttpChannel } = require('../../electron/dist/gateway/fakeGateway.js');
+const { AccountLeaseCoordinator } = require('../../electron/dist/workforce/lease.js');
+const { BlobStore } = require('../../electron/dist/workforce/blobs.js');
+const { EmployeeStore } = require('../../electron/dist/workforce/employeeStore.js');
+const { EmployeeService } = require('../../electron/dist/workforce/employeeService.js');
+const { WorkforceCommandError } = require('../../electron/dist/workforce/employeeRules.js');
+const { MuseFiles } = require('../../electron/dist/workforce/museFiles.js');
+const { TaskService } = require('../../electron/dist/workforce/taskService.js');
+const {
+  IMAGE_INLINE_MAX_BYTES,
+  PRIORITY_BUMPED,
+  StudioCommandError,
+  fitImage,
+  fittedName,
+  looksLikeSegment,
+  museSandboxLocator,
+  nextMuseChainStep,
+  parseBatchText,
+  sniffMediaMime,
+  validateMuseExtend
+} = require('../../electron/dist/workforce/studioRules.js');
+const { StudioMediaStore } = require('../../electron/dist/workforce/studioMedia.js');
+const { StudioStore } = require('../../electron/dist/workforce/studioStore.js');
+const { StudioCoordinator } = require('../../electron/dist/workforce/studioCoordinator.js');
+
+const PNG_1PX = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64'
+);
+
+function makePng(seed = 0, padBytes = 0) {
+  const out = Buffer.alloc(PNG_1PX.length + 4 + padBytes);
+  PNG_1PX.copy(out);
+  out.writeUInt32BE(seed >>> 0, PNG_1PX.length);
+  return new Uint8Array(out);
+}
+
+function makeMp4(seed = 0, durationMs = 10_000, padBytes = 0) {
+  const len = Math.max(64, 64 + padBytes);
+  const b = Buffer.alloc(len);
+  b.writeUInt32BE(24, 0);
+  b.write('ftyp', 4, 'ascii');
+  b.write('isom', 8, 'ascii');
+  b.writeUInt32BE(seed >>> 0, 32);
+  b.write('DURA', 40, 'ascii');
+  b.writeUInt32BE(Math.max(1, Math.round(durationMs)), 44);
+  return new Uint8Array(b);
+}
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function fastTimings(overrides = {}) {
+  return {
+    ackTimeoutMs: 500,
+    reconnectDelaysMs: [5, 10],
+    fetchRetryDelaysMs: [5, 10, 15],
+    reconcileReads: 2,
+    reconcileSpanMs: 20,
+    reconcileGiveUpMs: 200,
+    stableGapMs: 15,
+    mediaGraceMs: 60,
+    idleCloseMs: 500,
+    pollMs: 5,
+    historyFallbackMs: 15,
+    preSendBudgetMs: 1_000,
+    timeoutMs: { chat: 3_000, image: 3_000, video: 3_000 },
+    submitGap: () => 0,
+    ...overrides
+  };
+}
+
+function makeHarness({
+  accounts = [{ id: 'acc-1', alias: 'Account A', state: 'ready', quotaBlocked: false, lastActiveAt: 0, maxConcurrent: 10 }],
+  channelConfigs = {},
+  shrinkImage = undefined,
+  trashItem = undefined,
+  openPath = undefined,
+  showItemInFolder = undefined,
+  now = () => Date.now(),
+  timings = {}
+} = {}) {
+  FakeHttpChannel.sessions.clear();
+  FakeHttpChannel.workspace.clear();
+  FakeHttpChannel.museFs.clear();
+
+  const dir = makeTempDir('rjmm-studio-');
+  const dbRes = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'backups'));
+  const studioStore = new StudioStore(dbRes.db);
+  const media = new StudioMediaStore({
+    libraryDir: () => path.join(dir, 'library'),
+    thumbsDir: path.join(dir, 'thumbs'),
+    refsDir: path.join(dir, 'refs')
+  });
+  const leases = new AccountLeaseCoordinator();
+  const channels = new Map();
+  const events = [];
+  const notices = [];
+  const trashedPaths = [];
+  const openedPaths = [];
+  const shownPaths = [];
+  const accountList = accounts.map((a) => ({ ...a }));
+
+  const channelFor = (id) => {
+    let ch = channels.get(id);
+    if (!ch) {
+      ch = new FakeHttpChannel(id, channelConfigs[id] ?? { ackDelayMs: 5, completeMs: 15 });
+      channels.set(id, ch);
+    }
+    return ch;
+  };
+
+  let taskService = null;
+  const coord = new StudioCoordinator({
+    store: studioStore,
+    media,
+    leases,
+    channelFor,
+    dropChannel: (id) => {
+      channels.get(id)?.close({ unloadPage: true });
+      channels.delete(id);
+    },
+    accounts: () => accountList,
+    account: (id) => accountList.find((a) => a.id === id) ?? null,
+    shrinkImage,
+    trashItem:
+      trashItem ??
+      (async (p) => {
+        trashedPaths.push(p);
+        fs.rmSync(p, { force: true });
+      }),
+    showItemInFolder: showItemInFolder ?? ((p) => shownPaths.push(p)),
+    openPath:
+      openPath ??
+      (async (p) => {
+        openedPaths.push(p);
+        return '';
+      }),
+    emit: (type, payload) => events.push({ type, payload }),
+    notify: (n) => notices.push(n),
+    jobChanged: (job) => {
+      taskService?.onJob(job);
+    },
+    log: () => undefined,
+    now,
+    timers: false,
+    timings: fastTimings(timings)
+  });
+
+  const makeWorkforce = () => {
+    const blobs = new BlobStore(path.join(dir, 'employees'));
+    const empStore = new EmployeeStore(dbRes.db);
+    const employees = new EmployeeService(empStore, blobs, {
+      now,
+      accounts: () => accountList,
+      account: (id) => accountList.find((a) => a.id === id) ?? null,
+      files: (id, opts) => new MuseFiles(channelFor(id), { wake: opts?.wake }),
+      channelOpen: (id) => channelFor(id).isOpen(),
+      hold: (id) => {
+        const h = leases.holdForSwap(id, { label: 'swap' });
+        return h ? { release: () => h.release(), signal: h.signal } : null;
+      },
+      emit: (type, payload) => events.push({ type: `wf:${type}`, payload }),
+      log: () => undefined
+    });
+    taskService = new TaskService(empStore, employees, {
+      now,
+      account: (id) => accountList.find((a) => a.id === id) ?? null,
+      job: (jobId) => coord.getTaskJobRecord(jobId),
+      assets: (jobId) => coord.getAssetsForJob(jobId),
+      createChatJob: (input) => {
+        try {
+          return coord.createChatJob({
+            prompt: input.prompt,
+            accountPref: input.accountId,
+            conversationId: input.conversationId,
+            clientRequestId: input.clientRequestId,
+            bind: true
+          });
+        } catch (err) {
+          if (err instanceof StudioCommandError) {
+            throw new WorkforceCommandError(err.message, err.code);
+          }
+          throw err;
+        }
+      },
+      cancelJob: (jobId, opts) => coord.cancelJob(jobId, opts),
+      emit: (type, payload) => events.push({ type: `task:${type}`, payload }),
+      log: () => undefined
+    });
+    return { empStore, employees, taskService };
+  };
+
+  const cleanup = async () => {
+    taskService?.stop();
+    await coord.stop();
+    dbRes.db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+
+  return {
+    dir,
+    db: dbRes.db,
+    studioStore,
+    media,
+    leases,
+    channels,
+    channelFor,
+    accountList,
+    events,
+    notices,
+    trashedPaths,
+    openedPaths,
+    shownPaths,
+    coord,
+    makeWorkforce,
+    cleanup
+  };
+}
+
+async function waitFor(predicate, timeoutMs = 4_000, label = 'condition') {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+test('pure rules: fitImage, sniffMediaMime, parseBatchText, and extend helpers', () => {
+  // Opaque image shrinks via JPEG quality then scale down.
+  const opaqueCalls = [];
+  const opaque = fitImage(
+    {
+      width: 2000,
+      height: 1000,
+      hasAlpha: false,
+      encode(format, scale, quality) {
+        opaqueCalls.push({ format, scale, quality });
+        if (format === 'jpeg' && scale <= 0.7 && quality <= 85) {
+          return new Uint8Array(100);
+        }
+        return new Uint8Array(IMAGE_INLINE_MAX_BYTES + 10);
+      }
+    },
+    IMAGE_INLINE_MAX_BYTES
+  );
+  assert.ok(opaque);
+  assert.equal(opaque.mime, 'image/jpeg');
+  assert.ok(opaque.scale <= 0.7);
+  assert.ok(opaqueCalls.every((c) => c.format === 'jpeg'));
+  assert.equal(fittedName('photo.png', 'image/jpeg'), 'photo.jpg');
+  assert.equal(fittedName('photo.jpeg', 'image/jpeg'), 'photo.jpeg');
+
+  // Alpha image preserves PNG.
+  const alphaCalls = [];
+  const alpha = fitImage(
+    {
+      width: 1000,
+      height: 1000,
+      hasAlpha: true,
+      encode(format, scale) {
+        alphaCalls.push({ format, scale });
+        return new Uint8Array(scale <= 0.55 ? 500 : IMAGE_INLINE_MAX_BYTES + 1);
+      }
+    },
+    IMAGE_INLINE_MAX_BYTES
+  );
+  assert.ok(alpha);
+  assert.equal(alpha.mime, 'image/png');
+  assert.ok(alphaCalls.every((c) => c.format === 'png'));
+
+  // Unshrinkable image returns null.
+  assert.equal(
+    fitImage(
+      {
+        width: 100,
+        height: 100,
+        hasAlpha: false,
+        encode: () => new Uint8Array(IMAGE_INLINE_MAX_BYTES + 500)
+      },
+      IMAGE_INLINE_MAX_BYTES
+    ),
+    null
+  );
+
+  // sniffMediaMime rejects HTML disguised as mp4 and accepts real magic bytes.
+  assert.equal(sniffMediaMime(Buffer.from('<html>not video</html>')), null);
+  assert.equal(sniffMediaMime(makePng(1)), 'image/png');
+  assert.equal(sniffMediaMime(makeMp4(1, 5000)), 'video/mp4');
+
+  // parseBatchText parses .txt and .csv.
+  const txtRes = parseBatchText('# comment\nFirst prompt\n\nSecond prompt\n', {
+    defaults: { kind: 'image', mode: 'text', repeat: 2 },
+    fileExists: () => false
+  });
+  assert.equal(txtRes.validCount, 2);
+  assert.equal(txtRes.errorCount, 0);
+  assert.equal(txtRes.totalJobs, 4);
+
+  const csvRes = parseBatchText(
+    'prompt,kind,mode,reference,repeat\n"Scene 1",video,text,,1\n"Bad ref",image,reference,missing.png,1\n',
+    {
+      defaults: { kind: 'image', mode: 'text', repeat: 1 },
+      fileExists: () => false
+    },
+    'batch.csv'
+  );
+  assert.equal(csvRes.validCount, 1);
+  assert.equal(csvRes.errorCount, 1);
+  assert.equal(csvRes.totalJobs, 1);
+
+  // Extend rules.
+  assert.equal(museSandboxLocator('/workspace/abc/t0/0-video.mp4'), 'sandbox://workspace/abc/t0/0-video.mp4');
+  assert.equal(museSandboxLocator('/workspace/../secret.mp4'), null);
+  assert.equal(museSandboxLocator('/workspace/out/image.png'), null);
+  assert.equal(validateMuseExtend({ mode: 'auto', plan: { type: 'steps', value: 2 } }, 6, 10_000), null);
+  assert.ok(validateMuseExtend({ mode: 'directive', directive: '   ', plan: { type: 'steps', value: 1 } }, 6, 10_000));
+  assert.ok(validateMuseExtend({ mode: 'auto', plan: { type: 'target', value: 15 } }, 6, 15_000));
+  assert.equal(looksLikeSegment(10_000, 8_000), true);
+  assert.equal(looksLikeSegment(10_000, 10_000), false);
+  assert.equal(
+    nextMuseChainStep({ plan: { type: 'steps', value: 2 }, maxSteps: 6, stepsDone: 1, sourceMs: 10_000, outputMs: 20_000 }).action,
+    'continue'
+  );
+  assert.equal(
+    nextMuseChainStep({ plan: { type: 'steps', value: 2 }, maxSteps: 6, stepsDone: 2, sourceMs: 10_000, outputMs: 20_000 }).action,
+    'complete'
+  );
+  assert.equal(
+    nextMuseChainStep({ plan: { type: 'steps', value: 2 }, maxSteps: 6, stepsDone: 1, sourceMs: 10_000, outputMs: 10_200 }).action,
+    'stop'
+  );
+});
+
+test('queue scheduling, repeat, idempotency, priority, load balance, and swap lease exclusivity', async () => {
+  const h = makeHarness({
+    accounts: [
+      { id: 'acc-1', alias: 'A', state: 'ready', quotaBlocked: false, lastActiveAt: 10, maxConcurrent: 1 },
+      { id: 'acc-2', alias: 'B', state: 'ready', quotaBlocked: false, lastActiveAt: 20, maxConcurrent: 1 }
+    ]
+  });
+  try {
+    // Repeat + idempotency replay.
+    const first = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Neon alley in rain',
+      repeat: 2,
+      clientRequestId: 'idem-1'
+    });
+    assert.equal(first.length, 2);
+    const replayed = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Neon alley in rain',
+      repeat: 2,
+      clientRequestId: 'idem-1'
+    });
+    assert.deepEqual(replayed, first);
+
+    const bumped = h.coord.prioritizeJob(first[1]);
+    assert.equal(bumped.priority, PRIORITY_BUMPED);
+
+    await waitFor(
+      () => first.every((id) => h.coord.getJobDetail(id).job.state === 'completed'),
+      4_000,
+      'both repeated image jobs completed'
+    );
+    const usedAccounts = new Set(first.map((id) => h.coord.getJobDetail(id).job.accountId));
+    assert.equal(usedAccounts.size, 2, 'should balance across acc-1 and acc-2');
+
+    // Exclusive swap lease blocks scheduling on acc-1 until released.
+    const swapLease = h.leases.holdForSwap('acc-1', { label: 'swap' });
+    assert.ok(swapLease);
+    const [heldJobId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Portrait under swap lease',
+      accountPref: 'acc-1'
+    });
+    h.coord.schedule();
+    assert.equal(h.coord.getJobDetail(heldJobId).job.state, 'queued');
+
+    swapLease.release();
+    await waitFor(
+      () => h.coord.getJobDetail(heldJobId).job.state === 'completed',
+      4_000,
+      'job resumes after swap lease release'
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('inline image fit <= 2 MiB, chunked uploadFile, no-ack reconcile, CONTENT_REFUSED, and fetch retry', async () => {
+  let shrinkCalls = 0;
+  const h = makeHarness({
+    shrinkImage: (bytes, maxBytes) => {
+      shrinkCalls += 1;
+      assert.ok(bytes.length > maxBytes);
+      return { bytes: makePng(99, 128), mime: 'image/jpeg', scale: 0.55 };
+    },
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        sent: [],
+        fsCalls: [],
+        script: [
+          { phase: 'ack', noAck: true, delivered: true },
+          { phase: 'fetch', error: 'fetch_failed' }
+        ],
+        reply: (prompt, _items, turnIdx) => {
+          if (prompt.includes('forbidden')) {
+            return { text: 'This violates our content policy and cannot be created.', files: [] };
+          }
+          return {
+            text: 'Here is your image',
+            files: [{ name: `out-${turnIdx}.png`, mime: 'image/png', bytes: makePng(turnIdx + 10) }]
+          };
+        }
+      }
+    }
+  });
+  try {
+    // >2 MiB image ref triggers shrinkImage to <= 2 MiB.
+    const bigPng = makePng(7, IMAGE_INLINE_MAX_BYTES + 16_384);
+    const imgRef = await h.coord.addReferenceBytes(bigPng, 'huge.png');
+    const [imgJobId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'reference',
+      prompt: 'Restyle with warm rim lighting',
+      referenceIds: [imgRef.id]
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(imgJobId).job.state === 'completed',
+      4_000,
+      'big image ref job completes via reconcile + fetch retry'
+    );
+    assert.equal(shrinkCalls, 1);
+    const cfg = h.channelFor('acc-1').cfg;
+    assert.equal(cfg.sent.length, 1, 'no-ack reconcile must not send twice');
+    const sentImg = cfg.sent[0].items.find((i) => i.type === 'image');
+    assert.ok(sentImg);
+    assert.equal(sentImg.mime_type, 'image/jpeg');
+    assert.equal(sentImg.filename, 'huge.jpg');
+    assert.ok(h.coord.getJobDetail(imgJobId).job.downloadAttempts >= 2);
+
+    // >2 MiB video ref triggers chunked workspace upload (file_ref).
+    const bigMp4 = makeMp4(5, 10_000, IMAGE_INLINE_MAX_BYTES + 64_000);
+    const vidRef = await h.coord.addReferenceBytes(bigMp4, 'clip.mp4');
+    cfg.reply = () => ({
+      text: 'Edited video',
+      files: [{ name: 'edited.mp4', mime: 'video/mp4', bytes: makeMp4(6, 10_000) }]
+    });
+    const [vidJobId] = h.coord.createJobs({
+      kind: 'video',
+      mode: 'reference',
+      prompt: 'Add film grain',
+      referenceIds: [vidRef.id]
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(vidJobId).job.state === 'completed',
+      4_000,
+      'big video ref uploaded via file_ref'
+    );
+    assert.ok(cfg.fsCalls.some((c) => c.op === 'write'));
+    assert.ok(cfg.fsCalls.some((c) => c.op === 'stat'));
+    assert.ok(cfg.fsCalls.some((c) => c.op === 'rename'));
+    const vidSent = cfg.sent[1].items.find((i) => i.type === 'file_ref');
+    assert.ok(vidSent && vidSent.path.startsWith('workspace/user/files/'));
+
+    // CONTENT_REFUSED fails cleanly and refuses direct retry.
+    cfg.reply = () => ({
+      text: 'This violates our content policy and cannot be created.',
+      files: []
+    });
+    const [refusedId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'forbidden test prompt'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(refusedId).job.state === 'failed',
+      4_000,
+      'content refusal job fails'
+    );
+    assert.equal(h.coord.getJobDetail(refusedId).job.errorClass, 'CONTENT_REFUSED');
+    assert.throws(() => h.coord.retryJob(refusedId), StudioCommandError);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('batches: draft, start, pause, resume, retryBatchFailed, cancelBatchRemaining, batchFromAssets, and CSV export', async () => {
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt) => {
+          if (prompt.includes('refused')) {
+            return { text: 'Against our content policy guideline.', files: [] };
+          }
+          return {
+            text: 'Done',
+            files: [{ name: 'b.png', mime: 'image/png', bytes: makePng(prompt.length) }]
+          };
+        }
+      }
+    }
+  });
+  try {
+    const parsed = h.coord.parseBatch('First scene\nrefused scene\n', {
+      kind: 'image',
+      mode: 'text',
+      repeat: 1
+    });
+    const draft = h.coord.saveBatchDraft({
+      name: 'Launch Pack',
+      settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: parsed.rows
+    });
+    assert.equal(draft.state, 'draft');
+
+    await h.coord.startBatch(draft.id);
+    const paused = h.coord.pauseBatch(draft.id);
+    assert.equal(paused.state, 'paused');
+
+    h.coord.resumeBatch(draft.id);
+    await waitFor(() => {
+      const b = h.coord.listBatches().find((x) => x.id === draft.id);
+      return b && b.counts.completed === 1 && b.counts.failed === 1;
+    }, 4_000, 'batch completes 1 and fails 1');
+
+    // CONTENT_REFUSED is not retryable.
+    assert.throws(() => h.coord.retryBatchFailed(draft.id), StudioCommandError);
+
+    // Seed a transient failed job directly and confirm retryBatchFailed picks it up.
+    const transient = h.studioStore.insertJob({
+      batchId: draft.id,
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Transient retry row',
+      referenceIds: [],
+      accountPref: 'auto',
+      state: 'failed',
+      priority: 0,
+      clientRequestId: null,
+      now: Date.now()
+    });
+    h.studioStore.updateJob(transient.id, { errorClass: 'PROVIDER_ERROR' }, Date.now());
+    const retried = h.coord.retryBatchFailed(draft.id);
+    assert.equal(retried.state, 'running');
+    await waitFor(
+      () => h.coord.getJobDetail(transient.id).job.state === 'completed',
+      4_000,
+      'transient batch job retries and completes'
+    );
+
+    const imgAssets = h.coord.queryAssets({ kind: 'image' }).items;
+    assert.ok(imgAssets.length >= 2);
+    const videoDraft = h.coord.batchFromAssets([imgAssets[0].id]);
+    assert.equal(videoDraft.rows[0].kind, 'video');
+    assert.equal(videoDraft.rows[0].mode, 'reference');
+    await h.coord.startBatch(videoDraft.id);
+    const cancelled = h.coord.cancelBatchRemaining(videoDraft.id);
+    assert.equal(cancelled.state, 'cancelled');
+
+    const { csv } = h.coord.exportBatchCsv(draft.id);
+    assert.ok(csv.includes('prompt,kind,mode,state,account,error,files'));
+    assert.ok(csv.includes('First scene'));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('video extend chains: 2-step cumulative extend, segment-only stop, cancelChain, and continueChain', async () => {
+  let stepCounter = 0;
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt) => {
+          stepCounter += 1;
+          if (prompt.startsWith('Extend the exact video')) {
+            if (prompt.includes('SHORT_SEGMENT')) {
+              return {
+                text: 'Segment only',
+                files: [{ name: `seg-${stepCounter}.mp4`, mime: 'video/mp4', bytes: makeMp4(stepCounter, 4_000) }]
+              };
+            }
+            const dur = 10_000 + stepCounter * 10_000;
+            return {
+              text: 'Extended cumulative video',
+              files: [{ name: `ext-${stepCounter}.mp4`, mime: 'video/mp4', bytes: makeMp4(stepCounter, dur) }]
+            };
+          }
+          return {
+            text: 'Root video',
+            files: [{ name: 'root.mp4', mime: 'video/mp4', bytes: makeMp4(1, 10_000) }]
+          };
+        }
+      }
+    }
+  });
+  try {
+    const [rootJobId] = h.coord.createJobs({
+      kind: 'video',
+      mode: 'text',
+      prompt: 'Ocean waves at dusk'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(rootJobId).job.state === 'completed',
+      4_000,
+      'root video completed'
+    );
+    const rootAsset = h.coord.getJobDetail(rootJobId).assets[0];
+    assert.equal(rootAsset.hasMuseSource, true);
+    assert.equal(h.coord.getExtendEligibility(rootAsset.id)?.ok, true);
+
+    // 2-step cumulative extend chain.
+    const started = h.coord.startExtend({
+      assetId: rootAsset.id,
+      mode: 'auto',
+      plan: { type: 'steps', value: 2 },
+      clientRequestId: 'chain-2step'
+    });
+    assert.equal(started.replayed, false);
+    assert.deepEqual(
+      h.coord.startExtend({
+        assetId: rootAsset.id,
+        mode: 'auto',
+        plan: { type: 'steps', value: 2 },
+        clientRequestId: 'chain-2step'
+      }).replayed,
+      true
+    );
+
+    await waitFor(
+      () => h.coord.getChainDetail(started.chain.id).chain.status === 'completed',
+      5_000,
+      '2-step chain completes'
+    );
+    const detail = h.coord.getChainDetail(started.chain.id);
+    assert.equal(detail.chain.stepsDone, 2);
+    assert.equal(detail.steps.length, 2);
+    assert.ok(detail.chain.lastDurationMs > 20_000);
+
+    // Segment-only shorter output stops as needs_review.
+    const segChain = h.coord.startExtend({
+      assetId: detail.chain.lastAssetId,
+      mode: 'directive',
+      directive: 'SHORT_SEGMENT',
+      plan: { type: 'steps', value: 2 }
+    });
+    await waitFor(
+      () => h.coord.getChainDetail(segChain.chain.id).chain.status === 'needs_review',
+      4_000,
+      'segment-only output pauses chain for review'
+    );
+
+    // Cancel + continue chain from root video 2.
+    stepCounter = 0;
+    const [root2JobId] = h.coord.createJobs({
+      kind: 'video',
+      mode: 'text',
+      prompt: 'City skyline timelapse'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(root2JobId).job.state === 'completed',
+      4_000,
+      'second root video completed'
+    );
+    const root2 = h.coord.getJobDetail(root2JobId).assets[0];
+    const chain2 = h.coord.startExtend({
+      assetId: root2.id,
+      mode: 'auto',
+      plan: { type: 'steps', value: 2 }
+    });
+    const cancelled = h.coord.cancelChain(chain2.chain.id);
+    assert.equal(cancelled.status, 'cancelled');
+
+    const continued = h.coord.continueChain(chain2.chain.id);
+    assert.equal(continued.status, 'running');
+    await waitFor(
+      () => h.coord.getChainDetail(chain2.chain.id).chain.status === 'completed',
+      5_000,
+      'continued chain completes'
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('local library: dedup, favorite, rescan missing/restored, OS Trash blocks extend, and RISKY_EXT blocked', async () => {
+  const h = makeHarness();
+  try {
+    const [vidJobId] = h.coord.createJobs({
+      kind: 'video',
+      mode: 'text',
+      prompt: 'Forest canopy drone shot'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(vidJobId).job.state === 'completed',
+      4_000,
+      'video created in library'
+    );
+    const asset = h.coord.getJobDetail(vidJobId).assets[0];
+    assert.ok(fs.existsSync(asset.path));
+
+    // SHA-256 dedup.
+    const dup = await h.media.store({
+      jobId: 'dup-job',
+      n: 1,
+      bytes: new Uint8Array(fs.readFileSync(asset.path)),
+      expectedKind: 'video',
+      batchName: null,
+      at: Date.now(),
+      existingShas: [asset.sha256]
+    });
+    assert.equal(dup.duplicateOf, asset.sha256);
+
+    // Favorite & query.
+    h.coord.favoriteAsset(asset.id, true);
+    assert.equal(h.coord.queryAssets({ favoriteOnly: true }).total, 1);
+
+    // Rescan detects missing then restored.
+    const backupBytes = fs.readFileSync(asset.path);
+    fs.rmSync(asset.path);
+    const scan1 = await h.coord.rescanLibrary();
+    assert.equal(scan1.missing, 1);
+    assert.equal(h.coord.getAsset(asset.id).missing, true);
+    fs.writeFileSync(asset.path, backupBytes);
+    const scan2 = await h.coord.rescanLibrary();
+    assert.equal(scan2.restored, 1);
+    assert.equal(h.coord.getAsset(asset.id).missing, false);
+
+    // openAssetFile allows mp4 and rejects risky executable extension.
+    assert.equal(await h.coord.openAssetFile(asset.id), true);
+    assert.equal(h.openedPaths.length, 1);
+    const riskyPath = path.join(h.dir, 'payload.exe');
+    fs.writeFileSync(riskyPath, 'MZ');
+    const riskyAsset = h.studioStore.insertAsset({
+      jobId: vidJobId,
+      batchId: null,
+      path: riskyPath,
+      sha256: 'deadbeef',
+      kind: 'file',
+      mime: 'application/octet-stream',
+      filename: 'payload.exe',
+      width: 0,
+      height: 0,
+      durationMs: null,
+      bytes: 2,
+      accountAlias: 'A',
+      prompt: 'test',
+      createdAt: Date.now()
+    });
+    await assert.rejects(() => h.coord.openAssetFile(riskyAsset.id), StudioCommandError);
+
+    // OS Trash moves file, sets trashedAt, and blocks video extend.
+    const trashed = await h.coord.trashAssets([asset.id]);
+    assert.deepEqual(trashed, { trashed: 1, failed: 0 });
+    assert.equal(h.trashedPaths.length, 1);
+    assert.ok(h.coord.getAsset(asset.id).trashedAt);
+    assert.equal(h.coord.getExtendEligibility(asset.id)?.ok, false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('end-to-end TaskService + StudioCoordinator: V-0001 assign, reply continuation, and cancel stopRemote', async () => {
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        cancelled: [],
+        reply: (prompt) => {
+          if (prompt.includes('HOLD_TURN')) {
+            return { text: 'Working...' };
+          }
+          return {
+            text: `Answered: ${prompt}`,
+            files: [
+              {
+                name: 'notes.md',
+                mime: 'text/markdown',
+                bytes: Buffer.from(`# Notes\n${prompt}\n`, 'utf8')
+              }
+            ]
+          };
+        }
+      }
+    }
+  });
+  try {
+    const { employees, taskService } = h.makeWorkforce();
+    FakeHttpChannel.fsOf('acc-1').seed('IDENTITY.md', 'Aria');
+    const emp = await employees.createFromAccount({ name: 'Aria', accountId: 'acc-1' });
+    const t1 = taskService.assign({ employee: emp.id, prompt: 'Draft release summary' });
+    assert.equal(t1.code, 'V-0001');
+
+    await waitFor(() => taskService.get(t1.code).state === 'done', 4_000, 'V-0001 done');
+    const detail1 = taskService.detail(t1.code);
+    assert.ok(detail1.turns[0].answer?.text.includes('Draft release summary'));
+    assert.equal(detail1.turns[0].files.length, 1);
+    assert.ok(detail1.task.conversationId);
+
+    // Follow-up reply continues in the same conversation handle.
+    taskService.reply(t1.code, 'Make it shorter');
+    await waitFor(
+      () => taskService.get(t1.code).state === 'done' && taskService.get(t1.code).turnCount === 2,
+      4_000,
+      'V-0001 turn 2 done'
+    );
+    const detail2 = taskService.detail(t1.code);
+    assert.equal(detail2.task.conversationId, detail1.task.conversationId);
+    assert.ok(detail2.turns[1].answer?.text.includes('Make it shorter'));
+
+    // Cancel running task calls cancelTurn(sessionId) remotely.
+    const cfg = h.channelFor('acc-1').cfg;
+    cfg.holdTurns = true;
+    const t2 = taskService.assign({ employee: emp.id, prompt: 'HOLD_TURN long job' });
+    await waitFor(() => {
+      const task = taskService.get(t2.code);
+      return task.state === 'running' && task.jobId && h.coord.getJobDetail(task.jobId).job.state === 'generating';
+    }, 4_000, 't2 generating');
+    taskService.cancel(t2.code);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(taskService.get(t2.code).state, 'cancelled');
+    assert.equal(cfg.cancelled.length, 1);
+  } finally {
+    await h.cleanup();
+  }
+});

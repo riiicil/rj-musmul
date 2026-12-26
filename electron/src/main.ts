@@ -47,6 +47,18 @@ import { EmployeeService } from './workforce/employeeService';
 import { EmployeeStore } from './workforce/employeeStore';
 import { MuseFiles } from './workforce/museFiles';
 import { TaskService, type TaskListQuery } from './workforce/taskService';
+import { StudioCoordinator } from './workforce/studioCoordinator';
+import { StudioMediaStore } from './workforce/studioMedia';
+import { StudioStore, type AssetQuery, type JobQuery } from './workforce/studioStore';
+import {
+  StudioCommandError,
+  type BatchRow,
+  type BatchSettings,
+  type ChainPlan,
+  type ExtendMode,
+  type StudioJobMode
+} from './workforce/studioRules';
+import { createElectronMediaProbe, shrinkImageElectron } from './workforce/imageFitElectron';
 import { parseXrayLink, validateSshFields } from './network/altroute';
 import {
   GLOBAL_SCOPE_ID,
@@ -188,6 +200,9 @@ let blobStore: BlobStore | null = null;
 let employeeStore: EmployeeStore | null = null;
 let employeeService: EmployeeService | null = null;
 let taskService: TaskService | null = null;
+let studioStore: StudioStore | null = null;
+let studioMedia: StudioMediaStore | null = null;
+let studioCoordinator: StudioCoordinator | null = null;
 let workforceTimer: ReturnType<typeof setInterval> | null = null;
 let overlayOpen = false;
 let dataDirPath = '';
@@ -349,7 +364,7 @@ function formatRouteLabel(hud: HudRouteSummary | null): string {
 }
 
 function emitToRenderer(
-  channel: 'rjmm:routeStatus' | 'rjmm:deckChanged' | 'rjmm:workforceChanged',
+  channel: 'rjmm:routeStatus' | 'rjmm:deckChanged' | 'rjmm:workforceChanged' | 'rjmm:studioChanged',
   payload: unknown
 ): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -363,6 +378,10 @@ function emitDeckChanged(reason: string): void {
 
 function emitWorkforceChanged(type: string, payload: unknown): void {
   emitToRenderer('rjmm:workforceChanged', { type, payload, ts: Date.now() });
+}
+
+function emitStudioChanged(type: string, payload: unknown): void {
+  emitToRenderer('rjmm:studioChanged', { type, payload, ts: Date.now() });
 }
 
 function readWorkforceAccount(row: AccountDbRow): WorkforceAccount {
@@ -406,6 +425,13 @@ function stopWorkforceServices(): void {
     clearInterval(workforceTimer);
     workforceTimer = null;
   }
+  const sc = studioCoordinator;
+  studioCoordinator = null;
+  studioStore = null;
+  studioMedia = null;
+  if (sc) {
+    void sc.stop().catch(() => undefined);
+  }
   taskService?.stop();
   employeeService?.stop();
   taskService = null;
@@ -419,11 +445,53 @@ function initWorkforceServices(): void {
     return;
   }
   const employeesRoot = path.join(dataDirPath, 'employees');
+  const libraryDir = path.join(dataDirPath, 'library');
+  const thumbsDir = path.join(dataDirPath, 'thumbs');
+  const refsDir = path.join(dataDirPath, 'refs');
   blobStore = new BlobStore(employeesRoot);
   employeeStore = new EmployeeStore(database);
   const gm = gatewayManager;
   const leases = accountLeases;
-  employeeService = new EmployeeService(employeeStore, blobStore, {
+  const empStore = employeeStore;
+
+  studioStore = new StudioStore(database);
+  studioMedia = new StudioMediaStore({
+    libraryDir: () => libraryDir,
+    thumbsDir,
+    refsDir,
+    probe: createElectronMediaProbe()
+  });
+  studioCoordinator = new StudioCoordinator({
+    store: studioStore,
+    media: studioMedia,
+    leases,
+    channelFor: (accountId) => gm.channelFor(accountId),
+    dropChannel: (accountId) => gm.dropAccount(accountId),
+    accounts: listWorkforceAccounts,
+    account: getWorkforceAccount,
+    staffOf: (accountId) => {
+      const emp = empStore.employeeOfAccount(accountId);
+      if (!emp) return null;
+      const busy = empStore.openTasks(emp.id).length > 0;
+      return { busy, mediaWhenStaffed: false };
+    },
+    shrinkImage: shrinkImageElectron,
+    trashItem: (filePath) => shell.trashItem(filePath),
+    showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
+    openPath: (filePath) => shell.openPath(filePath),
+    emit: (type, payload) => emitStudioChanged(type, payload),
+    notify: (n) => emitStudioChanged('notify', n),
+    jobChanged: (job) => {
+      taskService?.onJob(job);
+    },
+    log: (level, scope, msg, data) => {
+      if (level === 'error') {
+        console.error(`[studio:${scope}] ${msg}`, data ?? '');
+      }
+    }
+  });
+
+  employeeService = new EmployeeService(empStore, blobStore, {
     now: () => Date.now(),
     accounts: listWorkforceAccounts,
     account: getWorkforceAccount,
@@ -444,18 +512,38 @@ function initWorkforceServices(): void {
       }
     }
   });
-  taskService = new TaskService(employeeStore, employeeService, {
+  const sc = studioCoordinator;
+  taskService = new TaskService(empStore, employeeService, {
     now: () => Date.now(),
     account: getWorkforceAccount,
-    job: () => null,
-    assets: () => [],
-    createChatJob: () => {
-      throw new WorkforceCommandError(
-        'Direct chat task execution will be enabled in Sub-Phase 2.5.',
-        'unavailable'
-      );
+    job: (jobId) => sc.getTaskJobRecord(jobId),
+    assets: (jobId) => sc.getAssetsForJob(jobId),
+    createChatJob: (input) => {
+      try {
+        return sc.createChatJob({
+          prompt: input.prompt,
+          accountPref: input.accountId,
+          conversationId: input.conversationId,
+          clientRequestId: input.clientRequestId,
+          bind: true
+        });
+      } catch (err) {
+        if (err instanceof StudioCommandError) {
+          throw new WorkforceCommandError(err.message, err.code);
+        }
+        throw err;
+      }
     },
-    cancelJob: () => undefined,
+    cancelJob: (jobId, opts) => {
+      try {
+        sc.cancelJob(jobId, opts);
+      } catch (err) {
+        if (err instanceof StudioCommandError) {
+          throw new WorkforceCommandError(err.message, err.code);
+        }
+        throw err;
+      }
+    },
     emit: (type, payload) => emitWorkforceChanged(type, payload),
     notify: (n) => emitWorkforceChanged('notify', n),
     log: (level, scope, msg, data) => {
@@ -463,6 +551,9 @@ function initWorkforceServices(): void {
         console.error(`[workforce:${scope}] ${msg}`, data ?? '');
       }
     }
+  });
+  void sc.init().catch((err) => {
+    console.error('[studio:init] failed', err);
   });
   employeeService.recover();
   taskService.recover();
@@ -1104,6 +1195,7 @@ function registerIpcHandlers(): void {
     gatewayManager?.dropAccount(accountId);
     deckManager?.sleepAccount(accountId);
     await hybridRouter?.disconnectScope(accountId);
+    studioCoordinator?.accountRemoved(accountId);
     employeeService?.accountRemoved(accountId, existing?.name ?? null);
     database.prepare('DELETE FROM accounts WHERE id=?').run(accountId);
     lastReportedUrls.delete(accountId);
@@ -1992,6 +2084,246 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
 
+  // Studio Image 2 / Video 2 queue, batches, video extend chains, and local library
+  ipcMain.handle('studio:getSnapshot', () => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.getSnapshot();
+  });
+  ipcMain.handle('studio:createJobs', (_event, input: Record<string, unknown>) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.createJobs({
+      kind: input?.kind === 'video' ? 'video' : 'image',
+      mode: input?.mode === 'reference' ? 'reference' : 'text',
+      prompt: String(input?.prompt ?? ''),
+      referenceIds: Array.isArray(input?.referenceIds) ? input.referenceIds.map(String) : [],
+      accountPref: typeof input?.accountPref === 'string' ? input.accountPref : 'auto',
+      repeat: typeof input?.repeat === 'number' ? input.repeat : 1,
+      clientRequestId:
+        typeof input?.clientRequestId === 'string' ? input.clientRequestId : undefined
+    });
+  });
+  ipcMain.handle('studio:createChatJob', (_event, input: Record<string, unknown>) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    const id = studioCoordinator.createChatJob({
+      prompt: String(input?.prompt ?? ''),
+      referenceIds: Array.isArray(input?.referenceIds) ? input.referenceIds.map(String) : [],
+      accountPref: typeof input?.accountPref === 'string' ? input.accountPref : 'auto',
+      conversationId:
+        typeof input?.conversationId === 'string' ? input.conversationId : null,
+      clientRequestId:
+        typeof input?.clientRequestId === 'string' ? input.clientRequestId : undefined
+    });
+    return studioCoordinator.getJobDetail(id);
+  });
+  ipcMain.handle('studio:queryJobs', (_event, query?: JobQuery) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.queryJobs(query ?? {});
+  });
+  ipcMain.handle('studio:getJobDetail', (_event, jobId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.getJobDetail(jobId);
+  });
+  ipcMain.handle('studio:jobStateCounts', (_event, batchId?: string | null, search?: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.jobStateCounts(batchId ?? null, search);
+  });
+  ipcMain.handle(
+    'studio:cancelJob',
+    (_event, jobId: string, opts?: { stopRemote?: boolean }) => {
+      if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      return studioCoordinator.cancelJob(jobId, opts ?? {});
+    }
+  );
+  ipcMain.handle('studio:retryJob', (_event, jobId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.retryJob(jobId);
+  });
+  ipcMain.handle('studio:retryNow', (_event, jobId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.retryNow(jobId);
+  });
+  ipcMain.handle('studio:prioritizeJob', (_event, jobId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.prioritizeJob(jobId);
+  });
+  ipcMain.handle('studio:changeJobAccount', (_event, jobId: string, accountPref: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.changeJobAccount(jobId, String(accountPref ?? 'auto'));
+  });
+  ipcMain.handle(
+    'studio:resolveReview',
+    (_event, jobId: string, resolution: 'import' | 'resend' | 'dismiss') => {
+      if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      return studioCoordinator.resolveReview(jobId, resolution);
+    }
+  );
+  ipcMain.handle('studio:markFailedSeen', () => {
+    studioCoordinator?.markFailedSeen();
+    return { ok: true };
+  });
+  ipcMain.handle('studio:conversationView', (_event, conversationId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.conversationView(String(conversationId ?? ''));
+  });
+  ipcMain.handle('studio:pickReferenceFile', async () => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+      title: 'Select Reference Media',
+      properties: ['openFile'],
+      filters: [{ name: 'Media', extensions: ['png', 'jpg', 'jpeg', 'webp', 'mp4'] }]
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    return studioCoordinator.addReferencePath(res.filePaths[0]);
+  });
+  ipcMain.handle(
+    'studio:addReferenceBytes',
+    async (_event, contentBase64: string, name: string) => {
+      if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      const bytes = new Uint8Array(Buffer.from(String(contentBase64 ?? ''), 'base64'));
+      return studioCoordinator.addReferenceBytes(bytes, String(name ?? 'reference.png'));
+    }
+  );
+  ipcMain.handle('studio:pickChatAttachment', async () => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+      title: 'Select Attachment',
+      properties: ['openFile'],
+      filters: [
+        {
+          name: 'Supported Files',
+          extensions: ['png', 'jpg', 'jpeg', 'webp', 'mp4', 'pdf', 'csv', 'txt', 'md', 'json']
+        }
+      ]
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    return studioCoordinator.addChatAttachmentPath(res.filePaths[0]);
+  });
+  ipcMain.handle('studio:referenceFromAsset', async (_event, assetId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.referenceFromAsset(assetId);
+  });
+  ipcMain.handle(
+    'studio:parseBatch',
+    (
+      _event,
+      text: string,
+      defaults: { kind: 'image' | 'video'; mode: StudioJobMode; repeat: number },
+      fileName?: string
+    ) => {
+      if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      return studioCoordinator.parseBatch(String(text ?? ''), defaults, fileName);
+    }
+  );
+  ipcMain.handle(
+    'studio:saveBatchDraft',
+    (_event, input: { id?: string | null; name: string; settings: BatchSettings; rows: BatchRow[] }) => {
+      if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      return studioCoordinator.saveBatchDraft(input);
+    }
+  );
+  ipcMain.handle('studio:startBatch', async (_event, batchId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.startBatch(batchId);
+  });
+  ipcMain.handle('studio:pauseBatch', (_event, batchId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.pauseBatch(batchId);
+  });
+  ipcMain.handle('studio:resumeBatch', (_event, batchId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.resumeBatch(batchId);
+  });
+  ipcMain.handle('studio:cancelBatchRemaining', (_event, batchId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.cancelBatchRemaining(batchId);
+  });
+  ipcMain.handle('studio:retryBatchFailed', (_event, batchId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.retryBatchFailed(batchId);
+  });
+  ipcMain.handle('studio:deleteBatchDraft', (_event, batchId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    studioCoordinator.deleteBatchDraft(batchId);
+    return { ok: true };
+  });
+  ipcMain.handle('studio:listBatches', () => studioCoordinator?.listBatches() ?? []);
+  ipcMain.handle('studio:batchFromAssets', (_event, assetIds: string[]) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.batchFromAssets(Array.isArray(assetIds) ? assetIds : []);
+  });
+  ipcMain.handle('studio:exportBatchCsv', async (_event, batchId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    const { name, csv } = studioCoordinator.exportBatchCsv(batchId);
+    const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+      title: 'Export Batch CSV',
+      defaultPath: `${name.replace(/[^a-zA-Z0-9._-]+/g, '_')}.csv`,
+      filters: [{ name: 'CSV', extensions: ['csv'] }]
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+    fs.writeFileSync(res.filePath, csv, 'utf8');
+    return { canceled: false };
+  });
+  ipcMain.handle('studio:getExtendEligibility', (_event, assetId: string) =>
+    studioCoordinator?.getExtendEligibility(assetId) ?? null
+  );
+  ipcMain.handle(
+    'studio:startExtend',
+    (
+      _event,
+      input: {
+        assetId: string;
+        mode: ExtendMode;
+        directive?: string | null;
+        plan: ChainPlan;
+        clientRequestId?: string;
+      }
+    ) => {
+      if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      return studioCoordinator.startExtend(input);
+    }
+  );
+  ipcMain.handle('studio:cancelChain', (_event, chainId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.cancelChain(chainId);
+  });
+  ipcMain.handle('studio:continueChain', (_event, chainId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.continueChain(chainId);
+  });
+  ipcMain.handle('studio:getChainDetail', (_event, chainId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.getChainDetail(chainId);
+  });
+  ipcMain.handle('studio:listChains', () => studioCoordinator?.listChains() ?? []);
+  ipcMain.handle('studio:queryAssets', (_event, query?: AssetQuery) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.queryAssets(query ?? {});
+  });
+  ipcMain.handle('studio:favoriteAsset', (_event, assetId: string, value: boolean) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.favoriteAsset(assetId, Boolean(value));
+  });
+  ipcMain.handle('studio:trashAssets', async (_event, assetIds: string[]) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.trashAssets(Array.isArray(assetIds) ? assetIds : []);
+  });
+  ipcMain.handle('studio:rescanLibrary', async () => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.rescanLibrary();
+  });
+  ipcMain.handle('studio:openAssetFolder', (_event, assetId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.openAssetFolder(assetId);
+  });
+  ipcMain.handle('studio:openAssetFile', async (_event, assetId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.openAssetFile(assetId);
+  });
+  ipcMain.handle('studio:readChatText', (_event, assetId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.readChatText(assetId);
+  });
+
   // Encrypted backup export / import
   ipcMain.handle(
     'backup:export',
@@ -2202,6 +2534,8 @@ app.whenReady().then(async () => {
       gatewayManager?.closeAccounts([status.scopeId]);
     }
     syncActiveAccountViewport();
+    studioCoordinator?.onAccountChanged();
+    taskService?.onAccount();
     emitToRenderer('rjmm:routeStatus', {
       status,
       hud: hybridRouter?.getHudSummary() ?? null

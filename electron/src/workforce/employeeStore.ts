@@ -2,7 +2,7 @@
 // account swaps, tasks, turns, and task events. Zero Electron imports.
 
 import { randomUUID } from 'node:crypto';
-import type { SqliteDatabase } from '../storage/db';
+import { runInTransaction, type SqliteDatabase } from '../storage/db';
 import {
   EMPLOYEE_ID_PREFIX,
   nameKey,
@@ -247,48 +247,10 @@ const sortFiles = <T extends FileRef>(files: readonly T[]): T[] =>
 const cleanRef = (f: FileRef): FileRef => ({ path: f.path, sha256: f.sha256, size: f.size });
 
 export class EmployeeStore {
-  private txDepth = 0;
-
   constructor(private readonly db: SqliteDatabase) {}
 
   tx<T>(fn: () => T): T {
-    if (this.txDepth === 0) {
-      this.db.exec('BEGIN IMMEDIATE');
-      this.txDepth = 1;
-      try {
-        const result = fn();
-        this.db.exec('COMMIT');
-        return result;
-      } catch (err) {
-        try {
-          this.db.exec('ROLLBACK');
-        } catch {
-          // Already rolled back.
-        }
-        throw err;
-      } finally {
-        this.txDepth = 0;
-      }
-    }
-
-    const sp = `wf_sp_${this.txDepth}`;
-    this.txDepth += 1;
-    this.db.exec(`SAVEPOINT ${sp}`);
-    try {
-      const result = fn();
-      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-      } catch {
-        // Ignore savepoint rollback failure.
-      }
-      throw err;
-    } finally {
-      this.txDepth -= 1;
-    }
+    return runInTransaction(this.db, fn);
   }
 
   nextRev(): number {
