@@ -1,0 +1,125 @@
+# Project Roadmap — RJ Musmul
+
+This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–5, following the mandatory `1 Sub-Phase = 1 Atomic Commit` discipline with inline documentation updates.
+
+---
+
+## Milestone Overview
+
+| Phase | Branch (`dev` base) | Scope Summary | Status |
+| :---: | :--- | :--- | :---: |
+| **Phase 0** | `task/repo-bootstrap-governance` | Repo bootstrap, `.gitignore`, licenses, Raycast `DESIGN.md`, governance docs, Electron 45 shell, `node:sqlite`, `safeStorage` vault, spikes `S-01`/`S-04` | `[COMPLETE]` |
+| **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[PLANNED]` |
+| **Phase 2** | `task/direct-gateway-workforce-studio` | Verbatim `muse4ai` Noise XX + Protobuf Direct Gateway, `AccountLease`, AI Employees, snapshots, Account Swap, Studio Image 2 / Video 2 queue | `[PLANNED]` |
+| **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics | `[PLANNED]` |
+| **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio, E2EE Mobile Companion PWA Relay (`4.3` Supabase Room deferred to `0.2.x+`) | `[PLANNED]` |
+| **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, `verify_electron_fuses.mjs` gate, CDP smoke test, `v0.1.0` release | `[PLANNED]` |
+
+---
+
+## Phase Breakdown
+
+### Phase 0: Repository Bootstrap, Governance & Go/No-Go Spikes (`task/repo-bootstrap-governance`) `[COMPLETE]`
+
+#### Sub-Phase 0.1 — `chore(repo): initialize workspace layout, licenses, and hygiene gates` `[COMPLETE]` (`a3d3156`)
+- [x] Initialize repository on `task/repo-bootstrap-governance` and configure `origin` -> `https://github.com/riiicil/rj-musmul.git`.
+- [x] Create `.gitignore` **before** first `git add` blocking `/bahan/`, `/scratch/`, `node_modules/`, `electron/dist/`, `dist/`, `*.sqlite3*`, `vault.json`, `/tools/`, `/runtime/`.
+- [x] Create root `package.json` (`0.1.0-dev.0`), `pnpm-workspace.yaml`, `LICENSE` (MIT), `THIRD_PARTY_LICENSES.md`, `README.md`, `CHANGELOG.md`.
+- [x] Add hygiene gates: `scripts/check_no_emoji.mjs`, `scripts/sync_version.mjs`, `scripts/check.ps1`.
+- [x] Gate: `scripts/check.ps1` passed; `git status` confirmed `/bahan/` and `/scratch/` ignored.
+
+#### Sub-Phase 0.2 — `docs(governance): author agents handbook, design tokens, and roadmap` `[COMPLETE]` (`f42149b`)
+- [x] Install official Raycast `DESIGN.md` via `npx --yes getdesign@latest add raycast` and append RJ Musmul Suite overrides.
+- [x] Author `AGENTS.md`, `CLAUDE.md`, `docs/{INDEX,DOCS_STYLE,GIT_POLICY,ARCHITECTURE,DECISIONS,ROADMAP,CURRENT_STATE,HANDOFF}.md`, and `docs/agent-logs/2026-12-26.md`.
+- [x] Gate: `scripts/check.ps1` passed with `0` native emoji findings.
+
+#### Sub-Phase 0.3 — `feat(electron): scaffold hardened electron 45 shell, sqlite store, and vault` `[COMPLETE]`
+- [x] Scaffold `electron/` (`Electron 45.6.1`, 7 hardened `electronFuses`, `app://rjmm/`, `main.ts`, shell-only `preload.ts`).
+- [x] Implement `electron/src/storage/db.ts` (`node:sqlite` WAL, `quick_check`, transactional migrations w/ `VACUUM INTO` rollback, 7-day daily backups) and `vault.ts` (`dpapi:`/`plain:`, `SecretUnreadableError`, `protectPlain()`).
+- [x] Build minimal progressive Zero-Build Vanilla ESM `frontend/` (`[icon RJ] Musmul` titlebar, `Deck` + `Settings` only, uncluttered 46px HUD footer, offline fonts, overlay guard modal).
+- [x] Mirror RJ Suite `.gitattributes` and full-depth `RJ_Auto_Metadata` governance templates (amended into `0.3`).
+- [x] Run offline tests (`tests/core/storage.test.mjs` 4/4, `tests/frontend/shell_and_router.test.mjs` 2/2) and Spikes `S-01` `[GO]` & `S-04` `[GO]`.
+- [x] Gate: `scripts/check.ps1` passed (`EMOJI_OK`, `VERSION_OK`, `tsc --noEmit`, 4/4 core, 2/2 frontend).
+
+---
+
+### Phase 1: Fail-Closed Hybrid Network, Privacy Isolation & Interactive Deck (`task/hybrid-network-interactive-deck`) `[PLANNED]`
+
+#### Sub-Phase 1.1 — `feat(network): implement fail-closed socks5 forwarder and route gate` `[PLANNED]`
+- [ ] Port `directConnection.ts`, `forwarder.ts` (`Blocked`/`Direct`/`SOCKS5`/`HTTP`/`FrontChain` + live socket abort), and `routeGate.ts` (generation lock + ICMP/TCP health monitor).
+- [ ] Gate: `node --test tests/core/forwarder.test.mjs tests/core/route_gate.test.mjs`.
+
+#### Sub-Phase 1.2 — `feat(network): add wireguard, xray, ssh parsers and verified sidecar supervisor` `[PLANNED]`
+- [ ] Port `wgconf.ts`, `altroute.ts`, `sidecarManager.ts` (SHA-256 verification, `0600` configs, `GOMEMLIMIT=32MiB`, pipe draining, `taskkill /T /F`), `scripts/fetch-wireproxy.mjs`, `scripts/fetch-xray.mjs`, and `hybridRouter.ts`.
+- [ ] Gate: `node --test tests/core/wgconf.test.mjs tests/core/altroute.test.mjs tests/core/sidecar.test.mjs`.
+
+#### Sub-Phase 1.3 — `feat(deck): build isolated multi-account webcontentsview deck and bounds guard` `[PLANNED]`
+- [ ] Implement `network/isolation.ts`, `preload-muse.ts` (zero shell IPC, timezone/lang/geo/WebRTC isolation), `deck/bounds.ts`, `deck/deckManager.ts` (sleep/wake, auth popups, zoom), and `deck/downloadFinalizer.ts`.
+- [ ] Gate: `node --test tests/core/bounds.test.mjs tests/core/download.test.mjs tests/core/isolation.test.mjs` + `tsc --noEmit`.
+
+#### Sub-Phase 1.4 — `feat(deck): add folders, projects, agent radar, and trusted auto-approve` `[PLANNED]`
+- [ ] Port `deck/organize.ts`, `deck/radar.ts` (30-min stuck floor, `UsageHalf`), and `deck/autoapprove.ts` (opt-in, `CHECKOUT_KEYWORDS` blocklist, Decision Inbox).
+- [ ] Gate: `node --test tests/core/organize.test.mjs tests/core/radar.test.mjs tests/core/autoapprove.test.mjs`.
+
+#### Sub-Phase 1.5 — `feat(ui): implement raycast dark deck, network drawer, and settings pages` `[PLANNED]`
+- [ ] Build `frontend/pages/deck.js`, upgrade `frontend/pages/settings.js`, migrate `safeStorage` sync calls to `*Async`, add global hotkeys and encrypted backup export/import.
+- [ ] Gate: `node --test tests/frontend/*.test.mjs` + `scripts/check.ps1` + `[OWNER CHECKPOINT 1]`.
+
+---
+
+### Phase 2: Direct Muse Gateway, AI Workforce & Studio Queue (`task/direct-gateway-workforce-studio`) `[PLANNED]`
+
+#### Sub-Phase 2.1 — `feat(gateway): port noise xx protobuf direct channel and hidden light page` `[PLANNED]`
+- [ ] Copy/adapt `proto.ts`, `noise.ts`, `vmState.ts`, `events.ts`, `upload.ts`, `profileFs.ts`, `client.ts`, `gatewayPage.ts`, `httpChannel.ts`, and `workforce/lease.ts` (`AccountLease`).
+- [ ] Gate: Offline `fakeGateway` & `fakeMuseFs` suites pass 100%.
+
+#### Sub-Phase 2.2 — `feat(workforce): implement ai employees, snapshots, account swap, and tasks` `[PLANNED]`
+- [ ] Build `workforce/blobs.ts`, `employeeService.ts`, and `taskService.ts` (`V-0001..` turns, autonomous cap).
+- [ ] Gate: `node --test tests/core/employee_service.test.mjs tests/core/employee_swap.test.mjs tests/core/task_service.test.mjs`.
+
+#### Sub-Phase 2.3 — `feat(studio): implement image 2 and video 2 queue, batches, chains, and library` `[PLANNED]`
+- [ ] Build `workforce/studioCoordinator.ts` (image fit <= 2 MiB, video extend chains, OS Trash, library).
+- [ ] Gate: `node --test tests/core/studio_coordinator.test.mjs`.
+
+#### Sub-Phase 2.4 — `feat(ui): build workforce and studio vanilla esm pages` `[PLANNED]`
+- [ ] Add `Workforce` and `Studio` routes to the progressive left rail and implement `frontend/pages/{workforce,studio}.js`.
+- [ ] Gate: `node --test tests/frontend/*.test.mjs` + `scripts/check.ps1` + `[OWNER CHECKPOINT 2]`.
+
+---
+
+### Phase 3: Agent API, Muse Code Proxy & Analytics (`task/agent-api-proxy-analytics`) `[PLANNED]`
+
+#### Sub-Phase 3.1 — `feat(api): add hardened rest v1, stateless mcp 33 tools, and oauth 2.1` `[PLANNED]`
+- [ ] Implement `api/{server,mcp,openapi,oauth,tunnel}.ts` and standalone zero-dep `cli/rjmusmul.mjs` (Node 22+).
+- [ ] Gate: OpenAPI-vs-routes parity, MCP 33-tool schema & scope isolation tests pass.
+
+#### Sub-Phase 3.2 — `feat(proxy): implement muse code hot-switch proxy and usage analytics` `[PLANNED]`
+- [ ] Port `addons/{museCodeConfig,museCodeProxy,usageTracker}.ts` (with local bearer token option and `stream_options` 400 retry).
+- [ ] Gate: `node --test tests/core/muse_code_proxy.test.mjs tests/core/usage_tracker.test.mjs`.
+
+#### Sub-Phase 3.3 — `feat(ui): build connect, api keys, proxy presets, and analytics dashboard` `[PLANNED]`
+- [ ] Add `Connect` route to the progressive left rail and implement `frontend/pages/connect.js`.
+- [ ] Gate: `node --test tests/frontend/*.test.mjs` + `scripts/check.ps1` + `[OWNER CHECKPOINT 3]`.
+
+---
+
+### Phase 4: Gateway-Backed Group Chat & Mobile Relay (`task/group-chat-mobile-relay`) `[PLANNED]`
+
+#### Sub-Phase 4.1 — `feat(groupchat): build gateway-backed multi-account group chat engine` `[PLANNED]`
+- [ ] Build `addons/groupChat.ts`, `frontend/services/mermaid_lite.js`, and `frontend/pages/groupchat.js` (add `Group Chat` to left rail).
+- [ ] Gate: `node --test tests/core/group_chat.test.mjs tests/frontend/groupchat.test.mjs`.
+
+#### Sub-Phase 4.2 — `feat(relay): add e2ee mobile companion pwa relay and self-host worker` `[PLANNED]`
+- [ ] Build `addons/mobileRelay.ts` and `relay-worker/` (zero third-party URL default).
+- [ ] Gate: `node --test tests/core/mobile_relay.test.mjs` + `[OWNER CHECKPOINT 4]`.
+
+#### Sub-Phase 4.3 — `[DEFERRED -> 0.2.x+]` `feat(room): integrate optional supabase room and broadcast client` `[DEFERRED]`
+- [ ] Deferred per `ADR-004` (`D-4`).
+
+---
+
+### Phase 5: Packaging, Hardening & `0.1.0` Release (`task/packaging-hardening-release`) `[PLANNED]`
+
+#### Sub-Phase 5.1 — `build(packaging): configure nsis, portable, fuses gate, and cdp smoke` `[PLANNED]`
+- [ ] Add `electron/build/installer.nsh`, `scripts/build.ps1`, `scripts/cdp_smoke.mjs`, pre-bundle `wireproxy.exe` (ISC), verify `scripts/verify_electron_fuses.mjs` `[FUSES_OK]`, and bump `0.1.0`.
+- [ ] Gate: Full `scripts/check.ps1` + `scripts/build.ps1` + CDP smoke + `[OWNER CHECKPOINT 5]`.

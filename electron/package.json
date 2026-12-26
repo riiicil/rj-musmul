@@ -1,0 +1,97 @@
+{
+  "name": "@rj-musmul/electron",
+  "version": "0.1.0-dev.0",
+  "description": "Hardened Electron 45 desktop shell and core runtime for RJ Musmul.",
+  "author": "Riiicil",
+  "license": "MIT",
+  "private": true,
+  "type": "commonjs",
+  "main": "dist/main.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json && electron dist/main.js",
+    "pack": "tsc -p tsconfig.json && pnpm exec electron-builder --win"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "electron": "45.6.1",
+    "electron-builder": "^26.18.0",
+    "typescript": "^5.8.3"
+  },
+  "build": {
+    "appId": "com.rjmusmul.desktop",
+    "productName": "RJ Musmul",
+    "copyright": "Copyright (c) 2026 Riiicil",
+    "directories": {
+      "output": "../dist"
+    },
+    "asar": true,
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false
+    },
+    "files": [
+      "dist/**/*",
+      "package.json",
+      {
+        "from": "../frontend",
+        "to": "frontend",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "../resources/icons",
+        "to": "icons",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "../LICENSE",
+        "to": "LICENSE"
+      },
+      {
+        "from": "../THIRD_PARTY_LICENSES.md",
+        "to": "THIRD_PARTY_LICENSES.md"
+      }
+    ],
+    "win": {
+      "icon": "../resources/icons/app.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "rj-musmul-installer.exe",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "RJ Musmul"
+    },
+    "portable": {
+      "artifactName": "${productName}-Portable-${version}-${arch}.${ext}"
+    }
+  }
+}
