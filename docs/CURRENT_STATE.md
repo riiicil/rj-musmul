@@ -2,14 +2,14 @@
 
 *Last Updated: 2026-12-26*  
 *Active Branch: `task/hybrid-network-interactive-deck`*  
-*Current Milestone: Phase 1 In Progress (`Sub-Phase 1.1` `[COMPLETE]`)*
+*Current Milestone: Phase 1 In Progress (`Sub-Phase 1.2` `[COMPLETE]`)*
 
 ---
 
 ## 1. Current Phase Progress
 
 - **Phase 0 — Repository Bootstrap, Governance & Spikes**: `[COMPLETE]` (`Sub-Phase 0.1` `[COMPLETE]`, `Sub-Phase 0.2` `[COMPLETE]`, `Sub-Phase 0.3` `[COMPLETE]`)
-- **Phase 1 — Fail-Closed Hybrid Network & Interactive Deck**: `[IN_PROGRESS]` (`Sub-Phase 1.1` `[COMPLETE]`)
+- **Phase 1 — Fail-Closed Hybrid Network & Interactive Deck**: `[IN_PROGRESS]` (`Sub-Phase 1.1` `[COMPLETE]`, `Sub-Phase 1.2` `[COMPLETE]`)
 - **Phase 2 — Direct Muse Gateway, AI Workforce & Studio**: `[PLANNED]`
 - **Phase 3 — Agent API, Muse Code Proxy & Analytics**: `[PLANNED]`
 - **Phase 4 — Gateway-Backed Group Chat & Mobile Relay**: `[PLANNED]` (`Sub-Phase 4.3` Supabase Room `[DEFERRED -> 0.2.x+]`)
@@ -36,7 +36,7 @@
 | **Electron 45 Shell (`electron/`)** | Electron `45.6.1` (`Node 24.23.0`), `app://rjmm/` protocol, hardened `preload.ts` (`window.rjMusmul`), 7 `electronFuses` configured, `showMessageBoxSync` error dialog | Hardened Electron 45 shell w/ async `safeStorage`, `WebContentsView` bounds manager & Fuses verification | `[COMPLETE]` |
 | **SQLite WAL Store & Vault** | `storage/db.ts` (`node:sqlite` WAL, `quick_check`, transactional migrations w/ `VACUUM INTO` rollback, 7-day backup pruning) & `storage/vault.ts` (`dpapi:`/`plain:`, `SecretUnreadableError`, `protectPlain()`) | Production WAL schema covering accounts, routes, workforce, studio, API keys & analytics | `[COMPLETE]` |
 | **Minimal Progressive UI (`frontend/`)** | Raycast Dark Precision `@layer` CSS, offline fonts (`Inter`, `JetBrains Mono`, `Plus Jakarta Sans`), `[icon RJ] Musmul` 36px titlebar, progressive 48px rail (`Deck`+`Settings`), minimal 46px HUD footer (3 pills), overlay guard modal | Complete phased routes (`Deck`, `Settings`, `Workforce`, `Studio`, `Connect`, `Group Chat`) | `[COMPLETE]` |
-| **Hybrid Network & Sidecars** | `directConnection.ts`, `forwarder.ts` (`Blocked`/`Direct`/`SOCKS5`/`HTTP`/`FrontChain` + live socket abort), and `routeGate.ts` (sync/async generation lock, `RouteGatePool`, `RouteMachine`, ICMP/TCP health trackers, IPv6/IPv4-mapped `sameIp`) implemented & unit-tested | Fail-closed SOCKS5 forwarder, `RouteGate`, bundled `wireproxy` (ISC), on-demand `xray`/`cloudflared`, privacy isolation | `[IN_PROGRESS]` |
+| **Hybrid Network & Sidecars** | `directConnection.ts`, `forwarder.ts`, `routeGate.ts`, `wgconf.ts`, `altroute.ts`, `sidecarManager.ts`, `hybridRouter.ts`, and `scripts/fetch-{wireproxy,xray}.mjs` implemented & unit-tested | Fail-closed SOCKS5 forwarder, `RouteGate`, bundled `wireproxy` (ISC), on-demand `xray`/`cloudflared`, privacy isolation | `[IN_PROGRESS]` |
 | **Interactive `WebContentsView` Deck** | Spike `S-04` `[GO]` (`0ms` detach, clamped bounds) | Multi-account partitions, sleep/wake, Folders/Projects, Radar, Auto-approve, magic-byte downloads | `[PLANNED]` |
 | **Direct Gateway & AI Workforce** | Not yet implemented | Verbatim `muse4ai` Noise XX + Protobuf channel, `AccountLease`, Employees, Swaps, Studio queue | `[PLANNED]` |
 | **REST `/v1`, MCP, CLI & Proxy** | Not yet implemented | 33-tool MCP, REST `/v1`, OAuth 2.1, `cli/rjmusmul.mjs`, Muse Code Proxy `:18421`, Analytics | `[PLANNED]` |
@@ -50,16 +50,16 @@
 - **Root Manifests & Hygiene:** `.gitattributes`, `.gitignore`, `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `LICENSE`, `THIRD_PARTY_LICENSES.md`, `README.md`, `CHANGELOG.md`, `DESIGN.md`, `AGENTS.md`, `CLAUDE.md`.
 - **Governance (`docs/`):** `INDEX.md`, `DOCS_STYLE.md`, `GIT_POLICY.md`, `ARCHITECTURE.md`, `DECISIONS.md`, `ROADMAP.md`, `CURRENT_STATE.md`, `HANDOFF.md`, `agent-logs/2026-12-26.md`.
 - **Electron & Storage (`electron/`):** `package.json`, `tsconfig.json`, `src/main.ts`, `src/preload.ts`, `src/storage/db.ts`, `src/storage/vault.ts`.
-- **Network Core (`electron/src/network/`):** `directConnection.ts`, `forwarder.ts`, `routeGate.ts`.
+- **Network Core (`electron/src/network/`):** `directConnection.ts`, `forwarder.ts`, `routeGate.ts`, `wgconf.ts`, `altroute.ts`, `sidecarManager.ts`, `hybridRouter.ts`.
 - **Frontend (`frontend/`):** `index.html`, `app.js`, `router.js`, `state.js`, `assets/{logo_rj.png,fonts/*}`, `styles/{tokens,reset,layout,components,pages}.css`, `components/{icons,toast,dialog_modal}.js`, `services/ipc_bridge.js`, `pages/{deck,settings}.js`.
-- **Resources, Scripts & Tests:** `resources/icons/{app.ico,app.png}`, `scripts/{check.ps1,check_no_emoji.mjs,sync_version.mjs,verify_electron_fuses.mjs}`, `tests/core/{storage,forwarder,route_gate}.test.mjs`, `tests/frontend/{_dom_shim.mjs,shell_and_router.test.mjs}`.
+- **Resources, Scripts & Tests:** `resources/icons/{app.ico,app.png}`, `scripts/{check.ps1,check_no_emoji.mjs,sync_version.mjs,verify_electron_fuses.mjs,fetch-wireproxy.mjs,fetch-xray.mjs}`, `tests/core/{storage,forwarder,route_gate,wgconf,altroute,sidecar}.test.mjs`, `tests/frontend/{_dom_shim.mjs,shell_and_router.test.mjs}`.
 
 ---
 
 ## 5. What Does NOT Exist Yet
 
-- Remaining Phase 1 hybrid network layer (`wgconf.ts`, `altroute.ts`, `sidecarManager.ts`, `isolation.ts`, `hybridRouter.ts`, `scripts/fetch-wireproxy.mjs`, `scripts/fetch-xray.mjs`) — Sub-Phase `1.2`–`1.3`.
-- Multi-account `WebContentsView` deck (`bounds.ts`, `deckManager.ts`, `radar.ts`, `autoapprove.ts`, `downloadFinalizer.ts`, `organize.ts`) — Phase 1.
+- Multi-account `WebContentsView` deck & privacy isolation (`isolation.ts`, `preload-muse.ts`, `bounds.ts`, `deckManager.ts`, `radar.ts`, `autoapprove.ts`, `downloadFinalizer.ts`, `organize.ts`) — Sub-Phase `1.3`–`1.4`.
+- Phase 1 UI pages (`deck.js`, upgraded `settings.js`, async `safeStorage` migration) — Sub-Phase `1.5`.
 - Direct Noise XX + Protobuf gateway, AI Employees, Studio queue — Phase 2.
 - REST `/v1`, MCP (33 tools), OAuth 2.1, `cloudflared`, `cli/rjmusmul.mjs`, Muse Code Proxy `:18421`, Usage Analytics — Phase 3.
 - Local Group Chat engine, Mobile PWA Relay, `relay-worker/` — Phase 4.
@@ -69,7 +69,7 @@
 
 ## 6. Testing & Build Verification Status
 
-- **`scripts/check.ps1`**: `[CHECK_OK]` — `check_no_emoji.mjs` (`0` native emoji across `50` files), `sync_version.mjs --check` (`0.1.0-dev.0`), Electron `build` (`tsc -p tsconfig.json`, `0` errors), `tests/core/*.test.mjs` (`21/21` pass: `11` forwarder/directConnection + `6` routeGate + `4` storage), `tests/frontend/shell_and_router.test.mjs` (`2/2` pass).
+- **`scripts/check.ps1`**: `[CHECK_OK]` — `check_no_emoji.mjs` (`0` native emoji), `sync_version.mjs --check` (`0.1.0-dev.0`), Electron `build` (`tsc -p tsconfig.json`, `0` errors), `tests/core/*.test.mjs` (`38/38` pass), `tests/frontend/shell_and_router.test.mjs` (`2/2` pass).
 - **Spikes (`scratch/spike_s01_s04.cjs` on Electron `45.6.1` / Node `24.23.0`)**:
   - `S-01` `[GO]`: `node:sqlite` (`journal_mode=wal`), `VACUUM INTO` backup, and `safeStorage` DPAPI round-trip passed.
   - `S-04` `[GO]`: `WebContentsView` clamped bounds and `0ms` detach/reattach passed.
@@ -79,4 +79,4 @@
 
 ## 7. Immediate Next Step
 
-- Continue on `task/hybrid-network-interactive-deck` with **Phase 1 — Sub-Phase `1.2`** (`feat(network): add wireguard, xray, ssh parsers and verified sidecar supervisor`).
+- Continue on `task/hybrid-network-interactive-deck` with **Phase 1 — Sub-Phase `1.3`** (`feat(deck): build isolated multi-account webcontentsview deck and bounds guard`).

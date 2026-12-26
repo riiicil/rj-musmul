@@ -49,9 +49,9 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Port `directConnection.ts`, `forwarder.ts` (`Blocked`/`Direct`/`SOCKS5`/`HTTP`/`FrontChain` + live socket abort), and `routeGate.ts` (generation lock + ICMP/TCP health monitor).
 - [x] Gate: `node --test tests/core/forwarder.test.mjs tests/core/route_gate.test.mjs`.
 
-#### Sub-Phase 1.2 — `feat(network): add wireguard, xray, ssh parsers and verified sidecar supervisor` `[PLANNED]`
-- [ ] Port `wgconf.ts`, `altroute.ts`, `sidecarManager.ts` (SHA-256 verification, `0600` configs, `GOMEMLIMIT=32MiB`, pipe draining, `taskkill /T /F`), `scripts/fetch-wireproxy.mjs`, `scripts/fetch-xray.mjs`, and `hybridRouter.ts`.
-- [ ] Gate: `node --test tests/core/wgconf.test.mjs tests/core/altroute.test.mjs tests/core/sidecar.test.mjs`.
+#### Sub-Phase 1.2 — `feat(network): add wireguard, xray, ssh parsers and verified sidecar supervisor` `[COMPLETE]`
+- [x] Port `wgconf.ts`, `altroute.ts`, `sidecarManager.ts` (SHA-256 verification, `0600` configs, `GOMEMLIMIT=32MiB`, pipe draining, `taskkill /T /F`), `scripts/fetch-wireproxy.mjs`, `scripts/fetch-xray.mjs`, and `hybridRouter.ts`.
+- [x] Gate: `node --test tests/core/wgconf.test.mjs tests/core/altroute.test.mjs tests/core/sidecar.test.mjs`.
 
 #### Sub-Phase 1.3 — `feat(deck): build isolated multi-account webcontentsview deck and bounds guard` `[PLANNED]`
 - [ ] Implement `network/isolation.ts`, `preload-muse.ts` (zero shell IPC, timezone/lang/geo/WebRTC isolation), `deck/bounds.ts`, `deck/deckManager.ts` (sleep/wake, auth popups, zoom), and `deck/downloadFinalizer.ts`.

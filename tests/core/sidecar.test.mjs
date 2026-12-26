@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import zlib from 'node:zlib';
+import {
+  SidecarHashMismatchError,
+  SidecarManager,
+  SidecarStartError,
+  buildSidecarEnv,
+  cleanupOrphanSidecars,
+  cleanupStaleConfigs,
+  freePort,
+  sanitizeFirstLine,
+  verifyBinarySha256,
+  writeSecretConfig
+} from '../../electron/dist/network/sidecarManager.js';
+import { HybridNetworkRouter } from '../../electron/dist/network/hybridRouter.js';
+import { WIREPROXY_ASSETS, WIREPROXY_VERSION } from '../../scripts/fetch-wireproxy.mjs';
+import { XRAY_ASSETS, XRAY_VERSION, extractZipEntry } from '../../scripts/fetch-xray.mjs';
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeMockZip(name, content, method = 8) {
+  const nameBuf = Buffer.from(name, 'utf8');
+  const raw = Buffer.from(content);
+  const data = method === 8 ? zlib.deflateRawSync(raw) : raw;
+
+  const localHeader = Buffer.alloc(30 + nameBuf.length);
+  localHeader.writeUInt32LE(0x04034b50, 0);
+  localHeader.writeUInt16LE(20, 4);
+  localHeader.writeUInt16LE(method, 8);
+  localHeader.writeUInt32LE(data.length, 18);
+  localHeader.writeUInt32LE(raw.length, 22);
+  localHeader.writeUInt16LE(nameBuf.length, 26);
+  nameBuf.copy(localHeader, 30);
+
+  const centralHeader = Buffer.alloc(46 + nameBuf.length);
+  centralHeader.writeUInt32LE(0x02014b50, 0);
+  centralHeader.writeUInt16LE(20, 4);
+  centralHeader.writeUInt16LE(20, 6);
+  centralHeader.writeUInt16LE(method, 10);
+  centralHeader.writeUInt32LE(data.length, 20);
+  centralHeader.writeUInt32LE(raw.length, 24);
+  centralHeader.writeUInt16LE(nameBuf.length, 28);
+  centralHeader.writeUInt32LE(0, 42);
+  nameBuf.copy(centralHeader, 46);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(centralHeader.length, 12);
+  eocd.writeUInt32LE(localHeader.length + data.length, 16);
+
+  return Buffer.concat([localHeader, data, centralHeader, eocd]);
+}
+
+function makeFakeSession() {
+  const calls = [];
+  return {
+    calls,
+    async setProxy(cfg) {
+      calls.push(cfg);
+    },
+    async closeAllConnections() {
+      // No-op in unit test.
+    }
+  };
+}
+
+test('writeSecretConfig creates unique owner-only configs and cleanupStaleConfigs removes only owned files', () => {
+  const dir = makeTempDir('rjmm-sidecar-cfg-');
+  try {
+    const a = writeSecretConfig(dir, 'wireproxy', 'conf', 'secret-a');
+    const b = writeSecretConfig(dir, 'wireproxy', 'conf', 'secret-b');
+    assert.notEqual(a, b);
+    assert.equal(fs.readFileSync(a, 'utf8'), 'secret-a');
+    assert.equal(fs.readFileSync(b, 'utf8'), 'secret-b');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(a).mode & 0o777, 0o600);
+    }
+
+    fs.writeFileSync(path.join(dir, 'xray-deadbeef.json'), 'secret-x');
+    fs.writeFileSync(path.join(dir, 'ssh-key-deadbeef.pem'), 'secret-k');
+    fs.writeFileSync(path.join(dir, 'keep.txt'), 'keep');
+    const removed = cleanupStaleConfigs(dir);
+    assert.equal(removed, 4);
+    assert.equal(fs.existsSync(path.join(dir, 'keep.txt')), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeFirstLine redacts secrets and buildSidecarEnv caps Go memory', () => {
+  assert.equal(sanitizeFirstLine('PrivateKey = supersecret\n'), 'The engine rejected its config.');
+  assert.equal(sanitizeFirstLine('uuid mismatch in config\n'), 'The engine rejected its config.');
+  assert.equal(sanitizeFirstLine('\n  bind: address already in use  \n'), 'bind: address already in use');
+
+  const goEnv = buildSidecarEnv(true, { CUSTOM_FLAG: '1' });
+  assert.equal(goEnv.GOMEMLIMIT, '32MiB');
+  assert.equal(goEnv.GOGC, '50');
+  assert.equal(goEnv.CUSTOM_FLAG, '1');
+
+  const plainEnv = buildSidecarEnv(false);
+  assert.equal(plainEnv.GOMEMLIMIT, undefined);
+});
+
+test('verifyBinarySha256 accepts matching digest and rejects mismatch', async () => {
+  const dir = makeTempDir('rjmm-sidecar-sha-');
+  try {
+    const filePath = path.join(dir, 'bin.txt');
+    const content = 'verified-sidecar-binary';
+    fs.writeFileSync(filePath, content);
+    const expected = crypto.createHash('sha256').update(content).digest('hex');
+    await verifyBinarySha256(filePath, expected);
+    await assert.rejects(
+      () => verifyBinarySha256(filePath, '0'.repeat(64)),
+      SidecarHashMismatchError
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SidecarManager starts mock wireproxy/xray, drains large pipes, redacts crash errors, and deletes configs', async () => {
+  const dir = makeTempDir('rjmm-sidecar-mgr-');
+  const runtimeDir = path.join(dir, 'runtime');
+  const toolsDir = path.join(dir, 'tools');
+  fs.mkdirSync(toolsDir, { recursive: true });
+
+  const mockScript = path.join(dir, 'mock-sidecar.cjs');
+  fs.writeFileSync(
+    mockScript,
+    `
+const http = require('node:http');
+const net = require('node:net');
+const args = process.argv.slice(2);
+if (args[0] === 'crash') {
+  process.stderr.write('PrivateKey = leaked-value\\n');
+  process.exit(2);
+}
+if (args[0] === 'xray') {
+  const port = Number(args[1]);
+  const server = net.createServer((s) => s.end());
+  server.listen(port, '127.0.0.1', () => {
+    process.stdout.write('x'.repeat(300 * 1024) + '\\n');
+  });
+  setTimeout(() => {}, 60000);
+}
+if (args[0] === 'wireproxy') {
+  const port = Number(args[1]);
+  const server = http.createServer((req, res) => {
+    res.writeHead(req.url === '/readyz' ? 200 : 404);
+    res.end('ok');
+  });
+  server.listen(port, '127.0.0.1', () => {
+    process.stdout.write('y'.repeat(300 * 1024) + '\\n');
+  });
+  setTimeout(() => {}, 60000);
+}
+`,
+    'utf8'
+  );
+
+  try {
+    const manager = new SidecarManager({
+      runtimeDir,
+      localToolsDir: toolsDir,
+      spawnFn: (_bin, args, options) => {
+        const mode = args[0] === 'run' ? 'xray' : args[0] === '-c' ? 'wireproxy' : 'crash';
+        if (mode === 'wireproxy') {
+          const hp = args[3].split(':')[1];
+          return spawn(process.execPath, [mockScript, 'wireproxy', hp], options);
+        }
+        if (mode === 'xray') {
+          const cfg = JSON.parse(fs.readFileSync(args[2], 'utf8'));
+          const sp = String(cfg.inbounds[0].port);
+          return spawn(process.execPath, [mockScript, 'xray', sp], options);
+        }
+        return spawn(process.execPath, [mockScript, 'crash'], options);
+      }
+    });
+
+    const wp = await manager.startWireproxy('[Interface]\n', {
+      binaryPath: process.execPath,
+      socksPort: await freePort(),
+      healthPort: await freePort(),
+      timeoutMs: 5000
+    });
+    assert.equal(await wp.pongReady(), true);
+    assert.equal(fs.existsSync(wp.configPath), true);
+    await wp.stop();
+    assert.equal(fs.existsSync(wp.configPath), false);
+
+    const xrPort = await freePort();
+    const xr = await manager.startXray(
+      JSON.stringify({ inbounds: [{ port: xrPort }] }),
+      { binaryPath: process.execPath, socksPort: xrPort, timeoutMs: 5000 }
+    );
+    assert.equal(xr.processExited(), false);
+    assert.equal(fs.existsSync(xr.configPath), true);
+    await xr.stop();
+    assert.equal(fs.existsSync(xr.configPath), false);
+
+    const crashManager = new SidecarManager({
+      runtimeDir,
+      localToolsDir: toolsDir,
+      spawnFn: (_bin, _args, options) => spawn(process.execPath, [mockScript, 'crash'], options)
+    });
+    await assert.rejects(
+      () =>
+        crashManager.startWireproxy('[Interface]\n', {
+          binaryPath: process.execPath,
+          timeoutMs: 3000
+        }),
+      (err) =>
+        err instanceof SidecarStartError &&
+        err.message.includes('The engine rejected its config.') &&
+        !err.message.includes('leaked-value')
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cleanupOrphanSidecars kills only matching executable path and keeps unrelated PIDs', async () => {
+  const dir = makeTempDir('rjmm-sidecar-orphan-');
+  try {
+    const ledger = [
+      { id: '1', kind: 'wireproxy', pid: 1001, exe: 'C:\\app\\wireproxy.exe', startedAt: 1 },
+      { id: '2', kind: 'xray', pid: 2002, exe: 'C:\\app\\xray.exe', startedAt: 2 }
+    ];
+    fs.writeFileSync(path.join(dir, 'sidecars.json'), JSON.stringify(ledger));
+    const killed = [];
+    const result = await cleanupOrphanSidecars(dir, {
+      platform: 'win32',
+      processPathFn: async (pid) =>
+        pid === 1001 ? 'c:\\app\\wireproxy.exe' : 'C:\\Windows\\System32\\notepad.exe',
+      terminateFn: (pid) => killed.push(pid)
+    });
+    assert.deepEqual(killed, [1001]);
+    assert.equal(result.killed, 1);
+    assert.equal(result.kept, 1);
+    assert.equal(fs.existsSync(path.join(dir, 'sidecars.json')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fetch script manifests and extractZipEntry work offline', () => {
+  assert.equal(WIREPROXY_VERSION, 'v1.1.3');
+  assert.equal(WIREPROXY_ASSETS['x86_64-pc-windows-msvc'].exe, 'wireproxy.exe');
+  assert.equal(XRAY_VERSION, 'v26.11.9');
+  assert.equal(XRAY_ASSETS['x86_64-pc-windows-msvc'].exe, 'xray.exe');
+
+  const storedZip = makeMockZip('xray.exe', 'hello-stored', 0);
+  assert.equal(extractZipEntry(storedZip, 'xray.exe').toString('utf8'), 'hello-stored');
+
+  const deflateZip = makeMockZip('xray.exe', 'hello-deflated-content', 8);
+  assert.equal(extractZipEntry(deflateZip, 'xray.exe').toString('utf8'), 'hello-deflated-content');
+});
+
+test('HybridNetworkRouter enforces fail-closed IP proof, opt-in direct, stale generation rejection, and health drop', async () => {
+  const dir = makeTempDir('rjmm-router-');
+  const stoppedHandles = [];
+  let nextHandleId = 1;
+  let probeExitIp = '198.51.100.42';
+  let probeDirectIp = '203.0.113.10';
+  let pongState = true;
+  let exitedState = false;
+
+  const fakeSidecars = {
+    async startWireproxy(_conf, opts) {
+      const id = `wp-${nextHandleId++}`;
+      const handle = {
+        id,
+        kind: 'wireproxy',
+        pid: 1234,
+        socksPort: opts?.socksPort ?? 10888,
+        configPath: '',
+        processExited: () => exitedState,
+        pongReady: async () => pongState,
+        stop: async () => {
+          stoppedHandles.push(id);
+        }
+      };
+      return handle;
+    },
+    async stopAll() {}
+  };
+
+  const router = new HybridNetworkRouter({
+    sidecars: fakeSidecars,
+    prober: {
+      probeDirectIp: async () => probeDirectIp,
+      probeThroughForwarder: async () => probeExitIp
+    }
+  });
+
+  const priv = 'uCTIK+56CPyCvwJxmU5dBfuyJvPuSXAq1FzHdnIxe1Q=';
+  const pub = 'QP+A67Z2UBrMgvNIdHv8gPel5URWNLS4B3ZQ2hQIZlg=';
+  const wgConf = `[Interface]\nPrivateKey = ${priv}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = ${pub}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.159.157.131:51820\n`;
+
+  try {
+    const acc1 = makeFakeSession();
+    await router.registerAccountSession('acc-1', acc1, 'global_vpn');
+    assert.equal(acc1.calls[0].proxyRules, '127.0.0.1:9');
+    assert.equal(acc1.calls[0].proxyBypassRules, '<-loopback>');
+
+    // Same exit IP as direct IP must fail closed.
+    probeExitIp = '203.0.113.10';
+    const failStatus = await router.connectGlobal({
+      kind: 'wireguard',
+      profileId: 'p1',
+      label: 'SG WG',
+      confText: wgConf,
+      countryHint: 'SG'
+    });
+    assert.equal(failStatus.phase, 'failed');
+    assert.equal(acc1.calls[acc1.calls.length - 1].proxyRules, '127.0.0.1:9');
+
+    // Different exit IP verifies and switches session to local forwarder.
+    probeExitIp = '198.51.100.42';
+    const okStatus = await router.connectGlobal({
+      kind: 'wireguard',
+      profileId: 'p1',
+      label: 'SG WG',
+      confText: wgConf,
+      countryHint: 'SG'
+    });
+    assert.equal(okStatus.phase, 'connected');
+    assert.equal(okStatus.exitIp, '198.51.100.42');
+    assert.ok(acc1.calls[acc1.calls.length - 1].proxyRules.startsWith('socks5://127.0.0.1:'));
+
+    const hud = router.getHudSummary();
+    assert.equal(hud.globalPhase, 'connected');
+    assert.equal(hud.countryHint, 'SG');
+    assert.equal(hud.connectedScopes, 1);
+
+    // Process exit drops route fail-closed.
+    exitedState = true;
+    const healthAction = await router.checkHealth('global');
+    assert.equal(healthAction, 'drop');
+    assert.equal(router.getStatus('global').phase, 'failed');
+    assert.equal(acc1.calls[acc1.calls.length - 1].proxyRules, '127.0.0.1:9');
+
+    // Opt-in direct applies only to that account.
+    const acc2 = makeFakeSession();
+    await router.registerAccountSession('acc-2', acc2, 'direct');
+    const directStatus = await router.connectAccountDirect('acc-2');
+    assert.equal(directStatus.phase, 'off');
+    assert.equal(acc2.calls[acc2.calls.length - 1].proxyRules, 'direct://');
+    assert.ok(stoppedHandles.length >= 2);
+  } finally {
+    await router.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
