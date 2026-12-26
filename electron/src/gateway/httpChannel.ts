@@ -66,8 +66,8 @@ export type HttpReason =
 export class ChannelError extends Error {
   constructor(
     message: string,
-    /** HttpReason for technical failures, 'proxy' for blocked/DIRECT routes, or a Muse signal. */
-    readonly reason: HttpReason | 'proxy' | GatewaySignal,
+    /** HttpReason for technical failures, 'proxy' for blocked/DIRECT routes, 'cancelled' for aborts, or a Muse signal. */
+    readonly reason: HttpReason | 'proxy' | 'cancelled' | GatewaySignal,
     readonly status: number | null = null
   ) {
     super(message);
@@ -183,6 +183,7 @@ export class ElectronHttpChannel implements HttpChannel {
       script: () => string;
       unloadAfterMs?: number;
       directAllowed?: () => boolean;
+      isInUse?: () => boolean;
     }
   ) {}
 
@@ -410,16 +411,34 @@ export class ElectronHttpChannel implements HttpChannel {
   }
 
   private async withFetchSlot<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+    if (signal.aborted) {
+      throw new ChannelError('Cancelled.', 'cancelled');
+    }
     while (this.fetchSlots <= 0) {
-      await new Promise<void>((resolve) => {
-        this.fetchWaiters.push(resolve);
+      await new Promise<void>((resolve, reject) => {
+        const waiter = (): void => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        const onAbort = (): void => {
+          const idx = this.fetchWaiters.indexOf(waiter);
+          if (idx !== -1) {
+            this.fetchWaiters.splice(idx, 1);
+          }
+          reject(new ChannelError('Cancelled.', 'cancelled'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        this.fetchWaiters.push(waiter);
       });
+      if (signal.aborted) {
+        if (this.fetchSlots > 0) {
+          this.fetchWaiters.shift()?.();
+        }
+        throw new ChannelError('Cancelled.', 'cancelled');
+      }
     }
     this.fetchSlots -= 1;
     try {
-      if (signal.aborted) {
-        throw new ChannelError('Cancelled.', 'fetch_failed');
-      }
       return await run();
     } finally {
       this.fetchSlots += 1;
@@ -611,11 +630,21 @@ export class ElectronHttpChannel implements HttpChannel {
       unload();
       return;
     }
-    this.unloadTimer = setTimeout(() => {
-      this.unloadTimer = null;
-      unload();
-    }, this.deps.unloadAfterMs ?? HTTP_PAGE_UNLOAD_MS);
-    (this.unloadTimer as { unref?: () => void }).unref?.();
+    const scheduleUnload = (): void => {
+      this.unloadTimer = setTimeout(() => {
+        this.unloadTimer = null;
+        if (this.page !== p || this.open) {
+          return;
+        }
+        if (this.deps.isInUse?.()) {
+          scheduleUnload();
+          return;
+        }
+        unload();
+      }, this.deps.unloadAfterMs ?? HTTP_PAGE_UNLOAD_MS);
+      (this.unloadTimer as { unref?: () => void }).unref?.();
+    };
+    scheduleUnload();
   }
 
   memoryBytes(): number | null {
@@ -635,6 +664,7 @@ export class GatewayChannelManager {
 
   private readonly channels = new Map<string, ElectronHttpChannel>();
   private readonly epochs = new Map<string, number>();
+  private readonly useCounts = new Map<string, number>();
 
   constructor(opts: GatewayChannelManagerOptions) {
     this.getSession = opts.getSession;
@@ -654,6 +684,27 @@ export class GatewayChannelManager {
 
   private bumpEpoch(accountId: string): void {
     this.epochs.set(accountId, this.epochFor(accountId) + 1);
+  }
+
+  useChannel(accountId: string): () => void {
+    this.useCounts.set(accountId, (this.useCounts.get(accountId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const next = (this.useCounts.get(accountId) ?? 0) - 1;
+      if (next <= 0) {
+        this.useCounts.delete(accountId);
+      } else {
+        this.useCounts.set(accountId, next);
+      }
+    };
+  }
+
+  isChannelInUse(accountId: string): boolean {
+    return (this.useCounts.get(accountId) ?? 0) > 0;
   }
 
   private async openPageForAccount(accountId: string): Promise<ChannelPage> {
@@ -692,16 +743,47 @@ export class GatewayChannelManager {
 
     let gone = false;
     let destroyedByCaller = false;
+    let closeRequested = false;
+    let destroyFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const destroyWindow = (): void => {
-      destroyedByCaller = true;
-      gone = true;
+    const clearDestroyFallback = (): void => {
+      if (destroyFallbackTimer) {
+        clearTimeout(destroyFallbackTimer);
+        destroyFallbackTimer = null;
+      }
+    };
+
+    const forceDestroy = (): void => {
+      clearDestroyFallback();
       try {
         if (!win.isDestroyed()) {
           win.destroy();
         }
       } catch {
         // Ignore teardown errors on already-destroyed windows.
+      }
+    };
+
+    const destroyWindow = (): void => {
+      destroyedByCaller = true;
+      gone = true;
+      if (closeRequested) {
+        return;
+      }
+      closeRequested = true;
+      try {
+        if (win.isDestroyed()) {
+          return;
+        }
+        win.once('closed', clearDestroyFallback);
+        destroyFallbackTimer = setTimeout(() => {
+          destroyFallbackTimer = null;
+          forceDestroy();
+        }, 500);
+        (destroyFallbackTimer as { unref?: () => void }).unref?.();
+        win.close();
+      } catch {
+        forceDestroy();
       }
     };
 
@@ -792,7 +874,8 @@ export class GatewayChannelManager {
         openPage: () => this.openPageForAccount(accountId),
         script: this.scriptLoader,
         unloadAfterMs: this.unloadAfterMs,
-        directAllowed: () => this.isDirectAllowed(accountId)
+        directAllowed: () => this.isDirectAllowed(accountId),
+        isInUse: () => this.isChannelInUse(accountId)
       });
       this.channels.set(accountId, channel);
     }

@@ -11,6 +11,8 @@ import {
   setState
 } from '../state.js';
 
+const SKILLS_DIR = 'workspace/custom-skills';
+
 const MD_TAB_PATHS = {
   identity: 'IDENTITY.md',
   soul: 'SOUL.md',
@@ -361,12 +363,22 @@ function openCreateEmployeeModal() {
         opt.textContent = 'No unassigned accounts available';
         accSel.appendChild(opt);
       } else {
+        let firstOpenId = '';
         for (const a of loose) {
           const opt = document.createElement('option');
           opt.value = a.id;
-          opt.textContent = `${a.name}${a.routeOpen ? '' : ' (Blocked)'}`;
+          if (!a.routeOpen) {
+            opt.disabled = true;
+            opt.textContent = `${a.name} (Blocked - connect VPN/proxy)`;
+          } else {
+            opt.textContent = a.name;
+            if (!firstOpenId) {
+              firstOpenId = a.id;
+            }
+          }
           accSel.appendChild(opt);
         }
+        accSel.value = firstOpenId;
       }
       accGroup.appendChild(makeFieldGroup('Source Account', accSel, 'wfCreateAccount'));
       body.appendChild(accGroup);
@@ -423,6 +435,10 @@ function openCreateEmployeeModal() {
         if (!accountId) {
           throw new Error('Select an unassigned account to adopt from.');
         }
+        const selectedAcc = getDeckAccounts().find((a) => a.id === accountId);
+        if (selectedAcc && !selectedAcc.routeOpen) {
+          throw new Error('Account route is blocked. Connect the VPN/proxy first.');
+        }
         created = await workforceApi.createEmployeeFromAccount({ ...payload, accountId });
       } else {
         created = await workforceApi.createEmployee(payload);
@@ -457,14 +473,28 @@ function openSwapAccountModal(emp, presetToAccountId = null) {
         opt.textContent = 'No available destination accounts';
         toSel.appendChild(opt);
       } else {
+        let firstOpenId = '';
         for (const a of candidates) {
           const opt = document.createElement('option');
           opt.value = a.id;
-          opt.textContent = `${a.name}${a.routeOpen ? '' : ' (Blocked)'}`;
+          if (!a.routeOpen) {
+            opt.disabled = true;
+            opt.textContent = `${a.name} (Blocked - connect VPN/proxy)`;
+          } else {
+            opt.textContent = a.name;
+            if (!firstOpenId) {
+              firstOpenId = a.id;
+            }
+          }
           toSel.appendChild(opt);
         }
-        if (presetToAccountId && candidates.some((c) => c.id === presetToAccountId)) {
+        if (
+          presetToAccountId &&
+          candidates.some((c) => c.id === presetToAccountId && c.routeOpen)
+        ) {
           toSel.value = presetToAccountId;
+        } else {
+          toSel.value = firstOpenId;
         }
       }
       body.appendChild(makeFieldGroup('Destination Account', toSel, 'wfSwapDest'));
@@ -537,6 +567,10 @@ function openSwapAccountModal(emp, presetToAccountId = null) {
       const mode = body.querySelector('#wfSwapMode')?.value || 'merge';
       if (!toAccountId) {
         throw new Error('Select a destination account.');
+      }
+      const selectedAcc = getDeckAccounts().find((a) => a.id === toAccountId);
+      if (selectedAcc && !selectedAcc.routeOpen) {
+        throw new Error('Account route is blocked. Connect the VPN/proxy first.');
       }
       const res = await workforceApi.swapAccount(emp.id, toAccountId, {
         mode,
@@ -723,6 +757,12 @@ function openFileEditorModal(emp, filePath, isNewSkill = false) {
         .readEmployeeFile(emp.id, filePath)
         .then((res) => {
           if (ctx.isClosed()) return;
+          if (res?.exists === false) {
+            contentEl.value = '';
+            contentEl.placeholder = 'File not created yet';
+            contentEl.disabled = false;
+            return;
+          }
           contentEl.value = decodeUtf8Base64(res.contentBase64);
           contentEl.disabled = false;
         })
@@ -749,7 +789,7 @@ function openFileEditorModal(emp, filePath, isNewSkill = false) {
         const skillDesc = body.querySelector('#wfSkillDesc')?.value?.trim() || '';
         const instructions = body.querySelector('#wfSkillBody')?.value || '';
         const md = `---\nname: ${skillName}\ndescription: ${skillDesc}\n---\n\n${instructions}\n`;
-        const targetPath = `skills/${slug}/SKILL.md`;
+        const targetPath = `${SKILLS_DIR}/${slug}/SKILL.md`;
         await workforceApi.writeEmployeeFile(emp.id, targetPath, encodeUtf8Base64(md));
         showToast(`Created ${targetPath}`, 'ok');
       } else {
@@ -1210,6 +1250,11 @@ async function ensureMarkdownLoaded(empId, filePath) {
   try {
     const res = await workforceApi.readEmployeeFile(empId, filePath);
     if (getState().workforceSelectedEmployeeId !== empId || getState().workforceEditorDirty) {
+      return;
+    }
+    if (res?.exists === false) {
+      editor.value = '';
+      if (statusEl) statusEl.textContent = 'File not created yet';
       return;
     }
     editor.value = decodeUtf8Base64(res.contentBase64);

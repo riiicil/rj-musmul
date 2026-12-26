@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -62,6 +63,10 @@ const {
   GatewayChannelManager,
   resolveGatewayPageScriptPath
 } = require('../../electron/dist/gateway/httpChannel.js');
+
+const {
+  HybridNetworkRouter
+} = require('../../electron/dist/network/hybridRouter.js');
 
 function fakeGateway(opts) {
   let server = null;
@@ -1256,4 +1261,372 @@ test('gatewayPage.iife.js bundle has no require() and installs complete __msg AP
     closedCode: null,
     errors: 0
   });
+});
+
+function createFakeBrowserWindowClass(options = {}) {
+  const created = [];
+  class FakeBrowserWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.destroyed = false;
+      this.closeCalls = 0;
+      this.destroyCalls = 0;
+      this.webContents = Object.assign(new EventEmitter(), {
+        setWebRTCIPHandlingPolicy: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        getOSProcessId: () => 1234,
+        executeJavaScript: async (code) => {
+          if (code.startsWith('typeof window.__msg')) return true;
+          if (code === 'location.origin') return 'https://muse.ai';
+          if (code.includes('__msg.connect(')) return { ok: true, vmState: null };
+          if (code.includes('__msg.close()')) return true;
+          return undefined;
+        }
+      });
+      created.push(this);
+    }
+    setMenu() {}
+    isDestroyed() {
+      return this.destroyed;
+    }
+    async loadURL() {}
+    close() {
+      this.closeCalls += 1;
+      if (options.emitClosedOnClose !== false) {
+        this.destroyed = true;
+        this.emit('closed');
+      }
+    }
+    destroy() {
+      this.destroyCalls += 1;
+      this.destroyed = true;
+      this.emit('closed');
+    }
+  }
+  return { FakeBrowserWindow, created };
+}
+
+test('GatewayChannelManager.useChannel refcounts idempotently, defers idle unload, and allows forced unloadPage', async () => {
+  const { FakeBrowserWindow, created } = createFakeBrowserWindowClass({ emitClosedOnClose: true });
+  const manager = new GatewayChannelManager({
+    getSession: () => ({ resolveProxy: async () => 'PROXY 10.0.0.1:8080' }),
+    prepareSession: () => undefined,
+    isRouteOpen: () => true,
+    isDirectAllowed: () => false,
+    scriptLoader: () => '',
+    unloadAfterMs: 30,
+    electronLoader: () => ({ BrowserWindow: FakeBrowserWindow, app: { getAppMetrics: () => [] } })
+  });
+
+  const ch = manager.channelFor('acc-ref');
+  assert.equal(manager.isChannelInUse('acc-ref'), false);
+  const rel1 = manager.useChannel('acc-ref');
+  const rel2 = manager.useChannel('acc-ref');
+  assert.equal(manager.isChannelInUse('acc-ref'), true);
+
+  await ch.connect();
+  assert.equal(created.length, 1);
+  assert.equal(ch.hasPage(), true);
+
+  ch.close();
+  await new Promise((r) => setTimeout(r, 85));
+  assert.equal(ch.hasPage(), true);
+  assert.equal(created[0].closeCalls, 0);
+
+  // Releasing rel1 twice only decrements once; rel2 still keeps the page alive.
+  rel1();
+  rel1();
+  assert.equal(manager.isChannelInUse('acc-ref'), true);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(ch.hasPage(), true);
+
+  // Releasing rel2 allows the rescheduled idle timer to unload the page.
+  rel2();
+  assert.equal(manager.isChannelInUse('acc-ref'), false);
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(ch.hasPage(), false);
+  assert.equal(created[0].closeCalls, 1);
+  assert.equal(created[0].destroyCalls, 0);
+
+  // Forced unloadPage: true unloads immediately even while useCount > 0.
+  const relForce = manager.useChannel('acc-ref');
+  assert.equal(manager.isChannelInUse('acc-ref'), true);
+  await ch.connect();
+  assert.equal(created.length, 2);
+  ch.close({ unloadPage: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ch.hasPage(), false);
+  assert.equal(created[1].closeCalls, 1);
+  relForce();
+  assert.equal(manager.isChannelInUse('acc-ref'), false);
+});
+
+test('ElectronHttpChannel.withFetchSlot cancels before wait and while queued without leaking slots', async () => {
+  let fileStartCalls = 0;
+  let live = 0;
+  let peak = 0;
+  let seq = 0;
+  const releaseHolders = new Map();
+
+  const ch = new ElectronHttpChannel({
+    openPage: async () => ({
+      eval: async (code) => {
+        if (code.startsWith('typeof window.__msg')) return true;
+        if (code === 'location.origin') return 'https://muse.ai';
+        if (code.includes('__msg.connect(')) return { ok: true, vmState: null };
+        if (code.includes('__msg.fileStart(')) {
+          fileStartCalls += 1;
+          live += 1;
+          peak = Math.max(peak, live);
+          const fid = `f${++seq}`;
+          return { fid, status: 200, contentType: 'text/plain', length: 3, reset: null };
+        }
+        if (code.includes('__msg.fileNext(')) {
+          const fid = /fileNext\("([^"]+)"/.exec(code)[1];
+          await new Promise((resolve) => {
+            releaseHolders.set(fid, resolve);
+          });
+          return { b64: Buffer.from([1, 2, 3]).toString('base64'), done: true, reset: null, timedOut: false };
+        }
+        if (code.includes('__msg.fileDone(')) {
+          live -= 1;
+          return true;
+        }
+        return undefined;
+      },
+      resolveProxy: async () => 'PROXY 10.0.0.1:8080',
+      memoryBytes: () => null,
+      destroy: () => undefined
+    }),
+    script: () => ''
+  });
+
+  await ch.connect();
+
+  // Aborted before waiting -> immediate ChannelError('cancelled') without calling fileStart.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    () => ch.fetchFile('/workspace/pre.txt', 100, preAborted.signal),
+    (err) => err instanceof ChannelError && err.reason === 'cancelled'
+  );
+  assert.equal(fileStartCalls, 0);
+
+  // Fill both parallel fetch slots (GW_FETCH_PARALLEL = 2).
+  const p1 = ch.fetchFile('/workspace/h1.txt', 100, new AbortController().signal);
+  const p2 = ch.fetchFile('/workspace/h2.txt', 100, new AbortController().signal);
+  while (releaseHolders.size < 2) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+
+  // Queue waiter 3 (will abort while queued) and waiter 4 (must proceed cleanly).
+  const q3Ctrl = new AbortController();
+  const p3 = ch.fetchFile('/workspace/q3.txt', 100, q3Ctrl.signal);
+  const p4 = ch.fetchFile('/workspace/q4.txt', 100, new AbortController().signal);
+  await new Promise((r) => setTimeout(r, 10));
+
+  q3Ctrl.abort();
+  await assert.rejects(
+    () => p3,
+    (err) => err instanceof ChannelError && err.reason === 'cancelled'
+  );
+
+  // Release holder 1 so waiter 4 gets the freed slot (q3 never ran fileStart).
+  releaseHolders.get('f1')();
+  while (!releaseHolders.has('f3')) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  releaseHolders.get('f2')();
+  releaseHolders.get('f3')();
+
+  const [r1, r2, r4] = await Promise.all([p1, p2, p4]);
+  assert.deepEqual([...r1.data], [1, 2, 3]);
+  assert.deepEqual([...r2.data], [1, 2, 3]);
+  assert.deepEqual([...r4.data], [1, 2, 3]);
+  assert.equal(fileStartCalls, 3);
+  assert.equal(peak, 2);
+  assert.equal(live, 0);
+});
+
+test('GatewayChannelManager prefers win.close() once and falls back to win.destroy() after 500ms if unclosed', async () => {
+  // Case 1: graceful close emits 'closed' -> destroy() is never called; double close is guarded.
+  {
+    const { FakeBrowserWindow, created } = createFakeBrowserWindowClass({ emitClosedOnClose: true });
+    const manager = new GatewayChannelManager({
+      getSession: () => ({ resolveProxy: async () => 'PROXY 10.0.0.1:8080' }),
+      prepareSession: () => undefined,
+      isRouteOpen: () => true,
+      isDirectAllowed: () => false,
+      scriptLoader: () => '',
+      electronLoader: () => ({ BrowserWindow: FakeBrowserWindow, app: { getAppMetrics: () => [] } })
+    });
+    const ch = manager.channelFor('acc-graceful');
+    await ch.connect();
+    ch.close({ unloadPage: true });
+    ch.close({ unloadPage: true });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(created[0].closeCalls, 1);
+    assert.equal(created[0].destroyCalls, 0);
+  }
+
+  // Case 2: hung close() never emits 'closed' -> fallback destroy() fires after 500ms.
+  {
+    const { FakeBrowserWindow, created } = createFakeBrowserWindowClass({ emitClosedOnClose: false });
+    const manager = new GatewayChannelManager({
+      getSession: () => ({ resolveProxy: async () => 'PROXY 10.0.0.1:8080' }),
+      prepareSession: () => undefined,
+      isRouteOpen: () => true,
+      isDirectAllowed: () => false,
+      scriptLoader: () => '',
+      electronLoader: () => ({ BrowserWindow: FakeBrowserWindow, app: { getAppMetrics: () => [] } })
+    });
+    const ch = manager.channelFor('acc-hung');
+    await ch.connect();
+    const start = Date.now();
+    ch.close({ unloadPage: true });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(created[0].closeCalls, 1);
+    assert.equal(created[0].destroyCalls, 0);
+    await new Promise((r) => setTimeout(r, 560));
+    assert.equal(created[0].closeCalls, 1);
+    assert.equal(created[0].destroyCalls, 1);
+    assert.ok(Date.now() - start >= 490);
+  }
+});
+
+test('HybridNetworkRouter.registerAccountSessionLocked serializes with setAccountMode without cancelling in-flight connect', async () => {
+  const createFakeForwarder = async () => ({
+    port: 49999,
+    proxyUrl: () => 'socks5://127.0.0.1:49999',
+    setMode: () => undefined,
+    close: async () => undefined
+  });
+  let releaseProbe = null;
+  const router = new HybridNetworkRouter({
+    sidecars: {
+      startWireproxy: async () => { throw new Error('unused'); },
+      startXray: async () => { throw new Error('unused'); },
+      startSsh: async () => { throw new Error('unused'); },
+      stopAll: async () => undefined
+    },
+    prober: {
+      probeDirectIp: async () => '1.2.3.4',
+      probeThroughForwarder: async () =>
+        new Promise((resolve) => {
+          releaseProbe = () => resolve('5.6.7.8');
+        })
+    },
+    createForwarder: createFakeForwarder,
+    probeRetryDelaysMs: []
+  });
+
+  // Case 1: setAccountMode waits for in-flight registerAccountSessionLocked to finish.
+  const events = [];
+  let releaseFirstPin = null;
+  let pinCall = 0;
+  const sess = {
+    setProxy: async (cfg) => {
+      const n = ++pinCall;
+      events.push(`setProxy:${n}:start:${cfg.proxyRules}`);
+      if (n === 1) {
+        await new Promise((resolve) => {
+          releaseFirstPin = resolve;
+        });
+      }
+      events.push(`setProxy:${n}:end:${cfg.proxyRules}`);
+    },
+    closeAllConnections: async () => {
+      events.push(`close:${pinCall}`);
+    }
+  };
+
+  let modeInDb = 'global_vpn';
+  const regP = router.registerAccountSessionLocked('a1', sess, () => {
+    events.push(`resolve:${modeInDb}`);
+    return modeInDb;
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  modeInDb = 'direct';
+  const modeP = router.setAccountMode('a1', 'direct');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(events, [
+    'resolve:global_vpn',
+    'setProxy:1:start:127.0.0.1:9'
+  ]);
+  releaseFirstPin();
+  await Promise.all([regP, modeP]);
+  assert.deepEqual(events, [
+    'resolve:global_vpn',
+    'setProxy:1:start:127.0.0.1:9',
+    'setProxy:1:end:127.0.0.1:9',
+    'close:1',
+    'setProxy:2:start:127.0.0.1:9',
+    'setProxy:2:end:127.0.0.1:9',
+    'close:2'
+  ]);
+
+  // Case 2: registerAccountSessionLocked waits for in-flight setAccountMode before reading resolveMode().
+  const events2 = [];
+  let releaseModePin = null;
+  let pinCall2 = 0;
+  const sess2 = {
+    setProxy: async (cfg) => {
+      const n = ++pinCall2;
+      events2.push(`setProxy:${n}:start:${cfg.proxyRules}`);
+      if (n === 2) {
+        await new Promise((resolve) => {
+          releaseModePin = resolve;
+        });
+      }
+      events2.push(`setProxy:${n}:end:${cfg.proxyRules}`);
+    },
+    closeAllConnections: async () => {
+      events2.push(`close:${pinCall2}`);
+    }
+  };
+  await router.registerAccountSession('a2', sess2, 'global_vpn');
+  events2.length = 0;
+  let dbMode2 = 'global_vpn';
+  const setMode2 = router.setAccountMode('a2', 'account_proxy');
+  await new Promise((r) => setTimeout(r, 10));
+  dbMode2 = 'account_proxy';
+  const reg2 = router.registerAccountSessionLocked('a2', sess2, () => {
+    events2.push(`resolve2:${dbMode2}`);
+    return dbMode2;
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(events2, ['setProxy:2:start:127.0.0.1:9']);
+  releaseModePin();
+  await Promise.all([setMode2, reg2]);
+  assert.deepEqual(events2, [
+    'setProxy:2:start:127.0.0.1:9',
+    'setProxy:2:end:127.0.0.1:9',
+    'close:2',
+    'resolve2:account_proxy',
+    'setProxy:3:start:127.0.0.1:9',
+    'setProxy:3:end:127.0.0.1:9',
+    'close:3'
+  ]);
+
+  // Case 3: registerAccountSessionLocked does NOT supersede an in-flight connectAccount().
+  const sess3 = {
+    setProxy: async () => undefined,
+    closeAllConnections: async () => undefined
+  };
+  const connectP = router.connectAccount('a3', {
+    kind: 'socks5',
+    profileId: 'p1',
+    label: 'Proxy 1',
+    host: '10.0.0.1',
+    port: 1080
+  });
+  while (!releaseProbe) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await router.registerAccountSessionLocked('a3', sess3, () => 'account_proxy');
+  releaseProbe();
+  const status = await connectP;
+  assert.equal(status.superseded, undefined);
+  assert.equal(status.phase, 'connected');
+  await router.shutdown();
 });

@@ -28,6 +28,8 @@ function createHarness() {
   const leases = new AccountLeaseCoordinator();
   const accounts = new Map();
   const channels = new Map();
+  const holdLog = [];
+  const channelRefs = new Map();
   let now = 1_700_000_000_000;
 
   const getChannel = (id) => {
@@ -45,9 +47,32 @@ function createHarness() {
     account: (id) => accounts.get(id) ?? null,
     files: (id, opts) => new MuseFiles(getChannel(id), { retryDelaysMs: [0, 0], wake: opts?.wake }),
     channelOpen: (id) => getChannel(id).isOpen(),
+    useChannel: (id) => {
+      channelRefs.set(id, (channelRefs.get(id) ?? 0) + 1);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const next = (channelRefs.get(id) ?? 1) - 1;
+        if (next <= 0) channelRefs.delete(id);
+        else channelRefs.set(id, next);
+      };
+    },
     hold: (id) => {
       const h = leases.holdForSwap(id, { label: 'swap' });
       return h ? { release: () => h.release(), signal: h.signal } : null;
+    },
+    holdEmployee: (id, label) => {
+      const h = leases.holdForEmployee(id, { label });
+      if (!h) return null;
+      holdLog.push({ phase: 'acquire', id, label });
+      return {
+        signal: h.signal,
+        release: () => {
+          holdLog.push({ phase: 'release', id, label });
+          h.release();
+        }
+      };
     },
     emit: () => undefined,
     log: () => undefined
@@ -58,6 +83,8 @@ function createHarness() {
     blobs,
     leases,
     accounts,
+    holdLog,
+    channelRefs,
     service,
     tickTime: (ms) => {
       now += ms;
@@ -94,19 +121,35 @@ test('previewSwap and 7-step verified swap work in merge and clean modes with Ac
     assert.equal(preview.deleted, 0);
     assert.equal(preview.matched, 1);
     assert.equal(preview.kept, 1);
+    assert.equal(h.leases.isBusy('a2'), false);
+    assert.equal(h.channelRefs.size, 0);
+    assert.deepEqual(
+      h.holdLog.map((e) => `${e.phase}:${e.id}:${e.label}`),
+      [
+        'acquire:a1:employee-adopt',
+        'release:a1:employee-adopt',
+        'acquire:a2:swap-preview',
+        'release:a2:swap-preview'
+      ]
+    );
 
-    // Hold a job on a2 -> swap must refuse while destination is busy
+    // Hold a job on a2 -> previewSwap and swap must refuse while destination is busy
     const busyJob = h.leases.holdForJob('a2', { label: 'busy-job' });
     assert.ok(busyJob);
+    await assert.rejects(() => h.service.previewSwap(emp.id, 'a2', 'merge'), /busy/i);
     await assert.rejects(() => h.service.swap(emp.id, 'a2', { mode: 'merge' }), /busy/i);
     busyJob.release();
 
-    // Merge swap succeeds and releases lease
+    // Merge swap succeeds (including inSwap doSync without self-deadlock) and releases lease
+    h.holdLog.length = 0;
     const sw1 = await h.service.swap(emp.id, 'a2', { mode: 'merge' });
     assert.equal(sw1.state, 'done');
     assert.equal(sw1.step, 7);
     assert.equal(h.service.get(emp.id).accountId, 'a2');
+    assert.equal(h.leases.isBusy('a1'), false);
     assert.equal(h.leases.isBusy('a2'), false);
+    assert.equal(h.channelRefs.size, 0);
+    assert.deepEqual(h.holdLog, []);
     assert.equal(fs2.text('IDENTITY.md'), 'Employee Identity');
     assert.equal(fs2.text('memory/emp.md'), 'Employee note');
     assert.equal(fs2.text('memory/extra.md'), 'Extra kept in merge');

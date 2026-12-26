@@ -10,7 +10,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | :---: | :--- | :--- | :---: |
 | **Phase 0** | `task/repo-bootstrap-governance` | Repo bootstrap, `.gitignore`, licenses, Raycast `DESIGN.md`, governance docs, Electron 45 shell, `node:sqlite`, `safeStorage` vault, spikes `S-01`/`S-04` | `[COMPLETE]` |
 | **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[COMPLETE]` |
-| **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), CTA/sleep/folder/modal polish (`2.1`), HUD/sync/launchers (`2.2`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway (`2.3`), AI Employees/Account Swap/Tasks (`2.4`), Studio Image 2 / Video 2 queue (`2.5`), Workforce & Studio UI (`2.6`) | `[IN_PROGRESS]` |
+| **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), CTA/sleep/folder/modal polish (`2.1`), HUD/sync/launchers (`2.2`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway (`2.3`), AI Employees/Account Swap/Tasks (`2.4`), Studio Image 2 / Video 2 queue (`2.5`), Workforce & Studio UI (`2.6`), lease/auto-connect/error/launcher hardening (`2.7`), Deck/Studio/Workforce UI polish (`2.8`) | `[IN_PROGRESS]` |
 | **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics | `[PLANNED]` |
 | **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio, E2EE Mobile Companion PWA Relay (`4.3` Supabase Room deferred to `0.2.x+`) | `[PLANNED]` |
 | **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, `verify_electron_fuses.mjs` gate, CDP smoke test, `v0.1.0` release | `[PLANNED]` |
@@ -125,10 +125,23 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Built `workforce/{studioRules,studioMedia,imageFitElectron,studioStore,studioCoordinator}.ts` (Image 2 / Video 2 queue, image fit <= 2 MiB, chunked `file_ref` uploads, no-ack reconcile, batches, cumulative video extend chains, OS Trash, local library with `RISKY_EXT` guard), replaced `TaskService` host stubs in `main.ts`, and wired `42` `studio:*` IPC methods & `'rjmm:studioChanged'`.
 - [x] Gate: `node --test tests/core/studio_coordinator.test.mjs` (`7/7`), `scripts/check.ps1` (`145/145` core, `10/10` frontend, `[CHECK_OK]`), CDP smoke `[PASS]`.
 
-#### Sub-Phase 2.6 — `feat(ui): build workforce and studio vanilla esm pages` `[COMPLETE]`
+#### Sub-Phase 2.6 — `feat(ui): build workforce and studio vanilla esm pages` `[COMPLETE]` (`8432a98`)
 - [x] Added safe read-only `app://rjmm/__media/{thumb,asset}/<id>` route in `electron/src/main.ts` with traversal guard, `dataDirPath` containment, safe media MIME whitelist, `no-store`, and `nosniff`.
 - [x] Added `Workforce` and `Studio` routes to the progressive left rail, idle-hidden `#hudQueuePill` in the HUD footer, Lucide icons, `gatewayApi`/`workforceApi`/`studioApi` wrappers in `ipc_bridge.js`, and built `frontend/pages/{workforce,studio}.js` plus Raycast Dark Precision styles.
-- [x] Gate: `node --test tests/frontend/*.test.mjs` (`12/12`), `scripts/check.ps1` (`145/145` core, `12/12` frontend, `127` emoji-scan files, `[CHECK_OK]`), headless CDP smoke (`--remote-debugging-port=9226`) `[PASS]` — awaiting `[OWNER CHECKPOINT 2]`.
+- [x] Gate: `node --test tests/frontend/*.test.mjs` (`12/12`), `scripts/check.ps1` (`145/145` core, `12/12` frontend, `127` emoji-scan files, `[CHECK_OK]`), headless CDP smoke (`--remote-debugging-port=9226`) `[PASS]`.
+
+#### Sub-Phase 2.7 — `fix(workforce): harden leases, auto-connect, errors, and launcher` `[COMPLETE]`
+- [x] Added fail-closed opt-in startup auto-connect (`electron/src/network/autoConnect.ts`, `auto_connect_route` + `last_global_profile_id`, `#setAutoConnectRoute` switch in Settings Network tab) gated after `cleanupOrphanSidecars()` and cleared on explicit Disconnect, matching delete, and `backup:import` (`P26B-01`).
+- [x] Distinguished `proxy_error` route-blocked errors in `looseReady()` and disabled/tagged blocked accounts in Workforce Create & Swap pickers (`P26B-02`).
+- [x] Wired shared channel refcount (`GatewayChannelManager.useChannel`, `StudioCoordinator.useChannel`, idle-unload deferral) and `EmployeeHost.holdEmployee` across `createFromAccount`, `previewSwap`, `doSync` (skipped when `inSwap`), `writeFile`, and `restore`; hardened `createFromAccount` (blobs pulled before `tx()` insert/account check, abort listener, `recover()` orphan blob sweep) (`P26B-03`, `P26B-04`).
+- [x] Made `stopWorkforceServices()` / `initWorkforceServices()` async and awaited before SQLite mutation/close in `backup:import` and `before-quit`; closed gateway channels on route changes, added `withFetchSlot` abort cleanup, ticked `employeeService` on reconnect, wired `diskFree` (`statfs`), locked `prepareSession` mode lookup (`registerAccountSessionLocked`), and preferred graceful `win.close()` with 500ms `win.destroy()` fallback (`P26B-05`, `P26B-06`).
+- [x] Added `EmployeeService.readFileOptional` returning `{ exists: false, path, size: 0, sha256: null, contentBase64: '' }` for missing files via `workforce:readEmployeeFile` and aligned new-skill writes to `workspace/custom-skills/${slug}/SKILL.md` (`P26B-07`, `P26B-08`).
+- [x] Extracted `scripts/lib_launcher.ps1` (`Test-ElectronBuildStale`, `Invoke-ElectronBuild`, `Invoke-OrphanSidecarCheck`, `Start-ElectronDirect`), updated `scripts/{app.ps1,dev.ps1}` to launch `electron.exe` directly without inner `pnpm ... dev`, and updated `scripts/app.bat` to forward `%*` and end with `exit /b %ERRORLEVEL%` (`P26B-09`, `P26B-10`).
+- [x] Gate: `scripts/check.ps1` (`158/158` core, `14/14` frontend, `130` emoji-scan files, `[CHECK_OK]`), launcher parse/CRLF/ASCII checks `[PASS]`, headless Electron CDP smoke (`--remote-debugging-port=9227`) `[PASS]`.
+
+#### Sub-Phase 2.8 — `fix(ui): polish deck rows, centered studio, workforce, and controls` `[PLANNED]`
+- [ ] Resolve `P26U-01`..`P26U-12` (Deck row card surface + chevron popover menu, centered Studio topbar & Composer parity, `CustomSelect` / switch wrappers across Workforce & Studio, header wrap & tab overflow, `Skills` vs `Memory` separation, `formatIpcError`, Delete lock, Adopt spinner, and pane fingerprinting).
+- [ ] Gate: Updated `tests/frontend/*.test.mjs` + `scripts/check.ps1` + live CDP check + `[OWNER CHECKPOINT 2]`.
 
 ---
 

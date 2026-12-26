@@ -348,3 +348,297 @@ test('detach and accountRemoved leave remote Muse files untouched', async () => 
     h.cleanup();
   }
 });
+
+test('looseReady rejects proxy_error with actionable route-blocked message', async () => {
+  const h = createHarness();
+  try {
+    h.accounts.set('acc-blocked', {
+      id: 'acc-blocked',
+      alias: 'Blocked',
+      state: 'proxy_error',
+      lastActiveAt: 1
+    });
+    h.accounts.set('acc-login', {
+      id: 'acc-login',
+      alias: 'Login',
+      state: 'needs_login',
+      lastActiveAt: 1
+    });
+    await assert.rejects(
+      () => h.service.createFromAccount({ name: 'BlockedEmp', accountId: 'acc-blocked' }),
+      (err) => {
+        assert.equal(err.code, 'account');
+        assert.equal(err.message, 'Account route is blocked. Connect the VPN/proxy first.');
+        return true;
+      }
+    );
+    await assert.rejects(
+      () => h.service.createFromAccount({ name: 'LoginEmp', accountId: 'acc-login' }),
+      (err) => {
+        assert.equal(err.code, 'account');
+        assert.equal(err.message, 'Destination account is not ready.');
+        return true;
+      }
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('holdEmployee and useChannel are acquired and released across adopt, sync, write, and restore', async () => {
+  FakeHttpChannel.museFs.clear();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rjmm-emp-hold-'));
+  const opened = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'bak'));
+  const store = new EmployeeStore(opened.db);
+  const blobs = new BlobStore(path.join(dir, 'employees'));
+  const accounts = new Map();
+  const channels = new Map();
+  const heldEvents = [];
+  const activeHolds = new Map();
+  const channelRefs = new Map();
+
+  const getChannel = (id) => {
+    let ch = channels.get(id);
+    if (!ch) {
+      ch = new FakeHttpChannel(id, {});
+      channels.set(id, ch);
+    }
+    return ch;
+  };
+
+  const service = new EmployeeService(store, blobs, {
+    now: () => 1_700_000_000_000,
+    accounts: () => [...accounts.values()],
+    account: (id) => accounts.get(id) ?? null,
+    files: (id, opts) => new MuseFiles(getChannel(id), { retryDelaysMs: [0, 0], wake: opts?.wake }),
+    channelOpen: (id) => getChannel(id).isOpen(),
+    useChannel: (id) => {
+      channelRefs.set(id, (channelRefs.get(id) ?? 0) + 1);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const next = (channelRefs.get(id) ?? 1) - 1;
+        if (next <= 0) channelRefs.delete(id);
+        else channelRefs.set(id, next);
+      };
+    },
+    hold: () => null,
+    holdEmployee: (id, label) => {
+      if (activeHolds.has(id)) return null;
+      const ac = new AbortController();
+      activeHolds.set(id, ac);
+      heldEvents.push({ phase: 'acquire', id, label });
+      return {
+        signal: ac.signal,
+        release: () => {
+          activeHolds.delete(id);
+          heldEvents.push({ phase: 'release', id, label });
+        }
+      };
+    },
+    emit: () => undefined,
+    log: () => undefined
+  });
+
+  try {
+    accounts.set('acc-h', { id: 'acc-h', alias: 'Held', state: 'ready', lastActiveAt: 1 });
+    FakeHttpChannel.fsOf('acc-h').seed('IDENTITY.md', '# Held\n');
+
+    const emp = await service.createFromAccount({ name: 'Holder', accountId: 'acc-h' });
+    const snapId = service.snapshots(emp.id)[0].id;
+    await service.sync(emp.id);
+    await service.writeFile(emp.id, 'memory/note.md', utf8('hello'));
+    await service.restore(emp.id, snapId);
+
+    assert.deepEqual(
+      heldEvents.map((e) => `${e.phase}:${e.label}`),
+      [
+        'acquire:employee-adopt',
+        'release:employee-adopt',
+        'acquire:employee-sync',
+        'release:employee-sync',
+        'acquire:employee-write',
+        'release:employee-write',
+        'acquire:employee-restore',
+        'release:employee-restore'
+      ]
+    );
+    assert.equal(activeHolds.size, 0);
+    assert.equal(channelRefs.size, 0);
+
+    // When holdEmployee returns null, adopt/sync/write/restore refuse with busy
+    activeHolds.set('acc-h', new AbortController());
+    await assert.rejects(() => service.sync(emp.id), (err) => err.code === 'busy');
+    await assert.rejects(
+      () => service.writeFile(emp.id, 'memory/blocked.md', utf8('nope')),
+      (err) => err.code === 'busy'
+    );
+    await assert.rejects(() => service.restore(emp.id, snapId), (err) => err.code === 'busy');
+    activeHolds.clear();
+  } finally {
+    service.stop();
+    opened.db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createFromAccount aborts cleanly on lease abort or deleted account with no ghost row or orphan blobs', async () => {
+  FakeHttpChannel.museFs.clear();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rjmm-emp-adopt-'));
+  const opened = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'bak'));
+  const store = new EmployeeStore(opened.db);
+  const blobs = new BlobStore(path.join(dir, 'employees'));
+  const accounts = new Map();
+  let holdController = null;
+  let onRead = null;
+
+  const service = new EmployeeService(store, blobs, {
+    now: () => 1_700_000_000_000,
+    accounts: () => [...accounts.values()],
+    account: (id) => accounts.get(id) ?? null,
+    files: () => ({
+      tree: async () => ({
+        files: [{ path: 'IDENTITY.md', size: 5, mtime: 1 }],
+        dirs: [],
+        keeps: [],
+        skipped: []
+      }),
+      readEach: async (paths, signal, cb) => {
+        for (const p of paths) {
+          onRead?.(p, signal);
+          if (signal.aborted) {
+            const err = new Error('Cancelled.');
+            err.name = 'MuseFilesError';
+            throw err;
+          }
+          cb(p, utf8('hello'));
+        }
+      }
+    }),
+    channelOpen: () => true,
+    hold: () => null,
+    holdEmployee: () => {
+      holdController = new AbortController();
+      return { signal: holdController.signal, release: () => undefined };
+    },
+    emit: () => undefined,
+    log: () => undefined
+  });
+
+  try {
+    // Case 1: lease abort signal fires mid-pullProfile
+    accounts.set('acc-1', { id: 'acc-1', alias: 'One', state: 'ready', lastActiveAt: 1 });
+    onRead = () => {
+      accounts.delete('acc-1');
+      holdController.abort();
+    };
+    await assert.rejects(() =>
+      service.createFromAccount({ name: 'Ghost1', accountId: 'acc-1' })
+    );
+    assert.equal(store.listEmployees().length, 0);
+    assert.deepEqual(blobs.listEmployeeIds(), []);
+
+    // Case 2: account disappears before final tx() commit
+    accounts.set('acc-2', { id: 'acc-2', alias: 'Two', state: 'ready', lastActiveAt: 1 });
+    onRead = () => {
+      accounts.delete('acc-2');
+    };
+    await assert.rejects(
+      () => service.createFromAccount({ name: 'Ghost2', accountId: 'acc-2' }),
+      (err) => {
+        assert.equal(err.code, 'not_found');
+        assert.equal(err.message, 'Account was deleted during adoption.');
+        return true;
+      }
+    );
+    assert.equal(store.listEmployees().length, 0);
+    assert.deepEqual(blobs.listEmployeeIds(), []);
+  } finally {
+    service.stop();
+    opened.db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('recover sweeps orphan blob directories while preserving blank and attached employees', async () => {
+  const h = createHarness();
+  try {
+    const blank = h.service.create({ name: 'Blank Emp' });
+    h.blobs.put(blank.id, utf8('blank blob'));
+
+    h.accounts.set('acc-a', { id: 'acc-a', alias: 'Attached', state: 'ready', lastActiveAt: 1 });
+    FakeHttpChannel.fsOf('acc-a').seed('IDENTITY.md', '# Attached\n');
+    const attached = await h.service.createFromAccount({ name: 'Attached Emp', accountId: 'acc-a' });
+
+    const orphanId = 'em_00000000-0000-0000-0000-00000000dead';
+    h.blobs.put(orphanId, utf8('orphan data'));
+    const strayDir = path.join(h.dir, 'employees', 'not-an-employee-dir');
+    fs.mkdirSync(strayDir, { recursive: true });
+
+    h.service.recover();
+
+    assert.equal(fs.existsSync(h.blobs.employeeDir(orphanId)), false);
+    assert.equal(fs.existsSync(h.blobs.employeeDir(blank.id)), true);
+    assert.equal(fs.existsSync(h.blobs.employeeDir(attached.id)), true);
+    assert.equal(fs.existsSync(strayDir), true);
+    assert.equal(h.service.get(blank.id).name, 'Blank Emp');
+    assert.equal(h.service.get(attached.id).accountId, 'acc-a');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('readFileOptional returns structured missing/existing results and validates paths and blobs', async () => {
+  const h = createHarness();
+  try {
+    const emp = h.service.create({ name: 'Optional Reader' });
+    await h.service.writeFile(emp.id, 'IDENTITY.md', utf8('# Reader\n'));
+
+    const missing = h.service.readFileOptional(emp.id, 'memory/missing.md');
+    assert.deepEqual(missing, {
+      exists: false,
+      path: 'memory/missing.md',
+      bytes: null,
+      sha256: null,
+      size: 0
+    });
+
+    const missingConfig = h.service.readFileOptional(emp.id, 'config/home.yaml');
+    assert.equal(missingConfig.exists, false);
+    assert.equal(missingConfig.path, 'config/home.yaml');
+
+    const present = h.service.readFileOptional(emp.id, 'IDENTITY.md');
+    assert.equal(present.exists, true);
+    assert.equal(present.path, 'IDENTITY.md');
+    assert.equal(present.bytes.toString('utf8'), '# Reader\n');
+    assert.equal(present.size, 9);
+    assert.equal(present.sha256, sha256Hex(utf8('# Reader\n')));
+
+    assert.throws(
+      () => h.service.readFileOptional('em_missing', 'IDENTITY.md'),
+      (err) => err.code === 'not_found'
+    );
+    assert.throws(
+      () => h.service.readFileOptional(emp.id, '../etc/passwd'),
+      (err) => err.code === 'invalid'
+    );
+    assert.throws(
+      () => h.service.readFileOptional(emp.id, ''),
+      (err) => err.code === 'invalid'
+    );
+    assert.throws(
+      () => h.service.readFileOptional(emp.id, 'workspace/user/private.txt'),
+      (err) => err.code === 'invalid'
+    );
+
+    // Missing blob bytes still throw even in readFileOptional
+    h.blobs.remove(emp.id, present.sha256);
+    assert.throws(
+      () => h.service.readFileOptional(emp.id, 'IDENTITY.md'),
+      (err) => err.code === 'invalid'
+    );
+  } finally {
+    h.cleanup();
+  }
+});

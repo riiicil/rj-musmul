@@ -179,6 +179,7 @@ export class HybridNetworkRouter {
   private readonly gates = new RouteGatePool();
   private readonly scopes = new Map<string, ScopeState>();
   private readonly accounts = new Map<string, AccountBinding>();
+  private readonly sessionLocks = new Map<string, Promise<unknown>>();
   private readonly listeners = new Set<(status: ScopeStatus) => void>();
   private readonly healthInFlight = new Set<string>();
   private shutdownRequested = false;
@@ -261,6 +262,29 @@ export class HybridNetworkRouter {
     }
     const single = this.accounts.get(scopeId);
     return single ? [single] : [];
+  }
+
+  private withSessionLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionLocks.get(accountId) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    this.sessionLocks.set(accountId, tail);
+    void tail.finally(() => {
+      if (this.sessionLocks.get(accountId) === tail) {
+        this.sessionLocks.delete(accountId);
+      }
+    });
+    return run;
+  }
+
+  private withScopeSessionLock<T>(scopeId: string, fn: () => Promise<T>): Promise<T> {
+    if (scopeId === GLOBAL_SCOPE_ID) {
+      return fn();
+    }
+    return this.withSessionLock(scopeId, fn);
   }
 
   private async pinSessions(bindings: AccountBinding[], config: SessionProxyConfig): Promise<void> {
@@ -358,12 +382,14 @@ export class HybridNetworkRouter {
   }
 
   async setAccountMode(accountId: string, mode: AccountRouteMode): Promise<void> {
-    const binding = this.accounts.get(accountId);
-    if (!binding) {
-      return;
-    }
-    binding.mode = mode;
-    await this.pinSessions([binding], this.configForBinding(binding));
+    await this.withSessionLock(accountId, async () => {
+      const binding = this.accounts.get(accountId);
+      if (!binding) {
+        return;
+      }
+      binding.mode = mode;
+      await this.pinSessions([binding], this.configForBinding(binding));
+    });
   }
 
   /**
@@ -375,9 +401,28 @@ export class HybridNetworkRouter {
     session: SessionProxyAdapter,
     mode: AccountRouteMode
   ): Promise<void> {
-    const binding: AccountBinding = { accountId, session, mode };
-    this.accounts.set(accountId, binding);
-    await this.pinSessions([binding], this.configForBinding(binding));
+    await this.withSessionLock(accountId, async () => {
+      const binding: AccountBinding = { accountId, session, mode };
+      this.accounts.set(accountId, binding);
+      await this.pinSessions([binding], this.configForBinding(binding));
+    });
+  }
+
+  /**
+   * Serializes resolving the account route mode and pinning its session under a
+   * per-account lock without bumping RouteGate generations or cancelling connects.
+   */
+  async registerAccountSessionLocked(
+    accountId: string,
+    session: SessionProxyAdapter,
+    resolveMode: () => AccountRouteMode
+  ): Promise<void> {
+    await this.withSessionLock(accountId, async () => {
+      const mode = resolveMode();
+      const binding: AccountBinding = { accountId, session, mode };
+      this.accounts.set(accountId, binding);
+      await this.pinSessions([binding], this.configForBinding(binding));
+    });
   }
 
   async connectGlobal(profile: NetworkProfileSpec): Promise<ScopeStatus> {
@@ -400,10 +445,6 @@ export class HybridNetworkRouter {
       () => (this.shutdownRequested ? null : true),
       async () => {
         this.cancelScopeInFlight(state);
-        const binding = this.accounts.get(accountId);
-        if (binding) {
-          binding.mode = 'direct';
-        }
         state.machine.apply('begin_direct');
         state.label = 'Direct (Opt-In)';
         state.kind = 'direct';
@@ -419,8 +460,14 @@ export class HybridNetworkRouter {
           await oldSidecar.stop();
         }
         const fwd = await this.ensureForwarder(state);
-        fwd.setMode({ kind: 'blocked' });
-        await this.pinSessions(this.affectedBindings(accountId), deadEndConfig());
+        await this.withSessionLock(accountId, async () => {
+          const binding = this.accounts.get(accountId);
+          if (binding) {
+            binding.mode = 'direct';
+          }
+          fwd.setMode({ kind: 'blocked' });
+          await this.pinSessions(this.affectedBindings(accountId), deadEndConfig());
+        });
         this.emit(state);
       }
     );
@@ -430,8 +477,10 @@ export class HybridNetworkRouter {
 
     const applied = await gate.runIfCurrentAsync(req.generation, async () => {
       const fwd = await this.ensureForwarder(state);
-      fwd.setMode({ kind: 'direct' });
-      await this.pinSessions(this.affectedBindings(accountId), directConfig());
+      await this.withSessionLock(accountId, async () => {
+        fwd.setMode({ kind: 'direct' });
+        await this.pinSessions(this.affectedBindings(accountId), directConfig());
+      });
       state.machine.apply('direct_ready');
       this.emit(state);
       return true;
@@ -518,7 +567,9 @@ export class HybridNetworkRouter {
     state.exitIp = null;
     state.error = message;
     state.machine.apply('failed');
-    await this.pinSessions(this.affectedBindings(state.scopeId), deadEndConfig());
+    await this.withScopeSessionLock(state.scopeId, async () => {
+      await this.pinSessions(this.affectedBindings(state.scopeId), deadEndConfig());
+    });
     this.emit(state);
   }
 
@@ -538,12 +589,6 @@ export class HybridNetworkRouter {
       async (chosen) => {
         this.cancelScopeInFlight(state);
         state.activeAbort = abortController;
-        if (opts?.setBindingMode) {
-          const binding = this.accounts.get(scopeId);
-          if (binding) {
-            binding.mode = opts.setBindingMode;
-          }
-        }
         state.machine.apply('begin_connect');
         state.label = chosen.label;
         state.kind = chosen.kind;
@@ -554,8 +599,16 @@ export class HybridNetworkRouter {
         state.health.reset();
         state.reverify.reset();
         const fwd = await this.ensureForwarder(state);
-        fwd.setMode({ kind: 'blocked' });
-        await this.pinSessions(this.affectedBindings(scopeId), deadEndConfig());
+        await this.withScopeSessionLock(scopeId, async () => {
+          if (opts?.setBindingMode) {
+            const binding = this.accounts.get(scopeId);
+            if (binding) {
+              binding.mode = opts.setBindingMode;
+            }
+          }
+          fwd.setMode({ kind: 'blocked' });
+          await this.pinSessions(this.affectedBindings(scopeId), deadEndConfig());
+        });
         if (state.sidecar) {
           const oldSidecar = state.sidecar;
           state.sidecar = null;
@@ -661,7 +714,9 @@ export class HybridNetworkRouter {
       }
 
       try {
-        await this.pinSessions(this.affectedBindings(scopeId), forwarderConfig(fwd.port));
+        await this.withScopeSessionLock(scopeId, async () => {
+          await this.pinSessions(this.affectedBindings(scopeId), forwarderConfig(fwd.port));
+        });
       } catch (err) {
         await this.failScope(
           state,
@@ -716,7 +771,9 @@ export class HybridNetworkRouter {
         state.health.reset();
         state.reverify.reset();
         state.machine.apply('failed');
-        await this.pinSessions(this.affectedBindings(scopeId), deadEndConfig());
+        await this.withScopeSessionLock(scopeId, async () => {
+          await this.pinSessions(this.affectedBindings(scopeId), deadEndConfig());
+        });
         this.emit(state);
       }
     );

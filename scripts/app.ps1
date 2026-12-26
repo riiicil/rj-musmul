@@ -2,18 +2,27 @@
 .SYNOPSIS
     Single-window foreground desktop launcher for RJ Musmul.
 .DESCRIPTION
-    Launches the hardened Electron 45 desktop shell in the foreground using
-    @rj-musmul/electron dev (pure Node 22+ TypeScript Main Process and zero-build
-    Vanilla ESM frontend).
+    Builds @rj-musmul/electron only when build outputs are missing or stale
+    (unless -SkipBuild / -SkipBuildCheck is specified), then launches the
+    hardened Electron 45 desktop shell directly without an intermediate shell.
+.PARAMETER SkipBuild
+    Skip the staleness check and build step and launch electron/dist/main.js directly.
 .EXAMPLE
     .\scripts\app.ps1
+    .\scripts\app.ps1 -SkipBuild
 #>
+param(
+    [Alias('SkipBuildCheck')]
+    [switch]$SkipBuild
+)
 
 $ErrorActionPreference = 'Stop'
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-Set-Location $RepoRoot
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+Set-Location -LiteralPath $RepoRoot
 Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+
+. (Join-Path $PSScriptRoot 'lib_launcher.ps1')
 
 try {
     $Host.UI.RawUI.WindowTitle = 'RJ Musmul - App Launcher'
@@ -29,66 +38,46 @@ if (-not (Get-Command 'node' -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-if (-not (Get-Command 'pnpm' -ErrorAction SilentlyContinue)) {
-    Write-Host '[ERROR] Required command "pnpm" not found on PATH. Enable Corepack or install pnpm.' -ForegroundColor Red
-    exit 1
-}
-
 $NodeModulesPath = Join-Path $RepoRoot 'node_modules'
-if (-not (Test-Path -Path $NodeModulesPath -PathType Container)) {
+if (-not (Test-Path -LiteralPath $NodeModulesPath -PathType Container)) {
     Write-Host '[ERROR] node_modules directory not found. Run "pnpm install" from the repo root first.' -ForegroundColor Red
     exit 1
 }
 
 $WireproxyPath = Join-Path $RepoRoot 'electron\resources\tools\wireproxy.exe'
-if (-not (Test-Path -Path $WireproxyPath -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath $WireproxyPath -PathType Leaf)) {
     Write-Host "[WARN] Missing electron\resources\tools\wireproxy.exe. Run 'node scripts/fetch-wireproxy.mjs' to fetch it." -ForegroundColor Yellow
 }
 
+$ElectronExe = Join-Path $RepoRoot 'electron\node_modules\electron\dist\electron.exe'
+$MainJs = Join-Path $RepoRoot 'electron\dist\main.js'
 $ToolsRoot = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA '.rjmusmul\tools' } else { '' }
 $exitCode = 0
 
-Write-Host '[LAUNCH] Starting RJ Musmul Electron shell...' -ForegroundColor Cyan
-Write-Host '-----------------------------------------' -ForegroundColor DarkCyan
-
 try {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $global:LASTEXITCODE = 0
-    try {
-        & pnpm --filter @rj-musmul/electron dev
-        $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-    } finally {
-        $ErrorActionPreference = $prevEap
+    if (-not $SkipBuild) {
+        if (Test-ElectronBuildStale -RepoRoot $RepoRoot) {
+            if (-not (Get-Command 'pnpm' -ErrorAction SilentlyContinue)) {
+                Write-Host '[ERROR] Electron build is missing or stale and required command "pnpm" was not found on PATH. Enable Corepack or install pnpm.' -ForegroundColor Red
+                $exitCode = 1
+            } else {
+                $exitCode = Invoke-ElectronBuild -RepoRoot $RepoRoot
+                if ($exitCode -ne 0) {
+                    Write-Host "[ERROR] Electron build failed (exit code $exitCode)." -ForegroundColor Red
+                }
+            }
+        } else {
+            Write-Host '[BUILD] Electron build is up to date; skipping rebuild.' -ForegroundColor Gray
+        }
+    }
+
+    if ($exitCode -eq 0) {
+        Write-Host '[LAUNCH] Starting RJ Musmul Electron shell...' -ForegroundColor Cyan
+        Write-Host '-----------------------------------------' -ForegroundColor DarkCyan
+        $exitCode = Start-ElectronDirect -ElectronExe $ElectronExe -MainJs $MainJs
     }
 } finally {
-    $orphanList = @()
-    $repoPrefix = $RepoRoot.TrimEnd('\') + '\'
-    $toolsPrefix = if (-not [string]::IsNullOrWhiteSpace($ToolsRoot)) { $ToolsRoot.TrimEnd('\') + '\' } else { $null }
-    $sidecarProcs = @(Get-Process -Name 'wireproxy', 'xray' -ErrorAction SilentlyContinue)
-
-    foreach ($proc in $sidecarProcs) {
-        if ($null -eq $proc) { continue }
-        $procPath = $null
-        try {
-            $procPath = $proc.Path
-        } catch {
-            $procPath = $null
-        }
-        if ([string]::IsNullOrWhiteSpace($procPath)) { continue }
-        $normalizedPath = $procPath.Replace('/', '\')
-        $inRepo = $normalizedPath.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)
-        $inTools = ($null -ne $toolsPrefix) -and $normalizedPath.StartsWith($toolsPrefix, [System.StringComparison]::OrdinalIgnoreCase)
-        if ($inRepo -or $inTools) {
-            $orphanList += "$($proc.Name) (PID $($proc.Id))"
-        }
-    }
-
-    if ($orphanList.Count -gt 0) {
-        Write-Host ("[WARN] Orphaned sidecar process(es) still running: " + ($orphanList -join ', ')) -ForegroundColor Yellow
-    } else {
-        Write-Host '[EXIT] No orphaned wireproxy/xray processes detected.' -ForegroundColor Gray
-    }
+    Invoke-OrphanSidecarCheck -RepoRoot $RepoRoot -ToolsRoot $ToolsRoot
     Write-Host "[EXIT] RJ Musmul launcher exited (code $exitCode)." -ForegroundColor Cyan
 }
 

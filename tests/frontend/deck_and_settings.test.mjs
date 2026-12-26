@@ -16,6 +16,8 @@ function makeFullMockBridge() {
   let savedSettings = {
     globalHotkey: 'ctrl+alt+v',
     autoSleepMinutes: 30,
+    autoConnectRoute: false,
+    lastGlobalProfileId: null,
     defaultIsolation: {
       timezoneMode: 'auto',
       customTimezone: 'Asia/Singapore',
@@ -1461,4 +1463,48 @@ test('2.2 live route card behind overlay and scoped push refreshes', async () =>
     globalThis.rjMusmul.settings.get = origGetSettings;
     globalThis.rjMusmul.getAppStatus = origGetStatus;
   }
+});
+
+test('2.7 auto-connect toggle calls updateSettings immediately and reverts on error', async () => {
+  const { doc, getSavedSettings } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+  setState({ settingsTab: 'network' });
+  navigateTo('settings');
+
+  const chk = doc.getElementById('setAutoConnectRoute');
+  assert.ok(chk, 'Expected #setAutoConnectRoute switch in Network tab');
+  assert.equal(chk.checked, false);
+
+  const origUpdate = globalThis.rjMusmul.settings.update;
+  const patches = [];
+  globalThis.rjMusmul.settings.update = async (patch) => {
+    patches.push(patch);
+    return origUpdate(patch);
+  };
+  try {
+    chk.checked = true;
+    chk.dispatchEvent({ type: 'change' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(patches, [{ autoConnectRoute: true }]);
+    assert.equal(getSavedSettings().autoConnectRoute, true);
+    assert.equal(getState().settingsData.autoConnectRoute, true);
+
+    globalThis.rjMusmul.settings.update = async () => {
+      throw new Error('disk full');
+    };
+    chk.checked = false;
+    chk.dispatchEvent({ type: 'change' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(chk.checked, true);
+    assert.equal(chk.disabled, false);
+    assert.ok(doc.getElementById('toastRegion').textContent.includes('disk full'));
+  } finally {
+    globalThis.rjMusmul.settings.update = origUpdate;
+  }
+  navigateTo('deck');
 });

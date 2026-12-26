@@ -47,6 +47,8 @@ function parseJson<T>(v: unknown, fallback: T): T {
 }
 
 export interface NewEmployee {
+  /** Optional pre-allocated ID (from `newEmployeeId()`); used so blobs can be stored before the row exists. */
+  id?: string;
   name: string;
   handle: string;
   description?: string;
@@ -312,8 +314,12 @@ export class EmployeeStore {
     );
   }
 
+  newEmployeeId(): string {
+    return `${EMPLOYEE_ID_PREFIX}${randomUUID()}`;
+  }
+
   insertEmployee(e: NewEmployee, now: number): Employee {
-    const id = `${EMPLOYEE_ID_PREFIX}${randomUUID()}`;
+    const id = e.id ?? this.newEmployeeId();
     this.db
       .prepare(
         `INSERT INTO employees(id,name,name_key,handle,description,avatar,account_id,swap_mode,auto_swap,skipped,created_at,updated_at,rev)

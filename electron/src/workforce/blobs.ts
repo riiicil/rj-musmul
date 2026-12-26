@@ -114,6 +114,34 @@ export class BlobStore {
     return removed;
   }
 
+  /** Lists employee blob directories that look like valid employee IDs; ignores anything else. */
+  listEmployeeIds(): string[] {
+    try {
+      return fs
+        .readdirSync(this.root, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && ID_RE.test(d.name))
+        .map((d) => d.name)
+        .sort();
+    } catch {
+      return [];
+    }
+  }
+
+  /** Removes employee blob directories that have no matching employee row. Returns how many were removed. */
+  sweepOrphans(validIds: ReadonlySet<string>): number {
+    let removed = 0;
+    for (const id of this.listEmployeeIds()) {
+      if (validIds.has(id)) continue;
+      try {
+        this.removeEmployee(id);
+        removed += 1;
+      } catch {
+        // Best effort; a locked folder is retried on the next start.
+      }
+    }
+    return removed;
+  }
+
   removeEmployee(employeeId: string): void {
     fs.rmSync(this.employeeDir(employeeId), { recursive: true, force: true });
   }

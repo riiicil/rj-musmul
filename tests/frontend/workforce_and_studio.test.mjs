@@ -714,7 +714,7 @@ test('Workforce page renders employees, guards dirty markdown on push, edits ski
   doc.getElementById('wfSkillBody').value = 'Be concise.';
   doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
   await flush();
-  assert.equal(calls.writeEmployeeFile[1].filePath, 'skills/launch-copy/SKILL.md');
+  assert.equal(calls.writeEmployeeFile[1].filePath, 'workspace/custom-skills/launch-copy/SKILL.md');
 
   // Backups pane: retry failed swap
   doc.querySelector('[data-wf-tab="backups"]').dispatchEvent({ type: 'click' });
@@ -855,4 +855,109 @@ test('Studio page handles 5 tabs, composer, queue actions, batches, chains, libr
   assert.equal(getState().studioTab, 'composer');
   assert.equal(getState().studioComposerMode, 'reference');
   assert.deepEqual(calls.referenceFromAsset, ['ast-img-1']);
+});
+
+test('2.7 Workforce guards blocked accounts in pickers and handles missing employee files without errors', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { setState } = await import('../../frontend/state.js');
+
+  const blockedAccounts = [
+    { id: 'acc-b1', name: '@blocked-one', routeMode: 'global_vpn', routeOpen: false, sleeping: false, pinned: false, radarStatus: 'idle', active: false, awake: false },
+    { id: 'acc-o1', name: '@open-one', routeMode: 'global_vpn', routeOpen: true, sleeping: false, pinned: false, radarStatus: 'idle', active: false, awake: false }
+  ];
+  const origDeckSnap = globalThis.rjMusmul.deck.getSnapshot;
+  const origReadFile = globalThis.rjMusmul.workforce.readEmployeeFile;
+  globalThis.rjMusmul.deck.getSnapshot = async () => ({
+    ...(await origDeckSnap()),
+    accounts: blockedAccounts
+  });
+  globalThis.rjMusmul.workforce.readEmployeeFile = async (_id, filePath) => ({
+    exists: false,
+    path: filePath,
+    size: 0,
+    sha256: null,
+    contentBase64: ''
+  });
+
+  try {
+    await bootstrapApp();
+    await flush();
+    navigateTo('workforce');
+    await flush();
+
+    // Missing markdown file displays clean empty status and no error toast
+    doc.querySelector('[data-wf-tab="memory"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(doc.getElementById('wfMarkdownEditor').value, '');
+    assert.equal(doc.getElementById('wfEditorStatus').textContent, 'File not created yet');
+    assert.equal(doc.getElementById('toastRegion').textContent.trim(), '');
+
+    // Create Employee (Adopt mode) disables blocked account and selects first open account
+    doc.getElementById('wfCreateBtn').dispatchEvent({ type: 'click' });
+    doc.querySelector('[data-wf-create-mode="adopt"]').dispatchEvent({ type: 'click' });
+    const createSel = doc.getElementById('wfCreateAccount');
+    const createOpts = createSel.querySelectorAll('option');
+    const blockedCreateOpt = createOpts.find((o) => o.value === 'acc-b1');
+    assert.equal(blockedCreateOpt.disabled, true);
+    assert.equal(blockedCreateOpt.textContent, '@blocked-one (Blocked - connect VPN/proxy)');
+    assert.equal(createSel.value, 'acc-o1');
+
+    // Guard onSubmit rejects blocked account even if forced onto select
+    doc.getElementById('wfCreateName').value = 'Blocked Adopt';
+    createSel.value = 'acc-b1';
+    doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.ok(doc.body.textContent.includes('Account route is blocked. Connect the VPN/proxy first.'));
+    doc.querySelector('.rc-modal [data-action="cancel"]').dispatchEvent({ type: 'click' });
+    await flush();
+
+    // Swap Account modal disables blocked account and defaults to first open account
+    setState({
+      deckSnapshot: {
+        accounts: blockedAccounts,
+        activeAccountId: 'acc-b1',
+        navigation: null,
+        folders: [],
+        projects: [],
+        pendingDecisions: [],
+        autoApproveLogs: [],
+        autoApproveConfig: null,
+        sideChatActive: false,
+        routeGlobal: { phase: 'off', label: 'Blocked' },
+        routeAccounts: {},
+        routeHud: { globalPhase: 'off', globalLabel: 'Blocked' },
+        profiles: []
+      }
+    });
+    doc.getElementById('wfSwapBtn').dispatchEvent({ type: 'click' });
+    const swapSel = doc.getElementById('wfSwapDest');
+    const blockedSwapOpt = swapSel.querySelectorAll('option').find((o) => o.value === 'acc-b1');
+    assert.equal(blockedSwapOpt.disabled, true);
+    assert.equal(blockedSwapOpt.textContent, '@blocked-one (Blocked - connect VPN/proxy)');
+    assert.equal(swapSel.value, 'acc-o1');
+
+    swapSel.value = 'acc-b1';
+    doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.ok(doc.body.textContent.includes('Account route is blocked. Connect the VPN/proxy first.'));
+    doc.querySelector('.rc-modal [data-action="cancel"]').dispatchEvent({ type: 'click' });
+    await flush();
+
+    // File editor modal also handles { exists: false } cleanly
+    doc.querySelector('[data-wf-tab="skills"]').dispatchEvent({ type: 'click' });
+    await flush();
+    const editSkillBtn = doc.querySelectorAll('#wfTabBody button').find((b) => b.textContent === 'Edit SKILL.md');
+    editSkillBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const modalTa = doc.getElementById('wfModalFileText');
+    assert.equal(modalTa.value, '');
+    assert.equal(modalTa.disabled, false);
+    assert.equal(modalTa.placeholder, 'File not created yet');
+    doc.querySelector('.rc-modal [data-action="cancel"]').dispatchEvent({ type: 'click' });
+  } finally {
+    globalThis.rjMusmul.deck.getSnapshot = origDeckSnap;
+    globalThis.rjMusmul.workforce.readEmployeeFile = origReadFile;
+  }
 });

@@ -190,6 +190,7 @@ export interface EmployeeHost {
   channelOpen(accountId: string): boolean;
   useChannel?(accountId: string): () => void;
   hold(accountId: string): { release(): void; signal: AbortSignal } | null;
+  holdEmployee?(accountId: string, label?: string): { release(): void; signal: AbortSignal } | null;
   emit(type: string, payload: unknown): void;
   notify?(n: { kind: 'info'; title: string; body: string; route: string }): void;
   log(
@@ -356,6 +357,16 @@ export class EmployeeService {
       if (this.chains.get(id) === tail) this.chains.delete(id);
     });
     return next;
+  }
+
+  private holdOp(
+    accountId: string,
+    label: string
+  ): { release(): void; signal: AbortSignal } | null {
+    if (!this.host.holdEmployee) return null;
+    const held = this.host.holdEmployee(accountId, label);
+    if (!held) throw new WorkforceCommandError(DEST_BUSY, 'busy');
+    return held;
   }
 
   private working(id: string): boolean {
@@ -547,6 +558,32 @@ export class EmployeeService {
     }
   }
 
+  readFileOptional(
+    id: string,
+    filePath: string
+  ):
+    | { exists: true; path: string; bytes: Buffer; sha256: string; size: number }
+    | { exists: false; path: string; bytes: null; sha256: null; size: 0 } {
+    this.must(id);
+    const c = checkProfileOp('read', filePath);
+    if (!c.ok) throw new WorkforceCommandError(c.reason, 'invalid');
+    const f = this.store.getFile(id, c.path);
+    if (!f) {
+      return { exists: false, path: c.path, bytes: null, sha256: null, size: 0 };
+    }
+    try {
+      return {
+        exists: true,
+        path: f.path,
+        bytes: this.bytesOf(id, f),
+        sha256: f.sha256,
+        size: f.size
+      };
+    } catch (e) {
+      throw asCommand(e);
+    }
+  }
+
   skills(id: string) {
     this.must(id);
     const files = new Map(this.store.listFiles(id).map((f) => [f.path, f]));
@@ -664,28 +701,43 @@ export class EmployeeService {
     const c = this.checked(input, null);
     const acc = this.looseReady(input.accountId, null);
     if (this.destBusy.has(acc.id)) throw new WorkforceCommandError(DEST_BUSY, 'busy');
+    const held = this.holdOp(acc.id, 'employee-adopt');
     this.destBusy.add(acc.id);
-    const e = this.store.insertEmployee(
-      {
-        name: c.name!,
-        handle: c.handle!,
-        description: c.description,
-        avatar: c.avatar,
-        swapMode: c.swapMode,
-        autoSwap: c.autoSwap
-      },
-      this.now()
-    );
+    const empId = this.store.newEmployeeId();
     const s = this.signal();
+    const onGone = (): void => s.abort();
+    if (held) {
+      held.signal.addEventListener('abort', onGone, { once: true });
+      if (held.signal.aborted) s.abort();
+    }
     const release = this.host.useChannel?.(acc.id);
     try {
-      const pulled = await pullProfile(this.host.files(acc.id), this.blobs, e.id, [], s.signal);
+      const pulled = await pullProfile(this.host.files(acc.id), this.blobs, empId, [], s.signal);
       const now = this.now();
       this.store.tx(() => {
-        this.store.replaceFiles(e.id, pulled.entries);
+        if (!this.host.account(acc.id)) {
+          throw new WorkforceCommandError('Account was deleted during adoption.', 'not_found');
+        }
+        if (s.signal.aborted) {
+          throw new WorkforceCommandError('Cancelled.', 'cancelled');
+        }
+        this.store.insertEmployee(
+          {
+            id: empId,
+            name: c.name!,
+            handle: c.handle!,
+            description: c.description,
+            avatar: c.avatar,
+            accountId: acc.id,
+            swapMode: c.swapMode,
+            autoSwap: c.autoSwap
+          },
+          now
+        );
+        this.store.replaceFiles(empId, pulled.entries);
         this.store.insertSnapshot(
           {
-            employeeId: e.id,
+            employeeId: empId,
             reason: SNAPSHOT_REASON.adopted,
             accountId: acc.id,
             accountAlias: acc.alias,
@@ -694,22 +746,23 @@ export class EmployeeService {
           now
         );
         this.store.updateEmployee(
-          e.id,
+          empId,
           { accountId: acc.id, syncedAt: now, skipped: pulled.skipped },
           now
         );
       });
     } catch (err) {
-      this.store.deleteEmployee(e.id);
-      this.blobs.removeEmployee(e.id);
+      this.blobs.removeEmployee(empId);
       throw asCommand(err);
     } finally {
+      if (held) held.signal.removeEventListener('abort', onGone);
       release?.();
+      held?.release();
       s.done();
       this.destBusy.delete(acc.id);
     }
-    this.changed(e.id);
-    return this.get(e.id);
+    this.changed(empId);
+    return this.get(empId);
   }
 
   update(id: string, input: EmployeeUpdate): EmployeeView {
@@ -844,13 +897,19 @@ export class EmployeeService {
   private async doSync(
     id: string,
     reason: string,
-    opts: { wake?: boolean; snapshot?: 'auto' | 'always' | 'never' }
+    opts: { wake?: boolean; snapshot?: 'auto' | 'always' | 'never'; inSwap?: boolean }
   ): Promise<SyncResult> {
     const e = this.must(id);
     if (!e.accountId) throw new WorkforceCommandError(NO_ACCOUNT, 'no_account');
     const acc = this.host.account(e.accountId);
+    const held = opts.inSwap ? null : this.holdOp(e.accountId, 'employee-sync');
     this.lastAttempt.set(id, this.now());
     const s = this.signal();
+    const onGone = (): void => s.abort();
+    if (held) {
+      held.signal.addEventListener('abort', onGone, { once: true });
+      if (held.signal.aborted) s.abort();
+    }
     const release = this.host.useChannel?.(e.accountId);
     try {
       const before = this.store.listFiles(id);
@@ -921,7 +980,9 @@ export class EmployeeService {
       }
       throw asCommand(err);
     } finally {
+      if (held) held.signal.removeEventListener('abort', onGone);
       release?.();
+      held?.release();
       s.done();
     }
   }
@@ -956,7 +1017,13 @@ export class EmployeeService {
         throw new WorkforceCommandError('Employee is currently swapping accounts.', 'busy');
       }
       if (cur.accountId) {
+        const held = this.holdOp(cur.accountId, 'employee-write');
         const s = this.signal();
+        const onGone = (): void => s.abort();
+        if (held) {
+          held.signal.addEventListener('abort', onGone, { once: true });
+          if (held.signal.aborted) s.abort();
+        }
         const release = this.host.useChannel?.(cur.accountId);
         try {
           const files = this.host.files(cur.accountId);
@@ -969,7 +1036,9 @@ export class EmployeeService {
         } catch (err) {
           throw asCommand(err);
         } finally {
+          if (held) held.signal.removeEventListener('abort', onGone);
           release?.();
+          held?.release();
           s.done();
         }
       }
@@ -1055,7 +1124,13 @@ export class EmployeeService {
         });
       } else {
         const acc = this.host.account(cur.accountId);
+        const held = this.holdOp(cur.accountId, 'employee-restore');
         const s = this.signal();
+        const onGone = (): void => s.abort();
+        if (held) {
+          held.signal.addEventListener('abort', onGone, { once: true });
+          if (held.signal.aborted) s.abort();
+        }
         const release = this.host.useChannel?.(cur.accountId);
         try {
           const files = this.host.files(cur.accountId);
@@ -1130,7 +1205,9 @@ export class EmployeeService {
         } catch (err) {
           throw asCommand(err);
         } finally {
+          if (held) held.signal.removeEventListener('abort', onGone);
           release?.();
+          held?.release();
           s.done();
           this.setProgress(id, null);
         }
@@ -1287,6 +1364,12 @@ export class EmployeeService {
         'conflict'
       );
     }
+    if (acc.state === 'proxy_error') {
+      throw new WorkforceCommandError(
+        'Account route is blocked. Connect the VPN/proxy first.',
+        'account'
+      );
+    }
     if (acc.state !== 'ready') {
       throw new WorkforceCommandError('Destination account is not ready.', 'account');
     }
@@ -1305,8 +1388,14 @@ export class EmployeeService {
     if (!APPLY_MODES.includes(m)) throw new WorkforceCommandError('Invalid swap mode.', 'invalid');
     const to = this.looseReady(toAccountId, e);
     if (this.destBusy.has(to.id)) throw new WorkforceCommandError(DEST_BUSY, 'busy');
+    const held = this.holdOp(to.id, 'swap-preview');
     this.destBusy.add(to.id);
     const s = this.signal();
+    const onGone = (): void => s.abort();
+    if (held) {
+      held.signal.addEventListener('abort', onGone, { once: true });
+      if (held.signal.aborted) s.abort();
+    }
     const release = this.host.useChannel?.(to.id);
     try {
       const pulled = await pullProfile(
@@ -1340,7 +1429,9 @@ export class EmployeeService {
     } catch (err) {
       throw asCommand(err);
     } finally {
+      if (held) held.signal.removeEventListener('abort', onGone);
       release?.();
+      held?.release();
       s.done();
       this.destBusy.delete(to.id);
     }
@@ -1765,6 +1856,11 @@ export class EmployeeService {
           endedAt: this.now()
         })!
       );
+    }
+    const validIds = new Set(this.store.listEmployees().map((e) => e.id));
+    const swept = this.blobs.sweepOrphans(validIds);
+    if (swept > 0) {
+      this.host.log('info', 'employee', 'swept orphan blob directories', { count: swept });
     }
   }
 

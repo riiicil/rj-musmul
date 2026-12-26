@@ -67,6 +67,15 @@ import {
   type HudRouteSummary,
   type NetworkProfileSpec
 } from './network/hybridRouter';
+import {
+  AUTO_CONNECT_ROUTE_KEY,
+  LAST_GLOBAL_PROFILE_ID_KEY,
+  clearLastGlobalProfileOnBackupImport,
+  clearLastGlobalProfileOnDelete,
+  clearLastGlobalProfileOnDisconnect,
+  recordGlobalConnectResult,
+  runAutoConnectGlobalRoute
+} from './network/autoConnect';
 import { readPickedTextFile } from './network/filePicker';
 import { createIpProber } from './network/ipProbe';
 import {
@@ -209,6 +218,8 @@ let dataDirPath = '';
 let runtimeDirPath = '';
 let localToolsDirPath = '';
 let registeredHotkey = 'ctrl+alt+v';
+let orphanCleanupComplete = false;
+let workforceReady = false;
 let isQuitting = false;
 let healthTimer: ReturnType<typeof setInterval> | null = null;
 let autoSleepTimer: ReturnType<typeof setInterval> | null = null;
@@ -325,11 +336,68 @@ function readMediaPermissionsFromDb(): MediaPermission[] {
   }));
 }
 
+function readAccountRouteMode(accountId: string): AccountRouteMode {
+  const row = database
+    ?.prepare('SELECT route_mode FROM accounts WHERE id=?')
+    .get(accountId) as { route_mode?: string } | undefined;
+  return (row?.route_mode && VALID_ROUTE_MODES.has(row.route_mode)
+    ? row.route_mode
+    : 'global_vpn') as AccountRouteMode;
+}
+
 function isRowRouteOpen(row: Pick<AccountDbRow, 'id' | 'route_mode'>): boolean {
   const mode = (VALID_ROUTE_MODES.has(row.route_mode)
     ? row.route_mode
     : 'global_vpn') as AccountRouteMode;
   return Boolean(hybridRouter?.isAccountRouteOpen(row.id, mode));
+}
+
+function globalVpnAccountIds(): string[] {
+  if (!database) {
+    return [];
+  }
+  const rows = database
+    .prepare("SELECT id FROM accounts WHERE route_mode='global_vpn'")
+    .all() as Array<{ id: string }>;
+  return rows.map((r) => r.id);
+}
+
+function hasNetworkProfile(profileId: string): boolean {
+  if (!database || !profileId) {
+    return false;
+  }
+  return Boolean(
+    database.prepare('SELECT id FROM network_profiles WHERE id=?').get(profileId)
+  );
+}
+
+const autoConnectStore = {
+  get: (key: string, fallback = '') => getSetting(key, fallback),
+  set: (key: string, value: string) => setSetting(key, value)
+};
+
+async function autoConnectSavedGlobalRoute(profileId?: string): Promise<void> {
+  await runAutoConnectGlobalRoute({
+    isOrphanCleanupDone: () => orphanCleanupComplete,
+    isInitialized: () => Boolean(hybridRouter && deckManager && workforceReady && database),
+    getAutoConnectEnabled: () => getSetting(AUTO_CONNECT_ROUTE_KEY, '0') === '1',
+    getLastGlobalProfileId: () =>
+      profileId !== undefined ? profileId : getSetting(LAST_GLOBAL_PROFILE_ID_KEY, ''),
+    isHeadlessSmoke: () => process.env.RJ_MUSMUL_HEADLESS_SMOKE === '1',
+    profileExists: hasNetworkProfile,
+    resolveProfileSpec,
+    connectGlobal: (spec) => {
+      if (!hybridRouter) {
+        throw new Error('Network router is not ready.');
+      }
+      return hybridRouter.connectGlobal(spec);
+    },
+    syncViewport: () => syncActiveAccountViewport(),
+    emitRouteGlobal: () => emitDeckChanged('route-global'),
+    onError: (err, id) => {
+      console.error(`[network:auto-connect] failed for profile ${id}`, err);
+    }
+  });
 }
 
 function syncActiveAccountViewport(): void {
@@ -420,27 +488,31 @@ function getWorkforceAccount(id: string): WorkforceAccount | null {
   return row ? readWorkforceAccount(row) : null;
 }
 
-function stopWorkforceServices(): void {
+async function stopWorkforceServices(): Promise<void> {
+  workforceReady = false;
   if (workforceTimer) {
     clearInterval(workforceTimer);
     workforceTimer = null;
   }
   const sc = studioCoordinator;
+  const empSvc = employeeService;
+  const taskSvc = taskService;
   studioCoordinator = null;
   studioStore = null;
   studioMedia = null;
-  if (sc) {
-    void sc.stop().catch(() => undefined);
-  }
-  taskService?.stop();
-  employeeService?.stop();
   taskService = null;
   employeeService = null;
   employeeStore = null;
+  taskSvc?.stop();
+  empSvc?.stop();
+  await Promise.allSettled([
+    sc ? sc.stop() : Promise.resolve(),
+    empSvc ? empSvc.idle() : Promise.resolve()
+  ]);
 }
 
-function initWorkforceServices(): void {
-  stopWorkforceServices();
+async function initWorkforceServices(): Promise<void> {
+  await stopWorkforceServices();
   if (!database || !gatewayManager || !accountLeases) {
     return;
   }
@@ -476,6 +548,14 @@ function initWorkforceServices(): void {
       return { busy, mediaWhenStaffed: false };
     },
     shrinkImage: shrinkImageElectron,
+    diskFree: async (dir) => {
+      try {
+        const st = await fs.promises.statfs(dir);
+        return Number(st.bavail) * Number(st.bsize);
+      } catch {
+        return null;
+      }
+    },
     trashItem: (filePath) => shell.trashItem(filePath),
     showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
     openPath: (filePath) => shell.openPath(filePath),
@@ -490,6 +570,7 @@ function initWorkforceServices(): void {
       }
     }
   });
+  const sc = studioCoordinator;
 
   employeeService = new EmployeeService(empStore, blobStore, {
     now: () => Date.now(),
@@ -497,12 +578,24 @@ function initWorkforceServices(): void {
     account: getWorkforceAccount,
     files: (accountId, opts) => new MuseFiles(gm.channelFor(accountId), { wake: opts?.wake }),
     channelOpen: (accountId) => gm.getChannelState(accountId).open,
+    useChannel: (accountId) => {
+      const relGm = gm.useChannel(accountId);
+      const relSc = sc.useChannel(accountId);
+      return () => {
+        relSc();
+        relGm();
+      };
+    },
     hold: (accountId) => {
       const handle = leases.holdForSwap(accountId, { label: 'account-swap' });
       if (!handle) {
         return null;
       }
       return { release: () => handle.release(), signal: handle.signal };
+    },
+    holdEmployee: (accountId, label) => {
+      const handle = leases.holdForEmployee(accountId, { label: label ?? 'employee-op' });
+      return handle ? { release: () => handle.release(), signal: handle.signal } : null;
     },
     emit: (type, payload) => emitWorkforceChanged(type, payload),
     notify: (n) => emitWorkforceChanged('notify', n),
@@ -512,7 +605,6 @@ function initWorkforceServices(): void {
       }
     }
   });
-  const sc = studioCoordinator;
   taskService = new TaskService(empStore, employeeService, {
     now: () => Date.now(),
     account: getWorkforceAccount,
@@ -562,6 +654,7 @@ function initWorkforceServices(): void {
     taskService?.tick();
   }, 15_000);
   workforceTimer.unref?.();
+  workforceReady = true;
 }
 
 function toggleWindowFromHotkey(): void {
@@ -863,9 +956,12 @@ function getSettingsSnapshot() {
     }
     return 'bundled';
   };
+  const lastGlobalProfileId = getSetting(LAST_GLOBAL_PROFILE_ID_KEY, '').trim();
   return {
     globalHotkey: registeredHotkey,
     autoSleepMinutes: Number(getSetting('auto_sleep_minutes', '0')) || 0,
+    autoConnectRoute: getSetting(AUTO_CONNECT_ROUTE_KEY, '0') === '1',
+    lastGlobalProfileId: lastGlobalProfileId || null,
     defaultIsolation: getDefaultIsolation(),
     places: PLACES.map((p) => ({ timezone: p.timezone, language: p.language })),
     sidecars: {
@@ -1219,16 +1315,17 @@ function registerIpcHandlers(): void {
         .run(name, folderId, email, pinned, routeMode, routeProfileId, isoJson, nowSecs, accountId);
 
       if (hybridRouter && (patch?.routeMode !== undefined || routeProfileChanged)) {
+        gatewayManager?.closeAccount(accountId);
         if (patch?.routeMode !== undefined) {
           await hybridRouter.setAccountMode(accountId, routeMode as AccountRouteMode);
         }
         if (routeMode === 'account_proxy' && routeProfileChanged) {
           if (resolvedSpec) {
             if (deckManager) {
-              await hybridRouter.registerAccountSession(
+              await hybridRouter.registerAccountSessionLocked(
                 accountId,
                 deckManager.getSessionForAccount(accountId),
-                'account_proxy'
+                () => readAccountRouteMode(accountId)
               );
             }
             await hybridRouter.connectAccount(accountId, resolvedSpec);
@@ -1798,6 +1895,7 @@ function registerIpcHandlers(): void {
         await hybridRouter?.setAccountMode(acc.id, 'global_vpn');
       }
     }
+    clearLastGlobalProfileOnDelete(autoConnectStore, profileId);
     if (hybridRouter?.getStatus(GLOBAL_SCOPE_ID).profileId === profileId) {
       await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
     }
@@ -1868,8 +1966,13 @@ function registerIpcHandlers(): void {
     if (!hybridRouter) {
       throw new Error('Network router is not ready.');
     }
+    const prevProfileId = hybridRouter.getStatus(GLOBAL_SCOPE_ID).profileId ?? null;
     const spec = await resolveProfileSpec(profileId);
+    if (prevProfileId && prevProfileId !== profileId) {
+      gatewayManager?.closeAccounts(globalVpnAccountIds());
+    }
     const status = await hybridRouter.connectGlobal(spec);
+    recordGlobalConnectResult(autoConnectStore, profileId, status);
     syncActiveAccountViewport();
     emitDeckChanged('route-global');
     return status;
@@ -1879,6 +1982,7 @@ function registerIpcHandlers(): void {
     if (!hybridRouter) {
       throw new Error('Network router is not ready.');
     }
+    clearLastGlobalProfileOnDisconnect(autoConnectStore);
     const status = await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
     syncActiveAccountViewport();
     emitDeckChanged('route-global');
@@ -1893,11 +1997,14 @@ function registerIpcHandlers(): void {
       }
       // Validate and decrypt profile before mutating DB or session route mode.
       const spec = await resolveProfileSpec(profileId);
+      gatewayManager?.closeAccount(accountId);
       const sess = deckManager.getSessionForAccount(accountId);
-      await hybridRouter.registerAccountSession(accountId, sess, 'account_proxy');
       database
         .prepare("UPDATE accounts SET route_mode='account_proxy', route_profile_id=?, updated_at=? WHERE id=?")
         .run(profileId, Math.floor(Date.now() / 1000), accountId);
+      await hybridRouter.registerAccountSessionLocked(accountId, sess, () =>
+        readAccountRouteMode(accountId)
+      );
       const status = await hybridRouter.connectAccount(accountId, spec);
       syncActiveAccountViewport();
       emitDeckChanged('route-account');
@@ -1909,11 +2016,14 @@ function registerIpcHandlers(): void {
     if (!hybridRouter || !database || !deckManager) {
       throw new Error('Network router is not ready.');
     }
+    gatewayManager?.closeAccount(accountId);
     const sess = deckManager.getSessionForAccount(accountId);
-    await hybridRouter.registerAccountSession(accountId, sess, 'direct');
     database
       .prepare("UPDATE accounts SET route_mode='direct', updated_at=? WHERE id=?")
       .run(Math.floor(Date.now() / 1000), accountId);
+    await hybridRouter.registerAccountSessionLocked(accountId, sess, () =>
+      readAccountRouteMode(accountId)
+    );
     const status = await hybridRouter.connectAccountDirect(accountId);
     syncActiveAccountViewport();
     emitDeckChanged('route-account');
@@ -1924,12 +2034,15 @@ function registerIpcHandlers(): void {
     if (!hybridRouter || !database || !deckManager) {
       throw new Error('Network router is not ready.');
     }
+    gatewayManager?.closeAccount(accountId);
     const sess = deckManager.getSessionForAccount(accountId);
     await hybridRouter.disconnectScope(accountId);
     database
       .prepare("UPDATE accounts SET route_mode='global_vpn', updated_at=? WHERE id=?")
       .run(Math.floor(Date.now() / 1000), accountId);
-    await hybridRouter.registerAccountSession(accountId, sess, 'global_vpn');
+    await hybridRouter.registerAccountSessionLocked(accountId, sess, () =>
+      readAccountRouteMode(accountId)
+    );
     syncActiveAccountViewport();
     emitDeckChanged('route-account');
     return hybridRouter.getStatus(GLOBAL_SCOPE_ID);
@@ -1939,7 +2052,15 @@ function registerIpcHandlers(): void {
   ipcMain.handle('settings:get', () => getSettingsSnapshot());
   ipcMain.handle(
     'settings:update',
-    (_event, patch: { globalHotkey?: string; autoSleepMinutes?: number; defaultIsolation?: Partial<IsolationSettings> }) => {
+    (
+      _event,
+      patch: {
+        globalHotkey?: string;
+        autoSleepMinutes?: number;
+        autoConnectRoute?: boolean;
+        defaultIsolation?: Partial<IsolationSettings>;
+      }
+    ) => {
       if (patch?.globalHotkey !== undefined) {
         const applied = applyGlobalHotkey(patch.globalHotkey);
         setSetting('global_hotkey', applied);
@@ -1947,6 +2068,9 @@ function registerIpcHandlers(): void {
       if (patch?.autoSleepMinutes !== undefined) {
         const mins = Math.max(0, Math.min(240, Math.trunc(Number(patch.autoSleepMinutes) || 0)));
         setSetting('auto_sleep_minutes', String(mins));
+      }
+      if (patch?.autoConnectRoute !== undefined) {
+        setSetting(AUTO_CONNECT_ROUTE_KEY, patch.autoConnectRoute ? '1' : '0');
       }
       if (patch?.defaultIsolation !== undefined) {
         const iso = sanitizeIsolationSettings(patch.defaultIsolation);
@@ -2045,8 +2169,18 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('workforce:readEmployeeFile', (_event, id: string, filePath: string) => {
     if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    const file = employeeService.readFile(id, filePath);
+    const file = employeeService.readFileOptional(id, filePath);
+    if (!file.exists) {
+      return {
+        exists: false,
+        path: file.path,
+        size: 0,
+        sha256: null,
+        contentBase64: ''
+      };
+    }
     return {
+      exists: true,
       path: file.path,
       size: file.size,
       sha256: file.sha256,
@@ -2448,7 +2582,7 @@ function registerIpcHandlers(): void {
       const rawJson = fs.readFileSync(sourcePath, 'utf8');
       const payload = decryptBackup(rawJson, String(opts?.password ?? ''));
 
-      stopWorkforceServices();
+      await stopWorkforceServices();
       accountLeases?.abortAll('backup-import');
       gatewayManager?.disposeAll();
       deckManager?.disposeAll();
@@ -2463,7 +2597,8 @@ function registerIpcHandlers(): void {
       decisionInbox?.clearLog();
 
       const counts = await importBackupToDb(database, vault, payload);
-      initWorkforceServices();
+      clearLastGlobalProfileOnBackupImport(autoConnectStore);
+      await initWorkforceServices();
       applyGlobalHotkey(getSetting('global_hotkey', 'ctrl+alt+v'));
       emitDeckChanged('backup-imported');
       return { canceled: false, filePath: sourcePath, counts };
@@ -2573,6 +2708,7 @@ app.whenReady().then(async () => {
 
   // Wait for orphan sidecar reaping and stale config cleanup before accepting network IPC.
   await cleanupOrphanSidecars(runtimeDirPath);
+  orphanCleanupComplete = true;
 
   sidecarManager = new SidecarManager({
     runtimeDir: runtimeDirPath,
@@ -2587,10 +2723,7 @@ app.whenReady().then(async () => {
 
   hybridRouter.onStatusChange((status) => {
     if (status.scopeId === GLOBAL_SCOPE_ID && status.phase !== 'connected' && database) {
-      const rows = database
-        .prepare("SELECT id FROM accounts WHERE route_mode='global_vpn'")
-        .all() as Array<{ id: string }>;
-      const ids = rows.map((r) => r.id);
+      const ids = globalVpnAccountIds();
       deckManager?.markScopeViewsNeedReload(ids);
       gatewayManager?.closeAccounts(ids);
     } else if (
@@ -2604,6 +2737,9 @@ app.whenReady().then(async () => {
     syncActiveAccountViewport();
     studioCoordinator?.onAccountChanged();
     taskService?.onAccount();
+    if (status.phase === 'connected') {
+      employeeService?.tick();
+    }
     emitToRenderer('rjmm:routeStatus', {
       status,
       hud: hybridRouter?.getHudSummary() ?? null
@@ -2672,13 +2808,9 @@ app.whenReady().then(async () => {
       if (!hybridRouter) {
         return;
       }
-      const row = database
-        ?.prepare('SELECT route_mode FROM accounts WHERE id=?')
-        .get(accountId) as { route_mode?: string } | undefined;
-      const mode = (row?.route_mode && VALID_ROUTE_MODES.has(row.route_mode)
-        ? row.route_mode
-        : 'global_vpn') as AccountRouteMode;
-      await hybridRouter.registerAccountSession(accountId, sess, mode);
+      await hybridRouter.registerAccountSessionLocked(accountId, sess, () =>
+        readAccountRouteMode(accountId)
+      );
     },
     onOpenExternal: (url) => {
       if (isAllowedExternalUrl(url)) {
@@ -2768,13 +2900,9 @@ app.whenReady().then(async () => {
       if (!hybridRouter) {
         return;
       }
-      const row = database
-        ?.prepare('SELECT route_mode FROM accounts WHERE id=?')
-        .get(accountId) as { route_mode?: string } | undefined;
-      const mode = (row?.route_mode && VALID_ROUTE_MODES.has(row.route_mode)
-        ? row.route_mode
-        : 'global_vpn') as AccountRouteMode;
-      await hybridRouter.registerAccountSession(accountId, sess, mode);
+      await hybridRouter.registerAccountSessionLocked(accountId, sess, () =>
+        readAccountRouteMode(accountId)
+      );
     },
     isRouteOpen: (accountId) => {
       const row = database
@@ -2790,14 +2918,25 @@ app.whenReady().then(async () => {
     }
   });
 
-  initWorkforceServices();
+  await initWorkforceServices();
   startBackgroundTimers();
+
+  if (
+    process.env.RJ_MUSMUL_HEADLESS_SMOKE !== '1' &&
+    getSetting(AUTO_CONNECT_ROUTE_KEY, '0') === '1'
+  ) {
+    const lastId = getSetting(LAST_GLOBAL_PROFILE_ID_KEY, '').trim();
+    if (lastId && hasNetworkProfile(lastId)) {
+      void autoConnectSavedGlobalRoute(lastId);
+    }
+  }
 });
 
 app.on('before-quit', (event) => {
   if (isQuitting) {
     return;
   }
+  event.preventDefault();
   isQuitting = true;
   if (healthTimer) {
     clearInterval(healthTimer);
@@ -2818,41 +2957,28 @@ app.on('before-quit', (event) => {
   autoApproveStore = null;
   decisionInbox = null;
   sideChatTracker = null;
-  stopWorkforceServices();
-  accountLeases?.abortAll('app-quit');
-  gatewayManager?.disposeAll();
-  deckManager?.disposeAll();
-  boundsController?.detachAll();
 
   const router = hybridRouter;
   hybridRouter = null;
-  if (router) {
-    event.preventDefault();
-    void router
-      .shutdown()
-      .catch(() => undefined)
-      .finally(() => {
-        if (database) {
-          try {
-            database.close();
-          } catch {
-            // Ignore close error on shutdown.
-          }
-          database = null;
-        }
-        app.quit();
-      });
-    return;
-  }
-
-  if (database) {
-    try {
-      database.close();
-    } catch {
-      // Ignore close error on shutdown.
+  void (async () => {
+    await stopWorkforceServices();
+    accountLeases?.abortAll('app-quit');
+    gatewayManager?.disposeAll();
+    deckManager?.disposeAll();
+    boundsController?.detachAll();
+    if (router) {
+      await router.shutdown().catch(() => undefined);
     }
-    database = null;
-  }
+    if (database) {
+      try {
+        database.close();
+      } catch {
+        // Ignore close error on shutdown.
+      }
+      database = null;
+    }
+    app.quit();
+  })();
 });
 
 app.on('window-all-closed', () => {

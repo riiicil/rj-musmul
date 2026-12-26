@@ -639,6 +639,10 @@ export class StudioCoordinator {
     }
   }
 
+  useChannel(accountId: string): () => void {
+    return this.holdChannel(accountId);
+  }
+
   private holdChannel(accountId: string): () => void {
     this.holds.set(accountId, (this.holds.get(accountId) ?? 0) + 1);
     let released = false;

@@ -353,6 +353,10 @@ export function patchSettingsLiveStatus(statusInput, deckSnapshotInput, settings
   if (sidecarsEl) {
     renderSettingsSidecars(sidecarsEl, settingsData);
   }
+  const autoConnectChk = document.getElementById('setAutoConnectRoute');
+  if (autoConnectChk && !autoConnectChk._saving) {
+    autoConnectChk.checked = settingsData.autoConnectRoute === true;
+  }
   renderSettingsProfiles(profList, snap.profiles || [], routeGlobal);
 
   const diagVersion = document.getElementById('diagVersion');
@@ -687,6 +691,8 @@ export function renderSettingsPage(container, stateInput) {
   const baseSettingsData = st?.settingsData || {
     globalHotkey: status.globalHotkey || 'ctrl+alt+v',
     autoSleepMinutes: 0,
+    autoConnectRoute: false,
+    lastGlobalProfileId: null,
     defaultIsolation: {
       timezoneMode: 'auto',
       customTimezone: 'Asia/Singapore',
@@ -769,6 +775,13 @@ export function renderSettingsPage(container, stateInput) {
           <div class="rc-settings-row rc-settings-row-stack">
             <div class="profile-list" id="settingsProfileList"></div>
           </div>
+          <label class="rc-settings-row rc-settings-row-clickable">
+            <span class="rc-toggle-copy">
+              <span class="rc-toggle-title">Auto-connect last global route on launch</span>
+              <span class="rc-toggle-desc">Opt-in startup reconnect after orphan sidecar cleanup. App always starts Blocked.</span>
+            </span>
+            <span class="rj-switch"><input type="checkbox" id="setAutoConnectRoute" /><span class="rj-switch-track"></span></span>
+          </label>
         </div>
       </div>
 
@@ -956,6 +969,29 @@ export function renderSettingsPage(container, stateInput) {
 
   // Hydrate Network tab (+ Add Profile menu)
   shell.querySelector('#setGlobalStatusText').textContent = formattedStatus.text;
+  const autoConnectChk = shell.querySelector('#setAutoConnectRoute');
+  if (autoConnectChk) {
+    autoConnectChk.checked = settingsData.autoConnectRoute === true;
+    autoConnectChk.addEventListener('change', async () => {
+      const nextValue = Boolean(autoConnectChk.checked);
+      autoConnectChk._saving = true;
+      autoConnectChk.disabled = true;
+      try {
+        const seq = nextSliceSeq('settingsData');
+        const updated = await updateSettings({ autoConnectRoute: nextValue });
+        commitSliceIfCurrent('settingsData', seq, updated);
+        if (updated && typeof updated.autoConnectRoute === 'boolean') {
+          autoConnectChk.checked = updated.autoConnectRoute;
+        }
+      } catch (err) {
+        autoConnectChk.checked = !nextValue;
+        showToast(String(err?.message || err || 'Failed to update auto-connect setting.'), 'err');
+      } finally {
+        autoConnectChk._saving = false;
+        autoConnectChk.disabled = false;
+      }
+    });
+  }
   const addMenuWrap = shell.querySelector('#setAddProfileWrap');
   const addMenuBtn = shell.querySelector('#setAddProfileBtn');
   const addMenu = shell.querySelector('#setAddProfileMenu');
