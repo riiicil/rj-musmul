@@ -7,6 +7,12 @@ export interface VaultCipher {
   decrypt(blob: Buffer): string;
 }
 
+export interface AsyncVaultCipher {
+  available(): Promise<boolean>;
+  encrypt(value: string): Promise<Buffer>;
+  decrypt(blob: Buffer): Promise<{ result: string; shouldReEncrypt?: boolean }>;
+}
+
 export interface VaultStatus {
   level: 'os' | 'plain';
   backend: string;
@@ -129,6 +135,146 @@ export class Vault {
       }
     }
     return out;
+  }
+
+  private flush(): void {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.tmp`;
+    fs.rmSync(tmp, { force: true });
+    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, this.file);
+  }
+}
+
+export class AsyncVault {
+  private data: Record<string, string> = {};
+  private unreadable = new Set<string>();
+  private isAvailable = false;
+
+  constructor(
+    private readonly file: string,
+    private readonly cipher: AsyncVaultCipher,
+    private readonly backend: string = process.platform === 'win32' ? 'dpapi' : 'os-keychain'
+  ) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        this.data = raw as Record<string, string>;
+      }
+    } catch {
+      this.data = {};
+    }
+  }
+
+  async init(): Promise<void> {
+    this.isAvailable = await this.cipher.available();
+  }
+
+  get secure(): boolean {
+    return this.isAvailable;
+  }
+
+  status(): VaultStatus {
+    return {
+      level: this.isAvailable ? 'os' : 'plain',
+      backend: this.backend,
+      unreadable: this.unreadable.size,
+      entryCount: Object.keys(this.data).length
+    };
+  }
+
+  keys(): string[] {
+    return Object.keys(this.data);
+  }
+
+  async set(ref: string, value: string): Promise<void> {
+    const encoded = this.isAvailable
+      ? ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64')
+      : PLAIN_PREFIX + Buffer.from(value, 'utf8').toString('base64');
+    this.data[ref] = encoded;
+    this.unreadable.delete(ref);
+    this.flush();
+  }
+
+  async get(ref: string): Promise<string | null> {
+    const entry = this.data[ref];
+    if (!entry) {
+      return null;
+    }
+    if (entry.startsWith(PLAIN_PREFIX)) {
+      return Buffer.from(entry.slice(PLAIN_PREFIX.length), 'base64').toString('utf8');
+    }
+    if (!entry.startsWith(ENCRYPTED_PREFIX)) {
+      return null;
+    }
+    try {
+      const decrypted = await this.cipher.decrypt(
+        Buffer.from(entry.slice(ENCRYPTED_PREFIX.length), 'base64')
+      );
+      this.unreadable.delete(ref);
+      if (decrypted.shouldReEncrypt && this.isAvailable) {
+        this.data[ref] =
+          ENCRYPTED_PREFIX + (await this.cipher.encrypt(decrypted.result)).toString('base64');
+        this.flush();
+      }
+      return decrypted.result;
+    } catch {
+      this.unreadable.add(ref);
+      throw new SecretUnreadableError(ref);
+    }
+  }
+
+  delete(ref: string): void {
+    delete this.data[ref];
+    this.unreadable.delete(ref);
+    this.flush();
+  }
+
+  async protectPlain(): Promise<number> {
+    if (!this.isAvailable) {
+      return 0;
+    }
+    let upgraded = 0;
+    for (const [key, entry] of Object.entries(this.data)) {
+      if (!entry.startsWith(PLAIN_PREFIX)) {
+        continue;
+      }
+      const value = Buffer.from(entry.slice(PLAIN_PREFIX.length), 'base64').toString('utf8');
+      this.data[key] = ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64');
+      upgraded += 1;
+    }
+    if (upgraded > 0) {
+      this.flush();
+    }
+    return upgraded;
+  }
+
+  async exportAll(): Promise<{ entries: Record<string, string>; unreadableRefs: string[] }> {
+    const entries: Record<string, string> = {};
+    const unreadableRefs: string[] = [];
+    for (const key of Object.keys(this.data)) {
+      try {
+        const value = await this.get(key);
+        if (value !== null) {
+          entries[key] = value;
+        }
+      } catch {
+        unreadableRefs.push(key);
+      }
+    }
+    return { entries, unreadableRefs };
+  }
+
+  async replaceAll(entries: Record<string, string>): Promise<void> {
+    const next: Record<string, string> = {};
+    for (const [ref, value] of Object.entries(entries)) {
+      next[ref] = this.isAvailable
+        ? ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64')
+        : PLAIN_PREFIX + Buffer.from(value, 'utf8').toString('base64');
+    }
+    this.data = next;
+    this.unreadable.clear();
+    this.flush();
   }
 
   private flush(): void {

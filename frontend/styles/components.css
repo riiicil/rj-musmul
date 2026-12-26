@@ -13,10 +13,21 @@
     white-space: nowrap;
   }
 
+  .status-pill--interactive {
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background-color var(--transition-fast);
+  }
+
+  .status-pill--interactive:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+
   .status-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
+    flex-shrink: 0;
     background: var(--text-muted);
   }
 
@@ -30,6 +41,10 @@
 
   .status-dot--err {
     background: var(--status-red);
+  }
+
+  .status-dot--idle {
+    background: var(--text-disabled);
   }
 
   .card {
@@ -52,12 +67,45 @@
     border: 1px solid var(--rc-control-border);
     background: var(--bg-elevated);
     color: var(--text-ink);
+    white-space: nowrap;
+    cursor: pointer;
     transition: background-color var(--transition-fast), border-color var(--transition-fast);
   }
 
   .btn:hover {
     background: var(--bg-hover);
     border-color: var(--border-strong);
+  }
+
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .btn--sm {
+    height: 26px;
+    padding: 0 8px;
+    font-size: 11px;
+    border-radius: var(--radius-sm);
+  }
+
+  .btn--ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-muted);
+  }
+
+  .btn--ghost:hover {
+    background: var(--bg-hover);
+    border-color: var(--rc-border-subtle);
+    color: var(--text-primary);
+  }
+
+  .btn--icon {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border-radius: var(--radius-sm);
   }
 
   .btn--primary {
@@ -68,6 +116,186 @@
 
   .btn--primary:hover {
     background: var(--accent-hover);
+  }
+
+  .btn--danger {
+    background: var(--status-red-soft);
+    border-color: var(--status-red-border);
+    color: var(--status-red);
+  }
+
+  .btn--danger:hover {
+    background: rgba(255, 97, 97, 0.24);
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    font-size: 10px;
+    font-weight: 500;
+    font-family: var(--font-mono);
+    background: var(--bg-elevated);
+    border: 1px solid var(--rc-control-border);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .badge--ok {
+    background: var(--status-green-soft);
+    border-color: var(--status-green-border);
+    color: var(--status-green);
+  }
+
+  .badge--warn {
+    background: var(--status-amber-soft);
+    border-color: var(--status-amber-border);
+    color: var(--status-amber);
+  }
+
+  .badge--err {
+    background: var(--status-red-soft);
+    border-color: var(--status-red-border);
+    color: var(--status-red);
+  }
+
+  .badge--accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+
+  .pill-tab {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--radius-pill);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .pill-tab:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .pill-tab.is-active {
+    background: var(--bg-elevated);
+    border-color: var(--rc-control-border);
+    color: var(--text-primary);
+  }
+
+  .keycap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: linear-gradient(180deg, #161718 0%, #0d0d0d 100%);
+    border: 1px solid var(--rc-border-card);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  .field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-bottom: 10px;
+  }
+
+  .field-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  .field-input,
+  .field-select,
+  .field-textarea {
+    width: 100%;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--rc-control-border);
+    background: var(--bg-input);
+    color: var(--text-ink);
+    font-size: 12px;
+    font-family: var(--font-sans);
+    padding: 7px 10px;
+    outline: none;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  }
+
+  .field-input,
+  .field-select {
+    height: 32px;
+    padding: 0 10px;
+  }
+
+  .field-textarea {
+    min-height: 92px;
+    resize: vertical;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .field-input:focus,
+  .field-select:focus,
+  .field-textarea:focus {
+    border-color: var(--accent-border);
+    box-shadow: var(--rc-focus-halo);
+  }
+
+  .field-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .field-error {
+    margin-top: 6px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--status-red-soft);
+    border: 1px solid var(--status-red-border);
+    color: var(--status-red);
+    font-size: 11.5px;
+  }
+
+  .field-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+
+  .notice-banner {
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--status-amber-border);
+    background: var(--status-amber-soft);
+    color: var(--status-amber);
+    font-size: 11px;
+    line-height: 1.45;
+    margin-bottom: 10px;
+  }
+
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 0;
+    font-size: 12px;
+    color: var(--text-secondary);
   }
 
   .modal-backdrop {
@@ -83,7 +311,9 @@
   .modal-panel {
     margin: auto;
     width: 100%;
-    max-width: 440px;
+    max-width: 460px;
+    max-height: 85vh;
+    overflow: auto;
     background: var(--bg-card);
     border: 1px solid var(--rc-control-border);
     border-radius: var(--radius-lg);
@@ -94,15 +324,23 @@
     gap: 14px;
   }
 
+  .modal-panel--wide {
+    max-width: 640px;
+  }
+
   .modal-title {
     font-family: var(--font-display);
     font-size: 15px;
     font-weight: 600;
+    color: var(--text-primary);
   }
 
   .modal-body {
     font-size: 12.5px;
     color: var(--text-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
 
   .modal-actions {
@@ -129,5 +367,20 @@
     border: 1px solid var(--rc-control-border);
     font-size: 12px;
     color: var(--text-ink);
+  }
+
+  .toast--ok {
+    border-color: var(--status-green-border);
+    color: var(--status-green);
+  }
+
+  .toast--warn {
+    border-color: var(--status-amber-border);
+    color: var(--status-amber);
+  }
+
+  .toast--err {
+    border-color: var(--status-red-border);
+    color: var(--status-red);
   }
 }

@@ -69,6 +69,7 @@ export interface DeckManagerOptions {
   maxActiveViews?: number;
   preloadPath?: string;
   testHomeActive?: boolean;
+  onPrepareSession?: (accountId: string, sess: Electron.Session) => Promise<void> | void;
   getMediaPermissions?: () => readonly MediaPermission[];
   onOpenExternal?: (url: string) => void;
   onSwitchSignal?: (target: string) => void;
@@ -145,6 +146,7 @@ export class DeckManager {
   private readonly maxActiveViews: number;
   private readonly preloadPath: string;
   private readonly testHomeActive: boolean;
+  private readonly onPrepareSession?: (accountId: string, sess: Electron.Session) => Promise<void> | void;
   private readonly getMediaPermissions: () => readonly MediaPermission[];
   private readonly onOpenExternal?: (url: string) => void;
   private readonly onSwitchSignal?: (target: string) => void;
@@ -170,6 +172,7 @@ export class DeckManager {
     this.maxActiveViews = Math.max(1, Math.floor(opts.maxActiveViews ?? 8));
     this.preloadPath = opts.preloadPath ?? path.resolve(__dirname, '..', 'preload-muse.js');
     this.testHomeActive = Boolean(opts.testHomeActive);
+    this.onPrepareSession = opts.onPrepareSession;
     this.getMediaPermissions = opts.getMediaPermissions ?? (() => []);
     this.onOpenExternal = opts.onOpenExternal;
     this.onSwitchSignal = opts.onSwitchSignal;
@@ -475,9 +478,90 @@ export class DeckManager {
       record.lastUrl && navigationOutcome(record.lastUrl, this.testHomeActive) === 'allow_in_app'
         ? record.lastUrl
         : MUSE_HOME_URL;
-    void wc.loadURL(startUrl);
+    if (this.onPrepareSession) {
+      Promise.resolve(this.onPrepareSession(record.id, sess))
+        .then(() => {
+          if (this.views.get(record.id) === entry && !wc.isDestroyed()) {
+            void wc.loadURL(startUrl);
+          }
+        })
+        .catch(() => undefined);
+    } else {
+      void wc.loadURL(startUrl);
+    }
 
     return entry;
+  }
+
+  getSessionForAccount(accountId: string): Electron.Session {
+    return this.ensureSessionConfigured(accountId);
+  }
+
+  navigateBack(accountId: string): boolean {
+    const entry = this.views.get(accountId);
+    if (!entry || entry.view.webContents.isDestroyed()) {
+      return false;
+    }
+    const nav = entry.view.webContents.navigationHistory;
+    if (nav && typeof nav.canGoBack === 'function' && nav.canGoBack()) {
+      nav.goBack();
+      return true;
+    }
+    return false;
+  }
+
+  navigateForward(accountId: string): boolean {
+    const entry = this.views.get(accountId);
+    if (!entry || entry.view.webContents.isDestroyed()) {
+      return false;
+    }
+    const nav = entry.view.webContents.navigationHistory;
+    if (nav && typeof nav.canGoForward === 'function' && nav.canGoForward()) {
+      nav.goForward();
+      return true;
+    }
+    return false;
+  }
+
+  reloadAccount(accountId: string): boolean {
+    const entry = this.views.get(accountId);
+    if (!entry || entry.view.webContents.isDestroyed()) {
+      return false;
+    }
+    entry.view.webContents.reload();
+    return true;
+  }
+
+  loadAccountUrl(accountId: string, url: string): boolean {
+    const entry = this.views.get(accountId);
+    if (!entry || entry.view.webContents.isDestroyed()) {
+      return false;
+    }
+    if (navigationOutcome(url, this.testHomeActive) !== 'allow_in_app') {
+      return false;
+    }
+    void entry.view.webContents.loadURL(url);
+    return true;
+  }
+
+  getZoom(accountId: string): number {
+    return this.views.get(accountId)?.zoomFactor ?? DEFAULT_ZOOM_FACTOR;
+  }
+
+  getNavigationState(
+    accountId: string
+  ): { url: string; canGoBack: boolean; canGoForward: boolean } | null {
+    const entry = this.views.get(accountId);
+    if (!entry || entry.view.webContents.isDestroyed()) {
+      return null;
+    }
+    const wc = entry.view.webContents;
+    const nav = wc.navigationHistory;
+    return {
+      url: wc.getURL() || entry.record.lastUrl || MUSE_HOME_URL,
+      canGoBack: Boolean(nav && typeof nav.canGoBack === 'function' && nav.canGoBack()),
+      canGoForward: Boolean(nav && typeof nav.canGoForward === 'function' && nav.canGoForward())
+    };
   }
 
   activateAccount(record: DeckAccountRecord): void {

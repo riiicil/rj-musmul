@@ -1,7 +1,12 @@
 const state = {
   route: 'deck',
   overlayCount: 0,
-  status: null
+  status: null,
+  deckSnapshot: null,
+  deckFilter: 'all',
+  deckSearch: '',
+  deckSidebarTab: 'accounts',
+  settingsData: null
 };
 
 const listeners = new Set();

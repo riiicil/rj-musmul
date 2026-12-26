@@ -18,7 +18,7 @@ const {
   readSchemaVersion,
   restoreFromBackup
 } = require('../../electron/dist/storage/db.js');
-const { SecretUnreadableError, Vault } = require('../../electron/dist/storage/vault.js');
+const { AsyncVault, SecretUnreadableError, Vault } = require('../../electron/dist/storage/vault.js');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -219,6 +219,71 @@ test('Vault encrypts, falls back loudly when plain, upgrades plain, and rejects 
     const vBroken = new Vault(file, brokenCipher, 'dpapi');
     assert.throws(() => vBroken.get('wg:sg'), SecretUnreadableError);
     assert.equal(vBroken.status().unreadable, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AsyncVault supports async init, shouldReEncrypt rotation, protectPlain, exportAll, replaceAll, and unreadable errors', async () => {
+  const dir = makeTempDir('rjmm-avault-');
+  try {
+    const file = path.join(dir, 'vault.json');
+
+    const plainCipher = {
+      available: async () => false,
+      encrypt: async (v) => Buffer.from(v),
+      decrypt: async (b) => ({ result: b.toString('utf8') })
+    };
+    const vPlain = new AsyncVault(file, plainCipher, 'dpapi');
+    await vPlain.init();
+    await vPlain.set('net:1', 'secret-one');
+    assert.equal(vPlain.status().level, 'plain');
+    assert.equal(await vPlain.get('net:1'), 'secret-one');
+
+    let reencrypted = 0;
+    const asyncCipher = {
+      available: async () => true,
+      encrypt: async (v) => {
+        reencrypted += 1;
+        return Buffer.from(`v2:${v}`, 'utf8');
+      },
+      decrypt: async (b) => {
+        const s = b.toString('utf8');
+        if (s.startsWith('v2:')) {
+          return { result: s.slice(3), shouldReEncrypt: true };
+        }
+        throw new Error('corrupt');
+      }
+    };
+    const vOs = new AsyncVault(file, asyncCipher, 'dpapi');
+    await vOs.init();
+    assert.equal(await vOs.protectPlain(), 1);
+    assert.equal(vOs.status().level, 'os');
+    assert.equal(await vOs.get('net:1'), 'secret-one');
+    assert.ok(reencrypted >= 2);
+
+    const exported = await vOs.exportAll();
+    assert.deepEqual(exported.entries, { 'net:1': 'secret-one' });
+    assert.deepEqual(exported.unreadableRefs, []);
+
+    await vOs.replaceAll({ 'net:2': 'secret-two' });
+    assert.deepEqual(vOs.keys(), ['net:2']);
+    assert.equal(await vOs.get('net:2'), 'secret-two');
+
+    const broken = new AsyncVault(
+      file,
+      {
+        available: async () => true,
+        encrypt: async () => Buffer.alloc(0),
+        decrypt: async () => {
+          throw new Error('wrong key');
+        }
+      },
+      'dpapi'
+    );
+    await broken.init();
+    await assert.rejects(() => broken.get('net:2'), SecretUnreadableError);
+    assert.equal(broken.status().unreadable, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

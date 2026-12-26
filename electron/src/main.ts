@@ -1,18 +1,71 @@
-import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, shell } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  protocol,
+  safeStorage,
+  shell
+} from 'electron';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AutoApproveStore, DecisionInbox } from './deck/autoapprove';
+import {
+  AutoApproveStore,
+  DecisionInbox,
+  type AutoApproveConfig,
+  type TrustKind
+} from './deck/autoapprove';
 import {
   DeckBoundsController,
   HUD_FOOTER_HEIGHT,
   ICON_RAIL_WIDTH,
   TITLEBAR_HEIGHT,
-  type ManagedView
+  type ManagedView,
+  type StageInsets
 } from './deck/bounds';
-import { DeckManager } from './deck/deckManager';
+import { DeckManager, partitionForAccount, type DeckAccountRecord } from './deck/deckManager';
 import { DownloadFinalizer } from './deck/downloadFinalizer';
-import { NewSideChatTracker, OrganizeStore } from './deck/organize';
+import {
+  NEW_CHAT_URL,
+  NewSideChatTracker,
+  OrganizeStore,
+  cleanName,
+  validateMuseUrl
+} from './deck/organize';
 import { RadarTracker } from './deck/radar';
+import { parseXrayLink, validateSshFields } from './network/altroute';
+import {
+  GLOBAL_SCOPE_ID,
+  HybridNetworkRouter,
+  type AccountRouteMode,
+  type HudRouteSummary,
+  type NetworkProfileSpec
+} from './network/hybridRouter';
+import { createIpProber } from './network/ipProbe';
+import {
+  PLACES,
+  computeEffectiveIsolation,
+  defaultIsolationSettings,
+  sanitizeIsolationSettings,
+  type IsolationSettings,
+  type MediaPermission
+} from './network/isolation';
+import { manualRouteValid } from './network/routeGate';
+import {
+  SidecarManager,
+  cleanupOrphanSidecars,
+  cleanupStaleConfigs,
+  resolveSidecarBinary
+} from './network/sidecarManager';
+import { parseWireguardConf } from './network/wgconf';
+import {
+  decryptBackup,
+  encryptBackup,
+  exportBackupFromDb,
+  importBackupToDb
+} from './storage/backup';
 import {
   dailyBackup,
   loadNodeSqlite,
@@ -20,12 +73,21 @@ import {
   readSchemaVersion,
   type SqliteDatabase
 } from './storage/db';
-import { Vault } from './storage/vault';
+import { AsyncVault } from './storage/vault';
 
 export const APP_PROTOCOL_SCHEME = 'app';
 export const APP_PROTOCOL_HOST = 'rjmm';
 export const APP_USER_MODEL_ID = 'com.rjmusmul.desktop';
 export const MAX_ACTIVE_VIEWS = 8;
+
+const ALLOWED_HOTKEYS: Record<string, string | null> = {
+  'ctrl+alt+v': 'CommandOrControl+Alt+V',
+  'ctrl+shift+v': 'CommandOrControl+Shift+V',
+  'alt+v': 'Alt+V',
+  off: null
+};
+
+const VALID_ROUTE_MODES = new Set<string>(['global_vpn', 'account_proxy', 'direct']);
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -55,9 +117,44 @@ const MIME_TYPES: Record<string, string> = {
   '.woff': 'font/woff'
 };
 
+interface AccountDbRow {
+  id: string;
+  name: string;
+  partition_key: string;
+  folder_id: string | null;
+  email: string | null;
+  email_autofill: number;
+  sleeping: number;
+  pinned: number;
+  route_mode: string;
+  route_profile_id: string | null;
+  isolation_json: string;
+  last_url: string | null;
+  last_active_at: number | null;
+  weekly_used_pct: number | null;
+  additional_millions: number | null;
+}
+
+interface ProfileDbRow {
+  id: string;
+  kind: 'wireguard' | 'vless' | 'vmess' | 'ssh' | 'socks5' | 'http';
+  label: string;
+  host: string;
+  port: number;
+  country_hint: string | null;
+  front_proxy: string | null;
+  tofu_fingerprint: string | null;
+  secret_ref: string | null;
+  config_hash: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
 let mainWindow: BrowserWindow | null = null;
 let database: SqliteDatabase | null = null;
-let vault: Vault | null = null;
+let vault: AsyncVault | null = null;
+let sidecarManager: SidecarManager | null = null;
+let hybridRouter: HybridNetworkRouter | null = null;
 let boundsController: DeckBoundsController | null = null;
 let downloadFinalizer: DownloadFinalizer | null = null;
 let deckManager: DeckManager | null = null;
@@ -68,6 +165,13 @@ let decisionInbox: DecisionInbox | null = null;
 let sideChatTracker: NewSideChatTracker | null = null;
 let overlayOpen = false;
 let dataDirPath = '';
+let runtimeDirPath = '';
+let localToolsDirPath = '';
+let registeredHotkey = 'ctrl+alt+v';
+let isQuitting = false;
+let healthTimer: ReturnType<typeof setInterval> | null = null;
+let autoSleepTimer: ReturnType<typeof setInterval> | null = null;
+let sideChatTimer: ReturnType<typeof setInterval> | null = null;
 
 function resolveDataDir(): string {
   const override = (process.env.RJ_MUSMUL_DATA_DIR || '').trim();
@@ -112,6 +216,411 @@ function isAllowedExternalUrl(rawUrl: string): boolean {
   }
 }
 
+function getSetting(key: string, fallback = ''): string {
+  if (!database) {
+    return fallback;
+  }
+  const row = database.prepare('SELECT value FROM settings WHERE key=?').get(key) as
+    | { value?: string }
+    | undefined;
+  return row?.value ?? fallback;
+}
+
+function setSetting(key: string, value: string): void {
+  if (!database) {
+    return;
+  }
+  database
+    .prepare(
+      'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+    )
+    .run(key, value);
+}
+
+function getDefaultIsolation(): IsolationSettings {
+  const raw = getSetting('default_isolation_json', '');
+  if (!raw) {
+    return defaultIsolationSettings();
+  }
+  try {
+    return sanitizeIsolationSettings(JSON.parse(raw) as Partial<IsolationSettings>);
+  } catch {
+    return defaultIsolationSettings();
+  }
+}
+
+function parseAccountIsolation(rawJson: string | null | undefined): IsolationSettings {
+  const fallback = getDefaultIsolation();
+  if (!rawJson) {
+    return fallback;
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Object.keys(parsed).length === 0) {
+      return fallback;
+    }
+    return sanitizeIsolationSettings(parsed as Partial<IsolationSettings>);
+  } catch {
+    return fallback;
+  }
+}
+
+function readMediaPermissionsFromDb(): MediaPermission[] {
+  if (!database) {
+    return [];
+  }
+  const rows = database
+    .prepare('SELECT account_id, host, kind, decision FROM media_permissions')
+    .all() as Array<{
+    account_id: string;
+    host: string;
+    kind: MediaPermission['kind'];
+    decision: MediaPermission['decision'];
+  }>;
+  return rows.map((r) => ({
+    accountId: r.account_id,
+    host: r.host,
+    kind: r.kind,
+    decision: r.decision
+  }));
+}
+
+function formatRouteLabel(hud: HudRouteSummary | null): string {
+  if (!hud) {
+    return 'Blocked';
+  }
+  if (hud.globalPhase === 'connected') {
+    const target = hud.countryHint || hud.globalLabel || 'VPN';
+    return `${target} (Connected)`;
+  }
+  if (hud.globalPhase === 'connecting') {
+    return 'Connecting...';
+  }
+  if (hud.globalPhase === 'failed') {
+    return 'Blocked';
+  }
+  return 'Blocked';
+}
+
+function emitToRenderer(channel: 'rjmm:routeStatus' | 'rjmm:deckChanged', payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function emitDeckChanged(reason: string): void {
+  emitToRenderer('rjmm:deckChanged', { reason, ts: Date.now() });
+}
+
+function toggleWindowFromHotkey(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  if (mainWindow.isVisible() && mainWindow.isFocused()) {
+    mainWindow.minimize();
+  } else {
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore();
+    }
+    mainWindow.show();
+    mainWindow.focus();
+  }
+}
+
+function applyGlobalHotkey(rawChoice: string): string {
+  const normalized = String(rawChoice || 'ctrl+alt+v').trim().toLowerCase();
+  const key = Object.prototype.hasOwnProperty.call(ALLOWED_HOTKEYS, normalized)
+    ? normalized
+    : 'ctrl+alt+v';
+  globalShortcut.unregisterAll();
+  const accelerator = ALLOWED_HOTKEYS[key];
+  if (accelerator) {
+    try {
+      globalShortcut.register(accelerator, toggleWindowFromHotkey);
+    } catch {
+      // OS may reserve the chord; keep preference without crashing.
+    }
+  }
+  registeredHotkey = key;
+  return key;
+}
+
+function hashConfig(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16);
+}
+
+function parseFrontProxy(raw?: string | null): { host: string; port: number } | undefined {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const idx = trimmed.lastIndexOf(':');
+  if (idx <= 0) {
+    throw new Error('Front proxy must be in host:port format.');
+  }
+  const host = trimmed.slice(0, idx).trim();
+  const port = Number(trimmed.slice(idx + 1).trim());
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Front proxy host or port is invalid.');
+  }
+  return { host, port };
+}
+
+function listProfilesSafe(): Array<Omit<ProfileDbRow, 'secret_ref'> & { hasSecret: boolean }> {
+  if (!database) {
+    return [];
+  }
+  const rows = database
+    .prepare(
+      'SELECT id, kind, label, host, port, country_hint, front_proxy, tofu_fingerprint, secret_ref, config_hash, created_at, updated_at FROM network_profiles ORDER BY updated_at DESC, created_at DESC'
+    )
+    .all() as ProfileDbRow[];
+  return rows.map(({ secret_ref, ...rest }) => ({
+    ...rest,
+    hasSecret: Boolean(secret_ref)
+  }));
+}
+
+async function resolveProfileSpec(profileId: string): Promise<NetworkProfileSpec> {
+  if (!database || !vault) {
+    throw new Error('Storage is not ready.');
+  }
+  const row = database
+    .prepare(
+      'SELECT id, kind, label, host, port, country_hint, front_proxy, tofu_fingerprint, secret_ref, config_hash, created_at, updated_at FROM network_profiles WHERE id=?'
+    )
+    .get(profileId) as ProfileDbRow | undefined;
+  if (!row) {
+    throw new Error('Network profile not found.');
+  }
+
+  const secretRaw = row.secret_ref ? await vault.get(row.secret_ref) : null;
+  if (row.kind === 'wireguard') {
+    if (!secretRaw) {
+      throw new Error('Stored WireGuard config is missing from the vault.');
+    }
+    return {
+      kind: 'wireguard',
+      profileId: row.id,
+      label: row.label,
+      confText: secretRaw,
+      countryHint: row.country_hint ?? undefined
+    };
+  }
+  if (row.kind === 'vless' || row.kind === 'vmess') {
+    if (!secretRaw) {
+      throw new Error('Stored Xray link is missing from the vault.');
+    }
+    return {
+      kind: row.kind,
+      profileId: row.id,
+      label: row.label,
+      linkText: secretRaw,
+      countryHint: row.country_hint ?? undefined
+    };
+  }
+  if (row.kind === 'ssh') {
+    const parsedSecret = secretRaw
+      ? (JSON.parse(secretRaw) as {
+          username?: string;
+          privateKeyPem?: string;
+          knownHostsEntry?: string;
+        })
+      : {};
+    if (!parsedSecret.username || !parsedSecret.knownHostsEntry) {
+      throw new Error('Stored SSH credentials are incomplete.');
+    }
+    return {
+      kind: 'ssh',
+      profileId: row.id,
+      label: row.label,
+      host: row.host,
+      port: Number(row.port),
+      username: parsedSecret.username,
+      privateKeyPem: parsedSecret.privateKeyPem,
+      knownHostsEntry: parsedSecret.knownHostsEntry,
+      countryHint: row.country_hint ?? undefined
+    };
+  }
+
+  const creds = secretRaw
+    ? (JSON.parse(secretRaw) as { username?: string; password?: string })
+    : {};
+  return {
+    kind: row.kind,
+    profileId: row.id,
+    label: row.label,
+    host: row.host,
+    port: Number(row.port),
+    username: creds.username,
+    password: creds.password,
+    front: parseFrontProxy(row.front_proxy),
+    countryHint: row.country_hint ?? undefined
+  };
+}
+
+function buildDeckRecord(row: AccountDbRow): DeckAccountRecord {
+  const isoSettings = parseAccountIsolation(row.isolation_json);
+  const autoCfg = autoApproveStore?.getConfig(row.id);
+  const profileHint =
+    row.route_mode === 'account_proxy' && row.route_profile_id && database
+      ? (() => {
+          const p = database
+            .prepare('SELECT label, host, country_hint FROM network_profiles WHERE id=?')
+            .get(row.route_profile_id) as
+            | { label: string; host: string; country_hint: string | null }
+            | undefined;
+          return p
+            ? { name: p.label, endpointHost: p.host, countryHint: p.country_hint }
+            : null;
+        })()
+      : (() => {
+          const hud = hybridRouter?.getHudSummary();
+          return hud?.countryHint || hud?.globalLabel
+            ? { name: hud.globalLabel, countryHint: hud.countryHint }
+            : null;
+        })();
+  return {
+    id: row.id,
+    name: row.name,
+    pinned: Boolean(row.pinned),
+    lastUrl: row.last_url,
+    lastActiveAt: row.last_active_at,
+    isolationSettings: isoSettings,
+    profileHint,
+    isolation: computeEffectiveIsolation(isoSettings, profileHint),
+    autoApproveEnabled: Boolean(autoCfg?.enabled)
+  };
+}
+
+function buildAppStatus() {
+  const hud = hybridRouter ? hybridRouter.getHudSummary() : null;
+  return {
+    version: resolveAppVersion(),
+    platform: process.platform,
+    dataDir: dataDirPath,
+    dbSchemaVersion: database ? readSchemaVersion(database) : 0,
+    dbMode: database ? 'WAL' : 'offline',
+    vault: vault
+      ? vault.status()
+      : { level: 'plain' as const, backend: 'unavailable', unreadable: 0, entryCount: 0 },
+    routeLabel: formatRouteLabel(hud),
+    routePhase: hud?.globalPhase ?? 'off',
+    routeExitIp: hud?.exitIp ?? null,
+    routeCountryHint: hud?.countryHint ?? null,
+    pendingDecisions: decisionInbox ? decisionInbox.listPending().length : 0,
+    globalHotkey: registeredHotkey,
+    activeViews: deckManager ? deckManager.getActiveViewCount() : 0,
+    maxViews: MAX_ACTIVE_VIEWS
+  };
+}
+
+function buildDeckSnapshot() {
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const rows = database
+    ? (database
+        .prepare(
+          'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts ORDER BY pinned DESC, created_at ASC'
+        )
+        .all() as AccountDbRow[])
+    : [];
+
+  const profileLabels = new Map<string, string>();
+  if (database) {
+    for (const p of listProfilesSafe()) {
+      profileLabels.set(p.id, p.label);
+    }
+  }
+
+  const activeId = deckManager?.getActiveAccountId() ?? null;
+  const accounts = rows.map((row) => {
+    const mode = (VALID_ROUTE_MODES.has(row.route_mode)
+      ? row.route_mode
+      : 'global_vpn') as AccountRouteMode;
+    const radar = radarTracker?.view(row.id, nowSecs) ?? { status: 'unknown', since: null };
+    const isOpen = hybridRouter ? hybridRouter.isAccountRouteOpen(row.id, mode) : false;
+    const isViewAwake = deckManager ? deckManager.hasView(row.id) : false;
+    return {
+      id: row.id,
+      name: row.name,
+      partitionKey: row.partition_key,
+      folderId: row.folder_id,
+      email: row.email,
+      sleeping: Boolean(row.sleeping),
+      pinned: Boolean(row.pinned),
+      routeMode: mode,
+      routeProfileId: row.route_profile_id,
+      routeProfileLabel: row.route_profile_id ? profileLabels.get(row.route_profile_id) ?? null : null,
+      routeOpen: isOpen,
+      radarStatus: radar.status,
+      radarSince: radar.since,
+      weeklyUsedPct: row.weekly_used_pct,
+      additionalMillions: row.additional_millions,
+      lastUrl: row.last_url,
+      awake: isViewAwake,
+      active: activeId === row.id,
+      zoomFactor: deckManager ? deckManager.getZoom(row.id) : 1.0,
+      isolation: parseAccountIsolation(row.isolation_json)
+    };
+  });
+
+  const navState = activeId && deckManager ? deckManager.getNavigationState(activeId) : null;
+  const autoApproveConfig =
+    activeId && autoApproveStore ? autoApproveStore.getConfig(activeId) : null;
+
+  return {
+    accounts,
+    activeAccountId: activeId,
+    navigation: navState,
+    folders: organizeStore ? organizeStore.listFolders() : [],
+    projects: organizeStore ? organizeStore.listProjects() : [],
+    pendingDecisions: decisionInbox ? decisionInbox.listPending() : [],
+    autoApproveLogs: autoApproveStore ? autoApproveStore.listLogs(50) : [],
+    autoApproveConfig,
+    sideChatActive: sideChatTracker ? sideChatTracker.getState() !== null : false,
+    routeGlobal: hybridRouter ? hybridRouter.getStatus(GLOBAL_SCOPE_ID) : null,
+    routeAccounts: hybridRouter ? hybridRouter.listAccountStatuses() : {},
+    routeHud: hybridRouter ? hybridRouter.getHudSummary() : null,
+    profiles: listProfilesSafe()
+  };
+}
+
+function getSettingsSnapshot() {
+  const wireproxyPath = resolveSidecarBinary('wireproxy', {
+    extraResourcesDir: process.resourcesPath || undefined,
+    localToolsDir: localToolsDirPath
+  });
+  const xrayPath = resolveSidecarBinary('xray', {
+    extraResourcesDir: process.resourcesPath || undefined,
+    localToolsDir: localToolsDirPath
+  });
+  const sourceOf = (binPath: string | null): string => {
+    if (!binPath) {
+      return 'missing';
+    }
+    if (localToolsDirPath && path.resolve(binPath).startsWith(path.resolve(localToolsDirPath))) {
+      return 'local';
+    }
+    return 'bundled';
+  };
+  return {
+    globalHotkey: registeredHotkey,
+    autoSleepMinutes: Number(getSetting('auto_sleep_minutes', '0')) || 0,
+    defaultIsolation: getDefaultIsolation(),
+    places: PLACES.map((p) => ({ timezone: p.timezone, language: p.language })),
+    sidecars: {
+      wireproxy: {
+        available: Boolean(wireproxyPath),
+        source: sourceOf(wireproxyPath)
+      },
+      xray: {
+        available: Boolean(xrayPath),
+        source: sourceOf(xrayPath)
+      }
+    }
+  };
+}
+
 function registerAppProtocol(frontendRoot: string): void {
   const normalizedRoot = path.resolve(frontendRoot);
   protocol.handle(APP_PROTOCOL_SCHEME, (request) => {
@@ -145,8 +654,11 @@ function registerAppProtocol(frontendRoot: string): void {
   });
 }
 
-function initStorage(): void {
+async function initStorage(): Promise<void> {
   dataDirPath = resolveDataDir();
+  runtimeDirPath = path.join(dataDirPath, 'runtime');
+  localToolsDirPath = path.join(dataDirPath, 'tools');
+
   const dbPath = path.join(dataDirPath, 'store.sqlite3');
   const backupDir = path.join(dataDirPath, 'backups');
   const vaultPath = path.join(dataDirPath, 'vault.json');
@@ -156,40 +668,900 @@ function initStorage(): void {
   database = opened.db;
   dailyBackup(database, backupDir);
 
-  vault = new Vault(
+  vault = new AsyncVault(
     vaultPath,
     {
-      available: () => safeStorage.isEncryptionAvailable(),
-      encrypt: (value: string) => safeStorage.encryptString(value),
-      decrypt: (blob: Buffer) => safeStorage.decryptString(blob)
+      available: () => safeStorage.isAsyncEncryptionAvailable(),
+      encrypt: (value: string) => safeStorage.encryptStringAsync(value),
+      decrypt: (blob: Buffer) => safeStorage.decryptStringAsync(blob)
     },
     process.platform === 'win32' ? 'dpapi' : 'os-keychain'
   );
-  vault.protectPlain();
+  await vault.init();
+  await vault.protectPlain();
+}
+
+function startBackgroundTimers(): void {
+  healthTimer = setInterval(() => {
+    if (!hybridRouter) {
+      return;
+    }
+    const g = hybridRouter.getStatus(GLOBAL_SCOPE_ID);
+    if (g.phase === 'connected') {
+      void hybridRouter.checkHealth(GLOBAL_SCOPE_ID);
+    }
+    for (const [scopeId, status] of Object.entries(hybridRouter.listAccountStatuses())) {
+      if (status.phase === 'connected') {
+        void hybridRouter.checkHealth(scopeId);
+      }
+    }
+  }, 15_000);
+  healthTimer.unref?.();
+
+  autoSleepTimer = setInterval(() => {
+    if (!database || !deckManager) {
+      return;
+    }
+    const mins = Number(getSetting('auto_sleep_minutes', '0')) || 0;
+    if (mins <= 0) {
+      return;
+    }
+    const slept = deckManager.sleepIdleAccounts(mins * 60_000);
+    if (slept.length > 0) {
+      const nowSecs = Math.floor(Date.now() / 1000);
+      const stmt = database.prepare('UPDATE accounts SET sleeping=1, updated_at=? WHERE id=?');
+      for (const accountId of slept) {
+        stmt.run(nowSecs, accountId);
+      }
+      emitDeckChanged('auto-sleep');
+    }
+  }, 60_000);
+  autoSleepTimer.unref?.();
+
+  sideChatTimer = setInterval(() => {
+    if (!sideChatTracker || !database || !organizeStore) {
+      return;
+    }
+    const tracking = sideChatTracker.getState();
+    if (!tracking) {
+      return;
+    }
+    const projExists = Boolean(
+      database.prepare('SELECT id FROM projects WHERE id=?').get(tracking.projectId)
+    );
+    const accRow = database
+      .prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
+      .get(tracking.accountId) as { id: string; sleeping: number; route_mode: string } | undefined;
+    const mode = (accRow && VALID_ROUTE_MODES.has(accRow.route_mode)
+      ? accRow.route_mode
+      : 'global_vpn') as AccountRouteMode;
+    const routeAllowed = Boolean(
+      accRow && hybridRouter?.isAccountRouteOpen(accRow.id, mode)
+    );
+    const existingUrls = (
+      database
+        .prepare('SELECT url FROM project_chats WHERE project_id=?')
+        .all(tracking.projectId) as Array<{ url: string }>
+    ).map((r) => r.url);
+
+    const result = sideChatTracker.poll({
+      now: Date.now(),
+      projectExists: projExists,
+      accountExists: Boolean(accRow),
+      accountSleeping: Boolean(accRow?.sleeping),
+      locked: false,
+      routeAllowed,
+      currentUrl: deckManager?.getAccountUrl(tracking.accountId) ?? null,
+      existingUrlsInProject: existingUrls
+    });
+
+    if (result.status === 'captured') {
+      try {
+        organizeStore.saveChat({
+          projectId: result.projectId,
+          title: result.title,
+          url: result.url,
+          accountId: result.accountId
+        });
+      } catch {
+        // Ignore duplicate/cap race.
+      }
+      emitDeckChanged('side-chat-captured');
+    } else if (result.status === 'already-saved' || result.status === 'timeout' || result.status === 'error') {
+      emitDeckChanged(`side-chat-${result.status}`);
+    }
+  }, 1_500);
+  sideChatTimer.unref?.();
 }
 
 function registerIpcHandlers(): void {
   ipcMain.handle('app:getVersion', () => resolveAppVersion());
   ipcMain.handle('app:getPlatform', () => process.platform);
-  ipcMain.handle('app:getStatus', () => ({
-    version: resolveAppVersion(),
-    platform: process.platform,
-    dataDir: dataDirPath,
-    dbSchemaVersion: database ? readSchemaVersion(database) : 0,
-    dbMode: database ? 'WAL' : 'offline',
-    vault: vault
-      ? vault.status()
-      : { level: 'plain', backend: 'unavailable', unreadable: 0, entryCount: 0 },
-    routeLabel: 'Direct',
-    activeViews: deckManager ? deckManager.getActiveViewCount() : 0,
-    maxViews: MAX_ACTIVE_VIEWS
-  }));
+  ipcMain.handle('app:getStatus', () => buildAppStatus());
 
   ipcMain.handle('deck:setOverlayOpen', (_event, open: boolean) => {
     overlayOpen = Boolean(open);
     boundsController?.setOverlayOpen(overlayOpen);
     return overlayOpen;
   });
+
+  ipcMain.handle('deck:setRoute', (_event, route: string) => {
+    boundsController?.setRoute(route);
+    return route;
+  });
+
+  ipcMain.handle('deck:setInsets', (_event, insets: Partial<StageInsets>) => {
+    if (insets && typeof insets === 'object') {
+      boundsController?.setInsets(insets);
+    }
+    return boundsController?.getState().insets ?? null;
+  });
+
+  ipcMain.handle('deck:getSnapshot', () => buildDeckSnapshot());
+
+  // Accounts
+  ipcMain.handle(
+    'account:create',
+    (_event, input: { name: string; folderId?: string | null; email?: string | null; routeMode?: string; routeProfileId?: string | null }) => {
+      if (!database) {
+        throw new Error('Storage is not ready.');
+      }
+      const name = cleanName(input?.name ?? '');
+      const id = crypto.randomUUID();
+      const partitionKey = partitionForAccount(id).replace(/^persist:/, '');
+      const nowSecs = Math.floor(Date.now() / 1000);
+      const routeMode =
+        input?.routeMode && VALID_ROUTE_MODES.has(input.routeMode) ? input.routeMode : 'global_vpn';
+      const folderId = input?.folderId || null;
+      const routeProfileId = input?.routeProfileId || null;
+      const email = input?.email ? String(input.email).trim().slice(0, 160) : null;
+      const isoJson = JSON.stringify(getDefaultIsolation());
+
+      database
+        .prepare(
+          `INSERT INTO accounts(
+            id, name, partition_key, folder_id, email, sleeping, pinned,
+            route_mode, route_profile_id, isolation_json, created_at, updated_at
+          ) VALUES(?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`
+        )
+        .run(id, name, partitionKey, folderId, email, routeMode, routeProfileId, isoJson, nowSecs, nowSecs);
+
+      emitDeckChanged('account-created');
+      return buildDeckSnapshot();
+    }
+  );
+
+  ipcMain.handle(
+    'account:update',
+    async (
+      _event,
+      accountId: string,
+      patch: {
+        name?: string;
+        folderId?: string | null;
+        email?: string | null;
+        pinned?: boolean;
+        routeMode?: string;
+        routeProfileId?: string | null;
+        isolation?: Partial<IsolationSettings>;
+      }
+    ) => {
+      if (!database) {
+        throw new Error('Storage is not ready.');
+      }
+      const existing = database
+        .prepare(
+          'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
+        )
+        .get(accountId) as AccountDbRow | undefined;
+      if (!existing) {
+        throw new Error('Account not found.');
+      }
+      const name = patch?.name !== undefined ? cleanName(patch.name) : existing.name;
+      const folderId = patch?.folderId !== undefined ? patch.folderId || null : existing.folder_id;
+      const email =
+        patch?.email !== undefined
+          ? patch.email
+            ? String(patch.email).trim().slice(0, 160)
+            : null
+          : existing.email;
+      const pinned = patch?.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned;
+      const routeMode =
+        patch?.routeMode !== undefined && VALID_ROUTE_MODES.has(patch.routeMode)
+          ? patch.routeMode
+          : existing.route_mode;
+      const routeProfileId =
+        patch?.routeProfileId !== undefined ? patch.routeProfileId || null : existing.route_profile_id;
+      const isoJson =
+        patch?.isolation !== undefined
+          ? JSON.stringify(sanitizeIsolationSettings(patch.isolation))
+          : existing.isolation_json;
+      const nowSecs = Math.floor(Date.now() / 1000);
+
+      database
+        .prepare(
+          'UPDATE accounts SET name=?, folder_id=?, email=?, pinned=?, route_mode=?, route_profile_id=?, isolation_json=?, updated_at=? WHERE id=?'
+        )
+        .run(name, folderId, email, pinned, routeMode, routeProfileId, isoJson, nowSecs, accountId);
+
+      if (patch?.routeMode !== undefined && hybridRouter) {
+        await hybridRouter.setAccountMode(accountId, routeMode as AccountRouteMode);
+      }
+      if (patch?.isolation !== undefined && deckManager?.hasView(accountId)) {
+        const updatedRow = database
+          .prepare(
+            'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
+          )
+          .get(accountId) as AccountDbRow;
+        deckManager.updateIsolation(accountId, buildDeckRecord(updatedRow));
+      }
+
+      emitDeckChanged('account-updated');
+      return buildDeckSnapshot();
+    }
+  );
+
+  ipcMain.handle('account:delete', async (_event, accountId: string) => {
+    if (!database) {
+      throw new Error('Storage is not ready.');
+    }
+    deckManager?.sleepAccount(accountId);
+    await hybridRouter?.disconnectScope(accountId);
+    database.prepare('DELETE FROM accounts WHERE id=?').run(accountId);
+    radarTracker?.forget(accountId);
+    decisionInbox?.forgetAccount(accountId);
+    emitDeckChanged('account-deleted');
+    return buildDeckSnapshot();
+  });
+
+  ipcMain.handle('account:activate', (_event, accountId: string) => {
+    if (!database || !deckManager) {
+      throw new Error('Deck is not ready.');
+    }
+    const row = database
+      .prepare(
+        'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
+      )
+      .get(accountId) as AccountDbRow | undefined;
+    if (!row) {
+      throw new Error('Account not found.');
+    }
+    const nowSecs = Math.floor(Date.now() / 1000);
+    database
+      .prepare('UPDATE accounts SET sleeping=0, last_active_at=?, updated_at=? WHERE id=?')
+      .run(nowSecs, nowSecs, accountId);
+    deckManager.activateAccount(buildDeckRecord({ ...row, sleeping: 0, last_active_at: nowSecs }));
+    radarTracker?.markViewed(accountId, nowSecs);
+    emitDeckChanged('account-activated');
+    return buildDeckSnapshot();
+  });
+
+  ipcMain.handle('account:sleep', (_event, accountId: string) => {
+    if (!database || !deckManager) {
+      throw new Error('Deck is not ready.');
+    }
+    deckManager.sleepAccount(accountId);
+    database
+      .prepare('UPDATE accounts SET sleeping=1, updated_at=? WHERE id=?')
+      .run(Math.floor(Date.now() / 1000), accountId);
+    emitDeckChanged('account-slept');
+    return buildDeckSnapshot();
+  });
+
+  ipcMain.handle(
+    'account:navigate',
+    (_event, accountId: string, action: 'back' | 'forward' | 'reload' | 'url', url?: string) => {
+      if (!deckManager) {
+        return false;
+      }
+      if (action === 'back') {
+        return deckManager.navigateBack(accountId);
+      }
+      if (action === 'forward') {
+        return deckManager.navigateForward(accountId);
+      }
+      if (action === 'reload') {
+        return deckManager.reloadAccount(accountId);
+      }
+      if (action === 'url' && url) {
+        return deckManager.loadAccountUrl(accountId, url);
+      }
+      return false;
+    }
+  );
+
+  ipcMain.handle(
+    'account:zoom',
+    (_event, accountId: string, action: 'in' | 'out' | 'reset') => {
+      if (!deckManager) {
+        return 1.0;
+      }
+      if (action === 'in') {
+        return deckManager.zoomIn(accountId) ?? 1.0;
+      }
+      if (action === 'out') {
+        return deckManager.zoomOut(accountId) ?? 1.0;
+      }
+      return deckManager.resetZoom(accountId) ?? 1.0;
+    }
+  );
+
+  // Organize (Folders & Projects)
+  ipcMain.handle('organize:createFolder', (_event, name: string) => {
+    if (!organizeStore) {
+      throw new Error('Storage is not ready.');
+    }
+    const folder = organizeStore.createFolder(name);
+    emitDeckChanged('folder-created');
+    return folder;
+  });
+  ipcMain.handle('organize:renameFolder', (_event, id: string, name: string) => {
+    if (!organizeStore) {
+      throw new Error('Storage is not ready.');
+    }
+    const folder = organizeStore.renameFolder(id, name);
+    emitDeckChanged('folder-renamed');
+    return folder;
+  });
+  ipcMain.handle('organize:setFolderCollapsed', (_event, id: string, collapsed: boolean) => {
+    organizeStore?.setFolderCollapsed(id, collapsed);
+    emitDeckChanged('folder-collapsed');
+  });
+  ipcMain.handle('organize:deleteFolder', (_event, id: string) => {
+    organizeStore?.deleteFolder(id);
+    emitDeckChanged('folder-deleted');
+  });
+
+  ipcMain.handle('organize:createProject', (_event, name: string) => {
+    if (!organizeStore) {
+      throw new Error('Storage is not ready.');
+    }
+    const project = organizeStore.createProject(name);
+    emitDeckChanged('project-created');
+    return project;
+  });
+  ipcMain.handle('organize:renameProject', (_event, id: string, name: string) => {
+    organizeStore?.renameProject(id, name);
+    emitDeckChanged('project-renamed');
+  });
+  ipcMain.handle('organize:setProjectCollapsed', (_event, id: string, collapsed: boolean) => {
+    organizeStore?.setProjectCollapsed(id, collapsed);
+    emitDeckChanged('project-collapsed');
+  });
+  ipcMain.handle('organize:deleteProject', (_event, id: string) => {
+    organizeStore?.deleteProject(id);
+    emitDeckChanged('project-deleted');
+  });
+
+  ipcMain.handle(
+    'organize:saveChat',
+    (
+      _event,
+      input: {
+        projectId: string;
+        title: string;
+        url: string;
+        accountId: string;
+        tags?: string[];
+        status?: string;
+      }
+    ) => {
+      if (!organizeStore) {
+        throw new Error('Storage is not ready.');
+      }
+      const saved = organizeStore.saveChat(input);
+      emitDeckChanged('chat-saved');
+      return saved;
+    }
+  );
+  ipcMain.handle(
+    'organize:updateChat',
+    (
+      _event,
+      chatId: string,
+      patch: { title?: string; url?: string; accountId?: string; tags?: string[]; status?: string }
+    ) => {
+      if (!organizeStore) {
+        throw new Error('Storage is not ready.');
+      }
+      const updated = organizeStore.updateChat(chatId, patch);
+      emitDeckChanged('chat-updated');
+      return updated;
+    }
+  );
+  ipcMain.handle('organize:deleteChat', (_event, chatId: string) => {
+    organizeStore?.deleteChat(chatId);
+    emitDeckChanged('chat-deleted');
+  });
+  ipcMain.handle('organize:addDecision', (_event, projectId: string, text: string) => {
+    if (!organizeStore) {
+      throw new Error('Storage is not ready.');
+    }
+    const note = organizeStore.addDecision(projectId, text);
+    emitDeckChanged('decision-added');
+    return note;
+  });
+  ipcMain.handle('organize:updateDecision', (_event, noteId: string, text: string) => {
+    if (!organizeStore) {
+      throw new Error('Storage is not ready.');
+    }
+    const note = organizeStore.updateDecision(noteId, text);
+    emitDeckChanged('decision-updated');
+    return note;
+  });
+  ipcMain.handle('organize:deleteDecision', (_event, noteId: string) => {
+    organizeStore?.deleteDecision(noteId);
+    emitDeckChanged('decision-deleted');
+  });
+  ipcMain.handle(
+    'organize:startNewSideChat',
+    (_event, input: { projectId: string; accountId: string; title: string }) => {
+      if (!sideChatTracker || !database || !deckManager) {
+        throw new Error('Deck is not ready.');
+      }
+      const exists = database
+        .prepare('SELECT id FROM projects WHERE id=?')
+        .get(input.projectId);
+      if (!exists) {
+        throw new Error('Project not found.');
+      }
+      const acc = database
+        .prepare('SELECT id FROM accounts WHERE id=?')
+        .get(input.accountId);
+      if (!acc) {
+        throw new Error('Account not found.');
+      }
+      const currentUrl = deckManager.getAccountUrl(input.accountId);
+      const started = sideChatTracker.start({
+        projectId: input.projectId,
+        accountId: input.accountId,
+        title: input.title,
+        now: Date.now(),
+        baselineUrls: currentUrl ? [currentUrl] : []
+      });
+      deckManager.loadAccountUrl(input.accountId, validateMuseUrl(NEW_CHAT_URL));
+      emitDeckChanged('side-chat-started');
+      return started;
+    }
+  );
+  ipcMain.handle('organize:cancelNewSideChat', () => {
+    sideChatTracker?.cancel();
+    emitDeckChanged('side-chat-cancelled');
+  });
+
+  // Auto-approve & Decision Inbox
+  ipcMain.handle('autoApprove:getConfig', (_event, accountId: string) => {
+    if (!autoApproveStore) {
+      throw new Error('Storage is not ready.');
+    }
+    return autoApproveStore.getConfig(accountId);
+  });
+  ipcMain.handle(
+    'autoApprove:saveConfig',
+    (_event, accountId: string, config: AutoApproveConfig) => {
+      if (!autoApproveStore || !decisionInbox || !database) {
+        throw new Error('Storage is not ready.');
+      }
+      const saved = autoApproveStore.saveConfig(accountId, config);
+      deckManager?.updateAutoApprove(accountId, saved.enabled);
+      const row = database
+        .prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
+        .get(accountId) as { id: string; sleeping: number; route_mode: string } | undefined;
+      const mode = (row && VALID_ROUTE_MODES.has(row.route_mode)
+        ? row.route_mode
+        : 'global_vpn') as AccountRouteMode;
+      const gatesOpen = Boolean(
+        row && !row.sleeping && hybridRouter?.isAccountRouteOpen(accountId, mode)
+      );
+      const promoted = decisionInbox.reevaluatePending(accountId, saved, gatesOpen);
+      for (const item of promoted) {
+        deckManager?.evalInAccount(accountId, item.script);
+      }
+      emitDeckChanged('auto-approve-updated');
+      return saved;
+    }
+  );
+  ipcMain.handle(
+    'autoApprove:addTrust',
+    (_event, accountId: string, kind: TrustKind, value: string) => {
+      if (!autoApproveStore) {
+        throw new Error('Storage is not ready.');
+      }
+      const updated = autoApproveStore.addTrust(accountId, kind, value);
+      emitDeckChanged('auto-approve-trust');
+      return updated;
+    }
+  );
+  ipcMain.handle(
+    'autoApprove:removeTrust',
+    (_event, accountId: string, kind: TrustKind, value: string) => {
+      if (!autoApproveStore) {
+        throw new Error('Storage is not ready.');
+      }
+      const updated = autoApproveStore.removeTrust(accountId, kind, value);
+      emitDeckChanged('auto-approve-trust');
+      return updated;
+    }
+  );
+  ipcMain.handle('autoApprove:dismissPending', (_event, accountId: string, fingerprint: string) => {
+    const ok = decisionInbox?.dismissPending(accountId, fingerprint) ?? false;
+    emitDeckChanged('pending-dismissed');
+    return ok;
+  });
+  ipcMain.handle('autoApprove:clearLogs', () => {
+    autoApproveStore?.clearLogs();
+    decisionInbox?.clearLog();
+    emitDeckChanged('auto-approve-logs-cleared');
+  });
+
+  // Network profiles & hybrid routing
+  ipcMain.handle('network:listProfiles', () => listProfilesSafe());
+  ipcMain.handle('network:getStatus', () => ({
+    global: hybridRouter ? hybridRouter.getStatus(GLOBAL_SCOPE_ID) : null,
+    accounts: hybridRouter ? hybridRouter.listAccountStatuses() : {},
+    hud: hybridRouter ? hybridRouter.getHudSummary() : null
+  }));
+
+  ipcMain.handle(
+    'network:importWireguard',
+    async (_event, input: { label: string; confText: string; countryHint?: string }) => {
+      if (!database || !vault) {
+        throw new Error('Storage is not ready.');
+      }
+      const parsed = parseWireguardConf(String(input?.confText ?? ''));
+      const label = cleanName(input?.label || 'WireGuard VPN');
+      const id = crypto.randomUUID();
+      const secretRef = `net:${id}`;
+      await vault.set(secretRef, String(input.confText));
+      const nowSecs = Math.floor(Date.now() / 1000);
+      const endpointHost = parsed.peer.endpoint.host;
+      const endpointPort = parsed.peer.endpoint.port;
+      database
+        .prepare(
+          'INSERT INTO network_profiles(id, kind, label, host, port, country_hint, secret_ref, config_hash, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          id,
+          'wireguard',
+          label,
+          endpointHost,
+          endpointPort,
+          input?.countryHint?.trim() || null,
+          secretRef,
+          hashConfig(input.confText),
+          nowSecs,
+          nowSecs
+        );
+      emitDeckChanged('profile-added');
+      return listProfilesSafe();
+    }
+  );
+
+  ipcMain.handle(
+    'network:importXray',
+    async (_event, input: { label?: string; linkText: string; countryHint?: string }) => {
+      if (!database || !vault) {
+        throw new Error('Storage is not ready.');
+      }
+      const linkText = String(input?.linkText ?? '').trim();
+      const parsed = parseXrayLink(linkText);
+      const label = cleanName(input?.label || parsed.name || `${parsed.protocol.toUpperCase()} Profile`);
+      const id = crypto.randomUUID();
+      const secretRef = `net:${id}`;
+      await vault.set(secretRef, linkText);
+      const nowSecs = Math.floor(Date.now() / 1000);
+      database
+        .prepare(
+          'INSERT INTO network_profiles(id, kind, label, host, port, country_hint, secret_ref, config_hash, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          id,
+          parsed.protocol,
+          label,
+          parsed.host,
+          parsed.port,
+          input?.countryHint?.trim() || null,
+          secretRef,
+          hashConfig(linkText),
+          nowSecs,
+          nowSecs
+        );
+      emitDeckChanged('profile-added');
+      return listProfilesSafe();
+    }
+  );
+
+  ipcMain.handle(
+    'network:saveManualProxy',
+    async (
+      _event,
+      input: {
+        kind: 'socks5' | 'http';
+        label: string;
+        host: string;
+        port: number;
+        username?: string;
+        password?: string;
+        frontProxy?: string;
+        countryHint?: string;
+      }
+    ) => {
+      if (!database || !vault) {
+        throw new Error('Storage is not ready.');
+      }
+      const kind = input?.kind === 'http' ? 'http' : 'socks5';
+      const host = String(input?.host ?? '').trim();
+      const port = Number(input?.port ?? 0);
+      if (!manualRouteValid(kind, host, port)) {
+        throw new Error('Invalid proxy type, host, or port.');
+      }
+      if (input?.frontProxy) {
+        parseFrontProxy(input.frontProxy);
+      }
+      const label = cleanName(input?.label || `${kind.toUpperCase()} ${host}`);
+      const id = crypto.randomUUID();
+      let secretRef: string | null = null;
+      if (input?.username || input?.password) {
+        secretRef = `net:${id}`;
+        await vault.set(
+          secretRef,
+          JSON.stringify({
+            username: input.username ?? '',
+            password: input.password ?? ''
+          })
+        );
+      }
+      const nowSecs = Math.floor(Date.now() / 1000);
+      database
+        .prepare(
+          'INSERT INTO network_profiles(id, kind, label, host, port, country_hint, front_proxy, secret_ref, config_hash, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          id,
+          kind,
+          label,
+          host,
+          port,
+          input?.countryHint?.trim() || null,
+          input?.frontProxy?.trim() || null,
+          secretRef,
+          hashConfig(`${kind}:${host}:${port}:${input?.frontProxy ?? ''}`),
+          nowSecs,
+          nowSecs
+        );
+      emitDeckChanged('profile-added');
+      return listProfilesSafe();
+    }
+  );
+
+  ipcMain.handle(
+    'network:saveSshProfile',
+    async (
+      _event,
+      input: {
+        label: string;
+        host: string;
+        port: number;
+        username: string;
+        privateKeyPem?: string;
+        knownHostsEntry: string;
+        countryHint?: string;
+      }
+    ) => {
+      if (!database || !vault) {
+        throw new Error('Storage is not ready.');
+      }
+      validateSshFields(input.host, Number(input.port), input.username);
+      if (!String(input.knownHostsEntry ?? '').trim()) {
+        throw new Error('SSH known_hosts entry is required for host-key pinning.');
+      }
+      const label = cleanName(input.label || `SSH ${input.host}`);
+      const id = crypto.randomUUID();
+      const secretRef = `net:${id}`;
+      await vault.set(
+        secretRef,
+        JSON.stringify({
+          username: input.username.trim(),
+          privateKeyPem: input.privateKeyPem?.trim() || undefined,
+          knownHostsEntry: input.knownHostsEntry.trim()
+        })
+      );
+      const nowSecs = Math.floor(Date.now() / 1000);
+      database
+        .prepare(
+          'INSERT INTO network_profiles(id, kind, label, host, port, country_hint, secret_ref, config_hash, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .run(
+          id,
+          'ssh',
+          label,
+          input.host.trim(),
+          Number(input.port),
+          input?.countryHint?.trim() || null,
+          secretRef,
+          hashConfig(`ssh:${input.host}:${input.port}:${input.username}`),
+          nowSecs,
+          nowSecs
+        );
+      emitDeckChanged('profile-added');
+      return listProfilesSafe();
+    }
+  );
+
+  ipcMain.handle('network:deleteProfile', (_event, profileId: string) => {
+    if (!database || !vault) {
+      throw new Error('Storage is not ready.');
+    }
+    const row = database
+      .prepare('SELECT secret_ref FROM network_profiles WHERE id=?')
+      .get(profileId) as { secret_ref: string | null } | undefined;
+    if (row?.secret_ref) {
+      vault.delete(row.secret_ref);
+    }
+    database.prepare('DELETE FROM network_profiles WHERE id=?').run(profileId);
+    emitDeckChanged('profile-deleted');
+    return listProfilesSafe();
+  });
+
+  ipcMain.handle('network:connectGlobal', async (_event, profileId: string) => {
+    if (!hybridRouter) {
+      throw new Error('Network router is not ready.');
+    }
+    const spec = await resolveProfileSpec(profileId);
+    const status = await hybridRouter.connectGlobal(spec);
+    emitDeckChanged('route-global');
+    return status;
+  });
+
+  ipcMain.handle('network:disconnectGlobal', async () => {
+    if (!hybridRouter) {
+      throw new Error('Network router is not ready.');
+    }
+    const status = await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
+    emitDeckChanged('route-global');
+    return status;
+  });
+
+  ipcMain.handle(
+    'network:connectAccount',
+    async (_event, accountId: string, profileId: string) => {
+      if (!hybridRouter || !database || !deckManager) {
+        throw new Error('Network router is not ready.');
+      }
+      const sess = deckManager.getSessionForAccount(accountId);
+      await hybridRouter.registerAccountSession(accountId, sess, 'account_proxy');
+      database
+        .prepare("UPDATE accounts SET route_mode='account_proxy', route_profile_id=?, updated_at=? WHERE id=?")
+        .run(profileId, Math.floor(Date.now() / 1000), accountId);
+      const spec = await resolveProfileSpec(profileId);
+      const status = await hybridRouter.connectAccount(accountId, spec);
+      emitDeckChanged('route-account');
+      return status;
+    }
+  );
+
+  ipcMain.handle('network:connectAccountDirect', async (_event, accountId: string) => {
+    if (!hybridRouter || !database || !deckManager) {
+      throw new Error('Network router is not ready.');
+    }
+    const sess = deckManager.getSessionForAccount(accountId);
+    await hybridRouter.registerAccountSession(accountId, sess, 'direct');
+    database
+      .prepare("UPDATE accounts SET route_mode='direct', updated_at=? WHERE id=?")
+      .run(Math.floor(Date.now() / 1000), accountId);
+    const status = await hybridRouter.connectAccountDirect(accountId);
+    emitDeckChanged('route-account');
+    return status;
+  });
+
+  ipcMain.handle('network:useGlobalForAccount', async (_event, accountId: string) => {
+    if (!hybridRouter || !database || !deckManager) {
+      throw new Error('Network router is not ready.');
+    }
+    const sess = deckManager.getSessionForAccount(accountId);
+    await hybridRouter.disconnectScope(accountId);
+    database
+      .prepare("UPDATE accounts SET route_mode='global_vpn', updated_at=? WHERE id=?")
+      .run(Math.floor(Date.now() / 1000), accountId);
+    await hybridRouter.registerAccountSession(accountId, sess, 'global_vpn');
+    emitDeckChanged('route-account');
+    return hybridRouter.getStatus(GLOBAL_SCOPE_ID);
+  });
+
+  // Settings
+  ipcMain.handle('settings:get', () => getSettingsSnapshot());
+  ipcMain.handle(
+    'settings:update',
+    (_event, patch: { globalHotkey?: string; autoSleepMinutes?: number; defaultIsolation?: Partial<IsolationSettings> }) => {
+      if (patch?.globalHotkey !== undefined) {
+        const applied = applyGlobalHotkey(patch.globalHotkey);
+        setSetting('global_hotkey', applied);
+      }
+      if (patch?.autoSleepMinutes !== undefined) {
+        const mins = Math.max(0, Math.min(240, Math.trunc(Number(patch.autoSleepMinutes) || 0)));
+        setSetting('auto_sleep_minutes', String(mins));
+      }
+      if (patch?.defaultIsolation !== undefined) {
+        const iso = sanitizeIsolationSettings(patch.defaultIsolation);
+        setSetting('default_isolation_json', JSON.stringify(iso));
+      }
+      emitDeckChanged('settings-updated');
+      return getSettingsSnapshot();
+    }
+  );
+
+  // Encrypted backup export / import
+  ipcMain.handle(
+    'backup:export',
+    async (_event, opts: { password: string; filePath?: string }) => {
+      if (!database || !vault) {
+        throw new Error('Storage is not ready.');
+      }
+      let targetPath = opts?.filePath ? String(opts.filePath).trim() : '';
+      if (!targetPath) {
+        const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+          title: 'Export Encrypted Backup',
+          defaultPath: `rj-musmul-backup-${new Date().toISOString().slice(0, 10)}.rjmmbak`,
+          filters: [{ name: 'RJ Musmul Backup', extensions: ['rjmmbak', 'json'] }]
+        });
+        if (res.canceled || !res.filePath) {
+          return { canceled: true };
+        }
+        targetPath = res.filePath;
+      }
+      const payload = await exportBackupFromDb(database, vault, resolveAppVersion());
+      const encrypted = encryptBackup(payload, String(opts?.password ?? ''));
+      fs.writeFileSync(targetPath, encrypted, { encoding: 'utf8', mode: 0o600 });
+      return {
+        canceled: false,
+        filePath: targetPath,
+        counts: {
+          accounts: payload.accounts.length,
+          folders: payload.folders.length,
+          projects: payload.projects.length,
+          networkProfiles: payload.networkProfiles.length
+        }
+      };
+    }
+  );
+
+  ipcMain.handle(
+    'backup:import',
+    async (_event, opts: { password: string; filePath?: string }) => {
+      if (!database || !vault) {
+        throw new Error('Storage is not ready.');
+      }
+      let sourcePath = opts?.filePath ? String(opts.filePath).trim() : '';
+      if (!sourcePath) {
+        const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+          title: 'Import Encrypted Backup',
+          properties: ['openFile'],
+          filters: [{ name: 'RJ Musmul Backup', extensions: ['rjmmbak', 'json'] }]
+        });
+        if (res.canceled || !res.filePaths[0]) {
+          return { canceled: true };
+        }
+        sourcePath = res.filePaths[0];
+      }
+      const rawJson = fs.readFileSync(sourcePath, 'utf8');
+      const payload = decryptBackup(rawJson, String(opts?.password ?? ''));
+
+      deckManager?.disposeAll();
+      if (hybridRouter) {
+        await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
+        for (const scopeId of Object.keys(hybridRouter.listAccountStatuses())) {
+          await hybridRouter.disconnectScope(scopeId);
+        }
+      }
+      radarTracker?.clear();
+      decisionInbox?.clearLog();
+
+      const counts = await importBackupToDb(database, vault, payload);
+      applyGlobalHotkey(getSetting('global_hotkey', 'ctrl+alt+v'));
+      emitDeckChanged('backup-imported');
+      return { canceled: false, filePath: sourcePath, counts };
+    }
+  );
 
   ipcMain.handle('window:minimize', () => {
     mainWindow?.minimize();
@@ -274,9 +1646,9 @@ function createMainWindow(): BrowserWindow {
 
 app.setAppUserModelId(APP_USER_MODEL_ID);
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   try {
-    initStorage();
+    await initStorage();
   } catch (err) {
     dialog.showMessageBoxSync({
       type: 'error',
@@ -288,6 +1660,27 @@ app.whenReady().then(() => {
     app.exit(1);
     return;
   }
+
+  cleanupStaleConfigs(runtimeDirPath);
+  void cleanupOrphanSidecars(runtimeDirPath);
+
+  sidecarManager = new SidecarManager({
+    runtimeDir: runtimeDirPath,
+    localToolsDir: localToolsDirPath,
+    extraResourcesDir: process.resourcesPath || undefined
+  });
+
+  hybridRouter = new HybridNetworkRouter({
+    sidecars: sidecarManager,
+    prober: createIpProber()
+  });
+
+  hybridRouter.onStatusChange((status) => {
+    emitToRenderer('rjmm:routeStatus', {
+      status,
+      hud: hybridRouter?.getHudSummary() ?? null
+    });
+  });
 
   registerAppProtocol(resolveFrontendDir());
   registerIpcHandlers();
@@ -302,12 +1695,14 @@ app.whenReady().then(() => {
     decisionInbox.setLog(autoApproveStore.listLogs());
   }
 
+  applyGlobalHotkey(getSetting('global_hotkey', 'ctrl+alt+v'));
+
   downloadFinalizer = new DownloadFinalizer();
   boundsController = new DeckBoundsController({
     titlebarHeight: TITLEBAR_HEIGHT,
     railWidth: ICON_RAIL_WIDTH,
-    sidebarWidth: 0,
-    toolbarHeight: 0,
+    sidebarWidth: 260,
+    toolbarHeight: 42,
     footerHeight: HUD_FOOTER_HEIGHT
   });
   boundsController.setHost({
@@ -336,10 +1731,34 @@ app.whenReady().then(() => {
     downloads: downloadFinalizer,
     downloadDir: path.join(app.getPath('downloads'), 'RJ Musmul'),
     maxActiveViews: MAX_ACTIVE_VIEWS,
+    getMediaPermissions: readMediaPermissionsFromDb,
+    onPrepareSession: async (accountId, sess) => {
+      if (!hybridRouter) {
+        return;
+      }
+      const row = database
+        ?.prepare('SELECT route_mode FROM accounts WHERE id=?')
+        .get(accountId) as { route_mode?: string } | undefined;
+      const mode = (row?.route_mode && VALID_ROUTE_MODES.has(row.route_mode)
+        ? row.route_mode
+        : 'global_vpn') as AccountRouteMode;
+      await hybridRouter.registerAccountSession(accountId, sess, mode);
+    },
     onOpenExternal: (url) => {
       if (isAllowedExternalUrl(url)) {
         void shell.openExternal(url);
       }
+    },
+    onActiveCountChange: () => {
+      emitDeckChanged('active-count');
+    },
+    onUrlChange: (accountId, url) => {
+      if (database) {
+        database
+          .prepare('UPDATE accounts SET last_url=?, updated_at=? WHERE id=?')
+          .run(url, Math.floor(Date.now() / 1000), accountId);
+      }
+      emitDeckChanged('url-change');
     },
     onRadarSignal: (accountId, signal) => {
       if (!radarTracker) {
@@ -355,6 +1774,7 @@ app.whenReady().then(() => {
           )
           .run(usage.weeklyUsedPct, usage.additionalMillions, nowSecs, accountId);
       }
+      emitDeckChanged('radar');
     },
     onApproveSignal: (accountId, signal, currentUrl) => {
       if (!decisionInbox || !autoApproveStore || !database) {
@@ -363,8 +1783,12 @@ app.whenReady().then(() => {
       const row = database
         .prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
         .get(accountId) as { id: string; sleeping: number; route_mode: string } | undefined;
-      // Fail-closed until HybridNetworkRouter is wired in Sub-Phase 1.5.
-      const gatesOpen = Boolean(row && !row.sleeping && row.route_mode === 'direct');
+      const mode = (row && VALID_ROUTE_MODES.has(row.route_mode)
+        ? row.route_mode
+        : 'global_vpn') as AccountRouteMode;
+      const gatesOpen = Boolean(
+        row && !row.sleeping && hybridRouter?.isAccountRouteOpen(accountId, mode)
+      );
       const config = autoApproveStore.getConfig(accountId);
       const res = decisionInbox.handleSignal({
         accountId,
@@ -378,15 +1802,36 @@ app.whenReady().then(() => {
       } else if (res.action === 'logged') {
         autoApproveStore.appendLog(res.entry);
       }
+      emitDeckChanged('approve-signal');
     },
     onViewClosed: (accountId) => {
       radarTracker?.forget(accountId);
       decisionInbox?.forgetAccount(accountId);
+      emitDeckChanged('view-closed');
     }
   });
+
+  startBackgroundTimers();
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (isQuitting) {
+    return;
+  }
+  isQuitting = true;
+  if (healthTimer) {
+    clearInterval(healthTimer);
+    healthTimer = null;
+  }
+  if (autoSleepTimer) {
+    clearInterval(autoSleepTimer);
+    autoSleepTimer = null;
+  }
+  if (sideChatTimer) {
+    clearInterval(sideChatTimer);
+    sideChatTimer = null;
+  }
+  globalShortcut.unregisterAll();
   sideChatTracker?.cancel();
   radarTracker?.clear();
   organizeStore = null;
@@ -395,6 +1840,28 @@ app.on('before-quit', () => {
   sideChatTracker = null;
   deckManager?.disposeAll();
   boundsController?.detachAll();
+
+  const router = hybridRouter;
+  hybridRouter = null;
+  if (router) {
+    event.preventDefault();
+    void router
+      .shutdown()
+      .catch(() => undefined)
+      .finally(() => {
+        if (database) {
+          try {
+            database.close();
+          } catch {
+            // Ignore close error on shutdown.
+          }
+          database = null;
+        }
+        app.quit();
+      });
+    return;
+  }
+
   if (database) {
     try {
       database.close();

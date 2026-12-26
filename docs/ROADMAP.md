@@ -9,7 +9,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | Phase | Branch (`dev` base) | Scope Summary | Status |
 | :---: | :--- | :--- | :---: |
 | **Phase 0** | `task/repo-bootstrap-governance` | Repo bootstrap, `.gitignore`, licenses, Raycast `DESIGN.md`, governance docs, Electron 45 shell, `node:sqlite`, `safeStorage` vault, spikes `S-01`/`S-04` | `[COMPLETE]` |
-| **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[IN_PROGRESS]` |
+| **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[COMPLETE]` |
 | **Phase 2** | `task/direct-gateway-workforce-studio` | Verbatim `muse4ai` Noise XX + Protobuf Direct Gateway, `AccountLease`, AI Employees, snapshots, Account Swap, Studio Image 2 / Video 2 queue | `[PLANNED]` |
 | **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics | `[PLANNED]` |
 | **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio, E2EE Mobile Companion PWA Relay (`4.3` Supabase Room deferred to `0.2.x+`) | `[PLANNED]` |
@@ -43,7 +43,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ---
 
-### Phase 1: Fail-Closed Hybrid Network, Privacy Isolation & Interactive Deck (`task/hybrid-network-interactive-deck`) `[IN_PROGRESS]`
+### Phase 1: Fail-Closed Hybrid Network, Privacy Isolation & Interactive Deck (`task/hybrid-network-interactive-deck`) `[COMPLETE]`
 
 #### Sub-Phase 1.1 — `feat(network): implement fail-closed socks5 forwarder and route gate` `[COMPLETE]`
 - [x] Port `directConnection.ts`, `forwarder.ts` (`Blocked`/`Direct`/`SOCKS5`/`HTTP`/`FrontChain` + live socket abort), and `routeGate.ts` (generation lock + ICMP/TCP health monitor).
@@ -61,9 +61,9 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Port `deck/organize.ts`, `deck/radar.ts` (30-min stuck floor, `UsageHalf`), and `deck/autoapprove.ts` (opt-in, `CHECKOUT_KEYWORDS` blocklist, Decision Inbox) plus SQLite schema migration v2.
 - [x] Gate: `node --test tests/core/organize.test.mjs tests/core/radar.test.mjs tests/core/autoapprove.test.mjs`.
 
-#### Sub-Phase 1.5 — `feat(ui): implement raycast dark deck, network drawer, and settings pages` `[PLANNED]`
-- [ ] Build `frontend/pages/deck.js`, upgrade `frontend/pages/settings.js`, migrate `safeStorage` sync calls to `*Async`, add global hotkeys and encrypted backup export/import.
-- [ ] Gate: `node --test tests/frontend/*.test.mjs` + `scripts/check.ps1` + `[OWNER CHECKPOINT 1]`.
+#### Sub-Phase 1.5 — `feat(ui): implement raycast dark deck, network drawer, and settings pages` `[COMPLETE]`
+- [x] Build `frontend/pages/deck.js`, upgrade `frontend/pages/settings.js`, migrate `safeStorage` sync calls to `*Async`, add global hotkeys and encrypted backup export/import.
+- [x] Gate: `node --test tests/frontend/*.test.mjs` + `scripts/check.ps1` + `[OWNER CHECKPOINT 1]`.
 
 ---
 

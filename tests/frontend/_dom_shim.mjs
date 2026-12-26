@@ -470,6 +470,15 @@ export class ShimElement {
     }
   }
 
+  removeChild(child) {
+    const idx = this.childNodes.indexOf(child);
+    if (idx !== -1) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
   contains(target) {
     if (this === target) {
       return true;

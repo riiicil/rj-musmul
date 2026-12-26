@@ -262,8 +262,72 @@ export class HybridNetworkRouter {
   }
 
   /**
-   * Register an account session. Always starts fail-closed on `DEAD_END_RULES` until
-   * explicitly connected to a verified route or opted into `direct`.
+   * Returns true only when the account's active route mode is verified open:
+   * global_vpn requires global connected, account_proxy requires account scope connected,
+   * and direct requires explicit opt-in direct mode. Everything else stays fail-closed.
+   */
+  isAccountRouteOpen(accountId: string, mode: AccountRouteMode): boolean {
+    if (mode === 'global_vpn') {
+      return this.scopes.get(GLOBAL_SCOPE_ID)?.machine.phase === 'connected';
+    }
+    if (mode === 'account_proxy') {
+      return this.scopes.get(accountId)?.machine.phase === 'connected';
+    }
+    if (mode === 'direct') {
+      const state = this.scopes.get(accountId);
+      return Boolean(state && state.kind === 'direct' && state.machine.phase === 'off');
+    }
+    return false;
+  }
+
+  private configForBinding(binding: AccountBinding): SessionProxyConfig {
+    if (binding.mode === 'global_vpn') {
+      const g = this.scopes.get(GLOBAL_SCOPE_ID);
+      if (g?.machine.phase === 'connected' && g.forwarder) {
+        return forwarderConfig(g.forwarder.port);
+      }
+      return deadEndConfig();
+    }
+    if (binding.mode === 'account_proxy') {
+      const s = this.scopes.get(binding.accountId);
+      if (s?.machine.phase === 'connected' && s.forwarder) {
+        return forwarderConfig(s.forwarder.port);
+      }
+      return deadEndConfig();
+    }
+    if (binding.mode === 'direct') {
+      const s = this.scopes.get(binding.accountId);
+      if (s && s.kind === 'direct' && s.machine.phase === 'off') {
+        return directConfig();
+      }
+      return deadEndConfig();
+    }
+    return deadEndConfig();
+  }
+
+  listAccountStatuses(): Record<string, ScopeStatus> {
+    const out: Record<string, ScopeStatus> = {};
+    for (const [scopeId, state] of this.scopes.entries()) {
+      if (scopeId === GLOBAL_SCOPE_ID) {
+        continue;
+      }
+      out[scopeId] = this.snapshot(state);
+    }
+    return out;
+  }
+
+  async setAccountMode(accountId: string, mode: AccountRouteMode): Promise<void> {
+    const binding = this.accounts.get(accountId);
+    if (!binding) {
+      return;
+    }
+    binding.mode = mode;
+    await this.pinSessions([binding], this.configForBinding(binding));
+  }
+
+  /**
+   * Register an account session. Pins fail-closed on `DEAD_END_RULES` unless the
+   * selected route mode is already verified open.
    */
   async registerAccountSession(
     accountId: string,
@@ -272,7 +336,7 @@ export class HybridNetworkRouter {
   ): Promise<void> {
     const binding: AccountBinding = { accountId, session, mode };
     this.accounts.set(accountId, binding);
-    await this.pinSessions([binding], deadEndConfig());
+    await this.pinSessions([binding], this.configForBinding(binding));
   }
 
   async connectGlobal(profile: NetworkProfileSpec): Promise<ScopeStatus> {

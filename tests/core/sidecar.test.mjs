@@ -312,6 +312,7 @@ test('HybridNetworkRouter enforces fail-closed IP proof, opt-in direct, stale ge
     await router.registerAccountSession('acc-1', acc1, 'global_vpn');
     assert.equal(acc1.calls[0].proxyRules, '127.0.0.1:9');
     assert.equal(acc1.calls[0].proxyBypassRules, '<-loopback>');
+    assert.equal(router.isAccountRouteOpen('acc-1', 'global_vpn'), false);
 
     // Same exit IP as direct IP must fail closed.
     probeExitIp = '203.0.113.10';
@@ -324,6 +325,7 @@ test('HybridNetworkRouter enforces fail-closed IP proof, opt-in direct, stale ge
     });
     assert.equal(failStatus.phase, 'failed');
     assert.equal(acc1.calls[acc1.calls.length - 1].proxyRules, '127.0.0.1:9');
+    assert.equal(router.isAccountRouteOpen('acc-1', 'global_vpn'), false);
 
     // Different exit IP verifies and switches session to local forwarder.
     probeExitIp = '198.51.100.42';
@@ -337,17 +339,29 @@ test('HybridNetworkRouter enforces fail-closed IP proof, opt-in direct, stale ge
     assert.equal(okStatus.phase, 'connected');
     assert.equal(okStatus.exitIp, '198.51.100.42');
     assert.ok(acc1.calls[acc1.calls.length - 1].proxyRules.startsWith('socks5://127.0.0.1:'));
+    assert.equal(router.isAccountRouteOpen('acc-1', 'global_vpn'), true);
+
+    // Late-registered account using global_vpn automatically pins to the verified forwarder.
+    const accLate = makeFakeSession();
+    await router.registerAccountSession('acc-late', accLate, 'global_vpn');
+    assert.ok(accLate.calls[accLate.calls.length - 1].proxyRules.startsWith('socks5://127.0.0.1:'));
 
     const hud = router.getHudSummary();
     assert.equal(hud.globalPhase, 'connected');
     assert.equal(hud.countryHint, 'SG');
     assert.equal(hud.connectedScopes, 1);
 
+    // Explicit opt-in direct marks direct scope open only for that account.
+    assert.equal(router.isAccountRouteOpen('acc-direct', 'direct'), false);
+    await router.connectAccountDirect('acc-direct');
+    assert.equal(router.isAccountRouteOpen('acc-direct', 'direct'), true);
+
     // Process exit drops route fail-closed.
     exitedState = true;
     const healthAction = await router.checkHealth('global');
     assert.equal(healthAction, 'drop');
     assert.equal(router.getStatus('global').phase, 'failed');
+    assert.equal(router.isAccountRouteOpen('acc-1', 'global_vpn'), false);
     assert.equal(acc1.calls[acc1.calls.length - 1].proxyRules, '127.0.0.1:9');
 
     // Opt-in direct applies only to that account.
