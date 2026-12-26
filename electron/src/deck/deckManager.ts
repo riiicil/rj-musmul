@@ -36,6 +36,7 @@ import {
 } from './autoapprove';
 import type { DeckBoundsController } from './bounds';
 import type { DownloadEvent, DownloadFinalizer } from './downloadFinalizer';
+import type { AccountLeaseCoordinator, AccountLeaseSummary } from '../workforce/lease';
 import {
   buildRadarInitScript,
   isRadarSignal,
@@ -73,6 +74,7 @@ export interface DeckManagerOptions {
   bounds: DeckBoundsController;
   downloads: DownloadFinalizer;
   downloadDir: string;
+  leases?: AccountLeaseCoordinator;
   maxActiveViews?: number;
   preloadPath?: string;
   testHomeActive?: boolean;
@@ -159,6 +161,7 @@ export class DeckManager {
   private readonly bounds: DeckBoundsController;
   private readonly downloads: DownloadFinalizer;
   private readonly downloadDir: string;
+  private readonly leases?: AccountLeaseCoordinator;
   private readonly maxActiveViews: number;
   private readonly preloadPath: string;
   private readonly testHomeActive: boolean;
@@ -188,6 +191,7 @@ export class DeckManager {
     this.bounds = opts.bounds;
     this.downloads = opts.downloads;
     this.downloadDir = opts.downloadDir;
+    this.leases = opts.leases;
     this.maxActiveViews = Math.max(1, Math.floor(opts.maxActiveViews ?? 8));
     this.preloadPath = opts.preloadPath ?? path.resolve(__dirname, '..', 'preload-muse.js');
     this.testHomeActive = Boolean(opts.testHomeActive);
@@ -240,6 +244,10 @@ export class DeckManager {
 
   hasView(accountId: string): boolean {
     return this.views.has(accountId);
+  }
+
+  getAccountLeaseSummary(accountId: string): AccountLeaseSummary | null {
+    return this.leases?.getSummary(accountId) ?? null;
   }
 
   resolveEffectiveIsolation(record: DeckAccountRecord): EffectiveIsolation {

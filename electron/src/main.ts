@@ -35,6 +35,7 @@ import {
   validateMuseUrl
 } from './deck/organize';
 import { RadarTracker } from './deck/radar';
+import { GatewayChannelManager } from './gateway/httpChannel';
 import { parseXrayLink, validateSshFields } from './network/altroute';
 import {
   GLOBAL_SCOPE_ID,
@@ -80,6 +81,7 @@ import {
   resolveIconPath
 } from './paths';
 import { AsyncVault } from './storage/vault';
+import { AccountLeaseCoordinator } from './workforce/lease';
 
 export const APP_PROTOCOL_SCHEME = 'app';
 export const APP_PROTOCOL_HOST = 'rjmm';
@@ -169,6 +171,8 @@ let autoApproveStore: AutoApproveStore | null = null;
 let radarTracker: RadarTracker | null = null;
 let decisionInbox: DecisionInbox | null = null;
 let sideChatTracker: NewSideChatTracker | null = null;
+let accountLeases: AccountLeaseCoordinator | null = null;
+let gatewayManager: GatewayChannelManager | null = null;
 let overlayOpen = false;
 let dataDirPath = '';
 let runtimeDirPath = '';
@@ -592,6 +596,7 @@ function buildDeckSnapshot() {
       active: activeId === row.id,
       zoomFactor: deckManager ? deckManager.getZoom(row.id) : 1.0,
       loadError: deckManager ? deckManager.getLoadError(row.id) : null,
+      lease: accountLeases?.getSummary(row.id) ?? null,
       isolation: parseAccountIsolation(row.isolation_json)
     };
   });
@@ -961,6 +966,8 @@ function registerIpcHandlers(): void {
     if (!database) {
       throw new Error('Storage is not ready.');
     }
+    accountLeases?.abortAccount(accountId, 'account-deleted');
+    gatewayManager?.dropAccount(accountId);
     deckManager?.sleepAccount(accountId);
     await hybridRouter?.disconnectScope(accountId);
     database.prepare('DELETE FROM accounts WHERE id=?').run(accountId);
@@ -1655,6 +1662,33 @@ function registerIpcHandlers(): void {
     }
   );
 
+  // Direct gateway status (read-only)
+  ipcMain.handle('gateway:probe', async (_event, accountId: string) => {
+    if (!database || !gatewayManager) {
+      return { ok: false, reason: 'connect_failed', message: 'Gateway manager is not ready.' };
+    }
+    const row = database
+      .prepare('SELECT id, route_mode FROM accounts WHERE id=?')
+      .get(accountId) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
+    if (!row) {
+      return { ok: false, reason: 'connect_failed', message: 'Account not found.' };
+    }
+    if (!isRowRouteOpen(row)) {
+      return { ok: false, reason: 'proxy', message: 'Account route is blocked.' };
+    }
+    return gatewayManager.probeAccount(accountId);
+  });
+
+  ipcMain.handle('gateway:getState', (_event, accountId: string) => ({
+    channel: gatewayManager?.getChannelState(accountId) ?? {
+      hasChannel: false,
+      hasPage: false,
+      open: false,
+      memoryBytes: null
+    },
+    lease: accountLeases?.getSummary(accountId) ?? null
+  }));
+
   // Encrypted backup export / import
   ipcMain.handle(
     'backup:export',
@@ -1711,6 +1745,8 @@ function registerIpcHandlers(): void {
       const rawJson = fs.readFileSync(sourcePath, 'utf8');
       const payload = decryptBackup(rawJson, String(opts?.password ?? ''));
 
+      accountLeases?.abortAll('backup-import');
+      gatewayManager?.disposeAll();
       deckManager?.disposeAll();
       if (hybridRouter) {
         await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
@@ -1845,17 +1881,20 @@ app.whenReady().then(async () => {
   });
 
   hybridRouter.onStatusChange((status) => {
-    if (status.scopeId === GLOBAL_SCOPE_ID && status.phase !== 'connected' && database && deckManager) {
+    if (status.scopeId === GLOBAL_SCOPE_ID && status.phase !== 'connected' && database) {
       const rows = database
         .prepare("SELECT id FROM accounts WHERE route_mode='global_vpn'")
         .all() as Array<{ id: string }>;
-      deckManager.markScopeViewsNeedReload(rows.map((r) => r.id));
+      const ids = rows.map((r) => r.id);
+      deckManager?.markScopeViewsNeedReload(ids);
+      gatewayManager?.closeAccounts(ids);
     } else if (
       status.scopeId !== GLOBAL_SCOPE_ID &&
       status.phase !== 'connected' &&
       status.kind !== 'direct'
     ) {
       deckManager?.markScopeViewsNeedReload([status.scopeId]);
+      gatewayManager?.closeAccounts([status.scopeId]);
     }
     syncActiveAccountViewport();
     emitToRenderer('rjmm:routeStatus', {
@@ -1914,10 +1953,12 @@ app.whenReady().then(async () => {
   });
   boundsController.setOverlayOpen(overlayOpen);
 
+  accountLeases = new AccountLeaseCoordinator();
   deckManager = new DeckManager({
     bounds: boundsController,
     downloads: downloadFinalizer,
     downloadDir: path.join(app.getPath('downloads'), 'RJ Musmul'),
+    leases: accountLeases,
     maxActiveViews: MAX_ACTIVE_VIEWS,
     getMediaPermissions: readMediaPermissionsFromDb,
     onPrepareSession: async (accountId, sess) => {
@@ -2009,6 +2050,39 @@ app.whenReady().then(async () => {
     }
   });
 
+  gatewayManager = new GatewayChannelManager({
+    getSession: (accountId) => {
+      if (!deckManager) {
+        throw new Error('Deck is not ready.');
+      }
+      return deckManager.getSessionForAccount(accountId);
+    },
+    prepareSession: async (accountId, sess) => {
+      if (!hybridRouter) {
+        return;
+      }
+      const row = database
+        ?.prepare('SELECT route_mode FROM accounts WHERE id=?')
+        .get(accountId) as { route_mode?: string } | undefined;
+      const mode = (row?.route_mode && VALID_ROUTE_MODES.has(row.route_mode)
+        ? row.route_mode
+        : 'global_vpn') as AccountRouteMode;
+      await hybridRouter.registerAccountSession(accountId, sess, mode);
+    },
+    isRouteOpen: (accountId) => {
+      const row = database
+        ?.prepare('SELECT id, route_mode FROM accounts WHERE id=?')
+        .get(accountId) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
+      return row ? isRowRouteOpen(row) : false;
+    },
+    isDirectAllowed: (accountId) => {
+      const row = database
+        ?.prepare('SELECT route_mode FROM accounts WHERE id=?')
+        .get(accountId) as { route_mode?: string } | undefined;
+      return row?.route_mode === 'direct';
+    }
+  });
+
   startBackgroundTimers();
 });
 
@@ -2036,6 +2110,8 @@ app.on('before-quit', (event) => {
   autoApproveStore = null;
   decisionInbox = null;
   sideChatTracker = null;
+  accountLeases?.abortAll('app-quit');
+  gatewayManager?.disposeAll();
   deckManager?.disposeAll();
   boundsController?.detachAll();
 

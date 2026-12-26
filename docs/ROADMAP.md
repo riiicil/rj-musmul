@@ -104,16 +104,16 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Added `renderFooterLeft`, `hideFooter`, `.rc-modal-footer--split`, `Enter` submit (non-textarea), and `panel.inert = true` on closing in `dialog_modal.js`; unified Drawer/Account Options/Decision Inbox footers, Settings `+ Add Profile` menu, compact `#tbInboxBtn`, and reduced-motion/fallback `is-tab-entering` cleanup (`P2D-07`).
 - [x] Gate: `scripts/check.ps1` (`97/97` core, `9/9` frontend, `[CHECK_OK]`) + live headless Electron CDP sweep `[PASS]`.
 
-#### Sub-Phase 2.2 — `feat(hud): streamline footer, fix live sync, and add launcher scripts` `[COMPLETE]`
+#### Sub-Phase 2.2 — `feat(hud): streamline footer, fix live sync, and add launcher scripts` `[COMPLETE]` (`6751125`)
 - [x] Replaced HUD fallbacks with `Route: Blocked` / `status-dot--err`, formatted concise `VPN:` labels without `(Connected)` and with exit IP tooltips via `formatHudRoute` / `formatRouteLabel`, renamed `Views: X/8` to `Awake: X/8` with LRU/pinned-overflow/detached tooltip, and hid `#hudStoragePill` when healthy (interactive button opening Settings `backup` tab when degraded) (`P2D-08`, `P2D-09`).
 - [x] Always patched `#deckRouteCard` behind overlays via `patchDeckRouteCard` and scoped `onDeckChanged` refreshes with `shouldRefreshSettingsForReason` (`P2D-10`, `P2D-11`).
 - [x] Added `emitUrlChange` dedup + `did-redirect-navigation`, `lastReportedUrls` dedup (cleared on `account:delete` & `backup:import`), `activeLoadGen`/`navGen`/`routeOpen` guards on `did-fail-load` and `did-start-navigation`, `getViewAccounting()` (`pinnedViews`, `detachedBlockedViews`; `MAX_ACTIVE_VIEWS = 8` retained, optional stepper deferred), and `account:update` fail-before-mutate `resolveProfileSpec` + router refresh on `routeProfileId` change (`P2D-12`, `P2D-13`).
 - [x] Added pure Electron 45 / Node 22+ Windows launchers `scripts/dev.ps1` (`-CdpPort`/`-SkipBuildCheck`), `scripts/app.ps1`, and `scripts/app.bat` (115-byte CRLF ASCII, zero Python/FastAPI/8000, orphan `wireproxy`/`xray` check in `finally`) (`P2D-14`).
 - [x] Gate: `scripts/check.ps1` (`100/100` core, `10/10` frontend, `[CHECK_OK]`), headless CDP smoke (`--remote-debugging-port=9222`) `[PASS]`, and launcher smoke (`scripts/dev.ps1 -CdpPort 9223 -SkipBuildCheck`) exit `0` (`U-04` live `muse.ai` SPA `wc.getURL()` deferred to `[OWNER CHECKPOINT 2]`).
 
-#### Sub-Phase 2.3 — `feat(gateway): port noise xx protobuf direct channel and hidden light page` `[PLANNED]`
-- [ ] Copy/adapt `proto.ts`, `noise.ts`, `vmState.ts`, `events.ts`, `upload.ts`, `profileFs.ts`, `client.ts`, `gatewayPage.ts`, `httpChannel.ts`, and `workforce/lease.ts` (`AccountLease`).
-- [ ] Gate: Offline `fakeGateway` & `fakeMuseFs` suites pass 100%.
+#### Sub-Phase 2.3 — `feat(gateway): port noise xx protobuf channel and hidden light page` `[COMPLETE]`
+- [x] Ported `proto.ts`, `noise.ts`, `vmState.ts`, `museChoices.ts`, `events.ts`, `upload.ts`, `profileFs.ts`, `client.ts`, `httpProtocol.ts`, zero-dep `bridge.ts`, `gatewayPage.ts` (bundled by `esbuild` via `scripts/build_gateway_page.mjs`), `httpChannel.ts` (`GatewayChannelManager`, fail-closed route guard), `workforce/profileScope.ts`, and `workforce/lease.ts` (`AccountLeaseCoordinator`); wired `gateway:probe`/`gateway:getState` IPC and lease cleanup into `main.ts`/`preload.ts`/`deckManager.ts`.
+- [x] Gate: Offline `FakeHttpChannel` & `FakeMuseFs` suites pass 100% (`23/23` gateway, `123/123` core, `10/10` frontend, `[CHECK_OK]`) + headless CDP smoke `[PASS]` (`U-04` live `muse.ai` SPA `wc.getURL()` deferred to `[OWNER CHECKPOINT 2]`).
 
 #### Sub-Phase 2.4 — `feat(workforce): implement ai employees, snapshots, account swap, and tasks` `[PLANNED]`
 - [ ] Build `workforce/blobs.ts`, `employeeService.ts`, and `taskService.ts` (`V-0001..` turns, autonomous cap).

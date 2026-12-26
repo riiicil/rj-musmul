@@ -2,7 +2,7 @@
 
 *Last Updated: 2026-12-26*  
 *Active Branch: `task/direct-gateway-workforce-studio`*  
-*Current Milestone: Phase 2 — Sub-Phase `2.0a`–`2.0d` merged (`954f488`), Sub-Phase `2.1` (`1daef0f`) & `2.2` `[COMPLETE]` (Next: Sub-Phase `2.3`)*
+*Current Milestone: Phase 2 — Sub-Phase `2.0a`–`2.0d` merged (`954f488`), Sub-Phase `2.1` (`1daef0f`), `2.2` (`6751125`) & `2.3` `[COMPLETE]` (Next: Sub-Phase `2.4`)*
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **Phase 0 — Repository Bootstrap, Governance & Spikes**: `[COMPLETE]` (`Sub-Phase 0.1` `[COMPLETE]`, `Sub-Phase 0.2` `[COMPLETE]`, `Sub-Phase 0.3` `[COMPLETE]`)
 - **Phase 1 — Fail-Closed Hybrid Network & Interactive Deck**: `[COMPLETE]` (`Sub-Phase 1.1`–`1.5` + `bed53c7`, merged to `dev` at `a3ccb72`)
-- **Phase 2 — UI Polish & Race Hardening (`2.0a`–`2.0d`, `2.1`), HUD/Sync/Launchers (`2.2`), Direct Muse Gateway, AI Workforce & Studio (`2.3`–`2.6`)**: `[IN_PROGRESS]` (`2.0a`–`2.0d` `[COMPLETE]` merged at `954f488`, `2.1` `[COMPLETE]` at `1daef0f`, `2.2` `[COMPLETE]`, `2.3`–`2.6` `[PLANNED]`)
+- **Phase 2 — UI Polish & Race Hardening (`2.0a`–`2.0d`, `2.1`), HUD/Sync/Launchers (`2.2`), Direct Muse Gateway, AI Workforce & Studio (`2.3`–`2.6`)**: `[IN_PROGRESS]` (`2.0a`–`2.0d` `[COMPLETE]` merged at `954f488`, `2.1` `[COMPLETE]` at `1daef0f`, `2.2` `[COMPLETE]` at `6751125`, `2.3` `[COMPLETE]`, `2.4`–`2.6` `[PLANNED]`)
 - **Phase 3 — Agent API, Muse Code Proxy & Analytics**: `[PLANNED]`
 - **Phase 4 — Gateway-Backed Group Chat & Mobile Relay**: `[PLANNED]` (`Sub-Phase 4.3` Supabase Room `[DEFERRED -> 0.2.x+]`)
 - **Phase 5 — Packaging, Hardening & `0.1.0` Release**: `[PLANNED]`
@@ -23,7 +23,7 @@
 | :--- | :--- | :--- |
 | `main` | Not created yet | Reserved for stable releases only (`v0.1.0`+) |
 | `dev` | Integration | Receives `--no-ff` merges of completed phase branches (`Phase 0` at `2239304`, `Phase 1` at `a3ccb72`, `2.0a`–`2.0d` at `954f488`) |
-| `task/direct-gateway-workforce-studio` | Active | Phase 2 feature branch (`2.1`–`2.2` `[COMPLETE]`, `2.3`–`2.6` `[PLANNED]`) |
+| `task/direct-gateway-workforce-studio` | Active | Phase 2 feature branch (`2.1`–`2.3` `[COMPLETE]`, `2.4`–`2.6` `[PLANNED]`) |
 
 ---
 
@@ -38,7 +38,7 @@
 | **Minimal Progressive UI (`frontend/`)** | Raycast Dark Precision `@layer` CSS, true variable offline fonts (`Inter ss03` `fvar`, `JetBrains Mono`, `Plus Jakarta Sans`), `[icon RJ] Musmul` 36px titlebar (`ICONS`-hydrated), progressive 48px rail (`Deck`+`Settings`), minimal 46px HUD footer (`Route: Blocked` fallback, concise `VPN:` labels w/ exit IP tooltip, `Awake: X/8` w/ LRU/pinned-overflow/detached tooltip, degraded-only interactive `#hudStoragePill` opening Settings `backup` tab), `CustomSelect`, `enhanceNumberStepper`, `.rj-switch`/`.rj-checkbox`/monochrome `.rj-segment-group`, dark scrollbars, calibrated deep teal `.btn--primary` (`#067a6e`/`#ffffff`, `5.23:1`) + soft teal `.btn--accent-soft` (`#2dd4bf`, `8.68:1`), docked read-only Network Drawer with collapsible sticky footer, split modal footers + `Enter` submit + closing `inert`, folder tree rail + `Ungrouped` divider + left teal active bar + hover-reveal `24x24` row actions, compact `#tbInboxBtn`, split empty/unselected viewport states, hidden default `[WG Global]` chips, quiet sidecar metadata, `+ Add Profile` menu, live `#deckRouteCard` patching behind overlays, `onDeckChanged` reason filtering, and fallback `is-tab-entering` cleanup | Complete phased routes (`Deck`, `Settings`, `Workforce`, `Studio`, `Connect`, `Group Chat`) | `[COMPLETE]` |
 | **Hybrid Network & Sidecars** | `directConnection.ts`, `forwarder.ts`, `routeGate.ts` (`PONG_STALE_TICKS=3`), `wgconf.ts`, `altroute.ts`, `filePicker.ts`, `sidecarManager.ts` (early ledger registration, `AbortSignal`, async `taskkill`, active-excluding orphan cleanup, `installXrayBinary`), `hybridRouter.ts` (single-flight generation-locked `checkHealth`, parallel `probeDirectIp`, cold retries, `superseded` preemption, pre-open `pinSessions`), `ipProbe.ts`, wired into `main.ts` with awaited startup orphan cleanup & profile-delete cleanup | Fail-closed SOCKS5 forwarder, `RouteGate`, bundled `wireproxy` (ISC), on-demand `xray`/`cloudflared`, privacy isolation | `[COMPLETE]` |
 | **Interactive `WebContentsView` Deck** | `isolation.ts`, `preload-muse.ts` (zero shell IPC), `deck/{bounds,deckManager,downloadFinalizer,organize,radar,autoapprove}.ts` wired into `main.ts` with blocked-viewport guard (`#07080a` bg, `did-fail-load` detach/recovery, `activeLoadGen`/`navGen`/`routeOpen` guards on `did-fail-load` & `did-start-navigation`, `onPrepareSession` route/navGen guard, `did-finish-load` re-attach), `emitUrlChange` dedup + `did-redirect-navigation`, `lastReportedUrls` dedup (cleared on `account:delete` & `backup:import`), `getViewAccounting()` (`pinnedViews`, `detachedBlockedViews`, `MAX_ACTIVE_VIEWS = 8` retained), `account:update` fail-before-mutate `resolveProfileSpec` & router refresh on `routeProfileId` change, separate `select` (`wake: false`) vs explicit `wake` for sleeping rows, `Blocked` badge accuracy, Pin/Sleep active states, fingerprinted list patching, and dirty-Settings protection | Multi-account partitions, sleep/wake, Folders/Projects, Radar, Auto-approve, magic-byte downloads | `[COMPLETE]` |
-| **Direct Gateway & AI Workforce** | Not yet implemented | Verbatim `muse4ai` Noise XX + Protobuf channel, `AccountLease`, Employees, Swaps, Studio queue | `[PLANNED]` |
+| **Direct Gateway & AI Workforce** | Sub-Phase `2.3` `[COMPLETE]`: pure-TS Noise XX + Protobuf channel (`electron/src/gateway/{proto,noise,vmState,museChoices,events,upload,profileFs,client,httpProtocol,bridge,gatewayPage,httpChannel}.ts`) running inside a hidden sandboxed `BrowserWindow` per account (`GatewayChannelManager`, fail-closed `isRouteOpen` guard, `disable_non_proxied_udp`), `gatewayPage.iife.js` bundled by `esbuild` (`scripts/build_gateway_page.mjs`), zero-dep `BridgeSchema` validators in `bridge.ts`, `AccountLeaseCoordinator` (`workforce/lease.ts`, `employee`/`swap`/`job`/`deck` exclusivity), `workforce/profileScope.ts`, offline `FakeHttpChannel` + `FakeMuseFs`, and read-only `gateway:probe` / `gateway:getState` IPC wired through `main.ts`/`preload.ts` (`gateway:getState` returns an idle lease summary `{ accountId, exclusiveKind: null, exclusiveLabel: null, activeJobs: 0, deckActive: false, busy: false }` when no lease is held). `EmployeeService`, Account Swap, `TaskService`, Studio queue and Workforce/Studio UI remain `[PLANNED]` | Verbatim `muse4ai` Noise XX + Protobuf channel, `AccountLease`, Employees, Swaps, Studio queue | `[IN_PROGRESS]` |
 | **REST `/v1`, MCP, CLI & Proxy** | Not yet implemented | 33-tool MCP, REST `/v1`, OAuth 2.1, `cli/rjmusmul.mjs`, Muse Code Proxy `:18421`, Analytics | `[PLANNED]` |
 | **Local Group Chat & Mobile Relay** | Not yet implemented | Gateway-backed Commander/Parallel/Pipeline studio & E2EE Mobile PWA Relay | `[PLANNED]` |
 | **Supabase Room** | Not yet implemented | Deferred to `0.2.x+` per `ADR-004` | `[DEFERRED]` |
@@ -51,15 +51,18 @@
 - **Governance (`docs/`):** `INDEX.md`, `DOCS_STYLE.md`, `GIT_POLICY.md`, `ARCHITECTURE.md`, `DECISIONS.md`, `ROADMAP.md`, `CURRENT_STATE.md`, `HANDOFF.md`, `agent-logs/2026-12-26.md`.
 - **Electron & Storage (`electron/`):** `package.json`, `tsconfig.json`, `src/main.ts`, `src/paths.ts`, `src/preload.ts`, `src/preload-muse.ts`, `src/storage/db.ts`, `src/storage/vault.ts`, `src/storage/backup.ts`.
 - **Network Core (`electron/src/network/`):** `directConnection.ts`, `forwarder.ts`, `routeGate.ts`, `wgconf.ts`, `altroute.ts`, `filePicker.ts`, `sidecarManager.ts`, `hybridRouter.ts`, `ipProbe.ts`, `isolation.ts`.
-- **Deck Core (`electron/src/deck/`):** `bounds.ts`, `deckManager.ts`, `downloadFinalizer.ts`, `organize.ts`, `radar.ts`, `autoapprove.ts`.
+- **Deck Core (`electron/src/deck/`):** `bounds.ts`, `deckManager.ts` (optional `AccountLeaseCoordinator` + `getAccountLeaseSummary`), `downloadFinalizer.ts`, `organize.ts`, `radar.ts`, `autoapprove.ts`.
+- **Gateway Core (`electron/src/gateway/`):** `proto.ts`, `noise.ts`, `vmState.ts`, `museChoices.ts`, `events.ts`, `upload.ts`, `profileFs.ts`, `client.ts`, `httpProtocol.ts`, `bridge.ts`, `gatewayPage.ts`, `httpChannel.ts`, `fakeMuseFs.ts`, `fakeGateway.ts`.
+- **Workforce Core (`electron/src/workforce/`):** `lease.ts` (`AccountLeaseCoordinator`), `profileScope.ts`.
+- **Build Tooling:** `scripts/build_gateway_page.mjs` (`esbuild` browser/iife bundle of `gatewayPage.ts` into `electron/dist/page/gatewayPage.iife.js`, chained after `tsc` in `electron/package.json` `build`/`dev`/`pack`), `esbuild` `^0.28.2` devDependency in `electron/package.json`, and `allowBuilds.esbuild: false` in `pnpm-workspace.yaml` (no postinstall script needed).
 - **Frontend (`frontend/`):** `index.html`, `app.js`, `router.js`, `state.js`, `assets/{logo_rj.png,fonts/{inter-var,jetbrains-mono-var,plus-jakarta-sans-var}.woff2}`, `styles/{tokens,reset,layout,components,pages}.css`, `components/{icons,route_status,toast,dialog_modal,modal_focus,custom_select,custom_controls}.js`, `services/{ipc_bridge,settings_autosave}.js`, `pages/{deck,settings}.js`.
-- **Resources, Scripts & Tests:** `resources/icons/{app.ico,app.png}`, `scripts/{check.ps1,check_no_emoji.mjs,sync_version.mjs,verify_electron_fuses.mjs,fetch-wireproxy.mjs,fetch-xray.mjs,dev.ps1,app.ps1,app.bat}`, `tests/core/{storage,backup,paths,ip_probe,forwarder,route_gate,wgconf,altroute,sidecar,isolation,bounds,download,organize,radar,autoapprove}.test.mjs`, `tests/frontend/{_dom_shim.mjs,shell_and_router.test.mjs,deck_and_settings.test.mjs}`.
+- **Resources, Scripts & Tests:** `resources/icons/{app.ico,app.png}`, `scripts/{check.ps1,check_no_emoji.mjs,sync_version.mjs,verify_electron_fuses.mjs,fetch-wireproxy.mjs,fetch-xray.mjs,build_gateway_page.mjs,dev.ps1,app.ps1,app.bat}`, `tests/core/{storage,backup,paths,ip_probe,forwarder,route_gate,wgconf,altroute,sidecar,isolation,bounds,download,organize,radar,autoapprove,gateway_client,gateway_upload,gateway_profile_fs_and_lease}.test.mjs`, `tests/frontend/{_dom_shim.mjs,shell_and_router.test.mjs,deck_and_settings.test.mjs}`.
 
 ---
 
 ## 5. What Does NOT Exist Yet
 
-- Direct Noise XX + Protobuf gateway, AI Employees, Studio queue — Phase 2.
+- `EmployeeService`, snapshots/blobs, Account Swap, `TaskService` (Sub-Phase `2.4`), Studio queue/`studioCoordinator.ts` (`2.5`), and Workforce/Studio UI pages plus rail routes (`2.6`) — Phase 2.
 - REST `/v1`, MCP (33 tools), OAuth 2.1, `cloudflared`, `cli/rjmusmul.mjs`, Muse Code Proxy `:18421`, Usage Analytics — Phase 3.
 - Local Group Chat engine, Mobile PWA Relay, `relay-worker/` — Phase 4.
 - NSIS/Portable `scripts/build.ps1`, `installer.nsh`, and `cdp_smoke.mjs` — Phase 5.
@@ -68,7 +71,9 @@
 
 ## 6. Testing & Build Verification Status
 
-- **`scripts/check.ps1`**: `[CHECK_OK]` — `check_no_emoji.mjs` (`0` native emoji across 88 files), `sync_version.mjs --check` (`0.1.0-dev.0`), Electron `build` (`tsc -p tsconfig.json`, `0` errors), `tests/core/*.test.mjs` (`100/100` pass), `tests/frontend/*.test.mjs` (`10/10` pass).
+- **`scripts/check.ps1`**: `[CHECK_OK]` — `check_no_emoji.mjs` (`0` native emoji across 108 files), `sync_version.mjs --check` (`VERSION_OK 0.1.0-dev.0`), Electron `build` (`tsc -p tsconfig.json` + `esbuild` gateway page bundle, `0` errors), `tests/core/*.test.mjs` (`123/123` pass, including `23/23` gateway tests), `tests/frontend/*.test.mjs` (`10/10` pass).
+- **Gateway Offline Suites (Sub-Phase `2.3`)**: `[PASS]` — `node --test tests/core/gateway_*.test.mjs` ran `23/23` (`gateway_client`, `gateway_upload`, `gateway_profile_fs_and_lease`) fully offline via `FakeHttpChannel`/`FakeMuseFs`; `pnpm --filter @rj-musmul/electron typecheck` and `build` exit `0` (`gatewayPage.iife.js` `64070` bytes, `esbuild 0.28.2`).
+- **Live Headless Electron CDP Smoke (`app://rjmm/index.html`, Sub-Phase `2.3`, `--remote-debugging-port=9222`)**: `[PASS]` — `typeof gateway.probe` and `typeof gateway.getState` are `function` (keys `probe`, `getState`); `gateway.getState('nonexistent-id')` did not throw and returned channel `{ hasChannel: false, hasPage: false, open: false, memoryBytes: null }` plus idle lease `{ accountId, exclusiveKind: null, exclusiveLabel: null, activeJobs: 0, deckActive: false, busy: false }`; rail still shows only `Deck` and `Settings`; `0` console/page errors; `0` stray `electron`/`wireproxy`/`xray` processes after exit. `electron/src/preload-muse.ts` untouched.
 - **Live Headless Electron CDP Smoke (`app://rjmm/index.html`, Sub-Phase `2.2`, `--remote-debugging-port=9222`)**: `[PASS]` — Confirmed `Route: Blocked` (`status-dot--err`), `Awake: 0/8` with LRU tooltip, hidden `#hudStoragePill` when healthy (`WAL` + `dpapi` + `0` unreadable), `0` console/page errors, and `0` stray `electron`/`wireproxy`/`xray` processes after exit.
 - **Launcher Smoke (Sub-Phase `2.2`)**: `[PASS]` — `Parser::ParseFile` `0` errors on `scripts/dev.ps1` and `scripts/app.ps1`, `scripts/app.bat` (`115` bytes, CRLF, ASCII-only), zero Python/FastAPI/uvicorn/8000 references, and `scripts/dev.ps1 -CdpPort 9223 -SkipBuildCheck` reached `app://rjmm/index.html` and exited code `0` with `0` stray `wireproxy`/`xray` processes.
 - **Live Headless Electron CDP Smoke (`app://rjmm/index.html`, Sub-Phase `2.1`)**: `[PASS]` — Confirmed calibrated `.btn--primary` (`rgb(6, 122, 110)` / `rgb(255, 255, 255)`) and `.btn--accent-soft` (`rgba(7, 145, 131, 0.16)` / `rgb(45, 212, 191)`), compact icon-only empty `#tbInboxBtn`, folder tree rail (`11px` margin, `9px` padding), `Ungrouped` divider, hidden default `[WG Global]` badge, split unselected viewport card, sleeping row click keeping `sleeping: true, awake: false` with `#vpWakeBtn`, left teal active bar (`inset 2px 0 0 #14b8a6`), Drawer footer toggle on Quick Import, Account Options split footer (`Delete Account` left, `Save & Apply` right), quiet `wireproxy: bundled` metadata + amber `xray: missing`, `+ Add Profile` menu open/Escape close, soft `Export Backup` CTA, `is-tab-entering` cleanup, and `0` console/page errors.
@@ -82,4 +87,4 @@
 
 ## 7. Immediate Next Step
 
-- Proceed to **Sub-Phase `2.3`** (`feat(gateway): port noise xx protobuf direct channel and hidden light page`) on `task/direct-gateway-workforce-studio` (`muse4ai` Noise XX + Protobuf channel + `AccountLease`; `U-04` remains queued for manual verification at `[OWNER CHECKPOINT 2]`).
+- Proceed to **Sub-Phase `2.4`** (`feat(workforce): implement ai employees, snapshots, account swap, and tasks`) on `task/direct-gateway-workforce-studio` (`workforce/blobs.ts`, `employeeService.ts`, `taskService.ts` on top of `GatewayChannelManager` + `AccountLeaseCoordinator`; `U-04` remains queued for manual verification at `[OWNER CHECKPOINT 2]`).

@@ -108,6 +108,10 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     useGlobalForAccount: (accountId: string) =>
       ipcRenderer.invoke('network:useGlobalForAccount', accountId)
   },
+  gateway: {
+    probe: (accountId: string) => ipcRenderer.invoke('gateway:probe', accountId),
+    getState: (accountId: string) => ipcRenderer.invoke('gateway:getState', accountId)
+  },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
     update: (patch: unknown) => ipcRenderer.invoke('settings:update', patch)

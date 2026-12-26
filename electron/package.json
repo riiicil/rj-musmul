@@ -9,14 +9,15 @@
   "main": "dist/main.js",
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "build": "tsc -p tsconfig.json",
-    "dev": "tsc -p tsconfig.json && electron dist/main.js",
-    "pack": "tsc -p tsconfig.json && pnpm exec electron-builder --win"
+    "build": "tsc -p tsconfig.json && node ../scripts/build_gateway_page.mjs",
+    "dev": "tsc -p tsconfig.json && node ../scripts/build_gateway_page.mjs && electron dist/main.js",
+    "pack": "tsc -p tsconfig.json && node ../scripts/build_gateway_page.mjs && pnpm exec electron-builder --win"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
     "electron": "45.6.1",
     "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.8.3"
   },
   "build": {
