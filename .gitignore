@@ -1,0 +1,51 @@
+# Local donor clones and temporary spike harnesses (NEVER COMMIT)
+/bahan/
+/scratch/
+
+# Package managers & dependencies
+node_modules/
+.pnpm-store/
+*.tsbuildinfo
+
+# Build & release outputs
+dist/
+releases/
+electron/dist/
+electron/out/
+build/
+*.exe
+*.zip
+*.dmg
+*.AppImage
+*.deb
+
+# Local runtime data, databases, vaults & secrets
+*.sqlite3*
+*.db*
+*.sqlite
+vault.json
+safe_storage*.bin
+.env
+.env.*
+*.env
+*.key
+*.pem
+*.conf
+logs/
+*.log
+
+# Sidecar binaries & transient configs
+/tools/
+/runtime/
+electron/resources/tools/wireproxy.exe
+electron/resources/tools/wireproxy
+electron/resources/tools/xray.exe
+electron/resources/tools/xray
+electron/resources/tools/cloudflared.exe
+electron/resources/tools/cloudflared
+
+# OS & editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

@@ -1,0 +1,26 @@
+{
+  "name": "rj-musmul",
+  "version": "0.1.0-dev.0",
+  "private": true,
+  "description": "Hardened local-first Meta Muse multi-account desktop workstation.",
+  "packageManager": "pnpm@11.5.2",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/riiicil/rj-musmul.git"
+  },
+  "scripts": {
+    "dev:electron": "pnpm --filter @rj-musmul/electron dev",
+    "build:electron": "pnpm --filter @rj-musmul/electron build",
+    "build": "pnpm run build:electron",
+    "test:core": "node --test tests/core/*.test.mjs",
+    "test:frontend": "node --test tests/frontend/*.test.mjs",
+    "test:electron": "pnpm --filter @rj-musmul/electron exec tsc --noEmit",
+    "check:emoji": "node scripts/check_no_emoji.mjs",
+    "sync:version": "node scripts/sync_version.mjs",
+    "check": "powershell -ExecutionPolicy Bypass -File scripts/check.ps1"
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  }
+}
