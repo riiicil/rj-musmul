@@ -9,14 +9,16 @@ const require = createRequire(import.meta.url);
 const sqlite = require('node:sqlite');
 const {
   CorruptStoreError,
+  MIGRATIONS,
   MigrationError,
+  SCHEMA_VERSION,
   dailyBackup,
   latestGoodBackup,
   openDatabase,
   readSchemaVersion,
   restoreFromBackup
 } = require('../../electron/dist/storage/db.js');
-const { SecretUnreadableError, Vault } = require('../../electron/dist/storage/vault.js');
+const { AsyncVault, SecretUnreadableError, Vault } = require('../../electron/dist/storage/vault.js');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -29,7 +31,7 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
     const backupDir = path.join(dir, 'backups');
     const res = openDatabase(sqlite, dbFile, backupDir);
     try {
-      assert.equal(readSchemaVersion(res.db), 1);
+      assert.equal(readSchemaVersion(res.db), SCHEMA_VERSION);
       const mode = res.db.prepare('PRAGMA journal_mode').get();
       assert.equal(String(Object.values(mode)[0]).toLowerCase(), 'wal');
       const tables = res.db
@@ -39,6 +41,12 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(tables.includes('accounts'));
       assert.ok(tables.includes('folders'));
       assert.ok(tables.includes('network_profiles'));
+      assert.ok(tables.includes('projects'));
+      assert.ok(tables.includes('project_chats'));
+      assert.ok(tables.includes('project_notes'));
+      assert.ok(tables.includes('auto_approve_rules'));
+      assert.ok(tables.includes('auto_approve_logs'));
+      assert.ok(tables.includes('media_permissions'));
     } finally {
       res.db.close();
     }
@@ -61,9 +69,10 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
     assert.throws(
       () =>
         openDatabase(sqlite, dbFile, backupDir, {
-          targetVersion: 2,
+          targetVersion: SCHEMA_VERSION + 1,
           migrations: {
-            2: 'INVALID SQL STATEMENT;'
+            ...MIGRATIONS,
+            [SCHEMA_VERSION + 1]: 'INVALID SQL STATEMENT;'
           }
         }),
       (err) => err instanceof MigrationError && Boolean(err.restoredFrom)
@@ -71,13 +80,58 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
 
     const reopened = openDatabase(sqlite, dbFile, backupDir);
     try {
-      assert.equal(readSchemaVersion(reopened.db), 1);
+      assert.equal(readSchemaVersion(reopened.db), SCHEMA_VERSION);
       const row = reopened.db
         .prepare("SELECT value FROM settings WHERE key='theme'")
         .get();
       assert.equal(row.value, 'dark');
     } finally {
       reopened.db.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('openDatabase upgrades v1 database to v2 with pre-upgrade backup', () => {
+  const dir = makeTempDir('rjmm-v1v2-');
+  try {
+    const dbFile = path.join(dir, 'store.sqlite3');
+    const backupDir = path.join(dir, 'backups');
+    const v1 = openDatabase(sqlite, dbFile, backupDir, { targetVersion: 1 });
+    v1.db
+      .prepare('INSERT INTO folders(id, name, sort_order, collapsed, created_at) VALUES(?, ?, ?, ?, ?)')
+      .run('f1', 'Production', 0, 0, 100);
+    v1.db
+      .prepare(
+        'INSERT INTO accounts(id, name, partition_key, folder_id, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)'
+      )
+      .run('a1', 'Main', 'acc-a1', 'f1', 100, 100);
+    v1.db.close();
+
+    const upgraded = openDatabase(sqlite, dbFile, backupDir);
+    try {
+      assert.equal(upgraded.migratedFrom, 1);
+      assert.ok(upgraded.backupPath && fs.existsSync(upgraded.backupPath));
+      assert.equal(readSchemaVersion(upgraded.db), SCHEMA_VERSION);
+      const acc = upgraded.db.prepare('SELECT id, folder_id FROM accounts WHERE id=?').get('a1');
+      assert.equal(acc.folder_id, 'f1');
+      const tables = upgraded.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all()
+        .map((r) => r.name);
+      for (const name of [
+        'projects',
+        'project_chats',
+        'project_notes',
+        'auto_approve_rules',
+        'auto_approve_logs',
+        'media_permissions'
+      ]) {
+        assert.ok(tables.includes(name), `missing ${name}`);
+      }
+    } finally {
+      upgraded.db.close();
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -111,7 +165,7 @@ test('dailyBackup prunes old snapshots and restoreFromBackup recovers corrupt db
 
     const recovered = openDatabase(sqlite, dbFile, backupDir);
     try {
-      assert.equal(readSchemaVersion(recovered.db), 1);
+      assert.equal(readSchemaVersion(recovered.db), SCHEMA_VERSION);
     } finally {
       recovered.db.close();
     }
@@ -165,6 +219,71 @@ test('Vault encrypts, falls back loudly when plain, upgrades plain, and rejects 
     const vBroken = new Vault(file, brokenCipher, 'dpapi');
     assert.throws(() => vBroken.get('wg:sg'), SecretUnreadableError);
     assert.equal(vBroken.status().unreadable, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AsyncVault supports async init, shouldReEncrypt rotation, protectPlain, exportAll, replaceAll, and unreadable errors', async () => {
+  const dir = makeTempDir('rjmm-avault-');
+  try {
+    const file = path.join(dir, 'vault.json');
+
+    const plainCipher = {
+      available: async () => false,
+      encrypt: async (v) => Buffer.from(v),
+      decrypt: async (b) => ({ result: b.toString('utf8') })
+    };
+    const vPlain = new AsyncVault(file, plainCipher, 'dpapi');
+    await vPlain.init();
+    await vPlain.set('net:1', 'secret-one');
+    assert.equal(vPlain.status().level, 'plain');
+    assert.equal(await vPlain.get('net:1'), 'secret-one');
+
+    let reencrypted = 0;
+    const asyncCipher = {
+      available: async () => true,
+      encrypt: async (v) => {
+        reencrypted += 1;
+        return Buffer.from(`v2:${v}`, 'utf8');
+      },
+      decrypt: async (b) => {
+        const s = b.toString('utf8');
+        if (s.startsWith('v2:')) {
+          return { result: s.slice(3), shouldReEncrypt: true };
+        }
+        throw new Error('corrupt');
+      }
+    };
+    const vOs = new AsyncVault(file, asyncCipher, 'dpapi');
+    await vOs.init();
+    assert.equal(await vOs.protectPlain(), 1);
+    assert.equal(vOs.status().level, 'os');
+    assert.equal(await vOs.get('net:1'), 'secret-one');
+    assert.ok(reencrypted >= 2);
+
+    const exported = await vOs.exportAll();
+    assert.deepEqual(exported.entries, { 'net:1': 'secret-one' });
+    assert.deepEqual(exported.unreadableRefs, []);
+
+    await vOs.replaceAll({ 'net:2': 'secret-two' });
+    assert.deepEqual(vOs.keys(), ['net:2']);
+    assert.equal(await vOs.get('net:2'), 'secret-two');
+
+    const broken = new AsyncVault(
+      file,
+      {
+        available: async () => true,
+        encrypt: async () => Buffer.alloc(0),
+        decrypt: async () => {
+          throw new Error('wrong key');
+        }
+      },
+      'dpapi'
+    );
+    await broken.init();
+    await assert.rejects(() => broken.get('net:2'), SecretUnreadableError);
+    assert.equal(broken.status().unreadable, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

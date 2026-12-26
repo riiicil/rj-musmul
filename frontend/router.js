@@ -1,4 +1,4 @@
-import { notifyOverlayOpen } from './services/ipc_bridge.js';
+import { notifyOverlayOpen, notifyRoute } from './services/ipc_bridge.js';
 import { getState, setState } from './state.js';
 
 export const ALLOWED_ROUTES = ['deck', 'settings'];
@@ -28,6 +28,16 @@ export function setModalOverlayDelta(delta) {
   return syncOverlayState();
 }
 
+export function rerenderCurrentRoute() {
+  const st = getState();
+  const stage = document.getElementById('pageStage');
+  const renderFn = renderers.get(st.route);
+  if (stage && typeof renderFn === 'function') {
+    stage.innerHTML = '';
+    renderFn(stage, st);
+  }
+}
+
 export function navigateTo(route) {
   if (!ALLOWED_ROUTES.includes(route)) {
     return false;
@@ -45,12 +55,16 @@ export function navigateTo(route) {
   }
 
   const stage = document.getElementById('pageStage');
-  const renderFn = renderers.get(route);
-  if (stage && typeof renderFn === 'function') {
-    stage.innerHTML = '';
-    renderFn(stage, getState());
+  if (stage) {
+    stage.classList.toggle('page-stage--deck', route === 'deck');
+    const renderFn = renderers.get(route);
+    if (typeof renderFn === 'function') {
+      stage.innerHTML = '';
+      renderFn(stage, getState());
+    }
   }
 
+  void notifyRoute(route);
   void syncOverlayState();
   return true;
 }

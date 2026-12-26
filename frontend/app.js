@@ -1,17 +1,44 @@
-import { renderDeckPage } from './pages/deck.js';
+import { openNetworkDrawerModal, renderDeckPage } from './pages/deck.js';
 import { renderSettingsPage } from './pages/settings.js';
-import { navigateTo, registerRoute } from './router.js';
-import { bindWindowControls, fetchAppStatus } from './services/ipc_bridge.js';
-import { setState } from './state.js';
+import { navigateTo, registerRoute, rerenderCurrentRoute } from './router.js';
+import {
+  activateAccount,
+  bindWindowControls,
+  fetchAppStatus,
+  fetchDeckSnapshot,
+  fetchSettings,
+  subscribeEvents
+} from './services/ipc_bridge.js';
+import { getState, setState } from './state.js';
 
-function updateHud(status) {
+let keyHandlerBound = false;
+let hudRouteClickBound = false;
+let unsubscribePush = null;
+
+function hudRouteMeta(status) {
+  const phase = status?.routePhase || 'off';
+  if (phase === 'connected') {
+    return { dot: 'status-dot status-dot--ok', label: status?.routeLabel || 'Connected' };
+  }
+  if (phase === 'connecting') {
+    return { dot: 'status-dot status-dot--warn', label: status?.routeLabel || 'Connecting...' };
+  }
+  return { dot: 'status-dot status-dot--err', label: status?.routeLabel || 'Blocked' };
+}
+
+export function updateHud(status) {
   const versionTag = document.getElementById('appVersionTag');
   if (versionTag && status?.version) {
     versionTag.textContent = `v${status.version}`;
   }
   const routeText = document.getElementById('hudRouteText');
+  const routeDot = document.getElementById('hudRouteDot');
+  const meta = hudRouteMeta(status);
   if (routeText) {
-    routeText.textContent = `Route: ${status?.routeLabel || 'Direct'}`;
+    routeText.textContent = `Route: ${meta.label}`;
+  }
+  if (routeDot) {
+    routeDot.className = meta.dot;
   }
   const viewsText = document.getElementById('hudViewsText');
   if (viewsText) {
@@ -36,18 +63,49 @@ function bindNavigation() {
     });
   }
 
-  document.addEventListener('keydown', (event) => {
-    if (!event.ctrlKey || event.shiftKey || event.altKey) {
-      return;
-    }
-    if (event.key === '1') {
-      event.preventDefault();
-      navigateTo('deck');
-    } else if (event.key === '2') {
-      event.preventDefault();
-      navigateTo('settings');
-    }
-  });
+  const routePill = document.getElementById('hudRoutePill');
+  if (routePill && !hudRouteClickBound) {
+    hudRouteClickBound = true;
+    routePill.classList.add('status-pill--interactive');
+    routePill.setAttribute('title', 'Open Network Route Drawer');
+    routePill.addEventListener('click', () => {
+      openNetworkDrawerModal(getState().deckSnapshot);
+    });
+  }
+
+  if (!keyHandlerBound) {
+    keyHandlerBound = true;
+    document.addEventListener('keydown', (event) => {
+      if (!event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      if (event.key === ',') {
+        event.preventDefault();
+        navigateTo('settings');
+        return;
+      }
+      if (/^[1-9]$/.test(event.key)) {
+        const index = Number(event.key) - 1;
+        const accounts = getState().deckSnapshot?.accounts || [];
+        if (accounts.length > 0 && accounts[index]) {
+          event.preventDefault();
+          navigateTo('deck');
+          void activateAccount(accounts[index].id).then((next) => {
+            setState({ deckSnapshot: next });
+            rerenderCurrentRoute();
+          });
+          return;
+        }
+        if (event.key === '1') {
+          event.preventDefault();
+          navigateTo('deck');
+        } else if (event.key === '2') {
+          event.preventDefault();
+          navigateTo('settings');
+        }
+      }
+    });
+  }
 }
 
 export async function bootstrapApp() {
@@ -56,10 +114,53 @@ export async function bootstrapApp() {
   bindWindowControls();
   bindNavigation();
 
-  const status = await fetchAppStatus();
-  setState({ status });
+  const [status, deckSnapshot, settingsData] = await Promise.all([
+    fetchAppStatus(),
+    fetchDeckSnapshot(),
+    fetchSettings()
+  ]);
+  setState({ status, deckSnapshot, settingsData });
   updateHud(status);
   navigateTo('deck');
+
+  if (typeof unsubscribePush === 'function') {
+    unsubscribePush();
+  }
+  unsubscribePush = subscribeEvents({
+    onRouteStatus: (payload) => {
+      const hud = payload?.hud;
+      const curStatus = getState().status || {};
+      const nextStatus = {
+        ...curStatus,
+        routePhase: hud?.globalPhase ?? curStatus.routePhase,
+        routeExitIp: hud?.exitIp ?? null,
+        routeCountryHint: hud?.countryHint ?? null,
+        routeLabel:
+          hud?.globalPhase === 'connected'
+            ? `${hud.countryHint || hud.globalLabel || 'VPN'} (Connected)`
+            : hud?.globalPhase === 'connecting'
+              ? 'Connecting...'
+              : 'Blocked'
+      };
+      setState({ status: nextStatus });
+      updateHud(nextStatus);
+      void fetchDeckSnapshot().then((nextSnap) => {
+        setState({ deckSnapshot: nextSnap });
+        rerenderCurrentRoute();
+      });
+    },
+    onDeckChanged: () => {
+      void Promise.all([fetchAppStatus(), fetchDeckSnapshot(), fetchSettings()]).then(
+        ([nextStatus, nextSnap, nextSettings]) => {
+          setState({ status: nextStatus, deckSnapshot: nextSnap, settingsData: nextSettings });
+          updateHud(nextStatus);
+          if (getState().overlayCount === 0) {
+            rerenderCurrentRoute();
+          }
+        }
+      );
+    }
+  });
 }
 
 if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {

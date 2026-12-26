@@ -17,7 +17,7 @@ export interface SqliteModule {
   DatabaseSync: new (filePath: string, opts?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const CONNECTION_PRAGMAS =
   'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;';
@@ -74,6 +74,65 @@ CREATE TABLE IF NOT EXISTS accounts(
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_folder ON accounts(folder_id);
 CREATE INDEX IF NOT EXISTS idx_accounts_route_profile ON accounts(route_profile_id);
+`,
+  2: `
+CREATE TABLE IF NOT EXISTS projects(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  collapsed INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_chats(
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  account_id TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT '' CHECK(status IN ('', 'running', 'done', 'stuck')),
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_notes(
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_approve_rules(
+  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  smart INTEGER NOT NULL DEFAULT 0,
+  warned INTEGER NOT NULL DEFAULT 0,
+  trusted_sites_json TEXT NOT NULL DEFAULT '[]',
+  trusted_categories_json TEXT NOT NULL DEFAULT '[]',
+  trusted_chats_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_approve_logs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  account_id TEXT NOT NULL,
+  site TEXT NOT NULL DEFAULT '',
+  category TEXT,
+  chat TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  matched_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS media_permissions(
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  host TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('microphone', 'camera')),
+  decision TEXT NOT NULL CHECK(decision IN ('allow', 'block')),
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(account_id, host, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_project_chats_project ON project_chats(project_id);
+CREATE INDEX IF NOT EXISTS idx_project_notes_project ON project_notes(project_id);
+CREATE INDEX IF NOT EXISTS idx_auto_approve_logs_account_ts ON auto_approve_logs(account_id, ts);
 `
 };
 

@@ -9,8 +9,8 @@ node scripts/sync_version.mjs --check
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if (Test-Path 'electron/tsconfig.json') {
-  Write-Host '[CHECK] Running Electron TypeScript check...'
-  pnpm --filter @rj-musmul/electron exec tsc --noEmit
+  Write-Host '[CHECK] Building and typechecking Electron TypeScript...'
+  pnpm --filter @rj-musmul/electron run build
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
