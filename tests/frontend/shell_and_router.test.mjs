@@ -52,10 +52,17 @@ test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+settin
   assert.ok(brand);
   assert.equal(brand.textContent.trim(), 'Musmul');
 
-  const navRoutes = doc
-    .querySelectorAll('.nav-btn[data-route]')
-    .map((el) => el.getAttribute('data-route'));
+  const navBtns = doc.querySelectorAll('.nav-btn[data-route]');
+  const navRoutes = navBtns.map((el) => el.getAttribute('data-route'));
   assert.deepEqual(navRoutes, ['deck', 'workforce', 'studio', 'settings']);
+  assert.deepEqual(
+    navBtns.map((el) => el.getAttribute('data-tooltip')),
+    ['Deck (Alt+1)', 'Workforce (Alt+2)', 'Studio (Alt+3)', 'Settings (Ctrl+,)']
+  );
+  for (const btn of navBtns) {
+    assert.equal(btn.hasAttribute('title'), false, 'Rail nav buttons must use data-tooltip instead of native title');
+    assert.equal(btn.getAttribute('aria-label'), btn.getAttribute('data-tooltip'));
+  }
 
   const hudPills = doc.querySelectorAll('#hudFooter .status-pill');
   const visibleHudPills = hudPills.filter((el) => !el.hidden && !el.hasAttribute('hidden'));
@@ -199,4 +206,47 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
   assert.equal(overlayEvents[0], false);
   assert.ok(overlayEvents.includes(true));
   assert.equal(overlayEvents[overlayEvents.length - 1], false);
+});
+
+test('tooltip portal stashes/restores title, skips [data-tooltip], and sound chime is a safe no-op in Node', async () => {
+  const { doc } = setupDom();
+  const { initTooltips } = await import('../../frontend/components/tooltip.js');
+  const { playStudioChime } = await import('../../frontend/services/sound.js');
+
+  const ctrl = initTooltips({ delayMs: 0 });
+  assert.ok(ctrl.tipEl && doc.getElementById('rcTooltip') === ctrl.tipEl);
+
+  const btn = doc.createElement('button');
+  btn.setAttribute('title', 'Connect VPN');
+  doc.body.appendChild(btn);
+
+  // Mouseover stashes native title and shows portal tooltip
+  doc.dispatchEvent({ type: 'mouseover', target: btn });
+  assert.equal(btn.getAttribute('title'), null);
+  assert.equal(btn.getAttribute('data-rj-saved-title'), 'Connect VPN');
+  assert.ok(ctrl.tipEl.classList.contains('is-visible'));
+  assert.equal(ctrl.tipEl.textContent, 'Connect VPN');
+
+  // Escape hides tooltip and restores native title
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(ctrl.tipEl.classList.contains('is-visible'), false);
+  assert.equal(btn.getAttribute('title'), 'Connect VPN');
+  assert.equal(btn.getAttribute('data-rj-saved-title'), null);
+
+  // Elements with [data-tooltip] are skipped even if they carry title
+  const railBtn = doc.createElement('button');
+  railBtn.setAttribute('data-tooltip', 'Deck (Alt+1)');
+  railBtn.setAttribute('title', 'Ignored');
+  doc.body.appendChild(railBtn);
+  doc.dispatchEvent({ type: 'mouseover', target: railBtn });
+  assert.equal(ctrl.tipEl.classList.contains('is-visible'), false);
+  assert.equal(railBtn.getAttribute('title'), 'Ignored');
+
+  ctrl.dispose();
+  assert.equal(doc.getElementById('rcTooltip'), null);
+
+  // Safe no-op smoke for studio sound chime in Node (no AudioContext)
+  assert.equal(typeof playStudioChime('ok'), 'boolean');
+  assert.equal(typeof playStudioChime('err'), 'boolean');
+  assert.equal(playStudioChime('ok'), false);
 });

@@ -17,6 +17,7 @@ function makeFullMockBridge() {
     globalHotkey: 'ctrl+alt+v',
     autoSleepMinutes: 30,
     autoConnectRoute: false,
+    studioSoundEnabled: false,
     lastGlobalProfileId: null,
     defaultIsolation: {
       timezoneMode: 'auto',
@@ -1655,4 +1656,140 @@ test('2.8 UI craft & shared controls: formatIpcError, makeSwitchControl, modal s
     assert.equal(r.querySelector('[data-role="state-badge"]').textContent, c.label);
     assert.ok(r.querySelector('[data-role="account-dot"]').className.includes(c.dot));
   }
+});
+
+test('2.9 core UI polish: modal viewport-fixed CustomSelect + keyboard highlight, pagination bar, and Settings studioSoundEnabled toggle', async () => {
+  const { doc, getSavedSettings } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { paginateItems, mountPaginationBar, destroyPaginationBar } = await import('../../frontend/components/pagination.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1. Viewport-fixed CustomSelect inside .rc-modal: .is-viewport-overlay, ArrowDown .is-highlighted, Enter commit, balanced overlay guard
+  const selectGuard = [];
+  let modalSelectVal = 'a';
+  openFormModal({
+    title: 'Modal Select Check',
+    size: 'sm',
+    renderContent: (body) => {
+      body.innerHTML = `
+        <select class="rj-select" id="modalViewportSel">
+          <option value="a">Alpha</option>
+          <option value="b">Beta</option>
+          <option value="c">Gamma</option>
+        </select>
+      `;
+      const sel = body.querySelector('#modalViewportSel');
+      sel.addEventListener('change', () => {
+        modalSelectVal = sel.value;
+      });
+      CustomSelect.enhance(sel, { onOpenChange: (open) => selectGuard.push(open) });
+    },
+    onSubmit: async () => true
+  });
+
+  const modalSel = doc.getElementById('modalViewportSel');
+  const modalWrap = modalSel.parentNode.querySelector('.rj-select-wrapper');
+  const modalDropdown = modalWrap.querySelector('.rj-select-dropdown');
+  const modalTrigger = modalWrap.querySelector('.rj-select-trigger');
+
+  CustomSelect.open(modalSel);
+  assert.ok(modalDropdown.classList.contains('is-viewport-overlay'), 'CustomSelect inside .rc-modal must enable .is-viewport-overlay');
+  assert.deepEqual(selectGuard, [true]);
+  modalTrigger.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {} });
+  const highlighted = modalDropdown.querySelector('.rj-select-option.is-highlighted');
+  assert.ok(highlighted && highlighted.dataset.value === 'b', 'ArrowDown must highlight next option');
+  modalTrigger.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+  assert.equal(modalSelectVal, 'b');
+  assert.equal(CustomSelect.hasOpen(), false);
+  assert.deepEqual(selectGuard, [true, false]);
+  closeAllModals({ immediate: true });
+
+  // 2. pagination.js: paginateItems clamping + mountPaginationBar render/auto-hide/buttons/Per page
+  const clamped = paginateItems([1, 2, 3, 4, 5], 99, 2);
+  assert.equal(clamped.page, 3);
+  assert.equal(clamped.totalPages, 3);
+  assert.deepEqual(clamped.items, [5]);
+  const emptySlice = paginateItems([], 2, 25);
+  assert.equal(emptySlice.totalItems, 0);
+  assert.equal(emptySlice.totalPages, 1);
+
+  const pageHost = doc.createElement('div');
+  doc.body.appendChild(pageHost);
+  mountPaginationBar(pageHost, { page: 1, totalPages: 1, totalItems: 0, pageSize: 25 });
+  assert.equal(pageHost.hidden, true);
+  assert.equal(pageHost.innerHTML, '');
+
+  const pageChanges = [];
+  const sizeChanges = [];
+  const pageGuard = [];
+  mountPaginationBar(pageHost, {
+    page: 2,
+    totalPages: 4,
+    totalItems: 95,
+    pageSize: 25,
+    onPageChange: (p) => pageChanges.push(p),
+    onPageSizeChange: (s) => sizeChanges.push(s),
+    onOpenChange: (o) => pageGuard.push(o)
+  });
+  assert.equal(pageHost.hidden, false);
+  assert.ok(pageHost.querySelector('.rc-ac-pagination'));
+  assert.ok(pageHost.textContent.includes('Showing 26-50 of 95'));
+  assert.ok(pageHost.textContent.includes('Page 2 of 4'));
+
+  pageHost.querySelector('[data-page-action="first"]').dispatchEvent({ type: 'click', bubbles: true });
+  pageHost.querySelector('[data-page-action="prev"]').dispatchEvent({ type: 'click', bubbles: true });
+  pageHost.querySelector('[data-page-action="next"]').dispatchEvent({ type: 'click', bubbles: true });
+  pageHost.querySelector('[data-page-action="last"]').dispatchEvent({ type: 'click', bubbles: true });
+  assert.deepEqual(pageChanges, [1, 1, 3, 4]);
+
+  const sizeSel = pageHost.querySelector('.rc-ac-page-size-native');
+  assert.ok(sizeSel);
+  CustomSelect.open(sizeSel);
+  assert.deepEqual(pageGuard, [true]);
+  sizeSel.value = '50';
+  sizeSel.dispatchEvent({ type: 'change' });
+  assert.deepEqual(sizeChanges, [50]);
+  destroyPaginationBar(pageHost);
+  assert.deepEqual(pageGuard, [true, false]);
+  pageHost.remove();
+
+  // 3. Settings Workspace tab: #setStudioSoundEnabled toggle persists immediately and reverts on error
+  setState({ settingsTab: 'workspace' });
+  navigateTo('settings');
+  const soundChk = doc.getElementById('setStudioSoundEnabled');
+  assert.ok(soundChk, 'Expected #setStudioSoundEnabled in Workspace tab');
+  assert.equal(soundChk.checked, false);
+
+  const origUpdate = globalThis.rjMusmul.settings.update;
+  const patches = [];
+  globalThis.rjMusmul.settings.update = async (patch) => {
+    patches.push(patch);
+    return origUpdate(patch);
+  };
+  try {
+    soundChk.checked = true;
+    soundChk.dispatchEvent({ type: 'change' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(patches, [{ studioSoundEnabled: true }]);
+    assert.equal(getSavedSettings().studioSoundEnabled, true);
+    assert.equal(getState().settingsData.studioSoundEnabled, true);
+
+    globalThis.rjMusmul.settings.update = async () => {
+      throw new Error('save failed');
+    };
+    soundChk.checked = false;
+    soundChk.dispatchEvent({ type: 'change' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(soundChk.checked, true);
+    assert.ok(doc.getElementById('toastRegion').textContent.includes('save failed'));
+  } finally {
+    globalThis.rjMusmul.settings.update = origUpdate;
+  }
+  navigateTo('deck');
 });

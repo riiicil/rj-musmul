@@ -46,6 +46,7 @@
 
     --text-primary: #ffffff;
     --text-ink: #f4f4f6;
+    --text-body: #cdcdcd;
     --text-secondary: rgba(255, 255, 255, 0.72);
     --text-muted: #9c9c9d;
     --text-disabled: #6a6b6c;
@@ -82,6 +83,10 @@
     --status-red: #ff6161;
     --status-red-soft: rgba(255, 97, 97, 0.14);
     --status-red-border: rgba(255, 97, 97, 0.38);
+
+    --status-neutral: #9c9c9d;
+    --status-neutral-soft: rgba(255, 255, 255, 0.04);
+    --status-neutral-border: rgba(255, 255, 255, 0.12);
     --win-close-hover: #d94141;
 
     --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;

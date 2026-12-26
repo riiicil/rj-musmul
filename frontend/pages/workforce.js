@@ -48,12 +48,30 @@ const SWAP_STATE_META = {
   undone: { label: 'Undone', badge: 'badge' }
 };
 
+const MEMORY_LOGS_STORAGE_KEY = 'rjmm:wfMemoryLogsOpen';
+
+function readMemoryLogsExpanded() {
+  try {
+    return globalThis.localStorage?.getItem(MEMORY_LOGS_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeMemoryLogsExpanded(open) {
+  try {
+    globalThis.localStorage?.setItem(MEMORY_LOGS_STORAGE_KEY, open ? '1' : '0');
+  } catch {
+    // ignore storage access or quota failures
+  }
+}
+
 let activeRoot = null;
 let loadedEditorKey = null;
 let loadedEditorSha = null;
 let editorLoading = false;
 let detailFetchFailedForId = null;
-let memoryLogsExpanded = false;
+let memoryLogsExpanded = readMemoryLogsExpanded();
 let lastEmployeeListFp = '';
 let lastTaskListFp = '';
 let lastTaskDetailFp = '';
@@ -271,7 +289,7 @@ export async function refreshWorkforceState({
       selectedId && nextPath && getWorkforceDraft(selectedId, nextPath)?.dirty
     );
     resetPaneFingerprints();
-    memoryLogsExpanded = false;
+    memoryLogsExpanded = readMemoryLogsExpanded();
     detailFetchFailedForId = null;
     setState({
       workforceSelectedEmployeeId: selectedId,
@@ -1012,6 +1030,7 @@ function renderEmployeeList(container, st) {
   container.setAttribute('data-wf-ready', '1');
   lastEmployeeListFp = fp;
 
+  const prevScrollTop = typeof container.scrollTop === 'number' ? container.scrollTop : 0;
   container.innerHTML = '';
   if (filtered.length === 0) {
     const empty = document.createElement('div');
@@ -1085,7 +1104,7 @@ function renderEmployeeList(container, st) {
       const nextPath = MD_TAB_PATHS[getState().workforceTab] || '';
       const nextDirty = Boolean(nextPath && getWorkforceDraft(emp.id, nextPath)?.dirty);
       resetPaneFingerprints();
-      memoryLogsExpanded = false;
+      memoryLogsExpanded = readMemoryLogsExpanded();
       detailFetchFailedForId = null;
       setState({
         workforceSelectedEmployeeId: emp.id,
@@ -1107,6 +1126,9 @@ function renderEmployeeList(container, st) {
     });
 
     container.appendChild(row);
+  }
+  if (prevScrollTop > 0) {
+    container.scrollTop = prevScrollTop;
   }
 }
 
@@ -1382,12 +1404,18 @@ function renderTaskList(container, st) {
   if (!container) return;
   const tasks = st.workforceTasks || [];
   const selectedCode = st.workforceSelectedTaskCode;
+  const curEmpId = st.workforceSelectedEmployeeId || '';
   const fp = JSON.stringify([
+    curEmpId,
     selectedCode,
     tasks.map((t) => [t.code, t.title, t.state, t.turnCount, t.updatedAt, t.rev])
   ]);
   if (container.getAttribute('data-wf-ready') === '1' && fp === lastTaskListFp) return;
+  const sameEmployee = container.getAttribute('data-wf-emp-id') === curEmpId;
+  const prevScrollTop =
+    sameEmployee && typeof container.scrollTop === 'number' ? container.scrollTop : 0;
   container.setAttribute('data-wf-ready', '1');
+  container.setAttribute('data-wf-emp-id', curEmpId);
   lastTaskListFp = fp;
 
   container.innerHTML = '';
@@ -1443,6 +1471,11 @@ function renderTaskList(container, st) {
       }
     });
     container.appendChild(row);
+  }
+  if (prevScrollTop > 0) {
+    container.scrollTop = prevScrollTop;
+  } else if (!sameEmployee && typeof container.scrollTop === 'number') {
+    container.scrollTop = 0;
   }
 }
 
@@ -1678,6 +1711,7 @@ function renderSkillsPane(pane, emp, detail) {
       }
       details.addEventListener('toggle', () => {
         memoryLogsExpanded = Boolean(details.open);
+        writeMemoryLogsExpanded(memoryLogsExpanded);
       });
       const summary = document.createElement('summary');
       summary.className = 'wf-collapsible-summary';
@@ -1925,36 +1959,28 @@ function renderMainHeader(headerEl, emp) {
   headerEl.setAttribute('data-wf-emp-id', emp.id);
   lastHeaderFp = fp;
 
-  headerEl.innerHTML = '';
-  const left = document.createElement('div');
-  left.className = 'wf-header-left';
-  const titleRow = document.createElement('div');
-  titleRow.className = 'wf-header-title-row';
-  const name = document.createElement('h2');
-  name.className = 'page-title';
-  name.id = 'wfHeaderName';
-  name.textContent = emp.name;
-  const handle = document.createElement('span');
-  handle.className = 'wf-handle-chip';
-  handle.textContent = `@${emp.handle}`;
-  const accPill = document.createElement('span');
-  accPill.className = emp.accountAlias ? 'badge badge--accent' : 'badge badge--warn';
-  accPill.id = 'wfHeaderAccount';
-  accPill.textContent = emp.accountAlias ? `Attached: ${emp.accountAlias}` : 'Unbound';
-  titleRow.appendChild(name);
-  titleRow.appendChild(handle);
-  titleRow.appendChild(accPill);
-  left.appendChild(titleRow);
+  const accountSummary = emp.accountAlias ? `Attached: ${emp.accountAlias}` : 'Unbound';
+  headerEl.setAttribute('aria-label', `${emp.name} (${accountSummary})`);
+  headerEl.title = `${emp.name} (@${emp.handle})${emp.description ? ` - ${emp.description}` : ''}`;
 
-  if (emp.description) {
-    const desc = document.createElement('p');
-    desc.className = 'page-subtitle';
-    desc.textContent = emp.description;
-    left.appendChild(desc);
+  let right = headerEl.querySelector('#wfHeaderActions');
+  if (!right) {
+    right = document.createElement('div');
+    right.id = 'wfHeaderActions';
+    right.className = 'wf-header-actions';
+    headerEl.appendChild(right);
+  }
+  right.innerHTML = '';
+
+  if (isUnbound) {
+    const accPill = document.createElement('span');
+    accPill.className = 'badge badge--warn wf-topbar-badge';
+    accPill.id = 'wfHeaderAccount';
+    accPill.textContent = 'Unbound';
+    accPill.title = `${emp.name} has no attached account`;
+    right.appendChild(accPill);
   }
 
-  const right = document.createElement('div');
-  right.className = 'wf-header-actions';
   const syncBtn = document.createElement('button');
   syncBtn.type = 'button';
   syncBtn.className = isSyncing ? 'btn btn--sm is-submitting' : 'btn btn--sm';
@@ -1969,11 +1995,11 @@ function renderMainHeader(headerEl, emp) {
   if (isUnbound) {
     syncBtn.title = 'Attach an account first';
   } else if (emp.status === 'swapping') {
-    syncBtn.title = 'Swap in progress';
+    syncBtn.title = `Swap in progress for ${emp.name}`;
   } else if (isSyncing) {
-    syncBtn.title = 'Sync in progress';
+    syncBtn.title = `Sync in progress for ${emp.name}`;
   } else {
-    syncBtn.title = 'Sync profile files';
+    syncBtn.title = `Sync profile files for ${emp.name}`;
   }
   syncBtn.addEventListener('click', async () => {
     syncingEmployeeIds.add(emp.id);
@@ -2006,8 +2032,9 @@ function renderMainHeader(headerEl, emp) {
   swapBtn.type = 'button';
   swapBtn.className = 'btn btn--accent-soft btn--sm';
   swapBtn.id = 'wfSwapBtn';
-  swapBtn.title = isUnbound ? 'Attach Account' : 'Swap Account';
-  swapBtn.setAttribute('aria-label', isUnbound ? 'Attach Account' : 'Swap Account');
+  const swapLabel = isUnbound ? `Attach account to ${emp.name}` : `Swap account for ${emp.name}`;
+  swapBtn.title = swapLabel;
+  swapBtn.setAttribute('aria-label', swapLabel);
   swapBtn.innerHTML = `${ICONS.swap}<span>${isUnbound ? 'Attach' : 'Swap'}</span>`;
   swapBtn.addEventListener('click', () => openSwapAccountModal(emp));
 
@@ -2015,8 +2042,8 @@ function renderMainHeader(headerEl, emp) {
   expBtn.type = 'button';
   expBtn.className = 'btn btn--sm';
   expBtn.id = 'wfExportZipBtn';
-  expBtn.title = 'Export ZIP';
-  expBtn.setAttribute('aria-label', 'Export ZIP');
+  expBtn.title = `Export ZIP for ${emp.name}`;
+  expBtn.setAttribute('aria-label', `Export ZIP for ${emp.name}`);
   expBtn.innerHTML = `${ICONS.download}<span>Export</span>`;
   expBtn.addEventListener('click', async () => {
     try {
@@ -2032,8 +2059,8 @@ function renderMainHeader(headerEl, emp) {
   optBtn.type = 'button';
   optBtn.className = 'btn btn--icon';
   optBtn.id = 'wfOptionsBtn';
-  optBtn.title = 'Employee Options';
-  optBtn.setAttribute('aria-label', 'Employee Options');
+  optBtn.title = `Employee options for ${emp.name}`;
+  optBtn.setAttribute('aria-label', `Employee options for ${emp.name}`);
   optBtn.innerHTML = ICONS.sliders;
   optBtn.addEventListener('click', () => openEmployeeOptionsModal(emp));
 
@@ -2041,9 +2068,6 @@ function renderMainHeader(headerEl, emp) {
   right.appendChild(swapBtn);
   right.appendChild(expBtn);
   right.appendChild(optBtn);
-
-  headerEl.appendChild(left);
-  headerEl.appendChild(right);
 }
 
 function renderActiveTabContent(root, emp, detail, st) {
@@ -2080,8 +2104,9 @@ function renderActiveTabContent(root, emp, detail, st) {
 
       const composer = document.createElement('div');
       composer.className = 'wf-composer';
-      const topRow = document.createElement('div');
-      topRow.className = 'wf-composer-meta';
+
+      const headRow = document.createElement('div');
+      headRow.className = 'wf-composer-head';
       const titleInput = document.createElement('input');
       titleInput.type = 'text';
       titleInput.id = 'wfTaskTitle';
@@ -2094,27 +2119,35 @@ function renderActiveTabContent(root, emp, detail, st) {
       const { wrap: autoSwitchWrap, input: autoCheck } = makeSwitchControl(
         'wfTaskAutonomous',
         false,
-        { ariaLabel: 'Autonomous follow-ups (up to 6)' }
+        { ariaLabel: 'Autonomous (max 6)' }
       );
       const autoText = document.createElement('span');
-      autoText.textContent = 'Autonomous follow-ups (up to 6)';
+      autoText.textContent = 'Autonomous (max 6)';
       autoLabel.appendChild(autoSwitchWrap);
       autoLabel.appendChild(autoText);
-      topRow.appendChild(titleInput);
-      topRow.appendChild(autoLabel);
+      headRow.appendChild(titleInput);
+      headRow.appendChild(autoLabel);
 
-      const bottomRow = document.createElement('div');
-      bottomRow.className = 'wf-composer-row';
       const promptInput = document.createElement('textarea');
       promptInput.id = 'wfTaskPrompt';
       promptInput.className = 'field-textarea wf-composer-input wf-textarea-no-resize';
+      promptInput.rows = 3;
       promptInput.placeholder = `Brief ${emp.name}`;
+
+      const footRow = document.createElement('div');
+      footRow.className = 'wf-composer-foot';
+      const hintEl = document.createElement('span');
+      hintEl.className = 'studio-submit-hint field-hint';
+      hintEl.innerHTML = '<kbd class="keycap">Ctrl</kbd>+<kbd class="keycap">Enter</kbd> to assign';
+
       const assignBtn = document.createElement('button');
       assignBtn.type = 'button';
       assignBtn.id = 'wfAssignTaskBtn';
-      assignBtn.className = 'btn btn--primary';
+      assignBtn.className = 'btn btn--primary btn--sm';
       assignBtn.innerHTML = `${ICONS.send}<span>Assign</span>`;
-      assignBtn.addEventListener('click', async () => {
+
+      const submitAssignTask = async () => {
+        if (assignBtn.disabled) return;
         const prompt = promptInput.value.trim();
         if (!prompt) {
           showToast('Enter a task prompt.', 'warn');
@@ -2138,11 +2171,23 @@ function renderActiveTabContent(root, emp, detail, st) {
         } finally {
           assignBtn.disabled = false;
         }
+      };
+
+      assignBtn.addEventListener('click', () => {
+        void submitAssignTask();
       });
-      bottomRow.appendChild(promptInput);
-      bottomRow.appendChild(assignBtn);
-      composer.appendChild(topRow);
-      composer.appendChild(bottomRow);
+      promptInput.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          e.preventDefault?.();
+          void submitAssignTask();
+        }
+      });
+
+      footRow.appendChild(hintEl);
+      footRow.appendChild(assignBtn);
+      composer.appendChild(headRow);
+      composer.appendChild(promptInput);
+      composer.appendChild(footRow);
       tasksWrap.appendChild(composer);
       pane.appendChild(tasksWrap);
     }
@@ -2350,18 +2395,12 @@ export function patchWorkforceLive(state = getState()) {
 
     const header = document.createElement('div');
     header.id = 'wfHeader';
-    header.className = 'wf-header';
-    shell.appendChild(header);
-
-    const banner = document.createElement('div');
-    banner.id = 'wfAlertBanner';
-    banner.className = 'notice-banner wf-alert-banner';
-    banner.hidden = true;
-    shell.appendChild(banner);
+    header.className = 'wf-topbar';
 
     const tabBar = document.createElement('div');
     tabBar.className = 'rc-settings-tabs wf-tabs';
     tabBar.setAttribute('role', 'tablist');
+    tabBar.setAttribute('aria-label', 'Employee workspace sections');
     const tabs = [
       ['tasks', 'Tasks'],
       ['identity', 'Identity'],
@@ -2408,7 +2447,20 @@ export function patchWorkforceLive(state = getState()) {
       });
       tabBar.appendChild(btn);
     }
-    shell.appendChild(tabBar);
+    header.appendChild(tabBar);
+
+    const headerActions = document.createElement('div');
+    headerActions.id = 'wfHeaderActions';
+    headerActions.className = 'wf-header-actions';
+    header.appendChild(headerActions);
+
+    shell.appendChild(header);
+
+    const banner = document.createElement('div');
+    banner.id = 'wfAlertBanner';
+    banner.className = 'notice-banner wf-alert-banner';
+    banner.hidden = true;
+    shell.appendChild(banner);
 
     const body = document.createElement('div');
     body.id = 'wfTabBody';
@@ -2469,7 +2521,7 @@ export function renderWorkforcePage(container, state = getState()) {
   resetPaneFingerprints();
   loadedEditorKey = null;
   loadedEditorSha = null;
-  memoryLogsExpanded = false;
+  memoryLogsExpanded = readMemoryLogsExpanded();
   detailFetchFailedForId = null;
 
   const layout = document.createElement('div');
@@ -2579,7 +2631,7 @@ export function renderWorkforcePage(container, state = getState()) {
     loadedEditorSha = null;
     lastEmployeeListFp = '';
     resetPaneFingerprints();
-    memoryLogsExpanded = false;
+    memoryLogsExpanded = readMemoryLogsExpanded();
     detailFetchFailedForId = null;
   };
 }

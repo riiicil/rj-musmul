@@ -254,6 +254,30 @@
     color: var(--accent-text);
   }
 
+  .status-dot-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .status-dot-badge::before {
+    content: '';
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.85;
+    flex-shrink: 0;
+  }
+
   .pill-tab {
     height: 24px;
     padding: 0 9px;
@@ -508,6 +532,15 @@
     gap: 3px;
   }
 
+  .rj-segment-group--compact {
+    width: auto;
+    flex-shrink: 0;
+  }
+
+  .rj-segment-group--compact .rj-segment-btn {
+    flex: 0 0 auto;
+  }
+
   .rj-segment-btn {
     flex: 1;
     height: 26px;
@@ -665,9 +698,23 @@
     transform-origin: bottom right;
   }
 
+  .rj-select-dropdown.is-viewport-overlay {
+    position: fixed;
+    left: auto;
+    right: auto;
+    top: auto;
+    bottom: auto;
+    width: max-content;
+    z-index: 260;
+  }
+
   .rc-modal-backdrop .rj-select-wrapper.open,
   .rc-modal-backdrop .rj-select-dropdown {
     z-index: 220;
+  }
+
+  .rc-modal-backdrop .rj-select-dropdown.is-viewport-overlay {
+    z-index: 260;
   }
 
   .rj-select-wrapper.open .rj-select-dropdown {
@@ -714,6 +761,11 @@
   }
 
   .rj-select-option:hover:not(.disabled) {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
+  }
+
+  .rj-select-option.is-highlighted {
     background: rgba(255, 255, 255, 0.06);
     color: var(--text-primary);
   }
@@ -1042,6 +1094,154 @@
     color: var(--text-primary);
   }
 
+  /* Docked Pagination Bar (.rc-ac-pagination) */
+  .rc-ac-pagination {
+    min-height: 36px;
+    padding: 6px 14px;
+    border-top: 1px solid var(--rc-border-subtle);
+    background: var(--bg-surface);
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rc-ac-pagination[hidden] {
+    display: none;
+  }
+
+  .rc-ac-page-meta {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .rc-ac-page-size {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .rc-ac-page-size-label {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .rc-ac-page-size-select {
+    width: 68px;
+    flex-shrink: 0;
+  }
+
+  .rc-ac-page-size-select .rj-select-trigger {
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--radius-sm);
+    font-size: 11px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rc-ac-page-size-native {
+    width: 68px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    font-size: 11px;
+  }
+
+  .rc-ac-page-info {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .rc-ac-page-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .rc-ac-page-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--rc-control-border);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), transform 100ms var(--ease-out);
+  }
+
+  .rc-ac-page-btn svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .rc-ac-page-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .rc-ac-page-btn:active:not(:disabled) {
+    transform: scale(0.95);
+  }
+
+  .rc-ac-page-btn:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
+  }
+
+  .rc-ac-page-indicator {
+    min-width: 48px;
+    padding: 0 6px;
+    text-align: center;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  /* Tooltip Portal (.rc-tooltip) — z-index tier: 320 */
+  .rc-tooltip {
+    position: fixed;
+    z-index: 320;
+    max-width: 300px;
+    padding: 5px 9px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--rc-control-border);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.35;
+    box-shadow: var(--shadow-dropdown);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 120ms ease;
+    word-break: break-word;
+  }
+
+  .rc-tooltip.is-visible {
+    opacity: 1;
+  }
+
   /* Toasts — z-index tier: 300 */
   .toast-region {
     position: fixed;
@@ -1351,6 +1551,7 @@
     .btn:active:not(:disabled),
     .rj-segment-btn:active:not(:disabled),
     .rj-stepper-btn:active:not(:disabled),
+    .rc-ac-page-btn:active:not(:disabled),
     .rc-modal-close:active:not(:disabled),
     .deck-zoom-btn:active:not(:disabled),
     .rc-settings-tab-btn:active:not(:disabled) {

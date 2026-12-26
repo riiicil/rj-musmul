@@ -2,6 +2,7 @@ import { CustomSelect } from './components/custom_select.js';
 import { ICONS } from './components/icons.js';
 import { formatHudRoute } from './components/route_status.js';
 import { showToast } from './components/toast.js';
+import { initTooltips } from './components/tooltip.js';
 import {
   openNetworkDrawerModal,
   patchDeckLive,
@@ -32,6 +33,7 @@ import {
   workforceApi
 } from './services/ipc_bridge.js';
 import { flushPendingSettingsSaves } from './services/settings_autosave.js';
+import { playStudioChime } from './services/sound.js';
 import {
   bumpSliceSeq,
   commitSliceIfCurrent,
@@ -499,6 +501,7 @@ export async function bootstrapApp() {
   });
 
   hydrateStaticIcons();
+  initTooltips();
   registerRoute('deck', renderDeckPage);
   registerRoute('workforce', renderWorkforcePage);
   registerRoute('studio', renderStudioPage);
@@ -570,10 +573,15 @@ export async function bootstrapApp() {
       schedulePushRefresh({ workforce: true });
     },
     onStudioChanged: (payload) => {
-      if (payload?.type === 'notify' && payload?.payload?.title) {
-        const body = payload.payload.body ? `: ${payload.payload.body}` : '';
-        const tone = payload.payload.kind === 'review' ? 'warn' : 'ok';
-        showToast(`${payload.payload.title}${body}`, tone);
+      if (payload?.type === 'notify') {
+        if (getState().settingsData?.studioSoundEnabled === true) {
+          playStudioChime(payload?.payload?.kind === 'review' ? 'err' : 'ok');
+        }
+        if (payload?.payload?.title) {
+          const body = payload.payload.body ? `: ${payload.payload.body}` : '';
+          const tone = payload.payload.kind === 'review' ? 'warn' : 'ok';
+          showToast(`${payload.payload.title}${body}`, tone);
+        }
       }
       schedulePushRefresh({ studio: true });
     }

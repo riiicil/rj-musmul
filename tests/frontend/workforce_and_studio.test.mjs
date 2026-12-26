@@ -654,7 +654,10 @@ test('Workforce page renders employees, guards dirty markdown on push, edits ski
 
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Workforce');
   assert.equal(doc.getElementById('wfEmployeeCount').textContent, 'EMPLOYEES (1)');
-  assert.equal(doc.getElementById('wfHeaderName').textContent, 'Scriptwriter');
+  const wfHeader = doc.getElementById('wfHeader');
+  assert.ok(wfHeader && wfHeader.classList.contains('wf-topbar'));
+  assert.equal(doc.getElementById('wfHeaderName'), null, 'Duplicate #wfHeaderName heading must be removed');
+  assert.ok(wfHeader.getAttribute('aria-label').includes('Scriptwriter'));
   assert.equal(overlayEvents[overlayEvents.length - 1], true);
 
   // Search retains input instance while filtering
@@ -1252,18 +1255,36 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     assert.ok(doc.querySelector('#studioRecentList .studio-empty-card'));
     globalThis.rjMusmul.studio.getSnapshot = origStudioSnap;
 
-    // Queue server-side pagination (Showing X of Y + Load More)
+    // Queue server-side docked pagination (mountPaginationBar / .rc-ac-pagination)
     const baseSnap = await origStudioSnap();
-    globalThis.rjMusmul.studio.queryJobs = async (q) => ({
-      items: q?.offset ? baseSnap.jobs.slice(1, 3) : baseSnap.jobs.slice(0, 1),
-      total: 3
-    });
+    globalThis.rjMusmul.studio.queryJobs = async (q) => {
+      const limit = Number(q?.limit) || 50;
+      const offset = Number(q?.offset) || 0;
+      const total = 60;
+      const all = Array.from({ length: total }, (_, idx) => ({
+        ...baseSnap.jobs[idx % baseSnap.jobs.length],
+        id: `job-pg-${idx + 1}`,
+        seq: idx + 1,
+        state: idx === 0 ? 'completed' : idx === 1 ? 'cancelled' : baseSnap.jobs[idx % baseSnap.jobs.length].state
+      }));
+      return { items: all.slice(offset, offset + limit), total };
+    };
+    setState({ studioQueueFilter: 'all', studioQueueSearch: '', studioQueuePage: 1, studioQueuePageSize: 25 });
     doc.querySelector('[data-studio-tab="queue"]').dispatchEvent({ type: 'click' });
     await flush();
-    assert.ok(doc.getElementById('studioQueuePagination').textContent.includes('Showing 1 of 3'));
-    doc.getElementById('studioQueueLoadMoreBtn').dispatchEvent({ type: 'click' });
+    const queueDock = doc.getElementById('studioQueuePagination');
+    assert.ok(queueDock.querySelector('.rc-ac-pagination'));
+    assert.ok(queueDock.textContent.includes('Showing 1-25 of 60'));
+    assert.ok(queueDock.textContent.includes('Page 1 of 3'));
+    assert.equal(doc.getElementById('studioQueueLoadMoreBtn'), null);
+    // Settled rows carry .is-settled dimming class
+    assert.ok(doc.querySelector('[data-studio-job-id="job-pg-1"]').classList.contains('is-settled'));
+    assert.ok(doc.querySelector('[data-studio-job-id="job-pg-2"]').classList.contains('is-settled'));
+    // Next page button advances to Page 2
+    queueDock.querySelector('[data-page-action="next"]').dispatchEvent({ type: 'click', bubbles: true });
     await flush();
-    assert.ok(doc.getElementById('studioQueuePagination').textContent.includes('Showing 3 of 3'));
+    assert.ok(queueDock.textContent.includes('Showing 26-50 of 60'));
+    assert.ok(queueDock.textContent.includes('Page 2 of 3'));
 
     // Batches tab: fingerprinted .studio-progress-fill node preserved on live update + Batch .txt/.csv file picker
     doc.querySelector('[data-studio-tab="batches"]').dispatchEvent({ type: 'click' });
@@ -1316,5 +1337,116 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     globalThis.rjMusmul.studio.queryJobs = origQueryJobs;
     globalThis.rjMusmul.studio.getSnapshot = origStudioSnap;
     globalThis.rjMusmul.studio.addReferenceBytes = origAddRefBytes;
+  }
+});
+
+test('2.9 Workforce & Studio polish: slim .wf-topbar, unified .wf-composer Ctrl+Enter, flex-shrink CSS, Studio compact toggles, Auto (0 ready) alert, Library List/Grid + Shift+Click range select + docked pagination', async () => {
+  const { doc, calls } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await flush();
+
+  // 1. Workforce slim .wf-topbar + unified .wf-composer + Ctrl+Enter assign + CSS flex-shrink: 0 guard
+  setState({ workforceTab: 'tasks', workforceSelectedId: 'em_1' });
+  navigateTo('workforce');
+  await flush();
+
+  const wfTopbar = doc.getElementById('wfHeader');
+  assert.ok(wfTopbar && wfTopbar.classList.contains('wf-topbar'));
+  assert.ok(wfTopbar.querySelector('.wf-tabs'));
+  assert.ok(wfTopbar.querySelector('#wfHeaderActions'));
+
+  const composer = doc.querySelector('.wf-composer');
+  assert.ok(composer);
+  assert.ok(composer.querySelector('.wf-composer-head'));
+  assert.ok(composer.querySelector('.wf-composer-foot'));
+  assert.equal(composer.querySelector('.wf-composer-row'), null);
+
+  const taskPrompt = doc.getElementById('wfTaskPrompt');
+  taskPrompt.value = 'Write 3 launch bullets';
+  taskPrompt.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, shiftKey: false, isComposing: false, preventDefault() {} });
+  await flush();
+  assert.equal(calls.assignTask.length, 1);
+  assert.equal(calls.assignTask[0].prompt, 'Write 3 launch bullets');
+
+  // CSS static check: flex-shrink: 0 on .wf-topbar, .wf-tabs, .wf-section-block, details.wf-collapsible
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  for (const sel of ['.wf-topbar', '.wf-tabs', '.wf-section-block', 'details.wf-collapsible']) {
+    const idx = pagesCss.indexOf(sel);
+    assert.ok(idx !== -1, `Expected ${sel} in pages.css`);
+    const blockEnd = pagesCss.indexOf('}', idx);
+    const block = pagesCss.slice(idx, blockEnd);
+    assert.ok(block.includes('flex-shrink: 0'), `Expected flex-shrink: 0 on ${sel} in pages.css`);
+  }
+
+  // 2. Studio Composer: full-height .studio-body--composer, compact toggles, Auto (N ready) + .studio-inline-alert when 0 ready
+  setState({ studioTab: 'composer', studioComposerMode: 'text' });
+  navigateTo('studio');
+  await flush();
+
+  assert.ok(doc.getElementById('studioBody').classList.contains('studio-body--composer'));
+  const compactGroups = doc.querySelectorAll('.studio-composer-toggles .rj-segment-group--compact');
+  assert.equal(compactGroups.length, 2);
+
+  const accSel = doc.getElementById('studioAccountSelect');
+  const autoOpt = accSel.querySelector('option[value="auto"]');
+  assert.equal(autoOpt.textContent, 'Auto (2 ready)');
+  const alertEl = doc.getElementById('studioAutoAlert');
+  assert.ok(alertEl && alertEl.classList.contains('studio-inline-alert'));
+  assert.equal(alertEl.hidden, true, 'Alert must be hidden when ready accounts > 0');
+
+  // When 0 accounts have routeOpen=true, Auto (0 ready) shows .studio-inline-alert
+  const snapZero = {
+    ...getState().deckSnapshot,
+    accounts: getState().deckSnapshot.accounts.map((a) => ({ ...a, routeOpen: false }))
+  };
+  setState({ deckSnapshot: snapZero });
+  navigateTo('workforce');
+  navigateTo('studio');
+  await flush();
+  assert.equal(doc.getElementById('studioAccountSelect').querySelector('option[value="auto"]').textContent, 'Auto (0 ready)');
+  assert.equal(doc.getElementById('studioAutoAlert').hidden, false);
+
+  // 3. Studio Library: docked pagination bar, List/Grid toggle (.is-list-view), Shift+Click range select (.has-selection)
+  const origQueryAssets = globalThis.rjMusmul.studio.queryAssets;
+  const threeAssets = [
+    { id: 'ast-1', kind: 'image', filename: 'a1.png', width: 512, height: 512, bytes: 1000, favorite: false, missing: false, accountAlias: '@alpha', prompt: 'One', hasMuseSource: false, createdAt: Date.now() },
+    { id: 'ast-2', kind: 'image', filename: 'a2.png', width: 512, height: 512, bytes: 1000, favorite: false, missing: false, accountAlias: '@alpha', prompt: 'Two', hasMuseSource: false, createdAt: Date.now() },
+    { id: 'ast-3', kind: 'image', filename: 'a3.png', width: 512, height: 512, bytes: 1000, favorite: false, missing: false, accountAlias: '@alpha', prompt: 'Three', hasMuseSource: false, createdAt: Date.now() }
+  ];
+  globalThis.rjMusmul.studio.queryAssets = async () => ({ items: threeAssets, total: 3 });
+  try {
+    doc.querySelector('[data-studio-tab="library"]').dispatchEvent({ type: 'click' });
+    await flush();
+
+    assert.ok(doc.getElementById('studioBody').classList.contains('studio-body--docked'));
+    const libDock = doc.getElementById('studioLibraryPagination');
+    assert.ok(libDock.querySelector('.rc-ac-pagination'));
+    assert.ok(libDock.textContent.includes('Showing 1-3 of 3'));
+
+    const grid = doc.getElementById('studioLibraryGrid');
+    assert.equal(grid.classList.contains('is-list-view'), false);
+    doc.querySelector('[data-studio-lview="list"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(grid.classList.contains('is-list-view'), true);
+    doc.querySelector('[data-studio-lview="grid"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(grid.classList.contains('is-list-view'), false);
+
+    // Shift+Click range select from ast-1 to ast-3 selects all 3
+    const chk1 = doc.querySelector('[data-studio-asset-id="ast-1"] .studio-asset-check');
+    const chk3 = doc.querySelector('[data-studio-asset-id="ast-3"] .studio-asset-check');
+    chk1.checked = true;
+    chk1.dispatchEvent({ type: 'click', shiftKey: false, stopPropagation() {} });
+    chk3.checked = true;
+    chk3.dispatchEvent({ type: 'click', shiftKey: true, stopPropagation() {} });
+    assert.equal(grid.classList.contains('has-selection'), true);
+    assert.equal(doc.querySelector('[data-studio-asset-id="ast-2"] .studio-asset-check').checked, true);
+    assert.ok(doc.querySelector('.studio-selection-bar').textContent.includes('3 selected'));
+  } finally {
+    globalThis.rjMusmul.studio.queryAssets = origQueryAssets;
   }
 });

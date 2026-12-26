@@ -75,6 +75,7 @@ function defaultSettingsSnapshot() {
   return {
     globalHotkey: 'ctrl+alt+v',
     autoSleepMinutes: 0,
+    studioSoundEnabled: false,
     defaultIsolation: {
       timezoneMode: 'auto',
       customTimezone: 'Asia/Singapore',

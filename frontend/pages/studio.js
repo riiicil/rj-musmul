@@ -2,8 +2,15 @@ import { enhanceNumberStepper, syncStepper } from '../components/custom_controls
 import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal, openInfoModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
+import {
+  DEFAULT_PAGE_SIZE,
+  DEFAULT_PAGE_SIZE_OPTIONS,
+  destroyPaginationBar,
+  mountPaginationBar,
+  paginateItems
+} from '../components/pagination.js';
 import { showToast } from '../components/toast.js';
-import { setModalOverlayDelta } from '../router.js';
+import { navigateTo, setModalOverlayDelta } from '../router.js';
 import { emptyStudioSnapshot, formatIpcError, studioApi } from '../services/ipc_bridge.js';
 import {
   commitSliceIfCurrent,
@@ -64,7 +71,8 @@ const QUEUE_FILTER_STATES = {
   completed: ['completed']
 };
 
-const QUEUE_PAGE_SIZE = 25;
+const SETTLED_JOB_STATES = new Set(['completed', 'cancelled']);
+const LIBRARY_VIEW_STORAGE_KEY = 'rjmm:studioLibraryView';
 const MAX_REF_COUNT = 50;
 const MAX_REF_BYTES = 20 * 1024 * 1024;
 const ALLOWED_REF_EXT = /\.(png|jpe?g|webp|mp4)$/i;
@@ -74,21 +82,83 @@ const SEARCH_DEBOUNCE_MS = 150;
 
 let activeRoot = null;
 const selectedAssetIds = new Set();
+let lastAssetAnchorIdx = -1;
+let libraryViewHydrated = false;
+let suppressNextCheckboxAnchor = false;
 
 let queueQuerySeq = 0;
 let queueSearchTimer = null;
 let lastQueueSnapshotRev = -1;
 let queuePage = createEmptyQueuePage();
+let libraryPageMeta = createEmptyLibraryPageMeta();
 
 function createEmptyQueuePage() {
   return {
     key: '',
     items: [],
     total: 0,
-    limit: QUEUE_PAGE_SIZE,
+    page: 1,
+    pageSize: DEFAULT_PAGE_SIZE,
     ready: false,
     loading: false
   };
+}
+
+function createEmptyLibraryPageMeta() {
+  return {
+    key: '',
+    total: 0,
+    page: 1,
+    pageSize: DEFAULT_PAGE_SIZE,
+    ready: false
+  };
+}
+
+function readStoredLibraryView() {
+  try {
+    const val = globalThis.localStorage?.getItem?.(LIBRARY_VIEW_STORAGE_KEY);
+    if (val === 'list' || val === 'grid') return val;
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+  return null;
+}
+
+function writeStoredLibraryView(view) {
+  try {
+    globalThis.localStorage?.setItem?.(LIBRARY_VIEW_STORAGE_KEY, view);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
+function hydrateLibraryView() {
+  if (libraryViewHydrated) return;
+  libraryViewHydrated = true;
+  const stored = readStoredLibraryView();
+  if (stored === 'list' || stored === 'grid') {
+    setState({ studioLibraryView: stored });
+  }
+}
+
+function preserveScrollTop(el, fn) {
+  if (!el) return fn();
+  const prevTop = el.scrollTop;
+  const res = fn();
+  if (typeof prevTop === 'number' && el.scrollTop !== prevTop) {
+    el.scrollTop = prevTop;
+  }
+  return res;
+}
+
+function clearPane(pane) {
+  if (!pane) return;
+  const qBar = pane.querySelector('#studioQueuePagination');
+  if (qBar) destroyPaginationBar(qBar);
+  const lBar = pane.querySelector('#studioLibraryPagination');
+  if (lBar) destroyPaginationBar(lBar);
+  CustomSelect.destroyAll(pane);
+  pane.innerHTML = '';
 }
 
 function clearQueueSearchTimer() {
@@ -102,11 +172,29 @@ function hasServerJobQuery() {
   return typeof globalThis.rjMusmul?.studio?.queryJobs === 'function';
 }
 
-function buildQueueQueryKey(filter, search) {
-  return `${filter || 'all'}\u001f${String(search || '').trim().toLowerCase()}`;
+function normalizePageNumber(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
 }
 
-function buildQueueQueryParams(filter, search, { limit = QUEUE_PAGE_SIZE, offset = 0 } = {}) {
+function normalizePageSize(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_PAGE_SIZE;
+}
+
+function buildQueueQueryKey(filter, search, page = 1, pageSize = DEFAULT_PAGE_SIZE) {
+  return `${filter || 'all'}\u001f${String(search || '').trim().toLowerCase()}\u001f${normalizePageNumber(page)}\u001f${normalizePageSize(pageSize)}`;
+}
+
+function buildLibraryQueryKey(filter, search, page = 1, pageSize = DEFAULT_PAGE_SIZE) {
+  return `${filter || 'all'}\u001f${String(search || '').trim().toLowerCase()}\u001f${normalizePageNumber(page)}\u001f${normalizePageSize(pageSize)}`;
+}
+
+function buildQueueQueryParams(
+  filter,
+  search,
+  { limit = DEFAULT_PAGE_SIZE, offset = 0 } = {}
+) {
   const params = { limit, offset };
   const states = QUEUE_FILTER_STATES[filter || 'all'];
   if (states) {
@@ -129,6 +217,10 @@ function getSnapshot(st = getState()) {
 
 function getAccounts() {
   return getState().deckSnapshot?.accounts || [];
+}
+
+function countReadyAccounts() {
+  return getAccounts().filter((a) => a.routeOpen === true).length;
 }
 
 function accountOptionsSig() {
@@ -238,20 +330,33 @@ function makeFieldGroup(labelText, controlEl, id) {
 
 function populateAccountSelect(sel, { includeAuto = true, value = 'auto' } = {}) {
   sel.innerHTML = '';
+  const accounts = getAccounts();
   if (includeAuto) {
+    const readyCount = countReadyAccounts();
     const autoOpt = document.createElement('option');
     autoOpt.value = 'auto';
-    autoOpt.textContent = 'Auto (Smart Rotation)';
+    autoOpt.textContent = `Auto (${readyCount} ready)`;
     sel.appendChild(autoOpt);
   }
-  for (const acc of getAccounts()) {
+  for (const acc of accounts) {
     const opt = document.createElement('option');
     opt.value = acc.id;
     opt.textContent = `${acc.name}${acc.routeOpen ? '' : ' (Blocked)'}`;
     sel.appendChild(opt);
   }
-  sel.value = value;
+  const hasValue =
+    (includeAuto && value === 'auto') || accounts.some((a) => a.id === value);
+  sel.value = hasValue ? value : includeAuto ? 'auto' : accounts[0]?.id || '';
   sel._accountsSig = accountOptionsSig();
+}
+
+function syncAutoAlert(scope) {
+  if (!scope) return;
+  const alertEl = scope.querySelector('#studioAutoAlert');
+  const accSel = scope.querySelector('#studioAccountSelect');
+  if (!alertEl || !accSel) return;
+  const shouldShow = (accSel.value || 'auto') === 'auto' && countReadyAccounts() === 0;
+  alertEl.hidden = !shouldShow;
 }
 
 function reconcileKeyedChildren(container, nodes) {
@@ -268,51 +373,86 @@ function reconcileKeyedChildren(container, nodes) {
   }
 }
 
-async function loadQueuePage({ reset = false, append = false } = {}) {
+function filterAssetsLocal(items, filter, search) {
+  const q = String(search || '').trim().toLowerCase();
+  return (items || []).filter((a) => {
+    if (filter === 'images' && a.kind !== 'image') return false;
+    if (filter === 'videos' && a.kind !== 'video') return false;
+    if (filter === 'files' && a.kind !== 'file') return false;
+    if (filter === 'favorites' && !a.favorite) return false;
+    if (q) {
+      const prompt = String(a.prompt || '').toLowerCase();
+      const fname = String(a.filename || '').toLowerCase();
+      if (!prompt.includes(q) && !fname.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+async function loadQueuePage({ page, pageSize, allowClampRetry = true } = {}) {
   if (!hasServerJobQuery()) return;
   const st = getState();
   const filter = st.studioQueueFilter || 'all';
   const search = st.studioQueueSearch || '';
-  const key = buildQueueQueryKey(filter, search);
+  const safePage = normalizePageNumber(page ?? st.studioQueuePage ?? 1);
+  const safeSize = normalizePageSize(pageSize ?? st.studioQueuePageSize ?? DEFAULT_PAGE_SIZE);
+  const key = buildQueueQueryKey(filter, search, safePage, safeSize);
   const sameKey = queuePage.key === key;
-  const limit = reset || !sameKey
-    ? QUEUE_PAGE_SIZE
-    : Math.max(QUEUE_PAGE_SIZE, queuePage.limit);
-  const offset = append && sameKey ? queuePage.items.length : 0;
-  const fetchLimit = append ? QUEUE_PAGE_SIZE : limit;
+  const offset = (safePage - 1) * safeSize;
 
   const seq = ++queueQuerySeq;
   queuePage = {
     ...queuePage,
     key,
-    limit: append && sameKey ? queuePage.items.length + QUEUE_PAGE_SIZE : limit,
+    page: safePage,
+    pageSize: safeSize,
     ready: sameKey ? queuePage.ready : false,
     loading: true
   };
-  renderQueuePagination(activeRoot?.querySelector('#studioQueuePagination'));
 
   try {
     const res = await studioApi.queryJobs(
-      buildQueueQueryParams(filter, search, { limit: fetchLimit, offset })
+      buildQueueQueryParams(filter, search, { limit: safeSize, offset })
     );
     if (seq !== queueQuerySeq) return;
     const incoming = Array.isArray(res?.items) ? res.items : [];
+    const filteredIncoming = filterJobs(incoming, filter, search);
+    const hasFilter = filter !== 'all' || String(search || '').trim() !== '';
+    const isUnfiltered = hasFilter && filteredIncoming.length !== incoming.length;
+    const ignoredLimit = incoming.length > safeSize;
+
     let nextItems = incoming;
-    if (append && sameKey) {
-      const seen = new Set(queuePage.items.map((j) => j.id));
-      nextItems = [...queuePage.items];
-      for (const item of incoming) {
-        if (!seen.has(item.id)) {
-          seen.add(item.id);
-          nextItems.push(item);
-        }
+    let total = Math.max(0, Number(res?.total ?? incoming.length));
+    let resolvedPage = safePage;
+
+    if (isUnfiltered || ignoredLimit) {
+      const source = isUnfiltered ? filteredIncoming : incoming;
+      const paged = paginateItems(source, safePage, safeSize);
+      nextItems = paged.items;
+      total = paged.totalItems;
+      resolvedPage = paged.page;
+    } else if (total > 0) {
+      const maxPage = Math.max(1, Math.ceil(total / safeSize));
+      if (safePage > maxPage && allowClampRetry) {
+        setState({ studioQueuePage: maxPage });
+        await loadQueuePage({ page: maxPage, pageSize: safeSize, allowClampRetry: false });
+        return;
       }
+      resolvedPage = Math.min(safePage, maxPage);
+    } else {
+      resolvedPage = 1;
     }
+
+    if (resolvedPage !== getState().studioQueuePage) {
+      setState({ studioQueuePage: resolvedPage });
+    }
+    const finalKey = buildQueueQueryKey(filter, search, resolvedPage, safeSize);
     queuePage = {
-      key,
+      key: finalKey,
       items: nextItems,
-      total: Number(res?.total ?? nextItems.length),
-      limit: Math.max(QUEUE_PAGE_SIZE, nextItems.length),
+      total,
+      page: resolvedPage,
+      pageSize: safeSize,
       ready: true,
       loading: false
     };
@@ -326,8 +466,9 @@ async function loadQueuePage({ reset = false, append = false } = {}) {
   }
 
   if (activeRoot && getState().route === 'studio' && getState().studioTab === 'queue') {
-    renderQueueList(activeRoot.querySelector('#studioQueueList'), getState());
-    renderQueuePagination(activeRoot.querySelector('#studioQueuePagination'));
+    const nextSt = getState();
+    renderQueueList(activeRoot.querySelector('#studioQueueList'), nextSt);
+    renderQueuePagination(activeRoot.querySelector('#studioQueuePagination'), nextSt);
   }
 }
 
@@ -340,19 +481,24 @@ export async function refreshStudioState({ includeAssets = false } = {}) {
     await refreshStudioAssets();
   }
   if (getState().route === 'studio' && activeRoot) {
+    const prevRev = lastQueueSnapshotRev;
     patchStudioLive(getState());
-    if (getState().studioTab === 'queue' && hasServerJobQuery()) {
+    if (getState().studioTab === 'queue' && hasServerJobQuery() && lastQueueSnapshotRev === prevRev) {
       await loadQueuePage();
     }
   }
 }
 
-export async function refreshStudioAssets() {
+export async function refreshStudioAssets({ page, pageSize, allowClampRetry = true } = {}) {
   const st = getState();
   const filter = st.studioLibraryFilter || 'all';
+  const search = String(st.studioLibrarySearch || '').trim();
+  const safePage = normalizePageNumber(page ?? st.studioLibraryPage ?? 1);
+  const safeSize = normalizePageSize(pageSize ?? st.studioLibraryPageSize ?? DEFAULT_PAGE_SIZE);
   const query = {
-    search: String(st.studioLibrarySearch || '').trim() || undefined,
-    limit: 120
+    search: search || undefined,
+    limit: safeSize,
+    offset: (safePage - 1) * safeSize
   };
   if (filter === 'images') query.kind = 'image';
   else if (filter === 'videos') query.kind = 'video';
@@ -361,14 +507,55 @@ export async function refreshStudioAssets() {
 
   const seq = nextSliceSeq('studioAssets');
   const res = await studioApi.queryAssets(query);
-  commitSliceIfCurrent(
+  const incoming = Array.isArray(res?.items) ? res.items : [];
+  const filteredIncoming = filterAssetsLocal(incoming, filter, search);
+  const hasFilter = filter !== 'all' || search !== '';
+  const isUnfiltered = hasFilter && filteredIncoming.length !== incoming.length;
+  const ignoredLimit = incoming.length > safeSize;
+
+  let nextItems = incoming;
+  let total = Math.max(0, Number(res?.total ?? incoming.length));
+  let resolvedPage = safePage;
+
+  if (isUnfiltered || ignoredLimit) {
+    const source = isUnfiltered ? filteredIncoming : incoming;
+    const paged = paginateItems(source, safePage, safeSize);
+    nextItems = paged.items;
+    total = paged.totalItems;
+    resolvedPage = paged.page;
+  } else if (total > 0) {
+    const maxPage = Math.max(1, Math.ceil(total / safeSize));
+    if (safePage > maxPage && allowClampRetry) {
+      setState({ studioLibraryPage: maxPage });
+      await refreshStudioAssets({ page: maxPage, pageSize: safeSize, allowClampRetry: false });
+      return;
+    }
+    resolvedPage = Math.min(safePage, maxPage);
+  } else {
+    resolvedPage = 1;
+  }
+
+  const finalKey = buildLibraryQueryKey(filter, search, resolvedPage, safeSize);
+  const committed = commitSliceIfCurrent(
     'studioAssets',
     seq,
-    res && Array.isArray(res.items) ? res : { items: [], total: 0 }
+    { items: nextItems, total },
+    resolvedPage !== getState().studioLibraryPage ? { studioLibraryPage: resolvedPage } : {}
   );
+  if (committed) {
+    libraryPageMeta = {
+      key: finalKey,
+      total,
+      page: resolvedPage,
+      pageSize: safeSize,
+      ready: true
+    };
+  }
   if (getState().route === 'studio' && getState().studioTab === 'library' && activeRoot) {
-    renderLibraryGrid(activeRoot.querySelector('#studioLibraryGrid'), getState());
-    renderLibrarySelectionBar(activeRoot.querySelector('#studioLibrarySelectionBar'), getState());
+    const nextSt = getState();
+    renderLibraryGrid(activeRoot.querySelector('#studioLibraryGrid'), nextSt);
+    renderLibrarySelectionBar(activeRoot.querySelector('#studioLibrarySelectionBar'), nextSt);
+    renderLibraryPagination(activeRoot.querySelector('#studioLibraryPagination'), nextSt);
   }
 }
 
@@ -978,64 +1165,66 @@ function renderRecentQueue(container, snap) {
     return;
   }
   container._sig = sig;
-  container.innerHTML = '';
-  if (items.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'studio-empty-card';
+  preserveScrollTop(container, () => {
+    container.innerHTML = '';
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'studio-empty-card';
 
-    const icon = document.createElement('span');
-    icon.className = 'studio-empty-icon';
-    icon.innerHTML = ICONS.layers;
+      const icon = document.createElement('span');
+      icon.className = 'studio-empty-icon';
+      icon.innerHTML = ICONS.layers;
 
-    const title = document.createElement('div');
-    title.className = 'studio-empty-title';
-    title.textContent = 'Queue is empty';
+      const title = document.createElement('div');
+      title.className = 'studio-empty-title';
+      title.textContent = 'Queue is empty';
 
-    const desc = document.createElement('div');
-    desc.className = 'studio-empty-desc';
-    desc.textContent = 'Submitted image and video jobs appear here with live status.';
+      const desc = document.createElement('div');
+      desc.className = 'studio-empty-desc';
+      desc.textContent = 'Submitted image and video jobs appear here with live status.';
 
-    const tips = document.createElement('div');
-    tips.className = 'studio-empty-tips';
-    for (const tipText of [
-      'Reference mode accepts up to 1 MP4 / 50 images per job',
-      'Press Ctrl+Enter in the prompt box to queue immediately',
-      'Open Batches to import .txt or .csv prompt lists'
-    ]) {
-      const tip = document.createElement('div');
-      tip.className = 'studio-empty-tip';
-      tip.textContent = tipText;
-      tips.appendChild(tip);
+      const tips = document.createElement('div');
+      tips.className = 'studio-empty-tips';
+      for (const tipText of [
+        'Reference mode accepts up to 1 MP4 / 50 images per job',
+        'Press Ctrl+Enter in the prompt box to queue immediately',
+        'Open Batches to import .txt or .csv prompt lists'
+      ]) {
+        const tip = document.createElement('div');
+        tip.className = 'studio-empty-tip';
+        tip.textContent = tipText;
+        tips.appendChild(tip);
+      }
+
+      empty.appendChild(icon);
+      empty.appendChild(title);
+      empty.appendChild(desc);
+      empty.appendChild(tips);
+      container.appendChild(empty);
+      return;
     }
-
-    empty.appendChild(icon);
-    empty.appendChild(title);
-    empty.appendChild(desc);
-    empty.appendChild(tips);
-    container.appendChild(empty);
-    return;
-  }
-  for (const job of items) {
-    const meta = JOB_STATE_META[job.state] || JOB_STATE_META.queued;
-    const row = document.createElement('div');
-    row.className = 'studio-mini-job';
-    const top = document.createElement('div');
-    top.className = 'wf-inline-actions';
-    const kBadge = document.createElement('span');
-    kBadge.className = 'badge';
-    kBadge.textContent = String(job.kind || '').toUpperCase();
-    const sBadge = document.createElement('span');
-    sBadge.className = meta.badge;
-    sBadge.textContent = meta.label;
-    top.appendChild(kBadge);
-    top.appendChild(sBadge);
-    const text = document.createElement('div');
-    text.className = 'studio-mini-prompt';
-    text.textContent = job.prompt;
-    row.appendChild(top);
-    row.appendChild(text);
-    container.appendChild(row);
-  }
+    for (const job of items) {
+      const meta = JOB_STATE_META[job.state] || JOB_STATE_META.queued;
+      const row = document.createElement('div');
+      row.className = 'studio-mini-job';
+      const top = document.createElement('div');
+      top.className = 'wf-inline-actions';
+      const kBadge = document.createElement('span');
+      kBadge.className = 'badge';
+      kBadge.textContent = String(job.kind || '').toUpperCase();
+      const sBadge = document.createElement('span');
+      sBadge.className = meta.badge;
+      sBadge.textContent = meta.label;
+      top.appendChild(kBadge);
+      top.appendChild(sBadge);
+      const text = document.createElement('div');
+      text.className = 'studio-mini-prompt';
+      text.textContent = job.prompt;
+      row.appendChild(top);
+      row.appendChild(text);
+      container.appendChild(row);
+    }
+  });
 }
 
 async function attachDroppedReferences(fileList, refListEl, refLimitEl) {
@@ -1099,8 +1288,7 @@ async function attachDroppedReferences(fileList, refListEl, refLimitEl) {
 function renderComposerPane(pane, st) {
   let grid = pane.querySelector('#studioComposerGrid');
   if (!grid) {
-    CustomSelect.destroyAll(pane);
-    pane.innerHTML = '';
+    clearPane(pane);
     grid = document.createElement('div');
     grid.id = 'studioComposerGrid';
     grid.className = 'studio-composer-grid';
@@ -1108,11 +1296,35 @@ function renderComposerPane(pane, st) {
     const left = document.createElement('div');
     left.className = 'card studio-composer-card';
 
+    const autoAlert = document.createElement('div');
+    autoAlert.id = 'studioAutoAlert';
+    autoAlert.className = 'studio-inline-alert';
+    autoAlert.hidden = true;
+    autoAlert.setAttribute('role', 'status');
+    const autoAlertIcon = document.createElement('span');
+    autoAlertIcon.className = 'studio-inline-alert-icon';
+    autoAlertIcon.innerHTML = ICONS.alertTriangle;
+    const autoAlertText = document.createElement('span');
+    autoAlertText.className = 'studio-inline-alert-text';
+    autoAlertText.textContent = '0 ready accounts for Auto rotation — connect a VPN/proxy or pick an account.';
+    const autoAlertBtn = document.createElement('button');
+    autoAlertBtn.type = 'button';
+    autoAlertBtn.id = 'studioAutoAlertDeckBtn';
+    autoAlertBtn.className = 'btn btn--sm studio-inline-alert-action';
+    autoAlertBtn.textContent = 'Open Deck';
+    autoAlertBtn.addEventListener('click', () => {
+      navigateTo('deck');
+    });
+    autoAlert.appendChild(autoAlertIcon);
+    autoAlert.appendChild(autoAlertText);
+    autoAlert.appendChild(autoAlertBtn);
+    left.appendChild(autoAlert);
+
     const toggles = document.createElement('div');
     toggles.className = 'studio-composer-toggles';
 
     const kindSeg = document.createElement('div');
-    kindSeg.className = 'rj-segment-group';
+    kindSeg.className = 'rj-segment-group rj-segment-group--compact';
     const imgBtn = document.createElement('button');
     imgBtn.type = 'button';
     imgBtn.className = 'rj-segment-btn';
@@ -1127,7 +1339,7 @@ function renderComposerPane(pane, st) {
     kindSeg.appendChild(vidBtn);
 
     const modeSeg = document.createElement('div');
-    modeSeg.className = 'rj-segment-group';
+    modeSeg.className = 'rj-segment-group rj-segment-group--compact';
     const textBtn = document.createElement('button');
     textBtn.type = 'button';
     textBtn.className = 'rj-segment-btn';
@@ -1237,6 +1449,7 @@ function renderComposerPane(pane, st) {
     const accSel = document.createElement('select');
     accSel.className = 'field-select rj-select';
     populateAccountSelect(accSel, { includeAuto: true, value: 'auto' });
+    accSel.addEventListener('change', () => syncAutoAlert(left));
     controls.appendChild(makeFieldGroup('Account', accSel, 'studioAccountSelect'));
 
     const repInput = document.createElement('input');
@@ -1349,12 +1562,9 @@ function renderComposerPane(pane, st) {
     openQueueBtn.className = 'btn btn--ghost btn--sm';
     openQueueBtn.textContent = 'Open Queue';
     openQueueBtn.addEventListener('click', () => {
-      setState({ studioTab: 'queue' });
+      setState({ studioTab: 'queue', studioQueuePage: 1 });
       if (activeRoot) {
         patchStudioLive(getState());
-        if (hasServerJobQuery()) {
-          void loadQueuePage({ reset: true });
-        }
       }
     });
     rHead.appendChild(rTitle);
@@ -1370,6 +1580,7 @@ function renderComposerPane(pane, st) {
     pane.appendChild(grid);
     CustomSelect.initAll(left, { onOpenChange: overlayHook });
     syncComposerControls();
+    syncAutoAlert(left);
   } else {
     const k = st.studioComposerKind || 'image';
     const m = st.studioComposerMode || 'text';
@@ -1391,6 +1602,7 @@ function renderComposerPane(pane, st) {
       populateAccountSelect(accSel, { includeAuto: true, value: prev });
       CustomSelect.refresh(accSel);
     }
+    syncAutoAlert(grid);
   }
 
   renderComposerRefs(
@@ -1439,6 +1651,7 @@ function buildJobRowElement(job) {
 
 function populateJobRow(row, job) {
   const meta = JOB_STATE_META[job.state] || JOB_STATE_META.queued;
+  row.classList.toggle('is-settled', SETTLED_JOB_STATES.has(job.state));
   row.innerHTML = '';
 
   const top = document.createElement('div');
@@ -1552,92 +1765,120 @@ function populateJobRow(row, job) {
   row._sig = jobRowSig(job);
 }
 
-function getDisplayedQueueJobs(st) {
+function getDisplayedQueueData(st) {
   const filter = st.studioQueueFilter || 'all';
   const search = st.studioQueueSearch || '';
-  const key = buildQueueQueryKey(filter, search);
+  const page = normalizePageNumber(st.studioQueuePage ?? 1);
+  const pageSize = normalizePageSize(st.studioQueuePageSize ?? DEFAULT_PAGE_SIZE);
+  const key = buildQueueQueryKey(filter, search, page, pageSize);
   if (hasServerJobQuery() && queuePage.ready && queuePage.key === key) {
-    return queuePage.items;
+    const totalItems = queuePage.total;
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+    return {
+      items: queuePage.items,
+      page: Math.min(page, totalPages),
+      pageSize,
+      totalItems,
+      totalPages
+    };
   }
-  return filterJobs(getSnapshot(st).jobs, filter, search);
+  const filtered = filterJobs(getSnapshot(st).jobs, filter, search);
+  return paginateItems(filtered, page, pageSize);
 }
 
-function renderQueuePagination(bar) {
+function renderQueuePagination(bar, st = getState()) {
   if (!bar) return;
-  const st = getState();
-  const key = buildQueueQueryKey(st.studioQueueFilter || 'all', st.studioQueueSearch || '');
-  const useServer = hasServerJobQuery() && queuePage.ready && queuePage.key === key;
-  if (!useServer || queuePage.total === 0) {
-    bar.hidden = true;
+  const data = getDisplayedQueueData(st);
+  const sig = `${data.page}|${data.totalPages}|${data.totalItems}|${data.pageSize}`;
+  if (bar._sig === sig) {
     return;
   }
-  bar.hidden = false;
-  const shown = queuePage.items.length;
-  const total = queuePage.total;
-  const info = bar.querySelector('[data-role="queue-page-info"]');
-  setTextIfChanged(info, `Showing ${shown} of ${total} jobs`);
-  const loadMoreBtn = bar.querySelector('#studioQueueLoadMoreBtn');
-  if (loadMoreBtn) {
-    loadMoreBtn.hidden = shown >= total;
-    loadMoreBtn.disabled = queuePage.loading;
-    setTextIfChanged(loadMoreBtn, queuePage.loading ? 'Loading...' : 'Load More');
-  }
+  bar._sig = sig;
+  mountPaginationBar(bar, {
+    page: data.page,
+    totalPages: data.totalPages,
+    totalItems: data.totalItems,
+    pageSize: data.pageSize,
+    pageSizeOptions: DEFAULT_PAGE_SIZE_OPTIONS,
+    onOpenChange: overlayHook,
+    onPageChange: (nextPage) => {
+      setState({ studioQueuePage: nextPage });
+      if (hasServerJobQuery()) {
+        void loadQueuePage({ page: nextPage });
+      } else if (activeRoot) {
+        const nextSt = getState();
+        renderQueueList(activeRoot.querySelector('#studioQueueList'), nextSt);
+        renderQueuePagination(activeRoot.querySelector('#studioQueuePagination'), nextSt);
+      }
+    },
+    onPageSizeChange: (nextSize) => {
+      setState({ studioQueuePageSize: nextSize, studioQueuePage: 1 });
+      if (hasServerJobQuery()) {
+        void loadQueuePage({ page: 1, pageSize: nextSize });
+      } else if (activeRoot) {
+        const nextSt = getState();
+        renderQueueList(activeRoot.querySelector('#studioQueueList'), nextSt);
+        renderQueuePagination(activeRoot.querySelector('#studioQueuePagination'), nextSt);
+      }
+    }
+  });
 }
 
 function renderQueueList(container, st) {
   if (!container) return;
-  const jobs = getDisplayedQueueJobs(st);
-  if (jobs.length === 0) {
-    if (container._empty !== true || container.childNodes.length === 0) {
-      container._empty = true;
+  const { items: jobs } = getDisplayedQueueData(st);
+  preserveScrollTop(container, () => {
+    if (jobs.length === 0) {
+      if (container._empty !== true || container.childNodes.length === 0) {
+        container._empty = true;
+        container.innerHTML = '';
+        const empty = document.createElement('div');
+        empty.className = 'wf-list-empty';
+        empty.textContent = 'No jobs match the current filter.';
+        container.appendChild(empty);
+      }
+      return;
+    }
+
+    if (container._empty) {
+      container._empty = false;
       container.innerHTML = '';
-      const empty = document.createElement('div');
-      empty.className = 'wf-list-empty';
-      empty.textContent = 'No jobs match the current filter.';
-      container.appendChild(empty);
     }
-    return;
-  }
 
-  if (container._empty) {
-    container._empty = false;
-    container.innerHTML = '';
-  }
-
-  const existing = new Map();
-  for (const child of container.children) {
-    const id = child.getAttribute?.('data-studio-job-id');
-    if (id) existing.set(id, child);
-  }
-
-  const nodes = [];
-  for (const job of jobs) {
-    const sig = jobRowSig(job);
-    let row = existing.get(job.id);
-    if (!row) {
-      row = buildJobRowElement(job);
-    } else if (row._sig !== sig) {
-      populateJobRow(row, job);
-    } else {
-      setTextIfChanged(
-        row.querySelector('[data-role="job-time"]'),
-        formatRelativeTime(job.updatedAt)
-      );
+    const existing = new Map();
+    for (const child of container.children) {
+      const id = child.getAttribute?.('data-studio-job-id');
+      if (id) existing.set(id, child);
     }
-    nodes.push(row);
-  }
-  reconcileKeyedChildren(container, nodes);
+
+    const nodes = [];
+    for (const job of jobs) {
+      const sig = jobRowSig(job);
+      let row = existing.get(job.id);
+      if (!row) {
+        row = buildJobRowElement(job);
+      } else if (row._sig !== sig) {
+        populateJobRow(row, job);
+      } else {
+        setTextIfChanged(
+          row.querySelector('[data-role="job-time"]'),
+          formatRelativeTime(job.updatedAt)
+        );
+      }
+      nodes.push(row);
+    }
+    reconcileKeyedChildren(container, nodes);
+  });
 }
 
 function renderQueuePane(pane, st) {
   const snap = getSnapshot(st);
   let wrap = pane.querySelector('#studioQueuePane');
   if (!wrap) {
-    CustomSelect.destroyAll(pane);
-    pane.innerHTML = '';
+    clearPane(pane);
     wrap = document.createElement('div');
     wrap.id = 'studioQueuePane';
-    wrap.className = 'studio-section';
+    wrap.className = 'studio-section studio-section--docked';
 
     const bar = document.createElement('div');
     bar.className = 'studio-filter-bar';
@@ -1657,14 +1898,15 @@ function renderQueuePane(pane, st) {
       btn.textContent = label;
       btn.addEventListener('click', () => {
         clearQueueSearchTimer();
-        setState({ studioQueueFilter: id });
+        setState({ studioQueueFilter: id, studioQueuePage: 1 });
         for (const p of pills.querySelectorAll('[data-studio-qfilter]')) {
           p.classList.toggle('is-active', p.getAttribute('data-studio-qfilter') === id);
         }
-        renderQueueList(wrap.querySelector('#studioQueueList'), getState());
-        renderQueuePagination(wrap.querySelector('#studioQueuePagination'));
+        const curSt = getState();
+        renderQueueList(wrap.querySelector('#studioQueueList'), curSt);
+        renderQueuePagination(wrap.querySelector('#studioQueuePagination'), curSt);
         if (hasServerJobQuery()) {
-          void loadQueuePage({ reset: true });
+          void loadQueuePage({ page: 1 });
         }
       });
       pills.appendChild(btn);
@@ -1679,14 +1921,15 @@ function renderQueuePane(pane, st) {
     search.placeholder = 'Search queue';
     search.value = st.studioQueueSearch || '';
     search.addEventListener('input', () => {
-      setState({ studioQueueSearch: search.value });
-      renderQueueList(wrap.querySelector('#studioQueueList'), getState());
-      renderQueuePagination(wrap.querySelector('#studioQueuePagination'));
+      setState({ studioQueueSearch: search.value, studioQueuePage: 1 });
+      const curSt = getState();
+      renderQueueList(wrap.querySelector('#studioQueueList'), curSt);
+      renderQueuePagination(wrap.querySelector('#studioQueuePagination'), curSt);
       if (hasServerJobQuery()) {
         clearQueueSearchTimer();
         queueSearchTimer = setTimeout(() => {
           queueSearchTimer = null;
-          void loadQueuePage({ reset: true });
+          void loadQueuePage({ page: 1 });
         }, SEARCH_DEBOUNCE_MS);
       }
     });
@@ -1714,21 +1957,8 @@ function renderQueuePane(pane, st) {
 
     const pagination = document.createElement('div');
     pagination.id = 'studioQueuePagination';
-    pagination.className = 'studio-pagination';
+    pagination.className = 'studio-pagination-dock';
     pagination.hidden = true;
-    const pageInfo = document.createElement('span');
-    pageInfo.className = 'field-hint tabular-nums studio-pagination-info';
-    pageInfo.setAttribute('data-role', 'queue-page-info');
-    const loadMoreBtn = document.createElement('button');
-    loadMoreBtn.type = 'button';
-    loadMoreBtn.id = 'studioQueueLoadMoreBtn';
-    loadMoreBtn.className = 'btn btn--sm';
-    loadMoreBtn.textContent = 'Load More';
-    loadMoreBtn.addEventListener('click', () => {
-      void loadQueuePage({ append: true });
-    });
-    pagination.appendChild(pageInfo);
-    pagination.appendChild(loadMoreBtn);
 
     wrap.appendChild(bar);
     wrap.appendChild(list);
@@ -1752,9 +1982,14 @@ function renderQueuePane(pane, st) {
     seenBtn.hidden = Number(snap.counts?.failedUnseen || 0) <= 0;
   }
   renderQueueList(wrap.querySelector('#studioQueueList'), st);
-  renderQueuePagination(wrap.querySelector('#studioQueuePagination'));
+  renderQueuePagination(wrap.querySelector('#studioQueuePagination'), st);
 
-  const currentKey = buildQueueQueryKey(st.studioQueueFilter || 'all', st.studioQueueSearch || '');
+  const currentKey = buildQueueQueryKey(
+    st.studioQueueFilter || 'all',
+    st.studioQueueSearch || '',
+    st.studioQueuePage ?? 1,
+    st.studioQueuePageSize ?? DEFAULT_PAGE_SIZE
+  );
   const nextRev = Number(snap.rev ?? 0);
   if (hasServerJobQuery() && (nextRev !== lastQueueSnapshotRev || queuePage.key !== currentKey)) {
     lastQueueSnapshotRev = nextRev;
@@ -1888,8 +2123,7 @@ function renderBatchesPane(pane, st) {
   const batches = snap.batches || [];
   let wrap = pane.querySelector('#studioBatchesPane');
   if (!wrap) {
-    CustomSelect.destroyAll(pane);
-    pane.innerHTML = '';
+    clearPane(pane);
     wrap = document.createElement('div');
     wrap.id = 'studioBatchesPane';
     wrap.className = 'studio-section';
@@ -2079,8 +2313,7 @@ function renderChainsPane(pane, st) {
   const chains = snap.chains || [];
   let wrap = pane.querySelector('#studioChainsPane');
   if (!wrap) {
-    CustomSelect.destroyAll(pane);
-    pane.innerHTML = '';
+    clearPane(pane);
     wrap = document.createElement('div');
     wrap.id = 'studioChainsPane';
     wrap.className = 'studio-section';
@@ -2143,12 +2376,56 @@ function renderChainsPane(pane, st) {
   reconcileKeyedChildren(list, nodes);
 }
 
+function getDisplayedLibraryData(st) {
+  const rawItems = st.studioAssets?.items || [];
+  const page = normalizePageNumber(st.studioLibraryPage ?? 1);
+  const pageSize = normalizePageSize(st.studioLibraryPageSize ?? DEFAULT_PAGE_SIZE);
+  const filter = st.studioLibraryFilter || 'all';
+  const search = String(st.studioLibrarySearch || '').trim();
+  const key = buildLibraryQueryKey(filter, search, page, pageSize);
+
+  if (rawItems.length > pageSize) {
+    return paginateItems(rawItems, page, pageSize);
+  }
+  const totalItems =
+    libraryPageMeta.ready && libraryPageMeta.key === key
+      ? libraryPageMeta.total
+      : Math.max(rawItems.length, Number(st.studioAssets?.total ?? rawItems.length));
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  return {
+    items: rawItems,
+    page: Math.min(page, totalPages),
+    pageSize,
+    totalItems,
+    totalPages
+  };
+}
+
+function syncLibrarySelectionVisuals(grid) {
+  if (grid) {
+    grid.classList.toggle('has-selection', selectedAssetIds.size > 0);
+  }
+}
+
+function syncVisibleAssetCheckboxes(grid) {
+  if (!grid) return;
+  for (const child of grid.children) {
+    const id = child.getAttribute?.('data-studio-asset-id');
+    const check = child.querySelector?.('.studio-asset-check');
+    if (id && check) {
+      check.checked = selectedAssetIds.has(id);
+    }
+  }
+  syncLibrarySelectionVisuals(grid);
+}
+
 function renderLibrarySelectionBar(bar, st) {
   if (!bar) return;
-  const items = st.studioAssets?.items || [];
+  const items = getDisplayedLibraryData(st).items;
   for (const id of [...selectedAssetIds]) {
     if (!items.some((a) => a.id === id)) selectedAssetIds.delete(id);
   }
+  syncLibrarySelectionVisuals(activeRoot?.querySelector('#studioLibraryGrid'));
   if (selectedAssetIds.size === 0) {
     bar.hidden = true;
     bar._count = 0;
@@ -2178,6 +2455,7 @@ function renderLibrarySelectionBar(bar, st) {
     try {
       await studioApi.batchFromAssets(imgIds);
       selectedAssetIds.clear();
+      lastAssetAnchorIdx = -1;
       setState({ studioTab: 'batches' });
       showToast('Created video batch draft', 'ok');
       await refreshStudioState();
@@ -2200,6 +2478,7 @@ function renderLibrarySelectionBar(bar, st) {
       onConfirm: async () => {
         const res = await studioApi.trashAssets(ids);
         selectedAssetIds.clear();
+        lastAssetAnchorIdx = -1;
         showToast(`Trashed ${res.trashed} asset(s)`, 'info');
         await refreshStudioState({ includeAssets: true });
       }
@@ -2208,6 +2487,36 @@ function renderLibrarySelectionBar(bar, st) {
   bar.appendChild(count);
   bar.appendChild(batchBtn);
   bar.appendChild(trashBtn);
+}
+
+function renderLibraryPagination(bar, st = getState()) {
+  if (!bar) return;
+  const data = getDisplayedLibraryData(st);
+  const sig = `${data.page}|${data.totalPages}|${data.totalItems}|${data.pageSize}`;
+  if (bar._sig === sig) {
+    return;
+  }
+  bar._sig = sig;
+  mountPaginationBar(bar, {
+    page: data.page,
+    totalPages: data.totalPages,
+    totalItems: data.totalItems,
+    pageSize: data.pageSize,
+    pageSizeOptions: DEFAULT_PAGE_SIZE_OPTIONS,
+    onOpenChange: overlayHook,
+    onPageChange: (nextPage) => {
+      selectedAssetIds.clear();
+      lastAssetAnchorIdx = -1;
+      setState({ studioLibraryPage: nextPage });
+      void refreshStudioAssets({ page: nextPage });
+    },
+    onPageSizeChange: (nextSize) => {
+      selectedAssetIds.clear();
+      lastAssetAnchorIdx = -1;
+      setState({ studioLibraryPageSize: nextSize, studioLibraryPage: 1 });
+      void refreshStudioAssets({ page: 1, pageSize: nextSize });
+    }
+  });
 }
 
 function assetThumbSig(asset) {
@@ -2244,9 +2553,39 @@ function buildAssetCard(asset) {
   check.className = 'rj-checkbox studio-asset-check';
   check.checked = selectedAssetIds.has(asset.id);
   check.setAttribute('aria-label', `Select ${asset.filename || asset.id}`);
+  check.addEventListener('click', (e) => {
+    const items = getDisplayedLibraryData(getState()).items;
+    const idx = items.findIndex((a) => a.id === asset.id);
+    if (e?.shiftKey && lastAssetAnchorIdx >= 0 && lastAssetAnchorIdx < items.length && idx >= 0) {
+      const targetChecked = check.checked || !selectedAssetIds.has(asset.id);
+      const start = Math.min(lastAssetAnchorIdx, idx);
+      const end = Math.max(lastAssetAnchorIdx, idx);
+      for (let i = start; i <= end; i += 1) {
+        if (targetChecked) selectedAssetIds.add(items[i].id);
+        else selectedAssetIds.delete(items[i].id);
+      }
+      check.checked = targetChecked;
+      suppressNextCheckboxAnchor = true;
+      queueMicrotask(() => {
+        suppressNextCheckboxAnchor = false;
+      });
+      syncVisibleAssetCheckboxes(activeRoot?.querySelector('#studioLibraryGrid'));
+      renderLibrarySelectionBar(activeRoot?.querySelector('#studioLibrarySelectionBar'), getState());
+      return;
+    }
+    if (idx >= 0) {
+      lastAssetAnchorIdx = idx;
+    }
+  });
   check.addEventListener('change', () => {
+    const items = getDisplayedLibraryData(getState()).items;
+    const idx = items.findIndex((a) => a.id === asset.id);
     if (check.checked) selectedAssetIds.add(asset.id);
     else selectedAssetIds.delete(asset.id);
+    if (!suppressNextCheckboxAnchor && idx >= 0) {
+      lastAssetAnchorIdx = idx;
+    }
+    syncLibrarySelectionVisuals(activeRoot?.querySelector('#studioLibraryGrid'));
     renderLibrarySelectionBar(activeRoot?.querySelector('#studioLibrarySelectionBar'), getState());
   });
   thumbWrap.appendChild(check);
@@ -2472,51 +2811,55 @@ function patchAssetCard(card, asset) {
 
 function renderLibraryGrid(grid, st) {
   if (!grid) return;
-  const items = st.studioAssets?.items || [];
-  if (items.length === 0) {
-    if (grid._empty !== true || grid.childNodes.length === 0) {
-      grid._empty = true;
+  const view = st.studioLibraryView === 'list' ? 'list' : 'grid';
+  grid.classList.toggle('is-list-view', view === 'list');
+  syncLibrarySelectionVisuals(grid);
+  const items = getDisplayedLibraryData(st).items;
+  preserveScrollTop(grid, () => {
+    if (items.length === 0) {
+      if (grid._empty !== true || grid.childNodes.length === 0) {
+        grid._empty = true;
+        grid.innerHTML = '';
+        const empty = document.createElement('div');
+        empty.className = 'wf-list-empty studio-grid-empty';
+        empty.textContent = 'No assets in library yet.';
+        grid.appendChild(empty);
+      }
+      return;
+    }
+
+    if (grid._empty) {
+      grid._empty = false;
       grid.innerHTML = '';
-      const empty = document.createElement('div');
-      empty.className = 'wf-list-empty studio-grid-empty';
-      empty.textContent = 'No assets in library yet.';
-      grid.appendChild(empty);
     }
-    return;
-  }
 
-  if (grid._empty) {
-    grid._empty = false;
-    grid.innerHTML = '';
-  }
-
-  const existing = new Map();
-  for (const child of grid.children) {
-    const id = child.getAttribute?.('data-studio-asset-id');
-    if (id) existing.set(id, child);
-  }
-
-  const nodes = [];
-  for (const asset of items) {
-    let card = existing.get(asset.id);
-    if (!card || card._thumbSig !== assetThumbSig(asset)) {
-      card = buildAssetCard(asset);
-    } else {
-      patchAssetCard(card, asset);
+    const existing = new Map();
+    for (const child of grid.children) {
+      const id = child.getAttribute?.('data-studio-asset-id');
+      if (id) existing.set(id, child);
     }
-    nodes.push(card);
-  }
-  reconcileKeyedChildren(grid, nodes);
+
+    const nodes = [];
+    for (const asset of items) {
+      let card = existing.get(asset.id);
+      if (!card || card._thumbSig !== assetThumbSig(asset)) {
+        card = buildAssetCard(asset);
+      } else {
+        patchAssetCard(card, asset);
+      }
+      nodes.push(card);
+    }
+    reconcileKeyedChildren(grid, nodes);
+  });
 }
 
 function renderLibraryPane(pane, st) {
   let wrap = pane.querySelector('#studioLibraryPane');
   if (!wrap) {
-    CustomSelect.destroyAll(pane);
-    pane.innerHTML = '';
+    clearPane(pane);
     wrap = document.createElement('div');
     wrap.id = 'studioLibraryPane';
-    wrap.className = 'studio-section';
+    wrap.className = 'studio-section studio-section--docked';
 
     const bar = document.createElement('div');
     bar.className = 'studio-filter-bar';
@@ -2535,11 +2878,13 @@ function renderLibraryPane(pane, st) {
       btn.setAttribute('data-studio-lfilter', id);
       btn.textContent = label;
       btn.addEventListener('click', () => {
-        setState({ studioLibraryFilter: id });
+        selectedAssetIds.clear();
+        lastAssetAnchorIdx = -1;
+        setState({ studioLibraryFilter: id, studioLibraryPage: 1 });
         for (const p of pills.querySelectorAll('[data-studio-lfilter]')) {
           p.classList.toggle('is-active', p.getAttribute('data-studio-lfilter') === id);
         }
-        void refreshStudioAssets();
+        void refreshStudioAssets({ page: 1 });
       });
       pills.appendChild(btn);
     }
@@ -2553,9 +2898,43 @@ function renderLibraryPane(pane, st) {
     search.placeholder = 'Search library';
     search.value = st.studioLibrarySearch || '';
     search.addEventListener('input', () => {
-      setState({ studioLibrarySearch: search.value });
-      void refreshStudioAssets();
+      selectedAssetIds.clear();
+      lastAssetAnchorIdx = -1;
+      setState({ studioLibrarySearch: search.value, studioLibraryPage: 1 });
+      void refreshStudioAssets({ page: 1 });
     });
+
+    const viewToggle = document.createElement('div');
+    viewToggle.className = 'studio-view-toggle rj-segment-group rj-segment-group--compact';
+    viewToggle.setAttribute('role', 'group');
+    viewToggle.setAttribute('aria-label', 'Library view mode');
+    for (const [mode, label, icon] of [
+      ['grid', 'Grid view', ICONS.grid],
+      ['list', 'List view', ICONS.list]
+    ]) {
+      const vb = document.createElement('button');
+      vb.type = 'button';
+      vb.className = 'rj-segment-btn studio-view-toggle-btn';
+      vb.setAttribute('data-studio-lview', mode);
+      vb.setAttribute('aria-label', label);
+      vb.setAttribute('data-tooltip', label);
+      vb.setAttribute('aria-pressed', 'false');
+      vb.innerHTML = icon;
+      vb.addEventListener('click', () => {
+        if (getState().studioLibraryView === mode) return;
+        setState({ studioLibraryView: mode });
+        writeStoredLibraryView(mode);
+        for (const el of viewToggle.querySelectorAll('[data-studio-lview]')) {
+          const active = el.getAttribute('data-studio-lview') === mode;
+          el.classList.toggle('is-active', active);
+          el.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+        const g = wrap.querySelector('#studioLibraryGrid');
+        if (g) g.classList.toggle('is-list-view', mode === 'list');
+      });
+      viewToggle.appendChild(vb);
+    }
+
     const rescanBtn = document.createElement('button');
     rescanBtn.type = 'button';
     rescanBtn.id = 'studioRescanBtn';
@@ -2577,6 +2956,7 @@ function renderLibraryPane(pane, st) {
       }
     });
     right.appendChild(search);
+    right.appendChild(viewToggle);
     right.appendChild(rescanBtn);
     bar.appendChild(pills);
     bar.appendChild(right);
@@ -2590,9 +2970,15 @@ function renderLibraryPane(pane, st) {
     grid.id = 'studioLibraryGrid';
     grid.className = 'studio-library-grid';
 
+    const pagination = document.createElement('div');
+    pagination.id = 'studioLibraryPagination';
+    pagination.className = 'studio-pagination-dock';
+    pagination.hidden = true;
+
     wrap.appendChild(bar);
     wrap.appendChild(selBar);
     wrap.appendChild(grid);
+    wrap.appendChild(pagination);
     pane.appendChild(wrap);
   }
 
@@ -2602,8 +2988,20 @@ function renderLibraryPane(pane, st) {
       p.getAttribute('data-studio-lfilter') === (st.studioLibraryFilter || 'all')
     );
   }
+  const viewMode = st.studioLibraryView === 'list' ? 'list' : 'grid';
+  for (const vb of wrap.querySelectorAll('[data-studio-lview]')) {
+    const active = vb.getAttribute('data-studio-lview') === viewMode;
+    vb.classList.toggle('is-active', active);
+    vb.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+  const searchEl = wrap.querySelector('#studioLibrarySearch');
+  if (searchEl && typeof document !== 'undefined' && document.activeElement !== searchEl) {
+    const nextVal = st.studioLibrarySearch || '';
+    if (searchEl.value !== nextVal) searchEl.value = nextVal;
+  }
   renderLibrarySelectionBar(wrap.querySelector('#studioLibrarySelectionBar'), st);
   renderLibraryGrid(wrap.querySelector('#studioLibraryGrid'), st);
+  renderLibraryPagination(wrap.querySelector('#studioLibraryPagination'), st);
 }
 
 export function patchStudioLive(state = getState()) {
@@ -2612,6 +3010,8 @@ export function patchStudioLive(state = getState()) {
   const body = activeRoot.querySelector('#studioBody');
   if (!body) return false;
   const tab = state.studioTab || 'composer';
+  body.classList.toggle('studio-body--composer', tab === 'composer');
+  body.classList.toggle('studio-body--docked', tab === 'queue' || tab === 'library');
   if (tab === 'composer') renderComposerPane(body, state);
   else if (tab === 'queue') renderQueuePane(body, state);
   else if (tab === 'batches') renderBatchesPane(body, state);
@@ -2622,9 +3022,13 @@ export function patchStudioLive(state = getState()) {
 
 export function renderStudioPage(container, state = getState()) {
   selectedAssetIds.clear();
+  lastAssetAnchorIdx = -1;
   clearQueueSearchTimer();
   lastQueueSnapshotRev = -1;
   queuePage = createEmptyQueuePage();
+  libraryPageMeta = createEmptyLibraryPageMeta();
+  hydrateLibraryView();
+  const initialState = getState();
 
   const shell = document.createElement('div');
   shell.className = 'studio-shell';
@@ -2686,15 +3090,20 @@ export function renderStudioPage(container, state = getState()) {
   container.appendChild(shell);
 
   activeRoot = shell;
-  patchStudioLive(state);
-  void refreshStudioState({ includeAssets: state.studioTab === 'library' });
+  patchStudioLive(initialState);
+  void refreshStudioState({ includeAssets: initialState.studioTab === 'library' });
 
   return () => {
     clearQueueSearchTimer();
+    const qBar = shell.querySelector('#studioQueuePagination');
+    if (qBar) destroyPaginationBar(qBar);
+    const lBar = shell.querySelector('#studioLibraryPagination');
+    if (lBar) destroyPaginationBar(lBar);
     CustomSelect.destroyAll(shell);
     if (activeRoot === shell) {
       activeRoot = null;
     }
     selectedAssetIds.clear();
+    lastAssetAnchorIdx = -1;
   };
 }

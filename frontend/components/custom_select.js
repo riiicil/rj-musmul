@@ -1,9 +1,17 @@
 /**
  * CustomSelect - Zero-dependency progressive enhancement for <select> elements.
- * Adapted from RJ_Curator for Raycast Dark Precision with overlay guard support
- * so dropdowns detach native WebContentsView layers cleanly.
+ * Supports Raycast Dark Precision styling, viewport-fixed overlay portals inside
+ * modals/docks, keyboard highlight navigation, search for >=25 options, and
+ * balanced overlay guard callbacks to detach native WebContentsView layers.
  */
 import { ICONS } from './icons.js';
+
+const AUTO_OVERLAY_SELECTOR = '.rc-modal, .rc-modal-body, .studio-pagination-dock, .rc-ac-pagination';
+const VIEWPORT_MARGIN = 8;
+const MAX_DROPDOWN_HEIGHT = 220;
+const MIN_DROPDOWN_HEIGHT = 96;
+
+let nextInstanceUid = 1;
 
 function dispatchDomEvent(el, type) {
   if (!el || typeof el.dispatchEvent !== 'function') return;
@@ -53,6 +61,23 @@ function getOptionValue(opt) {
   return attr !== null && attr !== undefined ? String(attr) : getOptionText(opt);
 }
 
+function hasNonZeroRect(rect) {
+  if (!rect || typeof rect !== 'object') return false;
+  return (
+    Number(rect.width) > 0 ||
+    Number(rect.height) > 0 ||
+    Number(rect.bottom) > Number(rect.top) ||
+    Number(rect.right) > Number(rect.left)
+  );
+}
+
+function shouldUseViewportOverlay(instance) {
+  if (instance.overlay === true) return true;
+  if (instance.selectEl?.closest?.(AUTO_OVERLAY_SELECTOR)) return true;
+  if (instance.wrapper?.closest?.(AUTO_OVERLAY_SELECTOR)) return true;
+  return false;
+}
+
 function clearTimers(instance) {
   if (!instance || !instance._timers) return;
   for (const id of instance._timers) {
@@ -71,6 +96,110 @@ function scheduleTimer(instance, fn, ms = 0) {
     fn();
   }, ms);
   instance._timers.add(id);
+}
+
+function getVisibleOptionEls(instance) {
+  if (!instance?.dropdown?.querySelectorAll) return [];
+  return Array.from(instance.dropdown.querySelectorAll('.rj-select-option')).filter(
+    (el) => !el.hidden && !el.classList?.contains('disabled')
+  );
+}
+
+function setHighlight(instance, nextVisibleIdx, { scroll = true } = {}) {
+  const allOptions = instance?.dropdown?.querySelectorAll
+    ? Array.from(instance.dropdown.querySelectorAll('.rj-select-option'))
+    : [];
+  for (const el of allOptions) {
+    el.classList?.remove('is-highlighted');
+  }
+  const visible = getVisibleOptionEls(instance);
+  const focusTarget = instance.searchInput || instance.trigger;
+  if (visible.length === 0 || nextVisibleIdx < 0 || nextVisibleIdx >= visible.length) {
+    instance.highlightIndex = -1;
+    focusTarget?.removeAttribute?.('aria-activedescendant');
+    return null;
+  }
+  const target = visible[nextVisibleIdx];
+  instance.highlightIndex = nextVisibleIdx;
+  target.classList?.add('is-highlighted');
+  if (target.id) {
+    focusTarget?.setAttribute?.('aria-activedescendant', target.id);
+  }
+  if (scroll && typeof target.scrollIntoView === 'function') {
+    target.scrollIntoView({ block: 'nearest' });
+  }
+  return target;
+}
+
+function moveHighlight(instance, delta) {
+  const visible = getVisibleOptionEls(instance);
+  if (visible.length === 0) {
+    setHighlight(instance, -1, { scroll: false });
+    return;
+  }
+  let nextIdx;
+  if (instance.highlightIndex < 0 || instance.highlightIndex >= visible.length) {
+    nextIdx = delta >= 0 ? 0 : visible.length - 1;
+  } else {
+    nextIdx = (instance.highlightIndex + delta + visible.length) % visible.length;
+  }
+  setHighlight(instance, nextIdx, { scroll: true });
+}
+
+function clearDropdownInlineStyles(instance) {
+  const { dropdown, wrapper } = instance;
+  if (dropdown) {
+    dropdown.classList?.remove('dropup', 'align-right', 'is-viewport-overlay');
+    if (dropdown.style) {
+      dropdown.style.top = '';
+      dropdown.style.bottom = '';
+      dropdown.style.left = '';
+      dropdown.style.right = '';
+      dropdown.style.minWidth = '';
+      dropdown.style.maxWidth = '';
+      dropdown.style.maxHeight = '';
+    }
+  }
+  wrapper?.classList?.remove('is-viewport-overlay');
+}
+
+function bindOpenListeners(instance) {
+  unbindOpenListeners(instance);
+  const onScroll = (evt) => {
+    if (!instance.isOpen) return;
+    const target = evt?.target;
+    if (target && (target === instance.dropdown || instance.dropdown?.contains?.(target))) {
+      return;
+    }
+    CustomSelect.close(instance.selectEl);
+  };
+  const onResize = () => {
+    if (!instance.isOpen) return;
+    CustomSelect.close(instance.selectEl);
+  };
+  instance._onScroll = onScroll;
+  instance._onResize = onResize;
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('scroll', onScroll, true);
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', onResize);
+  }
+}
+
+function unbindOpenListeners(instance) {
+  if (instance._onScroll) {
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('scroll', instance._onScroll, true);
+    }
+    instance._onScroll = null;
+  }
+  if (instance._onResize) {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', instance._onResize);
+    }
+    instance._onResize = null;
+  }
 }
 
 function syncTriggerLabel(selectEl, trigger) {
@@ -106,6 +235,20 @@ function updateSelectedVisual(instance, selectedIdx, options) {
   );
 }
 
+function commitOptionSelection(instance, optEl) {
+  if (!optEl || optEl.classList?.contains('disabled')) return;
+  const { selectEl, trigger } = instance;
+  const options = getSelectOptions(selectEl);
+  const idx = Number(optEl.dataset?.index);
+  const optVal = optEl.dataset?.value ?? '';
+  selectEl.selectedIndex = idx;
+  selectEl.value = optVal;
+  updateSelectedVisual(instance, idx, options);
+  dispatchDomEvent(selectEl, 'change');
+  CustomSelect.close(selectEl);
+  trigger.focus?.();
+}
+
 export class CustomSelect {
   static instances = new Map();
   static defaultOverlayGuard = null;
@@ -134,7 +277,12 @@ export class CustomSelect {
   /**
    * Enhances a native <select> with a custom Raycast dropdown menu.
    * @param {HTMLSelectElement} selectEl
-   * @param {{ onOpenChange?: (open: boolean) => void }} [opts]
+   * @param {{
+   *   onOpenChange?: (open: boolean) => void,
+   *   overlay?: boolean,
+   *   dropup?: boolean,
+   *   align?: 'left' | 'right' | 'auto'
+   * }} [opts]
    */
   static enhance(selectEl, opts = {}) {
     if (!selectEl || selectEl.tagName !== 'SELECT' || !selectEl.parentNode) return null;
@@ -143,6 +291,15 @@ export class CustomSelect {
       const existing = CustomSelect.instances.get(selectEl);
       if (typeof opts.onOpenChange === 'function') {
         existing.onOpenChange = opts.onOpenChange;
+      }
+      if (typeof opts.overlay === 'boolean') {
+        existing.overlay = opts.overlay;
+      }
+      if (typeof opts.dropup === 'boolean') {
+        existing.dropup = opts.dropup;
+      }
+      if (typeof opts.align === 'string') {
+        existing.align = opts.align;
       }
       CustomSelect.refresh(selectEl);
       return existing;
@@ -181,6 +338,7 @@ export class CustomSelect {
     selectEl.parentNode.insertBefore(wrapper, selectEl);
 
     const instance = {
+      uid: nextInstanceUid++,
       selectEl,
       wrapper,
       trigger,
@@ -188,8 +346,14 @@ export class CustomSelect {
       dropdown,
       searchInput: null,
       isOpen: false,
+      highlightIndex: -1,
       overlayActive: false,
+      overlay: Boolean(opts.overlay),
+      dropup: Boolean(opts.dropup),
+      align: typeof opts.align === 'string' ? opts.align : 'auto',
       _timers: new Set(),
+      _onScroll: null,
+      _onResize: null,
       onOpenChange: typeof opts.onOpenChange === 'function' ? opts.onOpenChange : null
     };
 
@@ -204,16 +368,16 @@ export class CustomSelect {
 
     trigger.addEventListener('keydown', (e) => {
       if (selectEl.disabled) return;
-      if (e.key === 'Enter' || e.key === ' ') {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault?.();
         e.stopPropagation?.();
-        CustomSelect.toggle(selectEl);
-      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault?.();
-        e.stopPropagation?.();
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        if (instance.isOpen) {
+          moveHighlight(instance, delta);
+          return;
+        }
         const options = getSelectOptions(selectEl);
         if (options.length === 0) return;
-        const delta = e.key === 'ArrowDown' ? 1 : -1;
         const startIdx = getSelectedIndex(selectEl, options);
         let nextIdx = startIdx;
         for (let step = 1; step <= options.length; step += 1) {
@@ -229,6 +393,26 @@ export class CustomSelect {
           dispatchDomEvent(selectEl, 'change');
           updateSelectedVisual(instance, nextIdx, options);
         }
+      } else if (e.key === 'Enter') {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        if (instance.isOpen) {
+          const visible = getVisibleOptionEls(instance);
+          if (visible.length > 0) {
+            const idx = instance.highlightIndex >= 0 && instance.highlightIndex < visible.length
+              ? instance.highlightIndex
+              : 0;
+            commitOptionSelection(instance, visible[idx]);
+          } else {
+            CustomSelect.close(selectEl);
+          }
+        } else {
+          CustomSelect.open(selectEl);
+        }
+      } else if (e.key === ' ') {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        CustomSelect.toggle(selectEl);
       } else if (e.key === 'Escape' && instance.isOpen) {
         e.preventDefault?.();
         e.stopPropagation?.();
@@ -259,16 +443,36 @@ export class CustomSelect {
       searchInput = document.createElement('input');
       searchInput.type = 'text';
       searchInput.className = 'rj-select-search';
-      searchInput.placeholder = 'Search…';
+      searchInput.placeholder = 'Filter options';
       searchInput.setAttribute('aria-label', 'Filter options');
       searchInput.setAttribute('autocomplete', 'off');
       searchInput.setAttribute('spellcheck', 'false');
       searchInput.addEventListener('click', (e) => e?.stopPropagation?.());
       searchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault?.();
+          e.stopPropagation?.();
+          moveHighlight(instance, e.key === 'ArrowDown' ? 1 : -1);
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault?.();
+          e.stopPropagation?.();
+          const visible = getVisibleOptionEls(instance);
+          if (visible.length > 0) {
+            const idx = instance.highlightIndex >= 0 && instance.highlightIndex < visible.length
+              ? instance.highlightIndex
+              : 0;
+            commitOptionSelection(instance, visible[idx]);
+          }
+          return;
+        }
         if (e.key === 'Escape') {
           e.preventDefault?.();
+          e.stopPropagation?.();
           CustomSelect.close(selectEl);
           trigger.focus?.();
+          return;
         }
         e.stopPropagation?.();
       });
@@ -285,6 +489,7 @@ export class CustomSelect {
         return;
       }
       const optEl = document.createElement('div');
+      optEl.id = `rj-opt-${instance.uid}-${idx}`;
       optEl.className = 'rj-select-option';
       optEl.setAttribute('role', 'option');
       optEl.setAttribute('aria-selected', idx === selectedIndex ? 'true' : 'false');
@@ -305,14 +510,16 @@ export class CustomSelect {
       optEl.appendChild(checkWrap);
 
       if (!optDisabled) {
+        optEl.addEventListener('mouseenter', () => {
+          const visible = getVisibleOptionEls(instance);
+          const vIdx = visible.indexOf(optEl);
+          if (vIdx >= 0) {
+            setHighlight(instance, vIdx, { scroll: false });
+          }
+        });
         optEl.addEventListener('click', (e) => {
           e?.stopPropagation?.();
-          selectEl.selectedIndex = idx;
-          selectEl.value = optVal;
-          updateSelectedVisual(instance, idx, options);
-          dispatchDomEvent(selectEl, 'change');
-          CustomSelect.close(selectEl);
-          trigger.focus?.();
+          commitOptionSelection(instance, optEl);
         });
       }
 
@@ -327,9 +534,12 @@ export class CustomSelect {
           const visible = !q || item.haystack.includes(q);
           item.optEl.hidden = !visible;
         }
+        const visible = getVisibleOptionEls(instance);
+        setHighlight(instance, visible.length > 0 ? 0 : -1, { scroll: false });
       });
     }
     instance.searchInput = searchInput;
+    instance.highlightIndex = -1;
 
     const selectedOptMeta = options[selectedIndex];
     const activeText = getOptionText(selectedOptMeta) || 'Select…';
@@ -374,37 +584,106 @@ export class CustomSelect {
     const instance = CustomSelect.instances.get(selectEl);
     if (!instance || selectEl.disabled || instance.isOpen) return;
 
-    const { trigger, dropdown } = instance;
+    const { trigger, dropdown, wrapper } = instance;
     clearTimers(instance);
-    dropdown.classList.remove('dropup', 'align-right');
-    dropdown.style.maxHeight = '';
+    clearDropdownInlineStyles(instance);
 
-    // Measure dropup / horizontal alignment before adding .open so entrance animation never flips mid-frame.
+    const isOverlay = shouldUseViewportOverlay(instance);
+    if (isOverlay) {
+      dropdown.classList.add('is-viewport-overlay');
+      wrapper.classList.add('is-viewport-overlay');
+    }
+
+    // Measure dropup / viewport clamping before adding .open so entrance animation never flips mid-frame.
     if (typeof window !== 'undefined' && trigger && dropdown) {
       const prevDisplay = dropdown.style.display;
       const prevVisibility = dropdown.style.visibility;
       dropdown.style.visibility = 'hidden';
       dropdown.style.display = 'block';
 
-      const rect = trigger.getBoundingClientRect?.() || { top: 0, bottom: 0, left: 0, right: 0 };
-      const viewportHeight = window.innerHeight || 590;
-      const viewportWidth = window.innerWidth || 1200;
-      const spaceBelow = viewportHeight - rect.bottom;
-      const spaceAbove = rect.top;
+      const rect = trigger.getBoundingClientRect?.();
+      if (hasNonZeroRect(rect)) {
+        const viewportHeight = Number(window.innerHeight) || 590;
+        const viewportWidth = Number(window.innerWidth) || 1200;
+        const spaceBelow = isOverlay
+          ? Math.max(0, viewportHeight - VIEWPORT_MARGIN - Number(rect.bottom) - 4)
+          : Math.max(0, viewportHeight - Number(rect.bottom));
+        const spaceAbove = isOverlay
+          ? Math.max(0, Number(rect.top) - VIEWPORT_MARGIN - 4)
+          : Math.max(0, Number(rect.top));
 
-      if (spaceBelow < 200 && spaceAbove > spaceBelow) {
-        dropdown.classList.add('dropup');
-        const maxH = Math.min(220, Math.max(100, Math.floor(spaceAbove - 16)));
+        const shouldDropup = instance.dropup
+          ? spaceAbove >= MIN_DROPDOWN_HEIGHT || spaceAbove >= spaceBelow
+          : spaceBelow < 200 && spaceAbove > spaceBelow;
+        const available = shouldDropup ? spaceAbove : spaceBelow;
+        const maxH = Math.min(MAX_DROPDOWN_HEIGHT, Math.max(MIN_DROPDOWN_HEIGHT, Math.floor(available - 12)));
+
+        dropdown.classList.toggle('dropup', shouldDropup);
         dropdown.style.maxHeight = `${maxH}px`;
+
+        const ddRect = dropdown.getBoundingClientRect?.();
+        const ddWidth = ddRect && Number(ddRect.width) > 0
+          ? Number(ddRect.width)
+          : Number(dropdown.offsetWidth) || 0;
+        const shouldAlignRight =
+          instance.align === 'right' ||
+          (instance.align !== 'left' &&
+            ddWidth > 0 &&
+            Number(rect.left) + ddWidth > viewportWidth - VIEWPORT_MARGIN &&
+            Number(rect.right) >= ddWidth + VIEWPORT_MARGIN);
+
+        dropdown.classList.toggle('align-right', shouldAlignRight);
+
+        if (isOverlay) {
+          const maxW = Math.max(120, Math.min(340, viewportWidth - VIEWPORT_MARGIN * 2));
+          const desiredWidth = Math.min(
+            maxW,
+            Math.max(Number(rect.width) || 0, Math.min(ddWidth, 320))
+          );
+          const rawLeft = shouldAlignRight
+            ? Number(rect.right) - desiredWidth
+            : Number(rect.left);
+          const clampedLeft = Math.max(
+            VIEWPORT_MARGIN,
+            Math.min(rawLeft, Math.max(VIEWPORT_MARGIN, viewportWidth - desiredWidth - VIEWPORT_MARGIN))
+          );
+
+          dropdown.style.left = `${Math.round(clampedLeft)}px`;
+          dropdown.style.right = 'auto';
+          if (desiredWidth > 0) {
+            dropdown.style.minWidth = `${Math.round(desiredWidth)}px`;
+          }
+          dropdown.style.maxWidth = `${Math.round(maxW)}px`;
+
+          if (shouldDropup) {
+            const clampedBottom = Math.max(
+              VIEWPORT_MARGIN,
+              Math.min(
+                viewportHeight - Number(rect.top) + 4,
+                Math.max(VIEWPORT_MARGIN, viewportHeight - VIEWPORT_MARGIN)
+              )
+            );
+            dropdown.style.top = '';
+            dropdown.style.bottom = `${Math.round(clampedBottom)}px`;
+          } else {
+            const clampedTop = Math.max(
+              VIEWPORT_MARGIN,
+              Math.min(
+                Number(rect.bottom) + 4,
+                Math.max(VIEWPORT_MARGIN, viewportHeight - VIEWPORT_MARGIN)
+              )
+            );
+            dropdown.style.bottom = '';
+            dropdown.style.top = `${Math.round(clampedTop)}px`;
+          }
+        }
       } else {
-        const maxH = Math.min(220, Math.max(100, Math.floor(spaceBelow - 16)));
-        dropdown.style.maxHeight = `${maxH}px`;
-      }
-
-      const ddRect = dropdown.getBoundingClientRect?.();
-      const ddWidth = ddRect && ddRect.width > 0 ? ddRect.width : dropdown.offsetWidth || 0;
-      if (ddWidth > 0 && rect.left + ddWidth > viewportWidth - 8 && rect.right >= ddWidth + 8) {
-        dropdown.classList.add('align-right');
+        if (instance.dropup) {
+          dropdown.classList.add('dropup');
+        }
+        if (instance.align === 'right') {
+          dropdown.classList.add('align-right');
+        }
       }
 
       dropdown.style.display = prevDisplay || '';
@@ -417,12 +696,22 @@ export class CustomSelect {
     CustomSelect.closeAll(selectEl);
     instance.wrapper.classList.add('open');
     trigger.setAttribute('aria-expanded', 'true');
+    bindOpenListeners(instance);
 
     if (instance.searchInput) {
       instance.searchInput.value = '';
       dropdown.querySelectorAll('.rj-select-option').forEach((el) => {
         el.hidden = false;
       });
+    }
+
+    const visible = getVisibleOptionEls(instance);
+    const selectedVisibleIdx = visible.findIndex((el) => el.classList?.contains('selected'));
+    setHighlight(instance, selectedVisibleIdx >= 0 ? selectedVisibleIdx : visible.length > 0 ? 0 : -1, {
+      scroll: false
+    });
+
+    if (instance.searchInput) {
       scheduleTimer(instance, () => {
         if (instance.isOpen) {
           instance.searchInput?.focus?.();
@@ -447,14 +736,17 @@ export class CustomSelect {
     const instance = CustomSelect.instances.get(selectEl);
     if (!instance) return;
     clearTimers(instance);
-    if (!instance.isOpen && !instance.overlayActive) return;
+    unbindOpenListeners(instance);
+    if (!instance.isOpen && !instance.overlayActive) {
+      clearDropdownInlineStyles(instance);
+      setHighlight(instance, -1, { scroll: false });
+      return;
+    }
     instance.isOpen = false;
     instance.wrapper.classList.remove('open');
     instance.trigger.setAttribute('aria-expanded', 'false');
-    if (instance.dropdown) {
-      instance.dropdown.classList.remove('dropup', 'align-right');
-      instance.dropdown.style.maxHeight = '';
-    }
+    clearDropdownInlineStyles(instance);
+    setHighlight(instance, -1, { scroll: false });
     CustomSelect._setOverlayActive(instance, false);
   }
 
@@ -462,14 +754,17 @@ export class CustomSelect {
     CustomSelect.instances.forEach((inst, sel) => {
       if (exceptSelectEl && sel === exceptSelectEl) return;
       clearTimers(inst);
-      if (!inst.isOpen && !inst.overlayActive) return;
+      unbindOpenListeners(inst);
+      if (!inst.isOpen && !inst.overlayActive) {
+        clearDropdownInlineStyles(inst);
+        setHighlight(inst, -1, { scroll: false });
+        return;
+      }
       inst.isOpen = false;
       inst.wrapper.classList.remove('open');
       inst.trigger.setAttribute('aria-expanded', 'false');
-      if (inst.dropdown) {
-        inst.dropdown.classList.remove('dropup', 'align-right');
-        inst.dropdown.style.maxHeight = '';
-      }
+      clearDropdownInlineStyles(inst);
+      setHighlight(inst, -1, { scroll: false });
       CustomSelect._setOverlayActive(inst, false);
     });
   }
@@ -477,7 +772,12 @@ export class CustomSelect {
   /**
    * Automatically enhances all .rj-select elements in the container.
    * @param {ParentNode | Document} [container=document]
-   * @param {{ onOpenChange?: (open: boolean) => void }} [opts]
+   * @param {{
+   *   onOpenChange?: (open: boolean) => void,
+   *   overlay?: boolean,
+   *   dropup?: boolean,
+   *   align?: 'left' | 'right' | 'auto'
+   * }} [opts]
    */
   static initAll(container = document, opts = {}) {
     if (!container || typeof container.querySelectorAll !== 'function') return;

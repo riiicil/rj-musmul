@@ -1,4 +1,4 @@
-import { initSteppers, syncStepper } from '../components/custom_controls.js';
+import { initSteppers, makeSwitchControl, syncStepper } from '../components/custom_controls.js';
 import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
@@ -360,6 +360,10 @@ export function patchSettingsLiveStatus(statusInput, deckSnapshotInput, settings
   if (autoConnectChk && !autoConnectChk._saving) {
     autoConnectChk.checked = settingsData.autoConnectRoute === true;
   }
+  const soundChk = document.getElementById('setStudioSoundEnabled');
+  if (soundChk && !soundChk._saving) {
+    soundChk.checked = settingsData.studioSoundEnabled === true;
+  }
   renderSettingsProfiles(profList, snap.profiles || [], routeGlobal);
 
   const diagVersion = document.getElementById('diagVersion');
@@ -695,6 +699,7 @@ export function renderSettingsPage(container, stateInput) {
     globalHotkey: status.globalHotkey || 'ctrl+alt+v',
     autoSleepMinutes: 0,
     autoConnectRoute: false,
+    studioSoundEnabled: false,
     lastGlobalProfileId: null,
     defaultIsolation: {
       timezoneMode: 'auto',
@@ -902,6 +907,14 @@ export function renderSettingsPage(container, stateInput) {
               <input class="field-input tabular-nums" id="setAutoSleepInput" type="number" data-stepper="true" min="0" max="240" step="5" />
             </div>
           </div>
+
+          <label class="rc-settings-row rc-settings-row-clickable" id="setStudioSoundRow">
+            <span class="rc-toggle-copy">
+              <span class="rc-toggle-title">Studio completion sound</span>
+              <span class="rc-toggle-desc">Play a subtle offline chime when Studio jobs finish or need review</span>
+            </span>
+            <span id="setStudioSoundSlot"></span>
+          </label>
         </div>
 
         <div class="rc-settings-section-head mt-sm">
@@ -1103,6 +1116,39 @@ export function renderSettingsPage(container, stateInput) {
   hkSel.value = settingsData.globalHotkey || 'ctrl+alt+v';
   sleepInput.value = String(settingsData.autoSleepMinutes || 0);
   hkBadge.textContent = hkSel.value.toUpperCase();
+
+  const soundSlot = shell.querySelector('#setStudioSoundSlot');
+  const soundSwitch = makeSwitchControl(
+    'setStudioSoundEnabled',
+    settingsData.studioSoundEnabled === true,
+    { ariaLabel: 'Studio completion sound' }
+  );
+  if (soundSlot?.parentNode) {
+    soundSlot.parentNode.insertBefore(soundSwitch.wrap, soundSlot);
+    soundSlot.remove();
+  }
+  const soundChk = soundSwitch.input;
+  soundChk.addEventListener('change', async () => {
+    const nextValue = Boolean(soundChk.checked);
+    soundChk._saving = true;
+    soundChk.disabled = true;
+    soundSwitch.wrap.classList.add('disabled');
+    try {
+      const seq = nextSliceSeq('settingsData');
+      const updated = await updateSettings({ studioSoundEnabled: nextValue });
+      commitSliceIfCurrent('settingsData', seq, updated);
+      if (updated && typeof updated.studioSoundEnabled === 'boolean') {
+        soundChk.checked = updated.studioSoundEnabled;
+      }
+    } catch (err) {
+      soundChk.checked = !nextValue;
+      showToast(formatIpcError(err, 'Failed to update Studio sound setting.'), 'err');
+    } finally {
+      soundChk._saving = false;
+      soundChk.disabled = false;
+      soundSwitch.wrap.classList.remove('disabled');
+    }
+  });
 
   // Hydrate Backup & Diagnostics tab
   shell.querySelector('#exportBackupBtn').addEventListener('click', () => openBackupModal('export'));
