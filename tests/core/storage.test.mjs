@@ -9,7 +9,9 @@ const require = createRequire(import.meta.url);
 const sqlite = require('node:sqlite');
 const {
   CorruptStoreError,
+  MIGRATIONS,
   MigrationError,
+  SCHEMA_VERSION,
   dailyBackup,
   latestGoodBackup,
   openDatabase,
@@ -29,7 +31,7 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
     const backupDir = path.join(dir, 'backups');
     const res = openDatabase(sqlite, dbFile, backupDir);
     try {
-      assert.equal(readSchemaVersion(res.db), 1);
+      assert.equal(readSchemaVersion(res.db), SCHEMA_VERSION);
       const mode = res.db.prepare('PRAGMA journal_mode').get();
       assert.equal(String(Object.values(mode)[0]).toLowerCase(), 'wal');
       const tables = res.db
@@ -39,6 +41,12 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(tables.includes('accounts'));
       assert.ok(tables.includes('folders'));
       assert.ok(tables.includes('network_profiles'));
+      assert.ok(tables.includes('projects'));
+      assert.ok(tables.includes('project_chats'));
+      assert.ok(tables.includes('project_notes'));
+      assert.ok(tables.includes('auto_approve_rules'));
+      assert.ok(tables.includes('auto_approve_logs'));
+      assert.ok(tables.includes('media_permissions'));
     } finally {
       res.db.close();
     }
@@ -61,9 +69,10 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
     assert.throws(
       () =>
         openDatabase(sqlite, dbFile, backupDir, {
-          targetVersion: 2,
+          targetVersion: SCHEMA_VERSION + 1,
           migrations: {
-            2: 'INVALID SQL STATEMENT;'
+            ...MIGRATIONS,
+            [SCHEMA_VERSION + 1]: 'INVALID SQL STATEMENT;'
           }
         }),
       (err) => err instanceof MigrationError && Boolean(err.restoredFrom)
@@ -71,13 +80,58 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
 
     const reopened = openDatabase(sqlite, dbFile, backupDir);
     try {
-      assert.equal(readSchemaVersion(reopened.db), 1);
+      assert.equal(readSchemaVersion(reopened.db), SCHEMA_VERSION);
       const row = reopened.db
         .prepare("SELECT value FROM settings WHERE key='theme'")
         .get();
       assert.equal(row.value, 'dark');
     } finally {
       reopened.db.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('openDatabase upgrades v1 database to v2 with pre-upgrade backup', () => {
+  const dir = makeTempDir('rjmm-v1v2-');
+  try {
+    const dbFile = path.join(dir, 'store.sqlite3');
+    const backupDir = path.join(dir, 'backups');
+    const v1 = openDatabase(sqlite, dbFile, backupDir, { targetVersion: 1 });
+    v1.db
+      .prepare('INSERT INTO folders(id, name, sort_order, collapsed, created_at) VALUES(?, ?, ?, ?, ?)')
+      .run('f1', 'Production', 0, 0, 100);
+    v1.db
+      .prepare(
+        'INSERT INTO accounts(id, name, partition_key, folder_id, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)'
+      )
+      .run('a1', 'Main', 'acc-a1', 'f1', 100, 100);
+    v1.db.close();
+
+    const upgraded = openDatabase(sqlite, dbFile, backupDir);
+    try {
+      assert.equal(upgraded.migratedFrom, 1);
+      assert.ok(upgraded.backupPath && fs.existsSync(upgraded.backupPath));
+      assert.equal(readSchemaVersion(upgraded.db), SCHEMA_VERSION);
+      const acc = upgraded.db.prepare('SELECT id, folder_id FROM accounts WHERE id=?').get('a1');
+      assert.equal(acc.folder_id, 'f1');
+      const tables = upgraded.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all()
+        .map((r) => r.name);
+      for (const name of [
+        'projects',
+        'project_chats',
+        'project_notes',
+        'auto_approve_rules',
+        'auto_approve_logs',
+        'media_permissions'
+      ]) {
+        assert.ok(tables.includes(name), `missing ${name}`);
+      }
+    } finally {
+      upgraded.db.close();
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -111,7 +165,7 @@ test('dailyBackup prunes old snapshots and restoreFromBackup recovers corrupt db
 
     const recovered = openDatabase(sqlite, dbFile, backupDir);
     try {
-      assert.equal(readSchemaVersion(recovered.db), 1);
+      assert.equal(readSchemaVersion(recovered.db), SCHEMA_VERSION);
     } finally {
       recovered.db.close();
     }

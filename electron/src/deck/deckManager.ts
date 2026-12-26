@@ -27,8 +27,22 @@ import {
   type MediaPermission,
   type ProfileLocationHint
 } from '../network/isolation';
+import {
+  buildAutoApproveInitScript,
+  buildAutoApproveUpdateScript,
+  isApproveSignal,
+  parseApproveSignal,
+  type AutoApproveSignal
+} from './autoapprove';
 import type { DeckBoundsController } from './bounds';
 import type { DownloadEvent, DownloadFinalizer } from './downloadFinalizer';
+import {
+  buildRadarInitScript,
+  isRadarSignal,
+  parseRadarSignal,
+  radarHostAllowed,
+  type RadarPageSignal
+} from './radar';
 
 export const MUSE_HOME_URL = 'https://muse.ai/';
 export const MIN_ZOOM_FACTOR = 0.5;
@@ -45,6 +59,7 @@ export interface DeckAccountRecord {
   isolationSettings?: Partial<IsolationSettings> | null;
   profileHint?: ProfileLocationHint | null;
   isolation?: EffectiveIsolation;
+  autoApproveEnabled?: boolean;
 }
 
 export interface DeckManagerOptions {
@@ -57,6 +72,8 @@ export interface DeckManagerOptions {
   getMediaPermissions?: () => readonly MediaPermission[];
   onOpenExternal?: (url: string) => void;
   onSwitchSignal?: (target: string) => void;
+  onRadarSignal?: (accountId: string, signal: RadarPageSignal) => void;
+  onApproveSignal?: (accountId: string, signal: AutoApproveSignal, currentUrl: string) => void;
   onDownloadEvent?: (accountId: string, event: DownloadEvent) => void;
   onActiveCountChange?: (count: number) => void;
   onUrlChange?: (accountId: string, url: string) => void;
@@ -131,6 +148,12 @@ export class DeckManager {
   private readonly getMediaPermissions: () => readonly MediaPermission[];
   private readonly onOpenExternal?: (url: string) => void;
   private readonly onSwitchSignal?: (target: string) => void;
+  private readonly onRadarSignal?: (accountId: string, signal: RadarPageSignal) => void;
+  private readonly onApproveSignal?: (
+    accountId: string,
+    signal: AutoApproveSignal,
+    currentUrl: string
+  ) => void;
   private readonly onDownloadEvent?: (accountId: string, event: DownloadEvent) => void;
   private readonly onActiveCountChange?: (count: number) => void;
   private readonly onUrlChange?: (accountId: string, url: string) => void;
@@ -150,6 +173,8 @@ export class DeckManager {
     this.getMediaPermissions = opts.getMediaPermissions ?? (() => []);
     this.onOpenExternal = opts.onOpenExternal;
     this.onSwitchSignal = opts.onSwitchSignal;
+    this.onRadarSignal = opts.onRadarSignal;
+    this.onApproveSignal = opts.onApproveSignal;
     this.onDownloadEvent = opts.onDownloadEvent;
     this.onActiveCountChange = opts.onActiveCountChange;
     this.onUrlChange = opts.onUrlChange;
@@ -287,6 +312,28 @@ export class DeckManager {
       return;
     }
 
+    if (isRadarSignal(targetUrl)) {
+      event.preventDefault();
+      if (radarHostAllowed(currentUrl, this.testHomeActive)) {
+        const signal = parseRadarSignal(targetUrl);
+        if (signal) {
+          this.onRadarSignal?.(entry.accountId, signal);
+        }
+      }
+      return;
+    }
+
+    if (isApproveSignal(targetUrl)) {
+      event.preventDefault();
+      if (radarHostAllowed(currentUrl, this.testHomeActive)) {
+        const signal = parseApproveSignal(targetUrl);
+        if (signal) {
+          this.onApproveSignal?.(entry.accountId, signal, currentUrl);
+        }
+      }
+      return;
+    }
+
     if (navigationOutcome(targetUrl, this.testHomeActive) !== 'allow_in_app') {
       event.preventDefault();
     }
@@ -328,6 +375,10 @@ export class DeckManager {
             this.onOpenExternal?.(ext);
           }
         }
+        return;
+      }
+      if (isRadarSignal(targetUrl) || isApproveSignal(targetUrl)) {
+        event.preventDefault();
         return;
       }
       if (navigationOutcome(targetUrl, this.testHomeActive) !== 'allow_in_app') {
@@ -392,6 +443,13 @@ export class DeckManager {
     wc.on('dom-ready', () => {
       const latestEff = this.resolveEffectiveIsolation(entry.record);
       void wc.executeJavaScript(buildIsolationReassertScript(latestEff), false).catch(() => undefined);
+      void wc.executeJavaScript(buildRadarInitScript(this.testHomeActive), false).catch(() => undefined);
+      void wc
+        .executeJavaScript(
+          buildAutoApproveInitScript(Boolean(entry.record.autoApproveEnabled), this.testHomeActive),
+          false
+        )
+        .catch(() => undefined);
     });
 
     wc.on('did-navigate', (_event, url) => {
@@ -534,6 +592,36 @@ export class DeckManager {
     void entry.view.webContents
       .executeJavaScript(buildIsolationUpdateAndReloadScript(eff), false)
       .catch(() => undefined);
+  }
+
+  getAccountUrl(accountId: string): string | null {
+    const entry = this.views.get(accountId);
+    if (!entry || entry.view.webContents.isDestroyed()) {
+      return null;
+    }
+    return entry.view.webContents.getURL();
+  }
+
+  evalInAccount(accountId: string, script: string): boolean {
+    const entry = this.views.get(accountId);
+    if (!entry || entry.view.webContents.isDestroyed()) {
+      return false;
+    }
+    void entry.view.webContents.executeJavaScript(script, false).catch(() => undefined);
+    return true;
+  }
+
+  updateAutoApprove(accountId: string, enabled: boolean): void {
+    const entry = this.views.get(accountId);
+    if (!entry) {
+      return;
+    }
+    entry.record.autoApproveEnabled = Boolean(enabled);
+    if (!entry.view.webContents.isDestroyed()) {
+      void entry.view.webContents
+        .executeJavaScript(buildAutoApproveUpdateScript(Boolean(enabled), this.testHomeActive), false)
+        .catch(() => undefined);
+    }
   }
 
   disposeAll(): void {

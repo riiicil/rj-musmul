@@ -57,9 +57,9 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Implement `network/isolation.ts`, `preload-muse.ts` (zero shell IPC, timezone/lang/geo/WebRTC isolation), `deck/bounds.ts`, `deck/deckManager.ts` (sleep/wake, auth popups, zoom), and `deck/downloadFinalizer.ts`.
 - [x] Gate: `node --test tests/core/bounds.test.mjs tests/core/download.test.mjs tests/core/isolation.test.mjs` + `tsc --noEmit`.
 
-#### Sub-Phase 1.4 — `feat(deck): add folders, projects, agent radar, and trusted auto-approve` `[PLANNED]`
-- [ ] Port `deck/organize.ts`, `deck/radar.ts` (30-min stuck floor, `UsageHalf`), and `deck/autoapprove.ts` (opt-in, `CHECKOUT_KEYWORDS` blocklist, Decision Inbox).
-- [ ] Gate: `node --test tests/core/organize.test.mjs tests/core/radar.test.mjs tests/core/autoapprove.test.mjs`.
+#### Sub-Phase 1.4 — `feat(deck): add folders, projects, radar, and trusted auto-approve` `[COMPLETE]`
+- [x] Port `deck/organize.ts`, `deck/radar.ts` (30-min stuck floor, `UsageHalf`), and `deck/autoapprove.ts` (opt-in, `CHECKOUT_KEYWORDS` blocklist, Decision Inbox) plus SQLite schema migration v2.
+- [x] Gate: `node --test tests/core/organize.test.mjs tests/core/radar.test.mjs tests/core/autoapprove.test.mjs`.
 
 #### Sub-Phase 1.5 — `feat(ui): implement raycast dark deck, network drawer, and settings pages` `[PLANNED]`
 - [ ] Build `frontend/pages/deck.js`, upgrade `frontend/pages/settings.js`, migrate `safeStorage` sync calls to `*Async`, add global hotkeys and encrypted backup export/import.

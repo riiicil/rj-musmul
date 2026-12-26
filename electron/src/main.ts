@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import { AutoApproveStore, DecisionInbox } from './deck/autoapprove';
 import {
   DeckBoundsController,
   HUD_FOOTER_HEIGHT,
@@ -10,6 +11,8 @@ import {
 } from './deck/bounds';
 import { DeckManager } from './deck/deckManager';
 import { DownloadFinalizer } from './deck/downloadFinalizer';
+import { NewSideChatTracker, OrganizeStore } from './deck/organize';
+import { RadarTracker } from './deck/radar';
 import {
   dailyBackup,
   loadNodeSqlite,
@@ -58,6 +61,11 @@ let vault: Vault | null = null;
 let boundsController: DeckBoundsController | null = null;
 let downloadFinalizer: DownloadFinalizer | null = null;
 let deckManager: DeckManager | null = null;
+let organizeStore: OrganizeStore | null = null;
+let autoApproveStore: AutoApproveStore | null = null;
+let radarTracker: RadarTracker | null = null;
+let decisionInbox: DecisionInbox | null = null;
+let sideChatTracker: NewSideChatTracker | null = null;
 let overlayOpen = false;
 let dataDirPath = '';
 
@@ -285,6 +293,15 @@ app.whenReady().then(() => {
   registerIpcHandlers();
   mainWindow = createMainWindow();
 
+  radarTracker = new RadarTracker();
+  decisionInbox = new DecisionInbox();
+  sideChatTracker = new NewSideChatTracker();
+  if (database) {
+    organizeStore = new OrganizeStore(database);
+    autoApproveStore = new AutoApproveStore(database);
+    decisionInbox.setLog(autoApproveStore.listLogs());
+  }
+
   downloadFinalizer = new DownloadFinalizer();
   boundsController = new DeckBoundsController({
     titlebarHeight: TITLEBAR_HEIGHT,
@@ -323,11 +340,59 @@ app.whenReady().then(() => {
       if (isAllowedExternalUrl(url)) {
         void shell.openExternal(url);
       }
+    },
+    onRadarSignal: (accountId, signal) => {
+      if (!radarTracker) {
+        return;
+      }
+      const nowSecs = Math.floor(Date.now() / 1000);
+      radarTracker.apply(accountId, signal, nowSecs);
+      if (signal.kind === 'usage' && database) {
+        const usage = radarTracker.usage(accountId);
+        database
+          .prepare(
+            'UPDATE accounts SET weekly_used_pct=?, additional_millions=?, updated_at=? WHERE id=?'
+          )
+          .run(usage.weeklyUsedPct, usage.additionalMillions, nowSecs, accountId);
+      }
+    },
+    onApproveSignal: (accountId, signal, currentUrl) => {
+      if (!decisionInbox || !autoApproveStore || !database) {
+        return;
+      }
+      const row = database
+        .prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
+        .get(accountId) as { id: string; sleeping: number; route_mode: string } | undefined;
+      // Fail-closed until HybridNetworkRouter is wired in Sub-Phase 1.5.
+      const gatesOpen = Boolean(row && !row.sleeping && row.route_mode === 'direct');
+      const config = autoApproveStore.getConfig(accountId);
+      const res = decisionInbox.handleSignal({
+        accountId,
+        signal,
+        config,
+        gatesOpen,
+        currentUrl
+      });
+      if (res.action === 'click') {
+        deckManager?.evalInAccount(accountId, res.script);
+      } else if (res.action === 'logged') {
+        autoApproveStore.appendLog(res.entry);
+      }
+    },
+    onViewClosed: (accountId) => {
+      radarTracker?.forget(accountId);
+      decisionInbox?.forgetAccount(accountId);
     }
   });
 });
 
 app.on('before-quit', () => {
+  sideChatTracker?.cancel();
+  radarTracker?.clear();
+  organizeStore = null;
+  autoApproveStore = null;
+  decisionInbox = null;
+  sideChatTracker = null;
   deckManager?.disposeAll();
   boundsController?.detachAll();
   if (database) {
