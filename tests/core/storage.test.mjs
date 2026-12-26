@@ -47,6 +47,13 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(tables.includes('auto_approve_rules'));
       assert.ok(tables.includes('auto_approve_logs'));
       assert.ok(tables.includes('media_permissions'));
+      assert.ok(tables.includes('employees'));
+      assert.ok(tables.includes('employee_files'));
+      assert.ok(tables.includes('employee_snapshots'));
+      assert.ok(tables.includes('employee_swaps'));
+      assert.ok(tables.includes('employee_tasks'));
+      assert.ok(tables.includes('employee_task_turns'));
+      assert.ok(tables.includes('employee_task_events'));
     } finally {
       res.db.close();
     }
@@ -93,7 +100,7 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
   }
 });
 
-test('openDatabase upgrades v1 database to v2 with pre-upgrade backup', () => {
+test('openDatabase upgrades v1 database to v3 with pre-upgrade backup', () => {
   const dir = makeTempDir('rjmm-v1v2-');
   try {
     const dbFile = path.join(dir, 'store.sqlite3');
@@ -126,7 +133,14 @@ test('openDatabase upgrades v1 database to v2 with pre-upgrade backup', () => {
         'project_notes',
         'auto_approve_rules',
         'auto_approve_logs',
-        'media_permissions'
+        'media_permissions',
+        'employees',
+        'employee_files',
+        'employee_snapshots',
+        'employee_swaps',
+        'employee_tasks',
+        'employee_task_turns',
+        'employee_task_events'
       ]) {
         assert.ok(tables.includes(name), `missing ${name}`);
       }

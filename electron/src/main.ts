@@ -36,6 +36,17 @@ import {
 } from './deck/organize';
 import { RadarTracker } from './deck/radar';
 import { GatewayChannelManager } from './gateway/httpChannel';
+import { BlobStore } from './workforce/blobs';
+import {
+  WorkforceCommandError,
+  type ApplyMode,
+  type SwapReason,
+  type WorkforceAccount
+} from './workforce/employeeRules';
+import { EmployeeService } from './workforce/employeeService';
+import { EmployeeStore } from './workforce/employeeStore';
+import { MuseFiles } from './workforce/museFiles';
+import { TaskService, type TaskListQuery } from './workforce/taskService';
 import { parseXrayLink, validateSshFields } from './network/altroute';
 import {
   GLOBAL_SCOPE_ID,
@@ -173,6 +184,11 @@ let decisionInbox: DecisionInbox | null = null;
 let sideChatTracker: NewSideChatTracker | null = null;
 let accountLeases: AccountLeaseCoordinator | null = null;
 let gatewayManager: GatewayChannelManager | null = null;
+let blobStore: BlobStore | null = null;
+let employeeStore: EmployeeStore | null = null;
+let employeeService: EmployeeService | null = null;
+let taskService: TaskService | null = null;
+let workforceTimer: ReturnType<typeof setInterval> | null = null;
 let overlayOpen = false;
 let dataDirPath = '';
 let runtimeDirPath = '';
@@ -332,7 +348,10 @@ function formatRouteLabel(hud: HudRouteSummary | null): string {
   return 'Blocked';
 }
 
-function emitToRenderer(channel: 'rjmm:routeStatus' | 'rjmm:deckChanged', payload: unknown): void {
+function emitToRenderer(
+  channel: 'rjmm:routeStatus' | 'rjmm:deckChanged' | 'rjmm:workforceChanged',
+  payload: unknown
+): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload);
   }
@@ -340,6 +359,118 @@ function emitToRenderer(channel: 'rjmm:routeStatus' | 'rjmm:deckChanged', payloa
 
 function emitDeckChanged(reason: string): void {
   emitToRenderer('rjmm:deckChanged', { reason, ts: Date.now() });
+}
+
+function emitWorkforceChanged(type: string, payload: unknown): void {
+  emitToRenderer('rjmm:workforceChanged', { type, payload, ts: Date.now() });
+}
+
+function readWorkforceAccount(row: AccountDbRow): WorkforceAccount {
+  const open = isRowRouteOpen(row);
+  return {
+    id: row.id,
+    alias: row.name,
+    state: open ? 'ready' : 'proxy_error',
+    quotaBlocked: row.weekly_used_pct !== null && row.weekly_used_pct >= 100,
+    lastActiveAt: row.last_active_at,
+    maxConcurrent: 10
+  };
+}
+
+function listWorkforceAccounts(): WorkforceAccount[] {
+  if (!database) {
+    return [];
+  }
+  const rows = database
+    .prepare(
+      'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts ORDER BY created_at, rowid'
+    )
+    .all() as AccountDbRow[];
+  return rows.map(readWorkforceAccount);
+}
+
+function getWorkforceAccount(id: string): WorkforceAccount | null {
+  if (!database) {
+    return null;
+  }
+  const row = database
+    .prepare(
+      'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
+    )
+    .get(id) as AccountDbRow | undefined;
+  return row ? readWorkforceAccount(row) : null;
+}
+
+function stopWorkforceServices(): void {
+  if (workforceTimer) {
+    clearInterval(workforceTimer);
+    workforceTimer = null;
+  }
+  taskService?.stop();
+  employeeService?.stop();
+  taskService = null;
+  employeeService = null;
+  employeeStore = null;
+}
+
+function initWorkforceServices(): void {
+  stopWorkforceServices();
+  if (!database || !gatewayManager || !accountLeases) {
+    return;
+  }
+  const employeesRoot = path.join(dataDirPath, 'employees');
+  blobStore = new BlobStore(employeesRoot);
+  employeeStore = new EmployeeStore(database);
+  const gm = gatewayManager;
+  const leases = accountLeases;
+  employeeService = new EmployeeService(employeeStore, blobStore, {
+    now: () => Date.now(),
+    accounts: listWorkforceAccounts,
+    account: getWorkforceAccount,
+    files: (accountId, opts) => new MuseFiles(gm.channelFor(accountId), { wake: opts?.wake }),
+    channelOpen: (accountId) => gm.getChannelState(accountId).open,
+    hold: (accountId) => {
+      const handle = leases.holdForSwap(accountId, { label: 'account-swap' });
+      if (!handle) {
+        return null;
+      }
+      return { release: () => handle.release(), signal: handle.signal };
+    },
+    emit: (type, payload) => emitWorkforceChanged(type, payload),
+    notify: (n) => emitWorkforceChanged('notify', n),
+    log: (level, scope, msg, data) => {
+      if (level === 'error') {
+        console.error(`[workforce:${scope}] ${msg}`, data ?? '');
+      }
+    }
+  });
+  taskService = new TaskService(employeeStore, employeeService, {
+    now: () => Date.now(),
+    account: getWorkforceAccount,
+    job: () => null,
+    assets: () => [],
+    createChatJob: () => {
+      throw new WorkforceCommandError(
+        'Direct chat task execution will be enabled in Sub-Phase 2.5.',
+        'unavailable'
+      );
+    },
+    cancelJob: () => undefined,
+    emit: (type, payload) => emitWorkforceChanged(type, payload),
+    notify: (n) => emitWorkforceChanged('notify', n),
+    log: (level, scope, msg, data) => {
+      if (level === 'error') {
+        console.error(`[workforce:${scope}] ${msg}`, data ?? '');
+      }
+    }
+  });
+  employeeService.recover();
+  taskService.recover();
+  workforceTimer = setInterval(() => {
+    employeeService?.tick();
+    taskService?.tick();
+  }, 15_000);
+  workforceTimer.unref?.();
 }
 
 function toggleWindowFromHotkey(): void {
@@ -966,10 +1097,14 @@ function registerIpcHandlers(): void {
     if (!database) {
       throw new Error('Storage is not ready.');
     }
+    const existing = database
+      .prepare('SELECT name FROM accounts WHERE id=?')
+      .get(accountId) as { name?: string } | undefined;
     accountLeases?.abortAccount(accountId, 'account-deleted');
     gatewayManager?.dropAccount(accountId);
     deckManager?.sleepAccount(accountId);
     await hybridRouter?.disconnectScope(accountId);
+    employeeService?.accountRemoved(accountId, existing?.name ?? null);
     database.prepare('DELETE FROM accounts WHERE id=?').run(accountId);
     lastReportedUrls.delete(accountId);
     radarTracker?.forget(accountId);
@@ -1689,6 +1824,174 @@ function registerIpcHandlers(): void {
     lease: accountLeases?.getSummary(accountId) ?? null
   }));
 
+  // AI Workforce (employees, snapshots, account swap, tasks)
+  ipcMain.handle('workforce:listEmployees', () => employeeService?.list() ?? []);
+  ipcMain.handle('workforce:getEmployee', (_event, id: string) => {
+    if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return employeeService.get(id);
+  });
+  ipcMain.handle('workforce:getEmployeeDetail', (_event, id: string) => {
+    if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return employeeService.detail(id);
+  });
+  ipcMain.handle('workforce:createEmployee', (_event, input: Record<string, unknown>) => {
+    if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return employeeService.create({
+      name: input?.name,
+      handle: input?.handle,
+      description: input?.description,
+      avatar: input?.avatar,
+      swapMode: input?.swapMode,
+      autoSwap: input?.autoSwap
+    });
+  });
+  ipcMain.handle(
+    'workforce:createEmployeeFromAccount',
+    async (_event, input: Record<string, unknown>) => {
+      if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      return employeeService.createFromAccount({
+        name: input?.name,
+        handle: input?.handle,
+        description: input?.description,
+        avatar: input?.avatar,
+        swapMode: input?.swapMode,
+        autoSwap: input?.autoSwap,
+        accountId: String(input?.accountId ?? '')
+      });
+    }
+  );
+  ipcMain.handle(
+    'workforce:updateEmployee',
+    (_event, id: string, patch: Record<string, unknown>) => {
+      if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      return employeeService.update(id, patch ?? {});
+    }
+  );
+  ipcMain.handle(
+    'workforce:deleteEmployee',
+    (_event, id: string, confirmName: string) => {
+      if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      employeeService.remove(id, confirmName);
+      return { ok: true };
+    }
+  );
+  ipcMain.handle('workforce:detachEmployee', async (_event, id: string) => {
+    if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return employeeService.detach(id);
+  });
+  ipcMain.handle('workforce:syncEmployee', async (_event, id: string) => {
+    if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return employeeService.sync(id);
+  });
+  ipcMain.handle('workforce:readEmployeeFile', (_event, id: string, filePath: string) => {
+    if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    const file = employeeService.readFile(id, filePath);
+    return {
+      path: file.path,
+      size: file.size,
+      sha256: file.sha256,
+      contentBase64: file.bytes.toString('base64')
+    };
+  });
+  ipcMain.handle(
+    'workforce:writeEmployeeFile',
+    async (_event, id: string, filePath: string, contentBase64: string) => {
+      if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      const bytes = new Uint8Array(Buffer.from(String(contentBase64 ?? ''), 'base64'));
+      return employeeService.writeFile(id, filePath, bytes);
+    }
+  );
+  ipcMain.handle(
+    'workforce:restoreSnapshot',
+    async (_event, id: string, snapshotId: string) => {
+      if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      return employeeService.restore(id, snapshotId);
+    }
+  );
+  ipcMain.handle(
+    'workforce:exportZip',
+    async (_event, id: string, snapshotId?: string | null) => {
+      if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      const exported = await employeeService.exportZip(id, { snapshotId: snapshotId ?? null });
+      return {
+        fileName: exported.fileName,
+        files: exported.files,
+        ageMs: exported.ageMs,
+        zipBase64: exported.bytes.toString('base64')
+      };
+    }
+  );
+  ipcMain.handle(
+    'workforce:importZip',
+    (_event, zipBase64: string, name?: string) => {
+      if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      const bytes = new Uint8Array(Buffer.from(String(zipBase64 ?? ''), 'base64'));
+      return employeeService.importZip(bytes, name !== undefined ? { name } : {});
+    }
+  );
+  ipcMain.handle(
+    'workforce:previewSwap',
+    async (_event, id: string, toAccountId: string, mode?: ApplyMode) => {
+      if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      return employeeService.previewSwap(id, toAccountId, mode);
+    }
+  );
+  ipcMain.handle(
+    'workforce:swapAccount',
+    async (
+      _event,
+      id: string,
+      toAccountId: string,
+      opts?: { mode?: ApplyMode; reason?: SwapReason }
+    ) => {
+      if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      return employeeService.swap(id, toAccountId, opts);
+    }
+  );
+  ipcMain.handle('workforce:retrySwap', async (_event, swapId: string) => {
+    if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return employeeService.retrySwap(swapId);
+  });
+  ipcMain.handle('workforce:undoSwap', async (_event, swapId: string) => {
+    if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return employeeService.undoSwap(swapId);
+  });
+  ipcMain.handle('workforce:listTasks', (_event, query?: TaskListQuery) =>
+    taskService?.list(query ?? {}) ?? []
+  );
+  ipcMain.handle('workforce:getTaskDetail', (_event, code: string) => {
+    if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return taskService.detail(code);
+  });
+  ipcMain.handle('workforce:assignTask', (_event, input: Record<string, unknown>) => {
+    if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return taskService.assign({
+      employee: input?.employee,
+      prompt: input?.prompt,
+      title: input?.title,
+      autonomous: input?.autonomous,
+      idempotencyKey:
+        typeof input?.idempotencyKey === 'string' ? input.idempotencyKey : null
+    });
+  });
+  ipcMain.handle('workforce:replyTask', (_event, code: string, message: string) => {
+    if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return taskService.reply(code, message);
+  });
+  ipcMain.handle('workforce:rerunTask', (_event, code: string) => {
+    if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return taskService.rerun(code);
+  });
+  ipcMain.handle('workforce:cancelTask', (_event, code: string) => {
+    if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return taskService.cancel(code);
+  });
+  ipcMain.handle('workforce:deleteTask', (_event, code: string) => {
+    if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    taskService.remove(code);
+    return { ok: true };
+  });
+
   // Encrypted backup export / import
   ipcMain.handle(
     'backup:export',
@@ -1745,6 +2048,7 @@ function registerIpcHandlers(): void {
       const rawJson = fs.readFileSync(sourcePath, 'utf8');
       const payload = decryptBackup(rawJson, String(opts?.password ?? ''));
 
+      stopWorkforceServices();
       accountLeases?.abortAll('backup-import');
       gatewayManager?.disposeAll();
       deckManager?.disposeAll();
@@ -1759,6 +2063,7 @@ function registerIpcHandlers(): void {
       decisionInbox?.clearLog();
 
       const counts = await importBackupToDb(database, vault, payload);
+      initWorkforceServices();
       applyGlobalHotkey(getSetting('global_hotkey', 'ctrl+alt+v'));
       emitDeckChanged('backup-imported');
       return { canceled: false, filePath: sourcePath, counts };
@@ -2083,6 +2388,7 @@ app.whenReady().then(async () => {
     }
   });
 
+  initWorkforceServices();
   startBackgroundTimers();
 });
 
@@ -2110,6 +2416,7 @@ app.on('before-quit', (event) => {
   autoApproveStore = null;
   decisionInbox = null;
   sideChatTracker = null;
+  stopWorkforceServices();
   accountLeases?.abortAll('app-quit');
   gatewayManager?.disposeAll();
   deckManager?.disposeAll();
