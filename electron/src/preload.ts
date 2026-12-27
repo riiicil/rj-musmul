@@ -22,7 +22,12 @@ export interface AppStatusPayload {
   maxViews: number;
 }
 
-const ALLOWED_PUSH_CHANNELS = new Set(['rjmm:routeStatus', 'rjmm:deckChanged']);
+const ALLOWED_PUSH_CHANNELS = new Set([
+  'rjmm:routeStatus',
+  'rjmm:deckChanged',
+  'rjmm:workforceChanged',
+  'rjmm:studioChanged'
+]);
 
 contextBridge.exposeInMainWorld('rjMusmul', {
   getVersion: () => ipcRenderer.invoke('app:getVersion') as Promise<string>,
@@ -42,7 +47,8 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     update: (accountId: string, patch: unknown) =>
       ipcRenderer.invoke('account:update', accountId, patch),
     delete: (accountId: string) => ipcRenderer.invoke('account:delete', accountId),
-    activate: (accountId: string) => ipcRenderer.invoke('account:activate', accountId),
+    activate: (accountId: string, opts?: { wake?: boolean }) =>
+      ipcRenderer.invoke('account:activate', accountId, opts),
     sleep: (accountId: string) => ipcRenderer.invoke('account:sleep', accountId),
     navigate: (accountId: string, action: string, url?: string) =>
       ipcRenderer.invoke('account:navigate', accountId, action, url),
@@ -106,6 +112,106 @@ contextBridge.exposeInMainWorld('rjMusmul', {
       ipcRenderer.invoke('network:connectAccountDirect', accountId),
     useGlobalForAccount: (accountId: string) =>
       ipcRenderer.invoke('network:useGlobalForAccount', accountId)
+  },
+  gateway: {
+    probe: (accountId: string) => ipcRenderer.invoke('gateway:probe', accountId),
+    getState: (accountId: string) => ipcRenderer.invoke('gateway:getState', accountId)
+  },
+  workforce: {
+    listEmployees: () => ipcRenderer.invoke('workforce:listEmployees'),
+    getEmployee: (id: string) => ipcRenderer.invoke('workforce:getEmployee', id),
+    getEmployeeDetail: (id: string) => ipcRenderer.invoke('workforce:getEmployeeDetail', id),
+    createEmployee: (input: unknown) => ipcRenderer.invoke('workforce:createEmployee', input),
+    createEmployeeFromAccount: (input: unknown) =>
+      ipcRenderer.invoke('workforce:createEmployeeFromAccount', input),
+    updateEmployee: (id: string, patch: unknown) =>
+      ipcRenderer.invoke('workforce:updateEmployee', id, patch),
+    deleteEmployee: (id: string, confirmName: string) =>
+      ipcRenderer.invoke('workforce:deleteEmployee', id, confirmName),
+    detachEmployee: (id: string) => ipcRenderer.invoke('workforce:detachEmployee', id),
+    syncEmployee: (id: string) => ipcRenderer.invoke('workforce:syncEmployee', id),
+    readEmployeeFile: (id: string, filePath: string) =>
+      ipcRenderer.invoke('workforce:readEmployeeFile', id, filePath),
+    writeEmployeeFile: (id: string, filePath: string, contentBase64: string) =>
+      ipcRenderer.invoke('workforce:writeEmployeeFile', id, filePath, contentBase64),
+    restoreSnapshot: (id: string, snapshotId: string) =>
+      ipcRenderer.invoke('workforce:restoreSnapshot', id, snapshotId),
+    exportZip: (id: string, snapshotId?: string | null) =>
+      ipcRenderer.invoke('workforce:exportZip', id, snapshotId),
+    importZip: (zipBase64: string, name?: string) =>
+      ipcRenderer.invoke('workforce:importZip', zipBase64, name),
+    previewSwap: (id: string, toAccountId: string, mode?: string) =>
+      ipcRenderer.invoke('workforce:previewSwap', id, toAccountId, mode),
+    swapAccount: (id: string, toAccountId: string, opts?: unknown) =>
+      ipcRenderer.invoke('workforce:swapAccount', id, toAccountId, opts),
+    retrySwap: (swapId: string) => ipcRenderer.invoke('workforce:retrySwap', swapId),
+    undoSwap: (swapId: string) => ipcRenderer.invoke('workforce:undoSwap', swapId),
+    listTasks: (query?: unknown) => ipcRenderer.invoke('workforce:listTasks', query),
+    getTaskDetail: (code: string) => ipcRenderer.invoke('workforce:getTaskDetail', code),
+    assignTask: (input: unknown) => ipcRenderer.invoke('workforce:assignTask', input),
+    replyTask: (code: string, message: string) =>
+      ipcRenderer.invoke('workforce:replyTask', code, message),
+    rerunTask: (code: string) => ipcRenderer.invoke('workforce:rerunTask', code),
+    cancelTask: (code: string) => ipcRenderer.invoke('workforce:cancelTask', code),
+    deleteTask: (code: string) => ipcRenderer.invoke('workforce:deleteTask', code)
+  },
+  studio: {
+    getSnapshot: () => ipcRenderer.invoke('studio:getSnapshot'),
+    createJobs: (input: unknown) => ipcRenderer.invoke('studio:createJobs', input),
+    createChatJob: (input: unknown) => ipcRenderer.invoke('studio:createChatJob', input),
+    queryJobs: (query?: unknown) => ipcRenderer.invoke('studio:queryJobs', query),
+    getJobDetail: (jobId: string) => ipcRenderer.invoke('studio:getJobDetail', jobId),
+    jobStateCounts: (batchId?: string | null, search?: string) =>
+      ipcRenderer.invoke('studio:jobStateCounts', batchId, search),
+    cancelJob: (jobId: string, opts?: unknown) =>
+      ipcRenderer.invoke('studio:cancelJob', jobId, opts),
+    retryJob: (jobId: string) => ipcRenderer.invoke('studio:retryJob', jobId),
+    retryNow: (jobId: string) => ipcRenderer.invoke('studio:retryNow', jobId),
+    prioritizeJob: (jobId: string) => ipcRenderer.invoke('studio:prioritizeJob', jobId),
+    changeJobAccount: (jobId: string, accountPref: string) =>
+      ipcRenderer.invoke('studio:changeJobAccount', jobId, accountPref),
+    resolveReview: (jobId: string, resolution: string) =>
+      ipcRenderer.invoke('studio:resolveReview', jobId, resolution),
+    markFailedSeen: () => ipcRenderer.invoke('studio:markFailedSeen'),
+    deleteJob: (jobId: string) => ipcRenderer.invoke('studio:deleteJob', jobId),
+    clearFinishedJobs: () => ipcRenderer.invoke('studio:clearFinishedJobs'),
+    conversationView: (conversationId: string) =>
+      ipcRenderer.invoke('studio:conversationView', conversationId),
+    pickReferenceFile: () => ipcRenderer.invoke('studio:pickReferenceFile'),
+    addReferenceBytes: (contentBase64: string, name: string) =>
+      ipcRenderer.invoke('studio:addReferenceBytes', contentBase64, name),
+    pickChatAttachment: () => ipcRenderer.invoke('studio:pickChatAttachment'),
+    referenceFromAsset: (assetId: string) =>
+      ipcRenderer.invoke('studio:referenceFromAsset', assetId),
+    parseBatch: (text: string, defaults: unknown, fileName?: string) =>
+      ipcRenderer.invoke('studio:parseBatch', text, defaults, fileName),
+    saveBatchDraft: (input: unknown) => ipcRenderer.invoke('studio:saveBatchDraft', input),
+    startBatch: (batchId: string) => ipcRenderer.invoke('studio:startBatch', batchId),
+    pauseBatch: (batchId: string) => ipcRenderer.invoke('studio:pauseBatch', batchId),
+    resumeBatch: (batchId: string) => ipcRenderer.invoke('studio:resumeBatch', batchId),
+    cancelBatchRemaining: (batchId: string) =>
+      ipcRenderer.invoke('studio:cancelBatchRemaining', batchId),
+    retryBatchFailed: (batchId: string) => ipcRenderer.invoke('studio:retryBatchFailed', batchId),
+    deleteBatchDraft: (batchId: string) => ipcRenderer.invoke('studio:deleteBatchDraft', batchId),
+    deleteBatch: (batchId: string) => ipcRenderer.invoke('studio:deleteBatch', batchId),
+    listBatches: () => ipcRenderer.invoke('studio:listBatches'),
+    batchFromAssets: (assetIds: string[]) => ipcRenderer.invoke('studio:batchFromAssets', assetIds),
+    exportBatchCsv: (batchId: string) => ipcRenderer.invoke('studio:exportBatchCsv', batchId),
+    getExtendEligibility: (assetId: string) =>
+      ipcRenderer.invoke('studio:getExtendEligibility', assetId),
+    startExtend: (input: unknown) => ipcRenderer.invoke('studio:startExtend', input),
+    cancelChain: (chainId: string) => ipcRenderer.invoke('studio:cancelChain', chainId),
+    continueChain: (chainId: string) => ipcRenderer.invoke('studio:continueChain', chainId),
+    getChainDetail: (chainId: string) => ipcRenderer.invoke('studio:getChainDetail', chainId),
+    listChains: () => ipcRenderer.invoke('studio:listChains'),
+    queryAssets: (query?: unknown) => ipcRenderer.invoke('studio:queryAssets', query),
+    favoriteAsset: (assetId: string, value: boolean) =>
+      ipcRenderer.invoke('studio:favoriteAsset', assetId, value),
+    trashAssets: (assetIds: string[]) => ipcRenderer.invoke('studio:trashAssets', assetIds),
+    rescanLibrary: () => ipcRenderer.invoke('studio:rescanLibrary'),
+    openAssetFolder: (assetId: string) => ipcRenderer.invoke('studio:openAssetFolder', assetId),
+    openAssetFile: (assetId: string) => ipcRenderer.invoke('studio:openAssetFile', assetId),
+    readChatText: (assetId: string) => ipcRenderer.invoke('studio:readChatText', assetId)
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),

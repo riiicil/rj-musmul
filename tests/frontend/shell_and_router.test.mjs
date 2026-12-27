@@ -46,30 +46,183 @@ function setupDom() {
   return { doc, overlayEvents };
 }
 
-test('titlebar displays Musmul, nav is progressive (deck+settings only), and HUD stays minimal', () => {
+test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+settings), and HUD stays minimal', () => {
   const { doc } = setupDom();
   const brand = doc.getElementById('appTitleBrand');
   assert.ok(brand);
   assert.equal(brand.textContent.trim(), 'Musmul');
 
-  const navRoutes = doc
-    .querySelectorAll('.nav-btn[data-route]')
-    .map((el) => el.getAttribute('data-route'));
-  assert.deepEqual(navRoutes, ['deck', 'settings']);
+  const navBtns = doc.querySelectorAll('.nav-btn[data-route]');
+  const navRoutes = navBtns.map((el) => el.getAttribute('data-route'));
+  assert.deepEqual(navRoutes, ['deck', 'workforce', 'studio', 'settings']);
+  assert.deepEqual(
+    navBtns.map((el) => el.getAttribute('data-tooltip')),
+    ['Deck (Alt+1)', 'Workforce (Alt+2)', 'Studio (Alt+3)', 'Settings (Ctrl+,)']
+  );
+  for (const btn of navBtns) {
+    assert.equal(btn.hasAttribute('title'), false, 'Rail nav buttons must use data-tooltip instead of native title');
+    assert.equal(btn.getAttribute('aria-label'), btn.getAttribute('data-tooltip'));
+  }
 
   const hudPills = doc.querySelectorAll('#hudFooter .status-pill');
-  assert.ok(hudPills.length <= 3, `Expected <= 3 HUD pills, got ${hudPills.length}`);
+  const visibleHudPills = hudPills.filter((el) => !el.hidden && !el.hasAttribute('hidden'));
+  assert.ok(visibleHudPills.length <= 3, `Expected <= 3 visible HUD pills at rest, got ${visibleHudPills.length}`);
+
+  const queuePill = doc.getElementById('hudQueuePill');
+  assert.equal(queuePill.tagName, 'BUTTON');
+  assert.equal(queuePill.hidden, true);
+  assert.equal(queuePill.hasAttribute('hidden'), true);
+
+  // 2.2 initial fail-closed HTML fallbacks
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
+  assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--err');
+  assert.equal(doc.getElementById('hudViewsText').textContent, 'Awake: 0/8');
+  assert.ok(doc.getElementById('hudViewsPill').getAttribute('title').includes('LRU'));
+  const storagePill = doc.getElementById('hudStoragePill');
+  assert.equal(storagePill.tagName, 'BUTTON');
+  assert.equal(storagePill.hidden, true);
+  assert.equal(storagePill.hasAttribute('hidden'), true);
 });
 
 test('router switches routes cleanly and notifies overlay state for non-deck views', async () => {
   const { doc, overlayEvents } = setupDom();
-  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { bootstrapApp, updateHud, updateHudQueue } = await import('../../frontend/app.js');
   const { navigateTo, setModalOverlayDelta } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
   await bootstrapApp();
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(doc.getElementById('appVersionTag').textContent, 'v0.1.0-dev.0');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Deck');
+
+  // 2.2 HUD route, awake/LRU/overflow/detached tooltips, and degraded storage pill lifecycle
+  updateHud({
+    version: '0.1.0-dev.0',
+    dbMode: 'WAL',
+    vault: { level: 'os', unreadable: 0 },
+    routePhase: 'connected',
+    routeCountryHint: 'SG',
+    routeLabel: 'SG Proton (Connected)',
+    routeExitIp: '198.51.100.42',
+    activeViews: 10,
+    maxViews: 8,
+    detachedBlockedViews: 2
+  });
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'VPN: SG');
+  assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--ok');
+  assert.ok(doc.getElementById('hudRoutePill').getAttribute('title').includes('Exit IP: 198.51.100.42'));
+  assert.equal(doc.getElementById('hudViewsText').textContent, 'Awake: 10/8');
+  const viewsTip = doc.getElementById('hudViewsPill').getAttribute('title');
+  assert.ok(viewsTip.includes('LRU'));
+  assert.ok(viewsTip.includes('Pinned accounts currently exceed the default awake cap.'));
+  assert.ok(viewsTip.includes('Includes 2 detached blocked view(s) awaiting route resume.'));
+  assert.equal(doc.getElementById('hudStoragePill').hidden, true);
+
+  updateHud({
+    dbMode: 'WAL',
+    vault: { level: 'plain', unreadable: 0 },
+    routePhase: 'connecting',
+    activeViews: 1,
+    maxViews: 8
+  });
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Connecting…');
+  assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--warn');
+  assert.equal(doc.getElementById('hudStoragePill').hidden, false);
+  assert.equal(doc.getElementById('hudStorageText').textContent, 'Vault: Plaintext');
+  assert.equal(doc.getElementById('hudStorageDot').className, 'status-dot status-dot--warn');
+
+  updateHud({
+    dbMode: 'WAL',
+    vault: { level: 'os', unreadable: 2 },
+    routePhase: 'off',
+    activeViews: 0,
+    maxViews: 8
+  });
+  assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
+  assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--err');
+  assert.equal(doc.getElementById('hudStoragePill').hidden, false);
+  assert.equal(doc.getElementById('hudStorageText').textContent, 'Vault: 2 unreadable');
+  assert.equal(doc.getElementById('hudStorageDot').className, 'status-dot status-dot--err');
+
+  updateHud({
+    dbMode: 'OFFLINE',
+    vault: { level: 'os', unreadable: 0 },
+    routePhase: 'off',
+    activeViews: 0,
+    maxViews: 8
+  });
+  assert.equal(doc.getElementById('hudStoragePill').hidden, false);
+  assert.equal(doc.getElementById('hudStorageText').textContent, 'Storage: Offline');
+  assert.equal(doc.getElementById('hudStorageDot').className, 'status-dot status-dot--err');
+
+  // Clicking #hudStoragePill from Deck opens Settings backup tab
+  doc.getElementById('hudStoragePill').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');
+  assert.equal(getState().settingsTab, 'backup');
+  assert.ok(doc.querySelector('[data-settings-pane="backup"]').classList.contains('is-active'));
+
+  // Clicking #hudStoragePill while already on Settings switches back to backup tab
+  setState({ settingsTab: 'network' });
+  navigateTo('settings');
+  doc.getElementById('hudStoragePill').dispatchEvent({ type: 'click' });
+  assert.equal(getState().settingsTab, 'backup');
+  assert.ok(doc.querySelector('[data-settings-pane="backup"]').classList.contains('is-active'));
+
+  // Healthy status re-hides #hudStoragePill
+  updateHud({
+    dbMode: 'WAL',
+    vault: { level: 'os', unreadable: 0 },
+    routePhase: 'off',
+    activeViews: 0,
+    maxViews: 8
+  });
+  assert.equal(doc.getElementById('hudStoragePill').hidden, true);
+  assert.equal(doc.getElementById('hudStoragePill').hasAttribute('hidden'), true);
+
+  // 2.6 / CP2 HUD queue pill lifecycle and workforce/studio route switching
+  updateHudQueue({ counts: { running: 0, unfinished: 0, review: 0 } });
+  assert.equal(doc.getElementById('hudQueuePill').hidden, true);
+
+  // Active running jobs -> routes to studio composer with studioQueueFilter === 'active'
+  const runningSnap = { counts: { running: 1, unfinished: 3, review: 0 } };
+  setState({ studioSnapshot: runningSnap });
+  updateHudQueue(runningSnap);
+  assert.equal(doc.getElementById('hudQueuePill').hidden, false);
+  assert.equal(doc.getElementById('hudQueueText').textContent, 'Queue: 1 running');
+  assert.equal(doc.getElementById('hudQueueDot').className, 'status-dot status-dot--warn');
+  doc.getElementById('hudQueuePill').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Studio');
+  assert.equal(getState().studioTab, 'composer');
+  assert.equal(getState().studioQueueFilter, 'active');
+  assert.equal(getState().studioQueuePage, 1);
+  assert.equal(overlayEvents[overlayEvents.length - 1], true);
+
+  // Review jobs take precedence -> routes to studio composer with studioQueueFilter === 'review'
+  navigateTo('deck');
+  const reviewSnap = { counts: { running: 1, unfinished: 2, review: 2 } };
+  setState({ studioSnapshot: reviewSnap });
+  updateHudQueue(reviewSnap);
+  assert.equal(doc.getElementById('hudQueueText').textContent, 'Queue: 2 review');
+  assert.equal(doc.getElementById('hudQueueDot').className, 'status-dot status-dot--err');
+  doc.getElementById('hudQueuePill').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Studio');
+  assert.equal(getState().studioTab, 'composer');
+  assert.equal(getState().studioQueueFilter, 'review');
+
+  // Queued-only jobs (0 review, 0 running) -> routes to studio composer with studioQueueFilter === 'all'
+  navigateTo('deck');
+  const queuedOnlySnap = { counts: { running: 0, unfinished: 4, review: 0 } };
+  setState({ studioSnapshot: queuedOnlySnap });
+  updateHudQueue(queuedOnlySnap);
+  assert.equal(doc.getElementById('hudQueueText').textContent, 'Queue: 4 queued');
+  doc.getElementById('hudQueuePill').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Studio');
+  assert.equal(getState().studioTab, 'composer');
+  assert.equal(getState().studioQueueFilter, 'all');
+
+  navigateTo('workforce');
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Workforce');
+  assert.equal(overlayEvents[overlayEvents.length - 1], true);
 
   navigateTo('settings');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');
@@ -82,4 +235,47 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
   assert.equal(overlayEvents[0], false);
   assert.ok(overlayEvents.includes(true));
   assert.equal(overlayEvents[overlayEvents.length - 1], false);
+});
+
+test('tooltip portal stashes/restores title, skips [data-tooltip], and sound chime is a safe no-op in Node', async () => {
+  const { doc } = setupDom();
+  const { initTooltips } = await import('../../frontend/components/tooltip.js');
+  const { playStudioChime } = await import('../../frontend/services/sound.js');
+
+  const ctrl = initTooltips({ delayMs: 0 });
+  assert.ok(ctrl.tipEl && doc.getElementById('rcTooltip') === ctrl.tipEl);
+
+  const btn = doc.createElement('button');
+  btn.setAttribute('title', 'Connect VPN');
+  doc.body.appendChild(btn);
+
+  // Mouseover stashes native title and shows portal tooltip
+  doc.dispatchEvent({ type: 'mouseover', target: btn });
+  assert.equal(btn.getAttribute('title'), null);
+  assert.equal(btn.getAttribute('data-rj-saved-title'), 'Connect VPN');
+  assert.ok(ctrl.tipEl.classList.contains('is-visible'));
+  assert.equal(ctrl.tipEl.textContent, 'Connect VPN');
+
+  // Escape hides tooltip and restores native title
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(ctrl.tipEl.classList.contains('is-visible'), false);
+  assert.equal(btn.getAttribute('title'), 'Connect VPN');
+  assert.equal(btn.getAttribute('data-rj-saved-title'), null);
+
+  // Elements with [data-tooltip] are skipped even if they carry title
+  const railBtn = doc.createElement('button');
+  railBtn.setAttribute('data-tooltip', 'Deck (Alt+1)');
+  railBtn.setAttribute('title', 'Ignored');
+  doc.body.appendChild(railBtn);
+  doc.dispatchEvent({ type: 'mouseover', target: railBtn });
+  assert.equal(ctrl.tipEl.classList.contains('is-visible'), false);
+  assert.equal(railBtn.getAttribute('title'), 'Ignored');
+
+  ctrl.dispose();
+  assert.equal(doc.getElementById('rcTooltip'), null);
+
+  // Safe no-op smoke for studio sound chime in Node (no AudioContext)
+  assert.equal(typeof playStudioChime('ok'), 'boolean');
+  assert.equal(typeof playStudioChime('err'), 'boolean');
+  assert.equal(playStudioChime('ok'), false);
 });

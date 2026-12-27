@@ -17,7 +17,7 @@ export interface SqliteModule {
   DatabaseSync: new (filePath: string, opts?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
 
 export const CONNECTION_PRAGMAS =
   'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;';
@@ -133,6 +133,293 @@ CREATE TABLE IF NOT EXISTS media_permissions(
 CREATE INDEX IF NOT EXISTS idx_project_chats_project ON project_chats(project_id);
 CREATE INDEX IF NOT EXISTS idx_project_notes_project ON project_notes(project_id);
 CREATE INDEX IF NOT EXISTS idx_auto_approve_logs_account_ts ON auto_approve_logs(account_id, ts);
+`,
+  3: `
+CREATE TABLE IF NOT EXISTS employees(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  name_key TEXT NOT NULL UNIQUE,
+  handle TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  avatar INTEGER NOT NULL DEFAULT 0,
+  account_id TEXT,
+  swap_mode TEXT NOT NULL DEFAULT 'merge',
+  auto_swap INTEGER NOT NULL DEFAULT 0,
+  synced_at INTEGER,
+  sync_error TEXT,
+  sync_error_at INTEGER,
+  skipped TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS employees_account ON employees(account_id) WHERE account_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS employee_files(
+  employee_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime INTEGER,
+  PRIMARY KEY(employee_id, path)
+);
+CREATE TABLE IF NOT EXISTS employee_snapshots(
+  id TEXT PRIMARY KEY,
+  employee_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'profile',
+  reason TEXT NOT NULL,
+  account_id TEXT,
+  account_alias TEXT,
+  files TEXT NOT NULL DEFAULT '[]',
+  dirs TEXT NOT NULL DEFAULT '[]',
+  skipped TEXT NOT NULL DEFAULT '[]',
+  file_count INTEGER NOT NULL DEFAULT 0,
+  total_bytes INTEGER NOT NULL DEFAULT 0,
+  swap_id TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS employee_snapshots_emp ON employee_snapshots(employee_id, created_at);
+CREATE TABLE IF NOT EXISTS employee_swaps(
+  id TEXT PRIMARY KEY,
+  employee_id TEXT NOT NULL,
+  from_account_id TEXT,
+  from_alias TEXT,
+  to_account_id TEXT NOT NULL,
+  to_alias TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  state TEXT NOT NULL,
+  step INTEGER NOT NULL DEFAULT 0,
+  source_snapshot_id TEXT,
+  source_age_ms INTEGER,
+  dest_snapshot_id TEXT,
+  written INTEGER NOT NULL DEFAULT 0,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  matched INTEGER NOT NULL DEFAULT 0,
+  kept INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  error_path TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  undone_at INTEGER,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS employee_swaps_emp ON employee_swaps(employee_id, started_at);
+CREATE TABLE IF NOT EXISTS employee_tasks(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id TEXT NOT NULL,
+  employee_name TEXT NOT NULL,
+  employee_handle TEXT NOT NULL,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  state TEXT NOT NULL,
+  owner_id TEXT,
+  owner_label TEXT,
+  client_request_id TEXT UNIQUE,
+  fingerprint TEXT,
+  turn_count INTEGER NOT NULL DEFAULT 0,
+  autonomous INTEGER NOT NULL DEFAULT 0,
+  auto_reply_count INTEGER NOT NULL DEFAULT 0,
+  account_id TEXT,
+  conversation_id TEXT,
+  job_id TEXT,
+  error TEXT,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  started_at INTEGER,
+  ended_at INTEGER,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS employee_tasks_emp ON employee_tasks(employee_id, seq);
+CREATE INDEX IF NOT EXISTS employee_tasks_owner ON employee_tasks(owner_id, seq);
+CREATE INDEX IF NOT EXISTS employee_tasks_state ON employee_tasks(state);
+CREATE TABLE IF NOT EXISTS employee_task_turns(
+  task_seq INTEGER NOT NULL,
+  no INTEGER NOT NULL,
+  origin TEXT NOT NULL DEFAULT 'user',
+  message TEXT NOT NULL,
+  state TEXT NOT NULL,
+  job_id TEXT,
+  account_id TEXT,
+  carried INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  started_at INTEGER,
+  ended_at INTEGER,
+  PRIMARY KEY(task_seq, no)
+);
+CREATE INDEX IF NOT EXISTS employee_task_turns_job ON employee_task_turns(job_id) WHERE job_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS employee_task_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_seq INTEGER NOT NULL,
+  at INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  data TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS employee_task_events_task ON employee_task_events(task_seq, id);
+`,
+  4: `
+CREATE TABLE IF NOT EXISTS batches(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  state TEXT NOT NULL,
+  settings TEXT NOT NULL,
+  rows TEXT NOT NULL DEFAULT '[]',
+  rev INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  batch_id TEXT,
+  kind TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  operation TEXT NOT NULL DEFAULT 'generate',
+  prompt TEXT NOT NULL,
+  reference_ids TEXT NOT NULL DEFAULT '[]',
+  account_pref TEXT NOT NULL DEFAULT 'auto',
+  account_id TEXT,
+  bound_account_id TEXT,
+  source_asset_id TEXT,
+  chain_id TEXT,
+  step_index INTEGER,
+  extend_mode TEXT,
+  directive TEXT,
+  state TEXT NOT NULL,
+  state_until INTEGER,
+  priority INTEGER NOT NULL DEFAULT 0,
+  attempt_no INTEGER NOT NULL DEFAULT 0,
+  pre_submit_failures INTEGER NOT NULL DEFAULT 0,
+  download_attempts INTEGER NOT NULL DEFAULT 0,
+  error_class TEXT,
+  error_message TEXT,
+  remote_ref TEXT,
+  remote_session_id TEXT,
+  baseline_user_msgs INTEGER,
+  submit_intent_at INTEGER,
+  accepted_at INTEGER,
+  result_text TEXT,
+  result_text_truncated INTEGER NOT NULL DEFAULT 0,
+  outputs_truncated INTEGER NOT NULL DEFAULT 0,
+  choices TEXT NOT NULL DEFAULT '[]',
+  conversation_id TEXT,
+  client_request_id TEXT,
+  api_key_id TEXT,
+  api_fingerprint TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  started_at INTEGER,
+  completed_at INTEGER,
+  seen INTEGER NOT NULL DEFAULT 1,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+CREATE INDEX IF NOT EXISTS jobs_batch ON jobs(batch_id);
+CREATE INDEX IF NOT EXISTS jobs_client ON jobs(client_request_id);
+CREATE INDEX IF NOT EXISTS jobs_account_intent ON jobs(account_id, submit_intent_at);
+CREATE INDEX IF NOT EXISTS jobs_session ON jobs(remote_session_id) WHERE remote_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_conversation ON jobs(conversation_id, seq) WHERE conversation_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_chain_step ON jobs(chain_id, step_index) WHERE chain_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS attempts(
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  account_id TEXT,
+  phase TEXT NOT NULL,
+  path TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  outcome TEXT,
+  error_class TEXT,
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS attempts_job ON attempts(job_id);
+CREATE TABLE IF NOT EXISTS refs(
+  id TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL UNIQUE,
+  path TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'image',
+  mime TEXT NOT NULL,
+  filename TEXT,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER,
+  bytes INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS remote_sources(
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  owner_account_id TEXT NOT NULL,
+  owner_identity_fp TEXT NOT NULL,
+  muse_source TEXT,
+  status TEXT NOT NULL DEFAULT 'ok',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS remote_sources_owner ON remote_sources(owner_account_id);
+CREATE TABLE IF NOT EXISTS assets(
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  batch_id TEXT,
+  path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  filename TEXT,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER,
+  bytes INTEGER NOT NULL,
+  favorite INTEGER NOT NULL DEFAULT 0,
+  trashed_at INTEGER,
+  missing INTEGER NOT NULL DEFAULT 0,
+  zone_marked INTEGER NOT NULL DEFAULT 0,
+  account_alias TEXT,
+  prompt TEXT NOT NULL DEFAULT '',
+  parent_asset_id TEXT,
+  chain_id TEXT,
+  step_index INTEGER,
+  remote_source_id TEXT,
+  created_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS assets_created ON assets(created_at);
+CREATE INDEX IF NOT EXISTS assets_job ON assets(job_id);
+CREATE INDEX IF NOT EXISTS assets_batch ON assets(batch_id);
+CREATE INDEX IF NOT EXISTS assets_chain ON assets(chain_id, created_at);
+CREATE TABLE IF NOT EXISTS extend_chains(
+  id TEXT PRIMARY KEY,
+  account_id TEXT,
+  root_asset_id TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  directive TEXT,
+  plan TEXT NOT NULL,
+  max_steps INTEGER NOT NULL,
+  steps_done INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  reason TEXT,
+  last_asset_id TEXT,
+  last_duration_ms INTEGER,
+  priority INTEGER NOT NULL DEFAULT 0,
+  api_key_id TEXT,
+  client_request_id TEXT UNIQUE,
+  api_fingerprint TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS extend_chains_api ON extend_chains(api_key_id);
+CREATE TABLE IF NOT EXISTS muse_conversations(
+  id TEXT NOT NULL UNIQUE,
+  account_id TEXT NOT NULL,
+  conversation TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'media',
+  owner_api_key_id TEXT,
+  tip_asset_id TEXT,
+  reserved_chain_id TEXT,
+  unresolved_job_id TEXT,
+  busy_job_id TEXT,
+  PRIMARY KEY(account_id, conversation)
+);
 `
 };
 
@@ -164,6 +451,59 @@ const CORRUPT_RE = /not a database|malformed|corrupt|file is encrypted/i;
 export function loadNodeSqlite(): SqliteModule {
   // Loaded dynamically so TypeScript types stay clean without relying on bleeding-edge @types/node defs.
   return require('node:sqlite') as SqliteModule;
+}
+
+const txStateByDb = new WeakMap<SqliteDatabase, { depth: number; seq: number }>();
+
+/**
+ * Runs `fn` inside a transaction shared across all stores bound to the same
+ * SqliteDatabase connection. Nested calls use unique SAVEPOINTs so cross-store
+ * transactions (for example EmployeeStore.tx calling StudioStore.tx) compose cleanly.
+ */
+export function runInTransaction<T>(db: SqliteDatabase, fn: () => T): T {
+  let state = txStateByDb.get(db);
+  if (!state) {
+    state = { depth: 0, seq: 0 };
+    txStateByDb.set(db, state);
+  }
+  if (state.depth === 0) {
+    db.exec('BEGIN IMMEDIATE');
+    state.depth = 1;
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back.
+      }
+      throw err;
+    } finally {
+      state.depth = 0;
+    }
+  }
+
+  state.seq += 1;
+  const sp = `rjmm_sp_${state.seq}`;
+  state.depth += 1;
+  db.exec(`SAVEPOINT ${sp}`);
+  try {
+    const result = fn();
+    db.exec(`RELEASE SAVEPOINT ${sp}`);
+    return result;
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+      db.exec(`RELEASE SAVEPOINT ${sp}`);
+    } catch {
+      // Ignore savepoint rollback failure.
+    }
+    throw err;
+  } finally {
+    state.depth -= 1;
+  }
 }
 
 export function readSchemaVersion(db: SqliteDatabase): number {

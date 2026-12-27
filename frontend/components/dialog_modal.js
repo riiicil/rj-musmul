@@ -1,8 +1,35 @@
+import { formatIpcError } from '../services/ipc_bridge.js';
 import { CustomSelect } from './custom_select.js';
 import { ICONS } from './icons.js';
 import { captureModalTrigger, installModalFocusTrap } from './modal_focus.js';
 
 const MODAL_EXIT_FALLBACK_MS = 180;
+
+function setButtonBusy(btn, busy, idleLabel, submittingLabel) {
+  if (!btn) {
+    return;
+  }
+  if (busy) {
+    btn.disabled = true;
+    btn.classList?.add('is-submitting');
+    btn.setAttribute?.('aria-busy', 'true');
+    btn.innerHTML = '';
+    const spinner = document.createElement('span');
+    spinner.className = 'rc-btn-spinner';
+    spinner.setAttribute('aria-hidden', 'true');
+    spinner.innerHTML = ICONS.loader;
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'rc-btn-label';
+    labelSpan.textContent = String(submittingLabel || idleLabel);
+    btn.appendChild(spinner);
+    btn.appendChild(labelSpan);
+  } else {
+    btn.disabled = false;
+    btn.classList?.remove('is-submitting');
+    btn.removeAttribute?.('aria-busy');
+    btn.textContent = String(idleLabel);
+  }
+}
 
 let modalSeq = 0;
 const modalStack = [];
@@ -204,6 +231,8 @@ function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChang
     if (!immediate && shouldAnimateExit()) {
       closingModals.add(stackEntry);
       backdrop.classList.add('is-closing');
+      panel.inert = true;
+      panel.setAttribute?.('inert', '');
       onAnimEnd = (evt) => {
         if (!evt || evt.target === panel) {
           finalizeClose();
@@ -267,12 +296,19 @@ export function openConfirmModal({
   size = 'sm',
   variant = 'dialog',
   confirmLabel = 'Confirm',
+  submittingLabel,
   danger = false,
   onConfirm,
   onOpenChange
 }) {
   const modal = mountModal({ title, size, variant, onOpenChange });
   modal.bodyEl.textContent = String(body || '');
+
+  const errorEl = document.createElement('div');
+  errorEl.className = 'field-error';
+  errorEl.setAttribute('role', 'alert');
+  errorEl.hidden = true;
+  modal.bodyEl.appendChild(errorEl);
 
   const cancelBtn = document.createElement('button');
   cancelBtn.type = 'button';
@@ -292,7 +328,9 @@ export function openConfirmModal({
       return;
     }
     confirming = true;
-    confirmBtn.disabled = true;
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+    setButtonBusy(confirmBtn, true, confirmLabel, submittingLabel);
     try {
       await onConfirm?.();
       if (!modal.isClosed()) {
@@ -300,16 +338,13 @@ export function openConfirmModal({
       }
     } catch (err) {
       if (!modal.isClosed()) {
-        const errEl = document.createElement('div');
-        errEl.className = 'field-error';
-        errEl.setAttribute('role', 'alert');
-        errEl.textContent = String(err?.message || err);
-        modal.bodyEl.appendChild(errEl);
+        errorEl.textContent = formatIpcError(err);
+        errorEl.hidden = false;
       }
     } finally {
       confirming = false;
       if (!modal.isClosed()) {
-        confirmBtn.disabled = false;
+        setButtonBusy(confirmBtn, false, confirmLabel);
       }
     }
   });
@@ -326,30 +361,24 @@ export function openFormModal({
   wide = false,
   variant = 'dialog',
   submitLabel = 'Save',
+  submittingLabel,
+  hideFooter = false,
+  renderFooterLeft,
   renderContent,
   onSubmit,
   onOpenChange
 }) {
   const modal = mountModal({ title, size, wide, variant, onOpenChange });
+  modal.actionsEl.hidden = Boolean(hideFooter);
+
+  let currentSubmitLabel = String(submitLabel || 'Save');
+  let currentSubmittingLabel = submittingLabel ? String(submittingLabel) : '';
+  let submitting = false;
+
   const errorEl = document.createElement('div');
   errorEl.className = 'field-error';
   errorEl.setAttribute('role', 'alert');
   errorEl.hidden = true;
-
-  const ctx = {
-    isClosed: modal.isClosed,
-    onClose: modal.onClose
-  };
-
-  if (typeof renderContent === 'function') {
-    try {
-      renderContent(modal.bodyEl, modal.close, ctx);
-    } catch (err) {
-      modal.close({ immediate: true });
-      throw err;
-    }
-  }
-  modal.bodyEl.appendChild(errorEl);
 
   const cancelBtn = document.createElement('button');
   cancelBtn.type = 'button';
@@ -362,41 +391,129 @@ export function openFormModal({
   submitBtn.type = 'button';
   submitBtn.className = 'btn btn--primary';
   submitBtn.setAttribute('data-action', 'submit');
-  submitBtn.textContent = submitLabel;
+  submitBtn.textContent = currentSubmitLabel;
 
-  let submitting = false;
-  submitBtn.addEventListener('click', async () => {
-    if (submitting || modal.isClosed()) {
+  const setFooterVisible = (visible) => {
+    modal.actionsEl.hidden = !visible;
+  };
+  const setSubmitVisible = (visible) => {
+    submitBtn.hidden = !visible;
+  };
+  const setSubmitLabel = (label) => {
+    currentSubmitLabel = String(label || 'Save');
+    if (!submitting) {
+      submitBtn.textContent = currentSubmitLabel;
+    }
+  };
+  const setSubmittingLabel = (label) => {
+    currentSubmittingLabel = label ? String(label) : '';
+  };
+
+  const ctx = {
+    isClosed: modal.isClosed,
+    onClose: modal.onClose,
+    actionsEl: modal.actionsEl,
+    submitBtn,
+    cancelBtn,
+    setFooterVisible,
+    setSubmitVisible,
+    setSubmitLabel,
+    setSubmittingLabel
+  };
+
+  if (typeof renderContent === 'function') {
+    try {
+      renderContent(modal.bodyEl, modal.close, ctx);
+    } catch (err) {
+      modal.close({ immediate: true });
+      throw err;
+    }
+  }
+  modal.bodyEl.appendChild(errorEl);
+
+  const runSubmit = async () => {
+    if (submitting || modal.isClosed() || typeof onSubmit !== 'function') {
       return;
     }
     submitting = true;
-    submitBtn.disabled = true;
     errorEl.hidden = true;
     errorEl.textContent = '';
+    setButtonBusy(submitBtn, true, currentSubmitLabel, currentSubmittingLabel);
     try {
-      const ok = await onSubmit?.(modal.bodyEl, modal.close, ctx);
+      const ok = await onSubmit(modal.bodyEl, modal.close, ctx);
       if (!modal.isClosed() && ok !== false) {
         modal.close();
       }
     } catch (err) {
       if (!modal.isClosed()) {
-        errorEl.textContent = String(err?.message || err);
+        errorEl.textContent = formatIpcError(err);
         errorEl.hidden = false;
       }
     } finally {
       submitting = false;
       if (!modal.isClosed()) {
-        submitBtn.disabled = false;
+        setButtonBusy(submitBtn, false, currentSubmitLabel);
       }
+    }
+  };
+
+  submitBtn.addEventListener('click', () => {
+    void runSubmit();
+  });
+
+  modal.bodyEl.addEventListener('keydown', (event) => {
+    if (
+      event?.key !== 'Enter' ||
+      event.shiftKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.metaKey ||
+      event.defaultPrevented
+    ) {
+      return;
+    }
+    if (CustomSelect.hasOpen()) {
+      return;
+    }
+    const target = event.target;
+    const tag = String(target?.tagName || '').toUpperCase();
+    if (tag !== 'INPUT') {
+      return;
+    }
+    const inputType = String(target.getAttribute?.('type') || target.type || 'text').toLowerCase();
+    if (inputType === 'button' || inputType === 'checkbox' || inputType === 'radio' || inputType === 'submit' || inputType === 'file') {
+      return;
+    }
+    if (typeof onSubmit === 'function' && !modal.actionsEl.hidden && !submitBtn.hidden && !submitBtn.disabled && !modal.isClosed()) {
+      event.preventDefault?.();
+      void runSubmit();
     }
   });
 
+  let footerTarget = modal.actionsEl;
+  if (typeof renderFooterLeft === 'function') {
+    modal.actionsEl.classList.add('rc-modal-footer--split');
+    const leftEl = document.createElement('div');
+    leftEl.className = 'rc-modal-footer-left';
+    const rightEl = document.createElement('div');
+    rightEl.className = 'rc-modal-footer-right';
+    try {
+      renderFooterLeft(leftEl, modal.close, ctx);
+    } catch (err) {
+      modal.close({ immediate: true });
+      throw err;
+    }
+    modal.actionsEl.appendChild(leftEl);
+    modal.actionsEl.appendChild(rightEl);
+    footerTarget = rightEl;
+  }
+
   if (typeof onSubmit === 'function') {
-    modal.actionsEl.appendChild(cancelBtn);
-    modal.actionsEl.appendChild(submitBtn);
+    footerTarget.appendChild(cancelBtn);
+    footerTarget.appendChild(submitBtn);
   } else {
     cancelBtn.textContent = 'Close';
-    modal.actionsEl.appendChild(cancelBtn);
+    footerTarget.appendChild(cancelBtn);
   }
   modal.activateFocus();
   return modal.close;

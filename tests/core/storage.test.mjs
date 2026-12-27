@@ -47,6 +47,22 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(tables.includes('auto_approve_rules'));
       assert.ok(tables.includes('auto_approve_logs'));
       assert.ok(tables.includes('media_permissions'));
+      assert.ok(tables.includes('employees'));
+      assert.ok(tables.includes('employee_files'));
+      assert.ok(tables.includes('employee_snapshots'));
+      assert.ok(tables.includes('employee_swaps'));
+      assert.ok(tables.includes('employee_tasks'));
+      assert.ok(tables.includes('employee_task_turns'));
+      assert.ok(tables.includes('employee_task_events'));
+      assert.ok(tables.includes('batches'));
+      assert.ok(tables.includes('jobs'));
+      assert.ok(tables.includes('attempts'));
+      assert.ok(tables.includes('refs'));
+      assert.ok(tables.includes('remote_sources'));
+      assert.ok(tables.includes('assets'));
+      assert.ok(tables.includes('extend_chains'));
+      assert.ok(tables.includes('muse_conversations'));
+      assert.equal(SCHEMA_VERSION, 4);
     } finally {
       res.db.close();
     }
@@ -93,8 +109,8 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
   }
 });
 
-test('openDatabase upgrades v1 database to v2 with pre-upgrade backup', () => {
-  const dir = makeTempDir('rjmm-v1v2-');
+test('openDatabase upgrades v1 and v3 databases to v4 with pre-upgrade backup', () => {
+  const dir = makeTempDir('rjmm-v1v4-');
   try {
     const dbFile = path.join(dir, 'store.sqlite3');
     const backupDir = path.join(dir, 'backups');
@@ -126,12 +142,54 @@ test('openDatabase upgrades v1 database to v2 with pre-upgrade backup', () => {
         'project_notes',
         'auto_approve_rules',
         'auto_approve_logs',
-        'media_permissions'
+        'media_permissions',
+        'employees',
+        'employee_files',
+        'employee_snapshots',
+        'employee_swaps',
+        'employee_tasks',
+        'employee_task_turns',
+        'employee_task_events',
+        'batches',
+        'jobs',
+        'attempts',
+        'refs',
+        'remote_sources',
+        'assets',
+        'extend_chains',
+        'muse_conversations'
       ]) {
         assert.ok(tables.includes(name), `missing ${name}`);
       }
     } finally {
       upgraded.db.close();
+    }
+
+    const dbFileV3 = path.join(dir, 'store-v3.sqlite3');
+    const v3 = openDatabase(sqlite, dbFileV3, backupDir, { targetVersion: 3 });
+    v3.db
+      .prepare(
+        'INSERT INTO employees(id, name, name_key, handle, created_at, updated_at, rev) VALUES(?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run('em_1', 'Writer', 'writer', 'writer', 100, 100, 1);
+    v3.db.close();
+
+    const upgradedV3 = openDatabase(sqlite, dbFileV3, backupDir);
+    try {
+      assert.equal(upgradedV3.migratedFrom, 3);
+      assert.ok(upgradedV3.backupPath && fs.existsSync(upgradedV3.backupPath));
+      assert.equal(readSchemaVersion(upgradedV3.db), SCHEMA_VERSION);
+      const emp = upgradedV3.db.prepare('SELECT id, name FROM employees WHERE id=?').get('em_1');
+      assert.equal(emp.name, 'Writer');
+      const v3Tables = upgradedV3.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all()
+        .map((r) => r.name);
+      for (const name of ['batches', 'jobs', 'assets', 'extend_chains', 'muse_conversations']) {
+        assert.ok(v3Tables.includes(name), `missing ${name}`);
+      }
+    } finally {
+      upgradedV3.db.close();
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

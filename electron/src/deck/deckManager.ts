@@ -36,6 +36,7 @@ import {
 } from './autoapprove';
 import type { DeckBoundsController } from './bounds';
 import type { DownloadEvent, DownloadFinalizer } from './downloadFinalizer';
+import type { AccountLeaseCoordinator, AccountLeaseSummary } from '../workforce/lease';
 import {
   buildRadarInitScript,
   isRadarSignal,
@@ -73,6 +74,7 @@ export interface DeckManagerOptions {
   bounds: DeckBoundsController;
   downloads: DownloadFinalizer;
   downloadDir: string;
+  leases?: AccountLeaseCoordinator;
   maxActiveViews?: number;
   preloadPath?: string;
   testHomeActive?: boolean;
@@ -103,6 +105,7 @@ interface ManagedAccountView {
   needsReloadOnResume: boolean;
   routeOpen: boolean;
   navGen: number;
+  activeLoadGen: number;
 }
 
 export function clampZoomFactor(factor: number): number {
@@ -158,6 +161,7 @@ export class DeckManager {
   private readonly bounds: DeckBoundsController;
   private readonly downloads: DownloadFinalizer;
   private readonly downloadDir: string;
+  private readonly leases?: AccountLeaseCoordinator;
   private readonly maxActiveViews: number;
   private readonly preloadPath: string;
   private readonly testHomeActive: boolean;
@@ -187,6 +191,7 @@ export class DeckManager {
     this.bounds = opts.bounds;
     this.downloads = opts.downloads;
     this.downloadDir = opts.downloadDir;
+    this.leases = opts.leases;
     this.maxActiveViews = Math.max(1, Math.floor(opts.maxActiveViews ?? 8));
     this.preloadPath = opts.preloadPath ?? path.resolve(__dirname, '..', 'preload-muse.js');
     this.testHomeActive = Boolean(opts.testHomeActive);
@@ -209,12 +214,40 @@ export class DeckManager {
     return this.views.size;
   }
 
+  getViewAccounting(): {
+    totalViews: number;
+    pinnedViews: number;
+    detachedBlockedViews: number;
+    maxActiveViews: number;
+  } {
+    let pinnedViews = 0;
+    let detachedBlockedViews = 0;
+    for (const entry of this.views.values()) {
+      if (entry.record.pinned) {
+        pinnedViews += 1;
+      }
+      if (!entry.routeOpen || entry.needsReloadOnResume) {
+        detachedBlockedViews += 1;
+      }
+    }
+    return {
+      totalViews: this.views.size,
+      pinnedViews,
+      detachedBlockedViews,
+      maxActiveViews: this.maxActiveViews
+    };
+  }
+
   getActiveAccountId(): string | null {
     return this.activeAccountId;
   }
 
   hasView(accountId: string): boolean {
     return this.views.has(accountId);
+  }
+
+  getAccountLeaseSummary(accountId: string): AccountLeaseSummary | null {
+    return this.leases?.getSummary(accountId) ?? null;
   }
 
   resolveEffectiveIsolation(record: DeckAccountRecord): EffectiveIsolation {
@@ -417,6 +450,14 @@ export class DeckManager {
     void popup.loadURL(popupUrl);
   }
 
+  private emitUrlChange(entry: ManagedAccountView, url: string): void {
+    if (!url || entry.record.lastUrl === url) {
+      return;
+    }
+    entry.record.lastUrl = url;
+    this.onUrlChange?.(entry.accountId, url);
+  }
+
   private reloadEntryToTarget(entry: ManagedAccountView): void {
     const wc = entry.view.webContents;
     if (wc.isDestroyed()) {
@@ -429,6 +470,7 @@ export class DeckManager {
         : MUSE_HOME_URL;
     const currentUrl = wc.getURL();
     entry.navGen += 1;
+    entry.activeLoadGen = entry.navGen;
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('chrome-error://')) {
       void wc.loadURL(startUrl);
     } else {
@@ -468,7 +510,8 @@ export class DeckManager {
       lastLoadError: null,
       needsReloadOnResume: false,
       routeOpen: true,
-      navGen: 1
+      navGen: 1,
+      activeLoadGen: 1
     };
 
     const wc = view.webContents;
@@ -491,8 +534,19 @@ export class DeckManager {
       return { action: 'deny' };
     });
 
+    wc.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace && entry.routeOpen) {
+        entry.activeLoadGen = entry.navGen;
+      }
+    });
+
     wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
-      if (!isMainFrame || errorCode === -3) {
+      if (
+        !isMainFrame ||
+        errorCode === -3 ||
+        !entry.routeOpen ||
+        entry.activeLoadGen !== entry.navGen
+      ) {
         return;
       }
       const err: DeckLoadError = {
@@ -536,14 +590,18 @@ export class DeckManager {
     });
 
     wc.on('did-navigate', (_event, url) => {
-      entry.record.lastUrl = url;
-      this.onUrlChange?.(entry.accountId, url);
+      this.emitUrlChange(entry, url);
     });
 
     wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
       if (isMainFrame) {
-        entry.record.lastUrl = url;
-        this.onUrlChange?.(entry.accountId, url);
+        this.emitUrlChange(entry, url);
+      }
+    });
+
+    wc.on('did-redirect-navigation', (_event, url, _isInPlace, isMainFrame) => {
+      if (isMainFrame) {
+        this.emitUrlChange(entry, url);
       }
     });
 
@@ -569,11 +627,17 @@ export class DeckManager {
             !entry.needsReloadOnResume &&
             entry.navGen === initGen
           ) {
+            entry.activeLoadGen = initGen;
             void wc.loadURL(startUrl);
           }
         })
         .catch((err) => {
-          if (this.views.get(record.id) === entry && !wc.isDestroyed()) {
+          if (
+            this.views.get(record.id) === entry &&
+            !wc.isDestroyed() &&
+            entry.navGen === initGen &&
+            entry.routeOpen
+          ) {
             const errObj: DeckLoadError = {
               errorCode: -1,
               errorDescription: err instanceof Error ? err.message : String(err),
@@ -630,6 +694,7 @@ export class DeckManager {
       if (entry) {
         entry.routeOpen = false;
         entry.needsReloadOnResume = true;
+        entry.navGen += 1;
       }
       if (this.activeAccountId === accountId) {
         this.bounds.setActiveView(null);
@@ -664,6 +729,7 @@ export class DeckManager {
       return false;
     }
     entry.navGen += 1;
+    entry.activeLoadGen = entry.navGen;
     void entry.view.webContents.loadURL(url);
     return true;
   }
@@ -688,9 +754,18 @@ export class DeckManager {
     };
   }
 
-  activateAccount(record: DeckAccountRecord, opts?: { routeOpen?: boolean }): boolean {
+  activateAccount(
+    record: DeckAccountRecord,
+    opts?: { routeOpen?: boolean; wake?: boolean }
+  ): boolean {
+    const wake = opts?.wake ?? true;
     const routeOpen = opts?.routeOpen ?? record.routeOpen ?? true;
     this.activeAccountId = record.id;
+
+    if (!wake) {
+      this.bounds.setActiveView(null);
+      return false;
+    }
 
     if (!routeOpen) {
       const existing = this.views.get(record.id);
@@ -698,6 +773,7 @@ export class DeckManager {
         existing.record = { ...existing.record, ...record };
         existing.routeOpen = false;
         existing.needsReloadOnResume = true;
+        existing.navGen += 1;
       }
       this.bounds.setActiveView(null);
       return false;
@@ -728,6 +804,7 @@ export class DeckManager {
       if (existing) {
         existing.routeOpen = false;
         existing.needsReloadOnResume = true;
+        existing.navGen += 1;
       }
       if (this.activeAccountId === record.id) {
         this.bounds.setActiveView(null);
@@ -750,6 +827,7 @@ export class DeckManager {
       if (entry) {
         entry.routeOpen = false;
         entry.needsReloadOnResume = true;
+        entry.navGen += 1;
       }
       if (this.activeAccountId === id) {
         this.bounds.setActiveView(null);

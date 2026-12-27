@@ -65,3 +65,30 @@ export function formatGlobalSettingsStatus(routeGlobal) {
     text: 'Global Route: Blocked (Fail-Closed)'
   };
 }
+
+export function formatHudRoute(status) {
+  const phase = status?.routePhase || 'off';
+  if (phase === 'connected') {
+    const raw = status?.routeCountryHint || status?.routeLabel || 'Connected';
+    const target = String(raw).replace(/\s*\(Connected\)\s*$/i, '').trim() || 'Connected';
+    return {
+      dotClass: phaseDotClass('connected'),
+      text: `VPN: ${target}`,
+      tooltip: status?.routeExitIp
+        ? `Exit IP: ${status.routeExitIp} — Click to open Network Route Drawer`
+        : 'Click to open Network Route Drawer'
+    };
+  }
+  if (phase === 'connecting') {
+    return {
+      dotClass: phaseDotClass('connecting'),
+      text: 'Route: Connecting…',
+      tooltip: 'Connecting route — Click to open Network Route Drawer'
+    };
+  }
+  return {
+    dotClass: phaseDotClass('off'),
+    text: 'Route: Blocked',
+    tooltip: 'Fail-closed blocked — Click to open Network Route Drawer'
+  };
+}

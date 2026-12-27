@@ -349,3 +349,222 @@ test('2.0c: DeckManager guards onPrepareSession resolution, surfaces rejection, 
 
   mgr.disposeAll();
 });
+
+test('2.1: DeckManager activateAccount with wake: false selects sleeping account without creating or attaching a view', () => {
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: fake.loader
+  });
+
+  // Activate a1 awake so a view exists and is attached.
+  assert.equal(mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: true }), true);
+  assert.equal(mgr.getActiveViewCount(), 1);
+  assert.equal(bounds.getState().attached, true);
+
+  // Select sleeping a2 with wake: false -> activeAccountId becomes a2, prior view detaches, zero new views created.
+  assert.equal(
+    mgr.activateAccount({ id: 'a2', name: 'A2' }, { routeOpen: true, wake: false }),
+    false
+  );
+  assert.equal(mgr.getActiveAccountId(), 'a2');
+  assert.equal(mgr.getActiveViewCount(), 1);
+  assert.equal(mgr.hasView('a2'), false);
+  assert.equal(bounds.getState().attached, false);
+  assert.equal(fake.createdViews.length, 1);
+
+  // Explicit wake: true creates and attaches a2.
+  assert.equal(
+    mgr.activateAccount({ id: 'a2', name: 'A2' }, { routeOpen: true, wake: true }),
+    true
+  );
+  assert.equal(mgr.hasView('a2'), true);
+  assert.equal(mgr.getActiveViewCount(), 2);
+  assert.equal(bounds.getState().attached, true);
+
+  mgr.disposeAll();
+});
+
+test('2.2 P2D-12: did-redirect-navigation triggers onUrlChange and duplicate URLs are deduplicated', () => {
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+  const urlEvents = [];
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: fake.loader,
+    onUrlChange: (accountId, url) => urlEvents.push({ accountId, url })
+  });
+
+  mgr.activateAccount({ id: 'a1', name: 'A1', lastUrl: 'https://muse.ai/' }, { routeOpen: true });
+  const view = fake.createdViews[0];
+
+  // Duplicate initial URL on did-navigate is suppressed.
+  view.webContents.emit('did-navigate', {}, 'https://muse.ai/');
+  assert.deepEqual(urlEvents, []);
+
+  // Subframe redirect is ignored; main-frame redirect emits once.
+  view.webContents.emit('did-redirect-navigation', {}, 'https://muse.ai/sub', false, false);
+  view.webContents.emit('did-redirect-navigation', {}, 'https://muse.ai/login', false, true);
+  assert.deepEqual(urlEvents, [{ accountId: 'a1', url: 'https://muse.ai/login' }]);
+
+  // Subsequent did-navigate / did-redirect / did-navigate-in-page with same URL are deduplicated.
+  view.webContents.emit('did-navigate', {}, 'https://muse.ai/login');
+  view.webContents.emit('did-redirect-navigation', {}, 'https://muse.ai/login', false, true);
+  view.webContents.emit('did-navigate-in-page', {}, 'https://muse.ai/login', true);
+  assert.equal(urlEvents.length, 1);
+
+  // Empty URL is ignored; new main-frame in-page URL emits once.
+  view.webContents.emit('did-navigate-in-page', {}, '', true);
+  view.webContents.emit('did-navigate-in-page', {}, 'https://muse.ai/thread/1', false);
+  view.webContents.emit('did-navigate-in-page', {}, 'https://muse.ai/thread/1', true);
+  assert.deepEqual(urlEvents, [
+    { accountId: 'a1', url: 'https://muse.ai/login' },
+    { accountId: 'a1', url: 'https://muse.ai/thread/1' }
+  ]);
+
+  mgr.disposeAll();
+});
+
+test('2.2 P2D-13: did-fail-load is guarded by navGen/activeLoadGen and routeOpen', async () => {
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+  const loadErrors = [];
+  let rejectPrepare;
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: fake.loader,
+    onPrepareSession: (accountId) => {
+      if (accountId === 'a3') {
+        return new Promise((_resolve, reject) => {
+          rejectPrepare = reject;
+        });
+      }
+      return undefined;
+    },
+    onLoadFailed: (id, err) => loadErrors.push({ id, err })
+  });
+
+  mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: true });
+  mgr.activateAccount({ id: 'a2', name: 'A2' }, { routeOpen: true });
+  const v1 = fake.createdViews[0];
+  const v2 = fake.createdViews[1];
+
+  // syncAccountRouteOpen(false) invalidates navGen; stale did-fail-load is ignored even after routeOpen resumes without reload.
+  mgr.syncAccountRouteOpen({ id: 'a1', name: 'A1' }, false);
+  v1.webContents.emit('did-fail-load', {}, -130, 'ERR_PROXY_CONNECTION_FAILED', 'https://muse.ai/', true);
+  mgr.syncAccountRouteOpen({ id: 'a1', name: 'A1' }, true);
+  v1.webContents.emit('did-fail-load', {}, -130, 'ERR_PROXY_CONNECTION_FAILED', 'https://muse.ai/', true);
+  assert.equal(loadErrors.length, 0);
+  assert.equal(mgr.getLoadError('a1'), null);
+
+  // markScopeViewsNeedReload invalidates navGen on active view; stale did-fail-load is ignored.
+  mgr.markScopeViewsNeedReload(['a2']);
+  v2.webContents.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://muse.ai/', true);
+  assert.equal(loadErrors.length, 0);
+  assert.equal(mgr.getLoadError('a2'), null);
+
+  // In-place navigation does not re-align activeLoadGen; real main-frame start re-aligns and allows did-fail-load.
+  mgr.syncAccountRouteOpen({ id: 'a1', name: 'A1' }, false);
+  mgr.syncAccountRouteOpen({ id: 'a1', name: 'A1' }, true);
+  v1.webContents.emit('did-start-navigation', {}, 'https://muse.ai/#hash', true, true);
+  v1.webContents.emit('did-fail-load', {}, -130, 'ERR_PROXY_CONNECTION_FAILED', 'https://muse.ai/', true);
+  assert.equal(loadErrors.length, 0);
+
+  v1.webContents.emit('did-start-navigation', {}, 'https://muse.ai/fresh', false, true);
+  v1.webContents.emit('did-fail-load', {}, -130, 'ERR_PROXY_CONNECTION_FAILED', 'https://muse.ai/fresh', true);
+  assert.equal(loadErrors.length, 1);
+  assert.equal(loadErrors[0].id, 'a1');
+  assert.equal(mgr.getLoadError('a1')?.errorCode, -130);
+
+  // Explicit loadAccountUrl advances both navGen and activeLoadGen so new load failures surface.
+  assert.equal(mgr.loadAccountUrl('a1', 'https://muse.ai/next'), true);
+  v1.webContents.emit('did-fail-load', {}, -106, 'ERR_INTERNET_DISCONNECTED', 'https://muse.ai/next', true);
+  assert.equal(loadErrors.length, 2);
+  assert.equal(mgr.getLoadError('a1')?.errorCode, -106);
+
+  // Stale onPrepareSession rejection after loadAccountUrl bumped navGen is ignored.
+  mgr.activateAccount({ id: 'a3', name: 'A3' }, { routeOpen: true });
+  assert.equal(mgr.loadAccountUrl('a3', 'https://muse.ai/override'), true);
+  rejectPrepare?.(new Error('Stale prepare error'));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(mgr.getLoadError('a3'), null);
+  assert.equal(loadErrors.length, 2);
+
+  mgr.disposeAll();
+});
+
+test('2.2 P2D-13: getViewAccounting reports totalViews, pinned overflow, and detachedBlockedViews', () => {
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    maxActiveViews: 2,
+    electronLoader: fake.loader
+  });
+
+  assert.deepEqual(mgr.getViewAccounting(), {
+    totalViews: 0,
+    pinnedViews: 0,
+    detachedBlockedViews: 0,
+    maxActiveViews: 2
+  });
+
+  // 3 pinned accounts exceed maxActiveViews=2 because pinned views are exempt from LRU eviction.
+  mgr.activateAccount({ id: 'p1', name: 'P1', pinned: true }, { routeOpen: true });
+  mgr.activateAccount({ id: 'p2', name: 'P2', pinned: true }, { routeOpen: true });
+  mgr.activateAccount({ id: 'p3', name: 'P3', pinned: true }, { routeOpen: true });
+
+  assert.deepEqual(mgr.getViewAccounting(), {
+    totalViews: 3,
+    pinnedViews: 3,
+    detachedBlockedViews: 0,
+    maxActiveViews: 2
+  });
+
+  // Blocking p1 and marking p2 for reload yields 2 detachedBlockedViews.
+  mgr.syncAccountRouteOpen({ id: 'p1', name: 'P1', pinned: true }, false);
+  mgr.markScopeViewsNeedReload(['p2']);
+
+  assert.deepEqual(mgr.getViewAccounting(), {
+    totalViews: 3,
+    pinnedViews: 3,
+    detachedBlockedViews: 2,
+    maxActiveViews: 2
+  });
+
+  // Adding an unpinned account still keeps all 3 pinned views (overflow to 4).
+  mgr.activateAccount({ id: 'u1', name: 'U1', pinned: false }, { routeOpen: true });
+  assert.deepEqual(mgr.getViewAccounting(), {
+    totalViews: 4,
+    pinnedViews: 3,
+    detachedBlockedViews: 2,
+    maxActiveViews: 2
+  });
+
+  mgr.disposeAll();
+});

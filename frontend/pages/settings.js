@@ -1,4 +1,4 @@
-import { initSteppers, syncStepper } from '../components/custom_controls.js';
+import { initSteppers, makeSwitchControl, syncStepper } from '../components/custom_controls.js';
 import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
@@ -12,6 +12,7 @@ import {
   exportEncryptedBackup,
   fetchDeckSnapshot,
   fetchSettings,
+  formatIpcError,
   importEncryptedBackup,
   networkApi,
   updateSettings
@@ -79,15 +80,15 @@ function renderSettingsSidecars(sidecarsEl, settingsData) {
   sidecarsEl._lastKey = key;
   sidecarsEl.innerHTML = '';
 
-  const wpBadge = document.createElement('span');
-  wpBadge.className = `badge ${wp?.available ? 'badge--ok' : 'badge--warn'}`;
-  wpBadge.textContent = `wireproxy: ${wp?.source || 'missing'}`;
-  sidecarsEl.appendChild(wpBadge);
+  const wpEl = document.createElement('span');
+  wpEl.className = wp?.available ? 'rc-sidecar-meta' : 'badge badge--warn';
+  wpEl.textContent = `wireproxy: ${wp?.source || 'missing'}`;
+  sidecarsEl.appendChild(wpEl);
 
-  const xrBadge = document.createElement('span');
-  xrBadge.className = `badge ${xr?.available ? 'badge--ok' : ''}`;
-  xrBadge.textContent = `xray: ${xr?.source || 'on-demand'}`;
-  sidecarsEl.appendChild(xrBadge);
+  const xrEl = document.createElement('span');
+  xrEl.className = xr?.available ? 'rc-sidecar-meta' : 'badge badge--warn';
+  xrEl.textContent = `xray: ${xr?.source || 'missing'}`;
+  sidecarsEl.appendChild(xrEl);
 
   if (!xr?.available) {
     const installBtn = document.createElement('button');
@@ -123,7 +124,7 @@ function renderSettingsSidecars(sidecarsEl, settingsData) {
           renderSettingsSidecars(liveSidecars, latestSettings);
         }
         showToast(
-          `${String(err?.message || err)} (Manual fallback: node scripts/fetch-xray.mjs)`,
+          `${formatIpcError(err)} (Manual fallback: node scripts/fetch-xray.mjs)`,
           'err'
         );
       }
@@ -171,7 +172,7 @@ function renderFallbackStatusDisconnect(wrapEl, profiles, routeGlobal) {
       showToast('Global route disconnected (Blocked).', 'warn');
       await refreshSettingsAndDeck();
     } catch (err) {
-      showToast(String(err?.message || err), 'err');
+      showToast(formatIpcError(err), 'err');
     } finally {
       busyNetworkAction = null;
       patchSettingsLiveStatus();
@@ -256,7 +257,7 @@ function renderSettingsProfiles(profList, profiles, routeGlobal) {
           showToast('Global route disconnected (Blocked).', 'warn');
           await refreshSettingsAndDeck();
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          showToast(formatIpcError(err), 'err');
         } finally {
           busyNetworkAction = null;
           patchSettingsLiveStatus();
@@ -282,12 +283,14 @@ function renderSettingsProfiles(profList, profiles, routeGlobal) {
             return;
           }
           showToast(
-            res?.phase === 'connected' ? `Connected: ${prof.label}` : `Blocked: ${res?.error || 'Failed'}`,
+            res?.phase === 'connected'
+              ? `Connected: ${prof.label}`
+              : `Blocked: ${formatIpcError(res?.error, 'Failed')}`,
             res?.phase === 'connected' ? 'ok' : 'err'
           );
           await refreshSettingsAndDeck();
         } catch (err) {
-          showToast(String(err?.message || err), 'err');
+          showToast(formatIpcError(err), 'err');
         } finally {
           busyNetworkAction = null;
           patchSettingsLiveStatus();
@@ -353,6 +356,14 @@ export function patchSettingsLiveStatus(statusInput, deckSnapshotInput, settings
   if (sidecarsEl) {
     renderSettingsSidecars(sidecarsEl, settingsData);
   }
+  const autoConnectChk = document.getElementById('setAutoConnectRoute');
+  if (autoConnectChk && !autoConnectChk._saving) {
+    autoConnectChk.checked = settingsData.autoConnectRoute === true;
+  }
+  const soundChk = document.getElementById('setStudioSoundEnabled');
+  if (soundChk && !soundChk._saving) {
+    soundChk.checked = settingsData.studioSoundEnabled === true;
+  }
   renderSettingsProfiles(profList, snap.profiles || [], routeGlobal);
 
   const diagVersion = document.getElementById('diagVersion');
@@ -389,11 +400,11 @@ function openImportWireguardModal() {
         <div class="field-row">
           <div class="field-group">
             <label class="field-label" for="wgLabel">Profile Label</label>
-            <input class="field-input" id="wgLabel" type="text" autocomplete="off" spellcheck="false" placeholder="SG WireGuard…" />
+            <input class="field-input" id="wgLabel" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. SG WireGuard" />
           </div>
           <div class="field-group">
             <label class="field-label" for="wgCountry">Country Hint</label>
-            <input class="field-input" id="wgCountry" type="text" autocomplete="off" spellcheck="false" placeholder="SG…" />
+            <input class="field-input" id="wgCountry" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. SG" />
           </div>
         </div>
         <div class="field-group">
@@ -401,7 +412,7 @@ function openImportWireguardModal() {
             <label class="field-label" for="wgConf">WireGuard Configuration</label>
             <button type="button" class="btn btn--sm" id="wgPickFileBtn">${ICONS.file} Load .conf File</button>
           </div>
-          <textarea class="field-textarea field-textarea--code" id="wgConf" autocomplete="off" spellcheck="false" placeholder="[Interface]\nPrivateKey = …\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = …\nEndpoint = 1.2.3.4:51820"></textarea>
+          <textarea class="field-textarea field-textarea--code" id="wgConf" autocomplete="off" spellcheck="false" placeholder="[Interface]\nPrivateKey = <key>\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = <key>\nEndpoint = 1.2.3.4:51820"></textarea>
         </div>
       `;
       const pickBtn = body.querySelector('#wgPickFileBtn');
@@ -423,7 +434,7 @@ function openImportWireguardModal() {
           showToast(`Loaded ${picked.fileName}.`, 'ok');
         } catch (err) {
           if (!ctx.isClosed()) {
-            showToast(String(err?.message || err), 'err');
+            showToast(formatIpcError(err), 'err');
           }
         } finally {
           if (!ctx.isClosed()) {
@@ -454,16 +465,16 @@ function openImportXrayModal() {
         <div class="field-row">
           <div class="field-group">
             <label class="field-label" for="xrLabel">Profile Label (optional)</label>
-            <input class="field-input" id="xrLabel" type="text" autocomplete="off" spellcheck="false" placeholder="JP VLESS…" />
+            <input class="field-input" id="xrLabel" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. JP VLESS" />
           </div>
           <div class="field-group">
             <label class="field-label" for="xrCountry">Country Hint</label>
-            <input class="field-input" id="xrCountry" type="text" autocomplete="off" spellcheck="false" placeholder="JP…" />
+            <input class="field-input" id="xrCountry" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. JP" />
           </div>
         </div>
         <div class="field-group">
           <label class="field-label" for="xrLink">vless:// or vmess:// URI</label>
-          <textarea class="field-textarea field-textarea--code" id="xrLink" autocomplete="off" spellcheck="false" placeholder="vless://…"></textarea>
+          <textarea class="field-textarea field-textarea--code" id="xrLink" autocomplete="off" spellcheck="false" placeholder="vless://user@host:443"></textarea>
         </div>
       `;
     },
@@ -489,7 +500,7 @@ function openManualProxyModal() {
         <div class="field-row">
           <div class="field-group">
             <label class="field-label" for="mpLabel">Label</label>
-            <input class="field-input" id="mpLabel" type="text" autocomplete="off" placeholder="Residential Proxy…" />
+            <input class="field-input" id="mpLabel" type="text" autocomplete="off" placeholder="e.g. Residential Proxy" />
           </div>
           <div class="field-group">
             <label class="field-label" for="mpKind">Type</label>
@@ -502,7 +513,7 @@ function openManualProxyModal() {
         <div class="field-row">
           <div class="field-group">
             <label class="field-label" for="mpHost">Host</label>
-            <input class="field-input" id="mpHost" type="text" autocomplete="off" spellcheck="false" placeholder="proxy.example.com…" />
+            <input class="field-input" id="mpHost" type="text" autocomplete="off" spellcheck="false" placeholder="proxy.example.com" />
           </div>
           <div class="field-group">
             <label class="field-label" for="mpPort">Port</label>
@@ -522,11 +533,11 @@ function openManualProxyModal() {
         <div class="field-row">
           <div class="field-group">
             <label class="field-label" for="mpFront">Front Proxy Chain (host:port, optional)</label>
-            <input class="field-input" id="mpFront" type="text" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:7890…" />
+            <input class="field-input" id="mpFront" type="text" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:7890" />
           </div>
           <div class="field-group">
             <label class="field-label" for="mpCountry">Country Hint</label>
-            <input class="field-input" id="mpCountry" type="text" autocomplete="off" spellcheck="false" placeholder="US…" />
+            <input class="field-input" id="mpCountry" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. US" />
           </div>
         </div>
       `;
@@ -561,17 +572,17 @@ function openSshProfileModal() {
         <div class="field-row">
           <div class="field-group">
             <label class="field-label" for="sshLabel">Label</label>
-            <input class="field-input" id="sshLabel" type="text" autocomplete="off" placeholder="VPS NL…" />
+            <input class="field-input" id="sshLabel" type="text" autocomplete="off" placeholder="e.g. VPS NL" />
           </div>
           <div class="field-group">
             <label class="field-label" for="sshCountry">Country Hint</label>
-            <input class="field-input" id="sshCountry" type="text" autocomplete="off" spellcheck="false" placeholder="NL…" />
+            <input class="field-input" id="sshCountry" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. NL" />
           </div>
         </div>
         <div class="field-row">
           <div class="field-group">
             <label class="field-label" for="sshHost">Host</label>
-            <input class="field-input" id="sshHost" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com…" />
+            <input class="field-input" id="sshHost" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com" />
           </div>
           <div class="field-group">
             <label class="field-label" for="sshPort">Port</label>
@@ -580,11 +591,11 @@ function openSshProfileModal() {
         </div>
         <div class="field-group">
           <label class="field-label" for="sshUser">Username</label>
-          <input class="field-input" id="sshUser" type="text" autocomplete="off" spellcheck="false" placeholder="tunnel…" />
+          <input class="field-input" id="sshUser" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. tunnel" />
         </div>
         <div class="field-group">
           <label class="field-label" for="sshKnownHosts">Pinned known_hosts Entry</label>
-          <input class="field-input" id="sshKnownHosts" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com ssh-ed25519 AAAA…" />
+          <input class="field-input" id="sshKnownHosts" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com ssh-ed25519 <pubkey>" />
         </div>
         <div class="field-group">
           <div class="field-label-row">
@@ -610,7 +621,7 @@ function openSshProfileModal() {
           showToast(`Loaded ${picked.fileName}.`, 'ok');
         } catch (err) {
           if (!ctx.isClosed()) {
-            showToast(String(err?.message || err), 'err');
+            showToast(formatIpcError(err), 'err');
           }
         } finally {
           if (!ctx.isClosed()) {
@@ -653,7 +664,7 @@ function openBackupModal(mode) {
         </div>
         <div class="field-group">
           <label class="field-label" for="backupPassInput">Backup Password (minimum 8 characters)</label>
-          <input class="field-input" id="backupPassInput" type="password" autocomplete="new-password" placeholder="Enter passphrase…" />
+          <input class="field-input" id="backupPassInput" type="password" autocomplete="new-password" placeholder="Enter passphrase" />
         </div>
       `;
     },
@@ -687,6 +698,9 @@ export function renderSettingsPage(container, stateInput) {
   const baseSettingsData = st?.settingsData || {
     globalHotkey: status.globalHotkey || 'ctrl+alt+v',
     autoSleepMinutes: 0,
+    autoConnectRoute: false,
+    studioSoundEnabled: false,
+    lastGlobalProfileId: null,
     defaultIsolation: {
       timezoneMode: 'auto',
       customTimezone: 'Asia/Singapore',
@@ -744,11 +758,14 @@ export function renderSettingsPage(container, stateInput) {
             <h2 class="rc-settings-section-title">Network Profiles &amp; Hybrid Routing</h2>
             <p class="rc-settings-section-desc">Fail-closed routing profiles stored strictly in the OS-encrypted vault.</p>
           </div>
-          <div class="inline-actions inline-actions--tight">
-            <button type="button" class="btn btn--primary btn--sm" id="setImportWgBtn">Import WireGuard</button>
-            <button type="button" class="btn btn--sm" id="setImportXrBtn">Import Xray</button>
-            <button type="button" class="btn btn--sm" id="setAddProxyBtn">Add Proxy</button>
-            <button type="button" class="btn btn--sm" id="setAddSshBtn">Add SSH</button>
+          <div class="rj-action-menu-wrap" id="setAddProfileWrap">
+            <button type="button" class="btn btn--accent-soft btn--sm" id="setAddProfileBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="setAddProfileMenu">${ICONS.plus} Add Profile ${ICONS.chevronDown}</button>
+            <div class="rj-action-menu" id="setAddProfileMenu" role="menu" aria-label="Add network profile" hidden>
+              <button type="button" role="menuitem" class="rj-action-menu-item" id="setImportWgBtn">${ICONS.shield} Import WireGuard (.conf)</button>
+              <button type="button" role="menuitem" class="rj-action-menu-item" id="setImportXrBtn">${ICONS.globe} Import Xray (VLESS / VMess)</button>
+              <button type="button" role="menuitem" class="rj-action-menu-item" id="setAddProxyBtn">${ICONS.sliders} Add SOCKS5 / HTTP Proxy</button>
+              <button type="button" role="menuitem" class="rj-action-menu-item" id="setAddSshBtn">${ICONS.lock} Add SSH SOCKS Tunnel</button>
+            </div>
           </div>
         </div>
 
@@ -766,6 +783,13 @@ export function renderSettingsPage(container, stateInput) {
           <div class="rc-settings-row rc-settings-row-stack">
             <div class="profile-list" id="settingsProfileList"></div>
           </div>
+          <label class="rc-settings-row rc-settings-row-clickable">
+            <span class="rc-toggle-copy">
+              <span class="rc-toggle-title">Auto-connect last global route on launch</span>
+              <span class="rc-toggle-desc">Opt-in startup reconnect after orphan sidecar cleanup. App always starts Blocked.</span>
+            </span>
+            <span class="rj-switch"><input type="checkbox" id="setAutoConnectRoute" /><span class="rj-switch-track"></span></span>
+          </label>
         </div>
       </div>
 
@@ -822,7 +846,7 @@ export function renderSettingsPage(container, stateInput) {
               <span class="rc-toggle-desc">Enabled only when Language Mode is set to Custom</span>
             </div>
             <div class="rc-settings-control-220">
-              <input class="field-input" id="isoCustomLang" type="text" autocomplete="off" spellcheck="false" placeholder="en-SG…" />
+              <input class="field-input" id="isoCustomLang" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. en-SG" />
             </div>
           </div>
 
@@ -883,6 +907,14 @@ export function renderSettingsPage(container, stateInput) {
               <input class="field-input tabular-nums" id="setAutoSleepInput" type="number" data-stepper="true" min="0" max="240" step="5" />
             </div>
           </div>
+
+          <label class="rc-settings-row rc-settings-row-clickable" id="setStudioSoundRow">
+            <span class="rc-toggle-copy">
+              <span class="rc-toggle-title">Studio completion sound</span>
+              <span class="rc-toggle-desc">Play a subtle offline chime when Studio jobs finish or need review</span>
+            </span>
+            <span id="setStudioSoundSlot"></span>
+          </label>
         </div>
 
         <div class="rc-settings-section-head mt-sm">
@@ -923,7 +955,7 @@ export function renderSettingsPage(container, stateInput) {
               <span class="rc-toggle-desc">On import, auto-approve resets to OFF and media grants retain only block rules.</span>
             </div>
             <div class="inline-actions inline-actions--tight inline-actions--nowrap">
-              <button type="button" class="btn btn--primary btn--sm" id="exportBackupBtn">${ICONS.download} Export Backup</button>
+              <button type="button" class="btn btn--accent-soft btn--sm" id="exportBackupBtn">${ICONS.download} Export Backup</button>
               <button type="button" class="btn btn--sm" id="importBackupBtn">${ICONS.upload} Import Backup</button>
             </div>
           </div>
@@ -951,12 +983,102 @@ export function renderSettingsPage(container, stateInput) {
 
   container.appendChild(shell);
 
-  // Hydrate Network tab
+  // Hydrate Network tab (+ Add Profile menu)
   shell.querySelector('#setGlobalStatusText').textContent = formattedStatus.text;
-  shell.querySelector('#setImportWgBtn').addEventListener('click', openImportWireguardModal);
-  shell.querySelector('#setImportXrBtn').addEventListener('click', openImportXrayModal);
-  shell.querySelector('#setAddProxyBtn').addEventListener('click', openManualProxyModal);
-  shell.querySelector('#setAddSshBtn').addEventListener('click', openSshProfileModal);
+  const autoConnectChk = shell.querySelector('#setAutoConnectRoute');
+  if (autoConnectChk) {
+    autoConnectChk.checked = settingsData.autoConnectRoute === true;
+    autoConnectChk.addEventListener('change', async () => {
+      const nextValue = Boolean(autoConnectChk.checked);
+      autoConnectChk._saving = true;
+      autoConnectChk.disabled = true;
+      try {
+        const seq = nextSliceSeq('settingsData');
+        const updated = await updateSettings({ autoConnectRoute: nextValue });
+        commitSliceIfCurrent('settingsData', seq, updated);
+        if (updated && typeof updated.autoConnectRoute === 'boolean') {
+          autoConnectChk.checked = updated.autoConnectRoute;
+        }
+      } catch (err) {
+        autoConnectChk.checked = !nextValue;
+        showToast(formatIpcError(err, 'Failed to update auto-connect setting.'), 'err');
+      } finally {
+        autoConnectChk._saving = false;
+        autoConnectChk.disabled = false;
+      }
+    });
+  }
+  const addMenuWrap = shell.querySelector('#setAddProfileWrap');
+  const addMenuBtn = shell.querySelector('#setAddProfileBtn');
+  const addMenu = shell.querySelector('#setAddProfileMenu');
+  const addMenuItems = Array.from(addMenu.querySelectorAll('[role="menuitem"]'));
+  const closeAddMenu = () => {
+    addMenu.hidden = true;
+    addMenuWrap.classList.remove('is-open');
+    addMenuBtn.setAttribute('aria-expanded', 'false');
+  };
+  const openAddMenu = () => {
+    addMenu.hidden = false;
+    addMenuWrap.classList.add('is-open');
+    addMenuBtn.setAttribute('aria-expanded', 'true');
+  };
+  addMenuBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (addMenu.hidden) {
+      openAddMenu();
+    } else {
+      closeAddMenu();
+    }
+  });
+  addMenuBtn.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      openAddMenu();
+      addMenuItems[0]?.focus();
+    }
+  });
+  addMenu.addEventListener('keydown', (event) => {
+    const idx = addMenuItems.indexOf(document.activeElement);
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      addMenuItems[(idx + 1) % addMenuItems.length]?.focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      addMenuItems[(idx - 1 + addMenuItems.length) % addMenuItems.length]?.focus();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAddMenu();
+      addMenuBtn.focus();
+    }
+  });
+  const onDocClickMenu = (event) => {
+    if (addMenu.hidden) {
+      return;
+    }
+    if (!addMenuWrap.contains?.(event.target)) {
+      closeAddMenu();
+    }
+  };
+  const onDocKeyMenu = (event) => {
+    if (event.key === 'Escape' && !addMenu.hidden) {
+      closeAddMenu();
+      addMenuBtn.focus();
+    }
+  };
+  document.addEventListener('click', onDocClickMenu);
+  document.addEventListener('keydown', onDocKeyMenu);
+
+  const wireMenuAction = (selector, handler) => {
+    shell.querySelector(selector).addEventListener('click', () => {
+      closeAddMenu();
+      handler();
+    });
+  };
+  wireMenuAction('#setImportWgBtn', openImportWireguardModal);
+  wireMenuAction('#setImportXrBtn', openImportXrayModal);
+  wireMenuAction('#setAddProxyBtn', openManualProxyModal);
+  wireMenuAction('#setAddSshBtn', openSshProfileModal);
   renderSettingsSidecars(shell.querySelector('#settingsSidecarsRegion'), settingsData);
   renderSettingsProfiles(shell.querySelector('#settingsProfileList'), profiles, routeGlobal);
   renderFallbackStatusDisconnect(
@@ -994,6 +1116,39 @@ export function renderSettingsPage(container, stateInput) {
   hkSel.value = settingsData.globalHotkey || 'ctrl+alt+v';
   sleepInput.value = String(settingsData.autoSleepMinutes || 0);
   hkBadge.textContent = hkSel.value.toUpperCase();
+
+  const soundSlot = shell.querySelector('#setStudioSoundSlot');
+  const soundSwitch = makeSwitchControl(
+    'setStudioSoundEnabled',
+    settingsData.studioSoundEnabled === true,
+    { ariaLabel: 'Studio completion sound' }
+  );
+  if (soundSlot?.parentNode) {
+    soundSlot.parentNode.insertBefore(soundSwitch.wrap, soundSlot);
+    soundSlot.remove();
+  }
+  const soundChk = soundSwitch.input;
+  soundChk.addEventListener('change', async () => {
+    const nextValue = Boolean(soundChk.checked);
+    soundChk._saving = true;
+    soundChk.disabled = true;
+    soundSwitch.wrap.classList.add('disabled');
+    try {
+      const seq = nextSliceSeq('settingsData');
+      const updated = await updateSettings({ studioSoundEnabled: nextValue });
+      commitSliceIfCurrent('settingsData', seq, updated);
+      if (updated && typeof updated.studioSoundEnabled === 'boolean') {
+        soundChk.checked = updated.studioSoundEnabled;
+      }
+    } catch (err) {
+      soundChk.checked = !nextValue;
+      showToast(formatIpcError(err, 'Failed to update Studio sound setting.'), 'err');
+    } finally {
+      soundChk._saving = false;
+      soundChk.disabled = false;
+      soundSwitch.wrap.classList.remove('disabled');
+    }
+  });
 
   // Hydrate Backup & Diagnostics tab
   shell.querySelector('#exportBackupBtn').addEventListener('click', () => openBackupModal('export'));
@@ -1042,6 +1197,25 @@ export function renderSettingsPage(container, stateInput) {
   const tabBtns = Array.from(shell.querySelectorAll('[data-settings-tab]'));
   const panes = Array.from(shell.querySelectorAll('[data-settings-pane]'));
   let currentTab = activeTab;
+  const tabAnimTimers = new Map();
+  const clearTabAnim = (pane) => {
+    const prevTimer = tabAnimTimers.get(pane);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+      tabAnimTimers.delete(pane);
+    }
+    if (pane._tabAnimEnd && typeof pane.removeEventListener === 'function') {
+      pane.removeEventListener('animationend', pane._tabAnimEnd);
+      pane._tabAnimEnd = null;
+    }
+    pane.classList.remove('is-tab-entering');
+  };
+  const prefersReducedMotion = () =>
+    Boolean(
+      typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)')?.matches
+    );
   for (const btn of tabBtns) {
     btn.addEventListener('click', () => {
       const targetTab = btn.getAttribute('data-settings-tab') || 'network';
@@ -1049,6 +1223,7 @@ export function renderSettingsPage(container, stateInput) {
         return;
       }
       currentTab = targetTab;
+      closeAddMenu();
       CustomSelect.closeAll();
       setState({ settingsTab: targetTab });
       syncAutosaveVisibility(targetTab);
@@ -1057,17 +1232,17 @@ export function renderSettingsPage(container, stateInput) {
         peer.classList.toggle('active', active);
         peer.setAttribute('aria-selected', active ? 'true' : 'false');
       }
+      const skipAnim = prefersReducedMotion();
       for (const pane of panes) {
         const isTarget = pane.getAttribute('data-settings-pane') === targetTab;
-        pane.classList.remove('is-tab-entering');
+        clearTabAnim(pane);
         pane.classList.toggle('is-active', isTarget);
-        if (isTarget) {
+        if (isTarget && !skipAnim) {
           pane.classList.add('is-tab-entering');
-          const onEnd = () => {
-            pane.classList.remove('is-tab-entering');
-            pane.removeEventListener?.('animationend', onEnd);
-          };
+          const onEnd = () => clearTabAnim(pane);
+          pane._tabAnimEnd = onEnd;
           pane.addEventListener?.('animationend', onEnd);
+          tabAnimTimers.set(pane, setTimeout(onEnd, 200));
         }
       }
     });
@@ -1095,7 +1270,7 @@ export function renderSettingsPage(container, stateInput) {
     } else if (stateName === 'error') {
       statusEl.classList.add('is-error');
       statusEl.textContent = 'Save failed';
-      showToast(String(err?.message || err || 'Failed to save settings.'), 'err');
+      showToast(formatIpcError(err, 'Failed to save settings.'), 'err');
     } else {
       statusEl.textContent = 'Auto-save on';
     }
@@ -1195,6 +1370,11 @@ export function renderSettingsPage(container, stateInput) {
   return () => {
     isDisposed = true;
     clearSavedRevertTimer();
+    document.removeEventListener('click', onDocClickMenu);
+    document.removeEventListener('keydown', onDocKeyMenu);
+    for (const pane of panes) {
+      clearTabAnim(pane);
+    }
     unregisterFlusher();
     if (saver.isDirty()) {
       void saver.flush({ captureNow: true });

@@ -1,9 +1,25 @@
 import { CustomSelect } from './components/custom_select.js';
 import { ICONS } from './components/icons.js';
-import { phaseDotClass } from './components/route_status.js';
+import { formatHudRoute } from './components/route_status.js';
 import { showToast } from './components/toast.js';
-import { openNetworkDrawerModal, patchDeckLive, renderDeckPage } from './pages/deck.js';
+import { initTooltips } from './components/tooltip.js';
+import {
+  openNetworkDrawerModal,
+  patchDeckLive,
+  patchDeckRouteCard,
+  renderDeckPage
+} from './pages/deck.js';
 import { patchSettingsLiveStatus, renderSettingsPage } from './pages/settings.js';
+import {
+  patchStudioLive,
+  refreshStudioState,
+  renderStudioPage
+} from './pages/studio.js';
+import {
+  patchWorkforceLive,
+  refreshWorkforceState,
+  renderWorkforcePage
+} from './pages/workforce.js';
 import { navigateTo, registerRoute, rerenderCurrentRoute, setModalOverlayDelta } from './router.js';
 import {
   activateAccount,
@@ -11,9 +27,13 @@ import {
   fetchAppStatus,
   fetchDeckSnapshot,
   fetchSettings,
-  subscribeEvents
+  formatIpcError,
+  studioApi,
+  subscribeEvents,
+  workforceApi
 } from './services/ipc_bridge.js';
 import { flushPendingSettingsSaves } from './services/settings_autosave.js';
+import { playStudioChime } from './services/sound.js';
 import {
   bumpSliceSeq,
   commitSliceIfCurrent,
@@ -25,13 +45,21 @@ import {
 
 let boundKeyDoc = null;
 let boundRoutePill = null;
+let boundQueuePill = null;
+let boundStoragePill = null;
 let boundUnloadWin = null;
 let unsubscribePush = null;
 let unsubscribeOverlay = null;
 let pendingLivePatch = false;
 let prevOverlayCount = 0;
 let pushRefreshScheduled = false;
-let pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
+let pushRefreshNeeds = {
+  status: false,
+  deckSnapshot: false,
+  settingsData: false,
+  workforce: false,
+  studio: false
+};
 let refreshEpoch = 0;
 
 function hydrateStaticIcons() {
@@ -46,15 +74,24 @@ function hydrateStaticIcons() {
   }
 }
 
-function hudRouteMeta(status) {
-  const phase = status?.routePhase || 'off';
-  if (phase === 'connected') {
-    return { dot: phaseDotClass('connected'), label: status?.routeLabel || 'Connected' };
-  }
-  if (phase === 'connecting') {
-    return { dot: phaseDotClass('connecting'), label: status?.routeLabel || 'Connecting…' };
-  }
-  return { dot: phaseDotClass('off'), label: status?.routeLabel || 'Blocked' };
+function deriveRouteGlobalFromStatus(status) {
+  return {
+    phase: status?.routePhase || 'off',
+    label: status?.routeLabel || 'Blocked',
+    exitIp: status?.routeExitIp ?? null,
+    countryHint: status?.routeCountryHint ?? null,
+    error: null
+  };
+}
+
+export function shouldRefreshSettingsForReason(reason) {
+  return (
+    !reason ||
+    reason === 'settings-updated' ||
+    reason === 'sidecar-installed' ||
+    reason === 'backup-imported' ||
+    String(reason).startsWith('profile-')
+  );
 }
 
 export function updateHud(status) {
@@ -62,25 +99,105 @@ export function updateHud(status) {
   if (versionTag && status?.version) {
     versionTag.textContent = `v${status.version}`;
   }
+  const routePill = document.getElementById('hudRoutePill');
   const routeText = document.getElementById('hudRouteText');
   const routeDot = document.getElementById('hudRouteDot');
-  const meta = hudRouteMeta(status);
+  const route = formatHudRoute(status);
   if (routeText) {
-    routeText.textContent = `Route: ${meta.label}`;
+    routeText.textContent = route.text;
   }
   if (routeDot) {
-    routeDot.className = meta.dot;
+    routeDot.className = route.dotClass;
   }
+  if (routePill) {
+    routePill.setAttribute('title', route.tooltip);
+  }
+  const viewsPill = document.getElementById('hudViewsPill');
   const viewsText = document.getElementById('hudViewsText');
   if (viewsText) {
-    viewsText.textContent = `Views: ${status?.activeViews ?? 0}/${status?.maxViews ?? 8}`;
+    const active = Number(status?.activeViews ?? 0);
+    const max = Number(status?.maxViews ?? 8);
+    viewsText.textContent = `Awake: ${active}/${max}`;
+    let viewsTip =
+      'Simultaneously awake Muse views (total accounts unlimited; inactive unpinned views auto-sleep via LRU; pinned accounts bypass LRU).';
+    if (active > max) {
+      viewsTip += ' Pinned accounts currently exceed the default awake cap.';
+    }
+    const detachedBlocked = Number(status?.detachedBlockedViews || 0);
+    if (detachedBlocked > 0) {
+      viewsTip += ` Includes ${detachedBlocked} detached blocked view(s) awaiting route resume.`;
+    }
+    (viewsPill || viewsText).setAttribute('title', viewsTip);
   }
+  const storagePill = document.getElementById('hudStoragePill');
   const storageText = document.getElementById('hudStorageText');
   const storageDot = document.getElementById('hudStorageDot');
-  if (storageText && storageDot) {
-    const ok = status?.dbMode === 'WAL';
-    storageText.textContent = ok ? 'Store: Ready' : 'Store: Offline';
-    storageDot.className = `status-dot ${ok ? 'status-dot--ok' : 'status-dot--warn'}`;
+  const healthy =
+    status?.dbMode === 'WAL' &&
+    status?.vault?.level === 'os' &&
+    Number(status?.vault?.unreadable || 0) === 0;
+  if (healthy) {
+    if (storagePill) {
+      storagePill.hidden = true;
+      storagePill.setAttribute('hidden', '');
+    }
+  } else {
+    if (storagePill) {
+      storagePill.hidden = false;
+      storagePill.removeAttribute('hidden');
+      storagePill.setAttribute(
+        'title',
+        'Storage or vault degraded — Click to open Backup & Diagnostics'
+      );
+    }
+    if (storageText && storageDot) {
+      if (status?.dbMode !== 'WAL') {
+        storageText.textContent = 'Storage: Offline';
+        storageDot.className = 'status-dot status-dot--err';
+      } else if (Number(status?.vault?.unreadable || 0) > 0) {
+        storageText.textContent = `Vault: ${status.vault.unreadable} unreadable`;
+        storageDot.className = 'status-dot status-dot--err';
+      } else {
+        storageText.textContent = 'Vault: Plaintext';
+        storageDot.className = 'status-dot status-dot--warn';
+      }
+    }
+  }
+}
+
+export function updateHudQueue(studioSnapshot) {
+  const queuePill = document.getElementById('hudQueuePill');
+  const queueText = document.getElementById('hudQueueText');
+  const queueDot = document.getElementById('hudQueueDot');
+  if (!queuePill) {
+    return;
+  }
+  const counts = studioSnapshot?.counts;
+  const running = Number(counts?.running || 0);
+  const unfinished = Number(counts?.unfinished || 0);
+  const review = Number(counts?.review || 0);
+  if (running === 0 && unfinished === 0 && review === 0) {
+    queuePill.hidden = true;
+    queuePill.setAttribute('hidden', '');
+    return;
+  }
+  queuePill.hidden = false;
+  queuePill.removeAttribute('hidden');
+  if (review > 0) {
+    if (queueText) queueText.textContent = `Queue: ${review} review`;
+    if (queueDot) queueDot.className = 'status-dot status-dot--err';
+    queuePill.setAttribute('title', `Studio queue needs review (${review}) — Click to open`);
+  } else if (running > 0) {
+    if (queueText) queueText.textContent = `Queue: ${running} running`;
+    if (queueDot) queueDot.className = 'status-dot status-dot--warn';
+    queuePill.setAttribute(
+      'title',
+      `Studio running ${running} job(s), ${unfinished} unfinished — Click to open Queue`
+    );
+  } else {
+    if (queueText) queueText.textContent = `Queue: ${unfinished} queued`;
+    if (queueDot) queueDot.className = 'status-dot status-dot--warn';
+    queuePill.setAttribute('title', `Studio has ${unfinished} queued job(s) — Click to open Queue`);
   }
 }
 
@@ -104,9 +221,58 @@ function bindNavigation() {
     });
   }
 
+  const queuePill = document.getElementById('hudQueuePill');
+  if (queuePill && boundQueuePill !== queuePill) {
+    boundQueuePill = queuePill;
+    queuePill.addEventListener('click', () => {
+      const counts = getState().studioSnapshot?.counts;
+      const review = Number(counts?.review || 0);
+      const running = Number(counts?.running || 0);
+      setState({
+        studioTab: 'composer',
+        studioQueueFilter: review > 0 ? 'review' : running > 0 ? 'active' : 'all',
+        studioQueuePage: 1
+      });
+      if (getState().route === 'studio') {
+        patchStudioLive(getState());
+      } else {
+        navigateTo('studio');
+      }
+    });
+  }
+
+  const storagePill = document.getElementById('hudStoragePill');
+  if (storagePill && boundStoragePill !== storagePill) {
+    boundStoragePill = storagePill;
+    storagePill.addEventListener('click', () => {
+      setState({ settingsTab: 'backup' });
+      if (getState().route === 'settings') {
+        rerenderCurrentRoute();
+      } else {
+        navigateTo('settings');
+      }
+    });
+  }
+
   if (boundKeyDoc !== document) {
     boundKeyDoc = document;
     document.addEventListener('keydown', (event) => {
+      if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey) {
+        if (event.key === '1') {
+          event.preventDefault();
+          navigateTo('deck');
+        } else if (event.key === '2') {
+          event.preventDefault();
+          navigateTo('workforce');
+        } else if (event.key === '3') {
+          event.preventDefault();
+          navigateTo('studio');
+        } else if (event.key === '4') {
+          event.preventDefault();
+          navigateTo('settings');
+        }
+        return;
+      }
       if (!event.ctrlKey || event.shiftKey || event.altKey) {
         return;
       }
@@ -124,14 +290,18 @@ function bindNavigation() {
             navigateTo('deck');
           }
           const seq = nextSliceSeq('deckSnapshot');
-          void activateAccount(accounts[index].id)
+          const targetAccount = accounts[index];
+          const activateCall = targetAccount.sleeping
+            ? activateAccount(targetAccount.id, { wake: false })
+            : activateAccount(targetAccount.id);
+          void activateCall
             .then((next) => {
               if (commitSliceIfCurrent('deckSnapshot', seq, next) && getState().route === 'deck') {
                 applyLiveRoutePatch();
               }
             })
             .catch((err) => {
-              showToast(String(err?.message || err), 'err');
+              showToast(formatIpcError(err), 'err');
             });
           return;
         }
@@ -139,6 +309,12 @@ function bindNavigation() {
           event.preventDefault();
           navigateTo('deck');
         } else if (event.key === '2') {
+          event.preventDefault();
+          navigateTo('workforce');
+        } else if (event.key === '3') {
+          event.preventDefault();
+          navigateTo('studio');
+        } else if (event.key === '4') {
           event.preventDefault();
           navigateTo('settings');
         }
@@ -149,8 +325,12 @@ function bindNavigation() {
 
 export function applyLiveRoutePatch() {
   const st = getState();
+  updateHudQueue(st.studioSnapshot);
   if (st.overlayCount > 0) {
     pendingLivePatch = true;
+    if (st.route === 'deck') {
+      patchDeckRouteCard(st.deckSnapshot?.routeGlobal || deriveRouteGlobalFromStatus(st.status));
+    }
     return;
   }
   pendingLivePatch = false;
@@ -160,6 +340,14 @@ export function applyLiveRoutePatch() {
     }
     return;
   }
+  if (st.route === 'workforce') {
+    patchWorkforceLive(st);
+    return;
+  }
+  if (st.route === 'studio') {
+    patchStudioLive(st);
+    return;
+  }
   if (st.route === 'settings') {
     if (!patchSettingsLiveStatus(st.status, st.deckSnapshot, st.settingsData)) {
       rerenderCurrentRoute();
@@ -167,10 +355,18 @@ export function applyLiveRoutePatch() {
   }
 }
 
-function schedulePushRefresh({ status = false, deckSnapshot = false, settingsData = false }) {
+function schedulePushRefresh({
+  status = false,
+  deckSnapshot = false,
+  settingsData = false,
+  workforce = false,
+  studio = false
+}) {
   pushRefreshNeeds.status = pushRefreshNeeds.status || status;
   pushRefreshNeeds.deckSnapshot = pushRefreshNeeds.deckSnapshot || deckSnapshot;
   pushRefreshNeeds.settingsData = pushRefreshNeeds.settingsData || settingsData;
+  pushRefreshNeeds.workforce = pushRefreshNeeds.workforce || workforce;
+  pushRefreshNeeds.studio = pushRefreshNeeds.studio || studio;
   if (pushRefreshScheduled) {
     return;
   }
@@ -182,7 +378,13 @@ function schedulePushRefresh({ status = false, deckSnapshot = false, settingsDat
       return;
     }
     const needs = { ...pushRefreshNeeds };
-    pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
+    pushRefreshNeeds = {
+      status: false,
+      deckSnapshot: false,
+      settingsData: false,
+      workforce: false,
+      studio: false
+    };
 
     const tasks = [];
     if (needs.status) {
@@ -221,6 +423,26 @@ function schedulePushRefresh({ status = false, deckSnapshot = false, settingsDat
           .catch(() => undefined)
       );
     }
+    if (needs.workforce) {
+      tasks.push(
+        refreshWorkforceState({ includeTasks: getState().route === 'workforce' }).catch(
+          () => undefined
+        )
+      );
+    }
+    if (needs.studio) {
+      tasks.push(
+        refreshStudioState({
+          includeAssets: getState().route === 'studio' && getState().studioTab === 'library'
+        })
+          .then(() => {
+            if (epoch === refreshEpoch) {
+              updateHudQueue(getState().studioSnapshot);
+            }
+          })
+          .catch(() => undefined)
+      );
+    }
     void Promise.all(tasks).then(() => {
       if (epoch === refreshEpoch) {
         applyLiveRoutePatch();
@@ -232,7 +454,13 @@ function schedulePushRefresh({ status = false, deckSnapshot = false, settingsDat
 export async function bootstrapApp() {
   refreshEpoch += 1;
   pushRefreshScheduled = false;
-  pushRefreshNeeds = { status: false, deckSnapshot: false, settingsData: false };
+  pushRefreshNeeds = {
+    status: false,
+    deckSnapshot: false,
+    settingsData: false,
+    workforce: false,
+    studio: false
+  };
   pendingLivePatch = false;
 
   CustomSelect.setDefaultOverlayGuard((open) => {
@@ -251,19 +479,25 @@ export async function bootstrapApp() {
   let prevDeckSnap = getState().deckSnapshot;
   let prevStatusSnap = getState().status;
   let prevSettingsSnap = getState().settingsData;
+  let prevWfEmps = getState().workforceEmployees;
+  let prevStudioSnap = getState().studioSnapshot;
   unsubscribeOverlay = subscribe((st) => {
     const nextOverlay = st.overlayCount;
     if (
       nextOverlay > 0 &&
       (st.deckSnapshot !== prevDeckSnap ||
         st.status !== prevStatusSnap ||
-        st.settingsData !== prevSettingsSnap)
+        st.settingsData !== prevSettingsSnap ||
+        st.workforceEmployees !== prevWfEmps ||
+        st.studioSnapshot !== prevStudioSnap)
     ) {
       pendingLivePatch = true;
     }
     prevDeckSnap = st.deckSnapshot;
     prevStatusSnap = st.status;
     prevSettingsSnap = st.settingsData;
+    prevWfEmps = st.workforceEmployees;
+    prevStudioSnap = st.studioSnapshot;
     if (prevOverlayCount > 0 && nextOverlay === 0 && pendingLivePatch) {
       pendingLivePatch = false;
       prevOverlayCount = nextOverlay;
@@ -274,7 +508,10 @@ export async function bootstrapApp() {
   });
 
   hydrateStaticIcons();
+  initTooltips();
   registerRoute('deck', renderDeckPage);
+  registerRoute('workforce', renderWorkforcePage);
+  registerRoute('studio', renderStudioPage);
   registerRoute('settings', renderSettingsPage);
   bindWindowControls();
   bindNavigation();
@@ -282,15 +519,24 @@ export async function bootstrapApp() {
   const statusSeq = nextSliceSeq('status');
   const deckSeq = nextSliceSeq('deckSnapshot');
   const settingsSeq = nextSliceSeq('settingsData');
-  const [status, deckSnapshot, settingsData] = await Promise.all([
+  const wfSeq = nextSliceSeq('workforceEmployees');
+  const studioSeq = nextSliceSeq('studioSnapshot');
+  const [status, deckSnapshot, settingsData, wfEmps, studioSnap] = await Promise.all([
     fetchAppStatus(),
     fetchDeckSnapshot(),
-    fetchSettings()
+    fetchSettings(),
+    workforceApi.listEmployees().catch(() => []),
+    studioApi.getSnapshot().catch(() => null)
   ]);
   commitSliceIfCurrent('status', statusSeq, status);
   commitSliceIfCurrent('deckSnapshot', deckSeq, deckSnapshot);
   commitSliceIfCurrent('settingsData', settingsSeq, settingsData);
+  commitSliceIfCurrent('workforceEmployees', wfSeq, Array.isArray(wfEmps) ? wfEmps : []);
+  if (studioSnap) {
+    commitSliceIfCurrent('studioSnapshot', studioSeq, studioSnap);
+  }
   updateHud(getState().status);
+  updateHudQueue(getState().studioSnapshot);
   navigateTo('deck');
 
   if (typeof unsubscribePush === 'function') {
@@ -307,7 +553,7 @@ export async function bootstrapApp() {
         routeCountryHint: hud?.countryHint ?? null,
         routeLabel:
           hud?.globalPhase === 'connected'
-            ? `${hud.countryHint || hud.globalLabel || 'VPN'} (Connected)`
+            ? hud.countryHint || hud.globalLabel || 'VPN'
             : hud?.globalPhase === 'connecting'
               ? 'Connecting…'
               : 'Blocked'
@@ -315,10 +561,36 @@ export async function bootstrapApp() {
       const seq = bumpSliceSeq('status');
       commitSliceIfCurrent('status', seq, nextStatus);
       updateHud(nextStatus);
+      if (getState().route === 'deck') {
+        patchDeckRouteCard(payload?.global || deriveRouteGlobalFromStatus(nextStatus));
+      }
       schedulePushRefresh({ deckSnapshot: true });
     },
-    onDeckChanged: () => {
-      schedulePushRefresh({ status: true, deckSnapshot: true, settingsData: true });
+    onDeckChanged: (payload) => {
+      const reason = typeof payload === 'string' ? payload : payload?.reason || '';
+      const needsStatus = reason !== 'url-change' && reason !== 'radar';
+      const needsSettings = shouldRefreshSettingsForReason(reason);
+      schedulePushRefresh({ status: needsStatus, deckSnapshot: true, settingsData: needsSettings });
+    },
+    onWorkforceChanged: (payload) => {
+      if (payload?.type === 'notify' && payload?.payload?.title) {
+        const body = payload.payload.body ? `: ${payload.payload.body}` : '';
+        showToast(`${payload.payload.title}${body}`, 'info');
+      }
+      schedulePushRefresh({ workforce: true });
+    },
+    onStudioChanged: (payload) => {
+      if (payload?.type === 'notify') {
+        if (getState().settingsData?.studioSoundEnabled === true) {
+          playStudioChime(payload?.payload?.kind === 'review' ? 'err' : 'ok');
+        }
+        if (payload?.payload?.title) {
+          const body = payload.payload.body ? `: ${payload.payload.body}` : '';
+          const tone = payload.payload.kind === 'review' ? 'warn' : 'ok';
+          showToast(`${payload.payload.title}${body}`, tone);
+        }
+      }
+      schedulePushRefresh({ studio: true });
     }
   });
 }

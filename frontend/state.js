@@ -9,19 +9,54 @@ const state = {
   settingsData: null,
   settingsDirty: false,
   settingsPendingPatch: null,
-  settingsTab: 'network'
+  settingsTab: 'network',
+  workforceEmployees: [],
+  workforceSelectedEmployeeId: null,
+  workforceDetail: null,
+  workforceTab: 'tasks',
+  workforceSearch: '',
+  workforceTasks: [],
+  workforceSelectedTaskCode: null,
+  workforceTaskDetail: null,
+  workforceEditorDirty: false,
+  workforceDrafts: {}, // map of `${empId}:${filePath}` -> { content, dirty, sha256 }
+  studioSnapshot: null,
+  studioTab: 'composer',
+  studioQueueFilter: 'all',
+  studioQueueSearch: '',
+  studioQueuePage: 1,
+  studioQueuePageSize: 50,
+  studioLibraryFilter: 'all',
+  studioLibrarySearch: '',
+  studioLibraryView: 'grid',
+  studioLibraryPage: 1,
+  studioLibraryPageSize: 50,
+  studioAssets: { items: [], total: 0 },
+  studioComposerRefs: [],
+  studioComposerKind: 'image',
+  studioComposerMode: 'text'
 };
 
 const listeners = new Set();
 const sliceIssuedSeq = {
   status: 0,
   deckSnapshot: 0,
-  settingsData: 0
+  settingsData: 0,
+  workforceEmployees: 0,
+  workforceDetail: 0,
+  workforceTasks: 0,
+  studioSnapshot: 0,
+  studioAssets: 0
 };
 const sliceCommittedSeq = {
   status: 0,
   deckSnapshot: 0,
-  settingsData: 0
+  settingsData: 0,
+  workforceEmployees: 0,
+  workforceDetail: 0,
+  workforceTasks: 0,
+  studioSnapshot: 0,
+  studioAssets: 0
 };
 
 export function mergeSettingsOverlay(base, patch) {
