@@ -2370,6 +2370,16 @@ function registerIpcHandlers(): void {
     studioCoordinator?.markFailedSeen();
     return { ok: true };
   });
+  ipcMain.handle('studio:deleteJob', (_event, jobId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    const id = typeof jobId === 'string' ? jobId.trim() : '';
+    if (!id) throw new StudioCommandError('Job ID is required.', 'validation');
+    return studioCoordinator.deleteJob(id);
+  });
+  ipcMain.handle('studio:clearFinishedJobs', () => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    return studioCoordinator.clearFinishedJobs();
+  });
   ipcMain.handle('studio:conversationView', (_event, conversationId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     return studioCoordinator.conversationView(String(conversationId ?? ''));
@@ -2454,6 +2464,12 @@ function registerIpcHandlers(): void {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     studioCoordinator.deleteBatchDraft(batchId);
     return { ok: true };
+  });
+  ipcMain.handle('studio:deleteBatch', (_event, batchId: string) => {
+    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    const id = typeof batchId === 'string' ? batchId.trim() : '';
+    if (!id) throw new StudioCommandError('Batch ID is required.', 'validation');
+    return studioCoordinator.deleteBatch(id);
   });
   ipcMain.handle('studio:listBatches', () => studioCoordinator?.listBatches() ?? []);
   ipcMain.handle('studio:batchFromAssets', (_event, assetIds: string[]) => {

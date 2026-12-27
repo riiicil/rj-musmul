@@ -604,8 +604,64 @@ export class StudioStore {
     return this.getBatch(id)!;
   }
 
-  deleteBatch(id: string): void {
-    this.db.prepare('DELETE FROM batches WHERE id=?').run(id);
+  deleteBatch(batchId: string): boolean {
+    return this.tx(() => {
+      const existing = this.db
+        .prepare('SELECT id FROM batches WHERE id=?')
+        .get(batchId) as { id?: string } | undefined;
+      if (!existing) return false;
+
+      // Detach assets from this batch without deleting any asset records or media files on disk.
+      const assetCount = this.db
+        .prepare('SELECT COUNT(*) AS n FROM assets WHERE batch_id=?')
+        .get(batchId) as { n: number };
+      if (Number(assetCount?.n ?? 0) > 0) {
+        this.db
+          .prepare('UPDATE assets SET batch_id=NULL, rev=? WHERE batch_id=?')
+          .run(this.nextRev(), batchId);
+      }
+
+      // Clear stale conversation references, attempts, and settled jobs belonging to this batch.
+      this.db
+        .prepare(
+          `UPDATE muse_conversations SET busy_job_id=NULL
+            WHERE busy_job_id IN (
+              SELECT id FROM jobs WHERE batch_id=? AND state IN ('completed', 'failed', 'cancelled')
+            )`
+        )
+        .run(batchId);
+      this.db
+        .prepare(
+          `UPDATE muse_conversations SET unresolved_job_id=NULL
+            WHERE unresolved_job_id IN (
+              SELECT id FROM jobs WHERE batch_id=? AND state IN ('completed', 'failed', 'cancelled')
+            )`
+        )
+        .run(batchId);
+      this.db
+        .prepare(
+          `DELETE FROM attempts
+            WHERE job_id IN (
+              SELECT id FROM jobs WHERE batch_id=? AND state IN ('completed', 'failed', 'cancelled')
+            )`
+        )
+        .run(batchId);
+      this.db
+        .prepare("DELETE FROM jobs WHERE batch_id=? AND state IN ('completed', 'failed', 'cancelled')")
+        .run(batchId);
+
+      // Detach any remaining non-settled jobs so no dangling batch_id remains.
+      this.db.prepare('UPDATE jobs SET batch_id=NULL WHERE batch_id=?').run(batchId);
+
+      const res = this.db.prepare('DELETE FROM batches WHERE id=?').run(batchId) as {
+        changes?: number;
+      };
+      const deleted = Number(res?.changes ?? 0) > 0;
+      if (deleted) {
+        this.nextRev();
+      }
+      return deleted;
+    });
   }
 
   // ------------------------------------------------------------------ jobs
@@ -683,6 +739,75 @@ export class StudioStore {
     vals.push(now, this.nextRev(), id);
     this.db.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id=?`).run(...vals);
     return this.getJob(id)!;
+  }
+
+  deleteJob(jobId: string): boolean {
+    return this.tx(() => {
+      const existing = this.db
+        .prepare('SELECT id FROM jobs WHERE id=?')
+        .get(jobId) as { id?: string } | undefined;
+      if (!existing) return false;
+
+      // Never delete assets or media files on disk (assets.job_id is NOT NULL without FK).
+      this.db
+        .prepare('UPDATE muse_conversations SET busy_job_id=NULL WHERE busy_job_id=?')
+        .run(jobId);
+      this.db
+        .prepare('UPDATE muse_conversations SET unresolved_job_id=NULL WHERE unresolved_job_id=?')
+        .run(jobId);
+      this.db.prepare('DELETE FROM attempts WHERE job_id=?').run(jobId);
+      const res = this.db.prepare('DELETE FROM jobs WHERE id=?').run(jobId) as {
+        changes?: number;
+      };
+      const deleted = Number(res?.changes ?? 0) > 0;
+      if (deleted) {
+        this.nextRev();
+      }
+      return deleted;
+    });
+  }
+
+  clearFinishedJobs(): number {
+    return this.tx(() => {
+      const countRow = this.db
+        .prepare("SELECT COUNT(*) AS n FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')")
+        .get() as { n: number };
+      if (Number(countRow?.n ?? 0) === 0) return 0;
+
+      // Never delete assets or media files on disk; clear any stale conversation references.
+      this.db
+        .prepare(
+          `UPDATE muse_conversations SET busy_job_id=NULL
+            WHERE busy_job_id IN (
+              SELECT id FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')
+            )`
+        )
+        .run();
+      this.db
+        .prepare(
+          `UPDATE muse_conversations SET unresolved_job_id=NULL
+            WHERE unresolved_job_id IN (
+              SELECT id FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')
+            )`
+        )
+        .run();
+      this.db
+        .prepare(
+          `DELETE FROM attempts
+            WHERE job_id IN (
+              SELECT id FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')
+            )`
+        )
+        .run();
+      const res = this.db
+        .prepare("DELETE FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')")
+        .run() as { changes?: number };
+      const deleted = Number(res?.changes ?? 0);
+      if (deleted > 0) {
+        this.nextRev();
+      }
+      return deleted;
+    });
   }
 
   jobsByClientRequest(clientRequestId: string): JobRow[] {

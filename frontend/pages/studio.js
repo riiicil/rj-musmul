@@ -19,6 +19,24 @@ import {
   setState
 } from '../state.js';
 
+function requireStudioBridgeFn(name) {
+  const fn = globalThis.rjMusmul?.studio?.[name];
+  if (typeof fn !== 'function') {
+    throw new Error('Desktop backend is unavailable.');
+  }
+  return fn;
+}
+
+if (typeof studioApi.deleteJob !== 'function') {
+  studioApi.deleteJob = (jobId) => requireStudioBridgeFn('deleteJob')(jobId);
+}
+if (typeof studioApi.clearFinishedJobs !== 'function') {
+  studioApi.clearFinishedJobs = () => requireStudioBridgeFn('clearFinishedJobs')();
+}
+if (typeof studioApi.deleteBatch !== 'function') {
+  studioApi.deleteBatch = (batchId) => requireStudioBridgeFn('deleteBatch')(batchId);
+}
+
 const JOB_STATE_META = {
   queued: {
     label: 'Queued',
@@ -30,8 +48,18 @@ const JOB_STATE_META = {
     badge: 'badge',
     dotBadge: 'status-dot-badge status-dot-badge--neutral'
   },
+  waiting_account: {
+    label: 'Waiting account',
+    badge: 'badge badge--warn',
+    dotBadge: 'status-dot-badge status-dot-badge--amber'
+  },
   retry_wait: {
     label: 'Waiting to retry',
+    badge: 'badge badge--warn',
+    dotBadge: 'status-dot-badge status-dot-badge--amber'
+  },
+  cooldown: {
+    label: 'Cooldown',
     badge: 'badge badge--warn',
     dotBadge: 'status-dot-badge status-dot-badge--amber'
   },
@@ -62,6 +90,11 @@ const JOB_STATE_META = {
   },
   download_retry: {
     label: 'Retrying download',
+    badge: 'badge badge--warn',
+    dotBadge: 'status-dot-badge status-dot-badge--amber'
+  },
+  reconciling: {
+    label: 'Reconciling',
     badge: 'badge badge--warn',
     dotBadge: 'status-dot-badge status-dot-badge--amber'
   },
@@ -108,6 +141,11 @@ const BATCH_STATE_META = {
     badge: 'badge badge--ok',
     dotBadge: 'status-dot-badge status-dot-badge--green'
   },
+  failed: {
+    label: 'Failed',
+    badge: 'badge badge--err',
+    dotBadge: 'status-dot-badge status-dot-badge--red'
+  },
   cancelled: {
     label: 'Cancelled',
     badge: 'badge',
@@ -141,14 +179,37 @@ const ROW_BORDER_GLOW_HTML =
 const ACTIVE_JOB_STATES = new Set([
   'queued',
   'held',
+  'waiting_account',
   'retry_wait',
+  'cooldown',
   'preparing',
   'submitting',
   'submitted',
   'generating',
   'downloading',
-  'download_retry'
+  'download_retry',
+  'reconciling'
 ]);
+
+const STOP_REMOTE_JOB_STATES = new Set([
+  'preparing',
+  'submitting',
+  'submitted',
+  'generating',
+  'downloading',
+  'reconciling'
+]);
+
+const PRIORITIZE_JOB_STATES = new Set([
+  'queued',
+  'held',
+  'waiting_account',
+  'cooldown'
+]);
+
+const COOLDOWN_JOB_STATES = new Set(['retry_wait', 'cooldown']);
+const FINISHED_JOB_STATES = new Set(['completed', 'failed', 'cancelled']);
+const DELETABLE_BATCH_STATES = new Set(['draft', 'completed', 'failed', 'cancelled']);
 
 const QUEUE_FILTER_STATES = {
   active: [...ACTIVE_JOB_STATES],
@@ -165,9 +226,13 @@ const ALLOWED_REF_EXT = /\.(png|jpe?g|webp|mp4)$/i;
 const VIDEO_REF_EXT = /\.mp4$/i;
 const TEXT_PREVIEW_EXT = /\.(txt|md|csv|json)$/i;
 const SEARCH_DEBOUNCE_MS = 150;
+const PROMPT_TOOLTIP_MIN_LEN = 48;
 
 let activeRoot = null;
 const selectedAssetIds = new Set();
+const expandedBatchIds = new Set();
+const batchJobsState = new Map();
+let activeStudioMenu = null;
 let lastAssetAnchorIdx = -1;
 let libraryViewHydrated = false;
 let suppressNextCheckboxAnchor = false;
@@ -239,6 +304,7 @@ function preserveScrollTop(el, fn) {
 
 function clearPane(pane) {
   if (!pane) return;
+  closeStudioRowMenu({ restoreFocus: false });
   clearQueueSearchTimer();
   const qBar = pane.querySelector('#studioQueuePagination');
   if (qBar) destroyPaginationBar(qBar);
@@ -246,6 +312,256 @@ function clearPane(pane) {
   if (lBar) destroyPaginationBar(lBar);
   CustomSelect.destroyAll(pane);
   pane.innerHTML = '';
+}
+
+function closeStudioRowMenu({ restoreFocus = false } = {}) {
+  const menu = activeStudioMenu;
+  if (!menu) return;
+  activeStudioMenu = null;
+  menu.cleanup();
+  menu.popoverEl.remove();
+  if (menu.hostEl) {
+    menu.hostEl.classList.remove('is-menu-open');
+  }
+  if (menu.triggerEl) {
+    menu.triggerEl.setAttribute('aria-expanded', 'false');
+    menu.triggerEl.removeAttribute('aria-controls');
+    if (menu.savedTriggerTitle) {
+      menu.triggerEl.setAttribute('title', menu.savedTriggerTitle);
+    }
+  }
+  if (restoreFocus && menu.triggerEl && menu.triggerEl.isConnected !== false) {
+    menu.triggerEl.focus?.();
+  }
+}
+
+function positionStudioRowMenu(popover, trigger) {
+  const rect = trigger.getBoundingClientRect?.() || {
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    width: 0,
+    height: 0
+  };
+  const winW = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+  const winH = (typeof window !== 'undefined' && window.innerHeight) || 800;
+  const margin = 8;
+  const gap = 6;
+  const estW = 192;
+  const estH = 180;
+
+  const popRect = popover.getBoundingClientRect?.();
+  const actualW = popRect && popRect.width > 0 ? popRect.width : estW;
+  const actualH = popRect && popRect.height > 0 ? popRect.height : estH;
+
+  let left = Math.round(rect.right - actualW);
+  if (left < margin) {
+    left = Math.round(rect.left);
+  }
+  if (left + actualW > winW - margin) {
+    left = Math.max(margin, Math.round(winW - actualW - margin));
+  }
+
+  const spaceBelow = winH - 46 - rect.bottom;
+  const spaceAbove = rect.top - 36;
+  let openAbove = false;
+  let top = Math.round(rect.bottom + gap);
+  if (spaceBelow < actualH + gap && spaceAbove > spaceBelow) {
+    openAbove = true;
+    top = Math.max(margin, Math.round(rect.top - actualH - gap));
+  } else if (top + actualH > winH - margin) {
+    top = Math.max(margin, Math.round(winH - actualH - margin));
+  }
+
+  popover.style.left = `${left}px`;
+  popover.style.top = `${top}px`;
+  popover.setAttribute('data-placement', openAbove ? 'top' : 'bottom');
+}
+
+function openStudioRowMenu({
+  triggerEl,
+  hostEl,
+  ariaLabel,
+  defaultTitle,
+  entries,
+  focusMode = 'menu'
+}) {
+  if (!triggerEl || !Array.isArray(entries) || entries.length === 0) return;
+  if (activeStudioMenu && activeStudioMenu.triggerEl === triggerEl) {
+    closeStudioRowMenu({ restoreFocus: true });
+    return;
+  }
+  closeStudioRowMenu({ restoreFocus: false });
+
+  const popover = document.createElement('div');
+  popover.id = 'studioRowMenu';
+  popover.className = 'studio-row-menu';
+  popover.setAttribute('role', 'menu');
+  popover.setAttribute('tabindex', '-1');
+  popover.setAttribute('aria-label', ariaLabel || 'Actions');
+
+  const menuItems = [];
+  for (const entry of entries) {
+    if (entry.type === 'sep') {
+      const sep = document.createElement('div');
+      sep.className = 'studio-row-menu-sep';
+      sep.setAttribute('role', 'separator');
+      popover.appendChild(sep);
+      continue;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = entry.danger ? 'studio-row-menu-item is-danger' : 'studio-row-menu-item';
+    btn.setAttribute('role', 'menuitem');
+    if (entry.action) {
+      btn.setAttribute('data-menu-action', entry.action);
+    }
+    if (entry.icon) {
+      btn.innerHTML =
+        `<span class="studio-row-menu-icon" aria-hidden="true">${entry.icon}</span>` +
+        '<span class="studio-row-menu-label"></span>';
+      btn.querySelector('.studio-row-menu-label').textContent = entry.label;
+    } else {
+      btn.textContent = entry.label;
+    }
+    btn.addEventListener('click', (event) => {
+      event.stopPropagation?.();
+      closeStudioRowMenu({ restoreFocus: true });
+      Promise.resolve(entry.onSelect?.()).catch((err) => showToast(formatIpcError(err), 'err'));
+    });
+    popover.appendChild(btn);
+    menuItems.push(btn);
+  }
+
+  popover.style.visibility = 'hidden';
+  document.body.appendChild(popover);
+  positionStudioRowMenu(popover, triggerEl);
+  popover.style.visibility = '';
+
+  const savedTriggerTitle =
+    triggerEl.getAttribute('title') ||
+    triggerEl.getAttribute('data-rj-saved-title') ||
+    defaultTitle ||
+    'Actions';
+  triggerEl.removeAttribute('title');
+  triggerEl.removeAttribute('data-rj-saved-title');
+
+  if (hostEl) {
+    hostEl.classList.add('is-menu-open');
+  }
+  triggerEl.setAttribute('aria-expanded', 'true');
+  triggerEl.setAttribute('aria-controls', popover.id);
+
+  const onOutsidePointer = (event) => {
+    const target = event?.target;
+    if (popover.contains?.(target) || triggerEl.contains?.(target)) {
+      return;
+    }
+    if (
+      target?.closest?.('.studio-row-menu-btn') ||
+      target?.closest?.('.studio-batch-menu-btn')
+    ) {
+      return;
+    }
+    closeStudioRowMenu({ restoreFocus: false });
+  };
+
+  const onKeyDown = (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      event.stopImmediatePropagation?.();
+      closeStudioRowMenu({ restoreFocus: true });
+      return;
+    }
+    if (event.key === 'Tab') {
+      closeStudioRowMenu({ restoreFocus: false });
+      return;
+    }
+    if (
+      event.key === 'ArrowDown' ||
+      event.key === 'ArrowUp' ||
+      event.key === 'Home' ||
+      event.key === 'End'
+    ) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      const curIdx = menuItems.indexOf(document.activeElement);
+      let nextIdx = 0;
+      if (event.key === 'Home') {
+        nextIdx = 0;
+      } else if (event.key === 'End') {
+        nextIdx = menuItems.length - 1;
+      } else if (event.key === 'ArrowDown') {
+        nextIdx = curIdx >= 0 ? (curIdx + 1) % menuItems.length : 0;
+      } else {
+        nextIdx = curIdx >= 0 ? (curIdx - 1 + menuItems.length) % menuItems.length : menuItems.length - 1;
+      }
+      menuItems[nextIdx]?.focus?.();
+    }
+  };
+
+  const onScroll = (event) => {
+    const target = event?.target;
+    if (target && popover.contains?.(target)) {
+      return;
+    }
+    closeStudioRowMenu({ restoreFocus: false });
+  };
+
+  const onResize = () => {
+    closeStudioRowMenu({ restoreFocus: false });
+  };
+
+  document.addEventListener('mousedown', onOutsidePointer, true);
+  document.addEventListener('click', onOutsidePointer);
+  document.addEventListener('keydown', onKeyDown, true);
+  document.addEventListener('scroll', onScroll, true);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', onResize);
+  }
+
+  activeStudioMenu = {
+    hostEl,
+    triggerEl,
+    savedTriggerTitle,
+    popoverEl: popover,
+    cleanup: () => {
+      document.removeEventListener('mousedown', onOutsidePointer, true);
+      document.removeEventListener('click', onOutsidePointer);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('scroll', onScroll, true);
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', onResize);
+      }
+    }
+  };
+
+  if (focusMode === 'first') {
+    menuItems[0]?.focus?.();
+  } else if (focusMode === 'last') {
+    menuItems[menuItems.length - 1]?.focus?.();
+  } else {
+    popover.focus?.();
+  }
+}
+
+function hasFinishedJobs(st = getState()) {
+  const snap = getSnapshot(st);
+  if ((snap.jobs || []).some((j) => FINISHED_JOB_STATES.has(j.state))) {
+    return true;
+  }
+  if (queuePage.ready && (queuePage.items || []).some((j) => FINISHED_JOB_STATES.has(j.state))) {
+    return true;
+  }
+  const c = snap.counts || {};
+  return (
+    Number(c.failedUnseen || 0) > 0 ||
+    Number(c.completed || 0) > 0 ||
+    Number(c.failed || 0) > 0 ||
+    Number(c.cancelled || 0) > 0
+  );
 }
 
 function normalizeStudioTab(tab) {
@@ -584,6 +900,10 @@ async function loadQueuePage({ page, pageSize, allowClampRetry = true } = {}) {
     normalizeStudioTab(getState().studioTab) === 'composer'
   ) {
     const nextSt = getState();
+    const clearBtn = activeRoot.querySelector('#studioClearFinishedBtn');
+    if (clearBtn) {
+      clearBtn.hidden = !hasFinishedJobs(nextSt);
+    }
     renderQueueList(activeRoot.querySelector('#studioQueueList'), nextSt);
     renderQueuePagination(activeRoot.querySelector('#studioQueuePagination'), nextSt);
   }
@@ -600,12 +920,16 @@ export async function refreshStudioState({ includeAssets = false } = {}) {
   if (getState().route === 'studio' && activeRoot) {
     const prevRev = lastQueueSnapshotRev;
     patchStudioLive(getState());
+    const tab = normalizeStudioTab(getState().studioTab);
     if (
-      normalizeStudioTab(getState().studioTab) === 'composer' &&
+      tab === 'composer' &&
       hasServerJobQuery() &&
       lastQueueSnapshotRev === prevRev
     ) {
       await loadQueuePage();
+    } else if (tab === 'batches' && expandedBatchIds.size > 0) {
+      const nextRev = Number(getSnapshot().rev ?? 0);
+      await Promise.all([...expandedBatchIds].map((id) => loadBatchJobs(id, nextRev)));
     }
   }
 }
@@ -1834,6 +2158,43 @@ function renderComposerPane(pane, st) {
       }
     });
 
+    const clearFinishedBtn = document.createElement('button');
+    clearFinishedBtn.type = 'button';
+    clearFinishedBtn.id = 'studioClearFinishedBtn';
+    clearFinishedBtn.className = 'btn btn--ghost btn--sm';
+    clearFinishedBtn.textContent = 'Clear Finished';
+    clearFinishedBtn.hidden = true;
+    clearFinishedBtn.addEventListener('click', () => {
+      closeStudioRowMenu({ restoreFocus: false });
+      openConfirmModal({
+        title: 'Clear finished jobs?',
+        body: 'Removes completed, failed, and cancelled jobs from the queue. Generated media files in Library are kept.',
+        confirmLabel: 'Clear Finished',
+        danger: true,
+        onOpenChange: overlayHook,
+        onConfirm: async () => {
+          const res = await studioApi.clearFinishedJobs();
+          const deleted = Number(res?.deleted ?? 0);
+          queuePage = {
+            ...queuePage,
+            items: queuePage.items.filter((j) => !FINISHED_JOB_STATES.has(j.state)),
+            ready: false
+          };
+          for (const entry of batchJobsState.values()) {
+            entry.items = entry.items.filter((j) => !FINISHED_JOB_STATES.has(j.state));
+            entry.rev = -1;
+          }
+          await refreshStudioState();
+          showToast(
+            deleted > 0
+              ? `Cleared ${deleted} finished job(s) from queue (Library media kept).`
+              : 'No finished jobs to clear.',
+            deleted > 0 ? 'ok' : 'info'
+          );
+        }
+      });
+    });
+
     const seenBtn = document.createElement('button');
     seenBtn.type = 'button';
     seenBtn.id = 'studioMarkSeenBtn';
@@ -1850,6 +2211,7 @@ function renderComposerPane(pane, st) {
     });
 
     qTools.appendChild(qSearch);
+    qTools.appendChild(clearFinishedBtn);
     qTools.appendChild(seenBtn);
     qHeadTop.appendChild(qTitle);
     qHeadTop.appendChild(qTools);
@@ -1947,6 +2309,10 @@ function renderComposerPane(pane, st) {
     const nextVal = st.studioQueueSearch || '';
     if (searchEl.value !== nextVal) searchEl.value = nextVal;
   }
+  const clearFinishedBtn = grid.querySelector('#studioClearFinishedBtn');
+  if (clearFinishedBtn) {
+    clearFinishedBtn.hidden = !hasFinishedJobs(st);
+  }
   const seenBtn = grid.querySelector('#studioMarkSeenBtn');
   if (seenBtn) {
     seenBtn.hidden = Number(snap.counts?.failedUnseen || 0) <= 0;
@@ -1999,92 +2365,179 @@ function jobRowSig(job) {
   ].join('\u001f');
 }
 
-function buildJobActions(actions, job) {
-  actions.innerHTML = '';
-  const addBtn = (label, cls, onClick) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = cls;
-    b.textContent = label;
-    b.addEventListener('click', () => {
-      b.disabled = true;
-      Promise.resolve(onClick())
-        .catch((err) => showToast(formatIpcError(err), 'err'))
-        .finally(() => {
-          b.disabled = false;
-        });
-    });
-    actions.appendChild(b);
-  };
+function buildJobMenuEntries(job) {
+  const entries = [];
+  const firstAsset = Array.isArray(job.assets) && job.assets.length > 0 ? job.assets[0] : null;
 
-  if (job.state === 'queued') {
-    addBtn('Prioritize', 'btn btn--sm', async () => {
-      await studioApi.prioritizeJob(job.id);
-      await refreshStudioState();
+  if (job.state === 'completed' && firstAsset) {
+    entries.push({
+      action: 'preview',
+      icon: ICONS.eye,
+      label: 'Open Preview',
+      opensModal: firstAsset.kind === 'image' || firstAsset.kind === 'video',
+      onSelect: () => {
+        if (firstAsset.kind === 'image' || firstAsset.kind === 'video') {
+          openMediaPreviewModal({
+            ...firstAsset,
+            prompt: firstAsset.prompt || job.prompt || '',
+            accountAlias: firstAsset.accountAlias || accountAliasOf(job.accountId || job.accountPref)
+          });
+        } else {
+          return studioApi.openAssetFile(firstAsset.id);
+        }
+      }
     });
-    if (!isTaskTurnJob(job) && !job.boundAccountId) {
-      addBtn('Account', 'btn btn--ghost btn--sm', () => openChangeAccountModal(job));
-    }
-    addBtn('Cancel', 'btn btn--danger-quiet btn--sm', async () => {
-      await studioApi.cancelJob(job.id);
-      await refreshStudioState();
-    });
-  } else if (job.state === 'retry_wait') {
-    addBtn('Retry Now', 'btn btn--sm', async () => {
-      await studioApi.retryNow(job.id);
-      await refreshStudioState();
-    });
-    addBtn('Cancel', 'btn btn--danger-quiet btn--sm', async () => {
-      await studioApi.cancelJob(job.id);
-      await refreshStudioState();
-    });
-  } else if (['preparing', 'submitted', 'generating'].includes(job.state)) {
-    addBtn('Cancel', 'btn btn--danger-quiet btn--sm', async () => {
-      await studioApi.cancelJob(job.id, { stopRemote: true });
-      await refreshStudioState();
-    });
-  } else if (job.state === 'needs_review') {
-    addBtn('Import', 'btn btn--accent-soft btn--sm', async () => {
-      await studioApi.resolveReview(job.id, 'import');
-      await refreshStudioState();
+  }
+
+  entries.push({
+    action: 'details',
+    icon: ICONS.info,
+    label: 'Details',
+    opensModal: true,
+    onSelect: () => openJobDetailModal(job.id)
+  });
+
+  if (job.state === 'needs_review') {
+    entries.push({
+      action: 'import',
+      icon: ICONS.download,
+      label: 'Import',
+      onSelect: async () => {
+        await studioApi.resolveReview(job.id, 'import');
+        await refreshStudioState();
+      }
     });
     if (!isTaskTurnJob(job)) {
-      addBtn('Resend', 'btn btn--sm', async () => {
-        await studioApi.resolveReview(job.id, 'resend');
-        await refreshStudioState();
+      entries.push({
+        action: 'resend',
+        icon: ICONS.reload,
+        label: 'Resend',
+        onSelect: async () => {
+          await studioApi.resolveReview(job.id, 'resend');
+          await refreshStudioState();
+        }
       });
     }
-    addBtn('Dismiss', 'btn btn--danger-quiet btn--sm', async () => {
-      await studioApi.resolveReview(job.id, 'dismiss');
-      await refreshStudioState();
+    entries.push({
+      action: 'dismiss',
+      icon: ICONS.close,
+      label: 'Dismiss',
+      onSelect: async () => {
+        await studioApi.resolveReview(job.id, 'dismiss');
+        await refreshStudioState();
+      }
     });
-  } else if (
+  }
+
+  if (PRIORITIZE_JOB_STATES.has(job.state)) {
+    entries.push({
+      action: 'prioritize',
+      icon: ICONS.zap,
+      label: 'Prioritize',
+      onSelect: async () => {
+        await studioApi.prioritizeJob(job.id);
+        await refreshStudioState();
+      }
+    });
+    if (!isTaskTurnJob(job) && !job.boundAccountId) {
+      entries.push({
+        action: 'change-account',
+        icon: ICONS.swap,
+        label: 'Change Account',
+        opensModal: true,
+        onSelect: () => openChangeAccountModal(job)
+      });
+    }
+  }
+
+  if (COOLDOWN_JOB_STATES.has(job.state)) {
+    entries.push({
+      action: 'retry-now',
+      icon: ICONS.reload,
+      label: 'Retry Now',
+      onSelect: async () => {
+        await studioApi.retryNow(job.id);
+        await refreshStudioState();
+      }
+    });
+  }
+
+  if (
     (job.state === 'failed' || job.state === 'cancelled') &&
     job.errorClass !== 'CONTENT_REFUSED' &&
     !isTaskTurnJob(job)
   ) {
-    addBtn('Retry', 'btn btn--sm', async () => {
-      await studioApi.retryJob(job.id);
-      await refreshStudioState();
-    });
-  } else if (job.state === 'completed' && Array.isArray(job.assets) && job.assets[0]) {
-    const primaryAsset = job.assets[0];
-    addBtn('Open', 'btn btn--accent-soft btn--sm', () => {
-      if (primaryAsset.kind === 'image' || primaryAsset.kind === 'video') {
-        openMediaPreviewModal({
-          ...primaryAsset,
-          prompt: primaryAsset.prompt || job.prompt || '',
-          accountAlias: primaryAsset.accountAlias || accountAliasOf(job.accountId || job.accountPref)
-        });
-      } else {
-        return studioApi.openAssetFile(primaryAsset.id);
+    entries.push({
+      action: 'retry',
+      icon: ICONS.reload,
+      label: 'Retry',
+      onSelect: async () => {
+        await studioApi.retryJob(job.id);
+        await refreshStudioState();
       }
     });
   }
-  addBtn('Details', 'btn btn--ghost btn--sm', () => openJobDetailModal(job.id));
+
+  if (ACTIVE_JOB_STATES.has(job.state)) {
+    const stopRemote = STOP_REMOTE_JOB_STATES.has(job.state);
+    entries.push({
+      action: 'cancel',
+      icon: ICONS.xCircle,
+      label: 'Cancel',
+      onSelect: async () => {
+        if (stopRemote) {
+          await studioApi.cancelJob(job.id, { stopRemote: true });
+        } else {
+          await studioApi.cancelJob(job.id);
+        }
+        await refreshStudioState();
+      }
+    });
+  }
+
+  if (FINISHED_JOB_STATES.has(job.state)) {
+    if (entries.length > 0) {
+      entries.push({ type: 'sep' });
+    }
+    entries.push({
+      action: 'delete',
+      icon: ICONS.trash,
+      label: 'Delete',
+      danger: true,
+      onSelect: async () => {
+        await studioApi.deleteJob(job.id);
+        queuePage = {
+          ...queuePage,
+          items: queuePage.items.filter((j) => j.id !== job.id),
+          ready: false
+        };
+        for (const entry of batchJobsState.values()) {
+          entry.items = entry.items.filter((j) => j.id !== job.id);
+          entry.rev = -1;
+        }
+        await refreshStudioState();
+        showToast('Removed job from queue (Library media kept).', 'info');
+      }
+    });
+  }
+
+  return entries;
 }
 
-function buildJobRowElement(job) {
+function openJobRowMenu(triggerEl, row, { focusMode = 'menu' } = {}) {
+  const job = row?._job;
+  if (!job) return;
+  openStudioRowMenu({
+    triggerEl,
+    hostEl: row,
+    ariaLabel: 'Job actions',
+    defaultTitle: 'Job actions',
+    entries: buildJobMenuEntries(job),
+    focusMode
+  });
+}
+
+function createQueueRow(job) {
   const row = document.createElement('div');
   row.className = 'studio-job-row';
   row.setAttribute('data-studio-job-id', job.id);
@@ -2113,7 +2566,7 @@ function buildJobRowElement(job) {
   prompt.setAttribute('data-role', 'job-prompt');
 
   const err = document.createElement('div');
-  err.className = 'field-hint wf-text-err';
+  err.className = 'studio-job-err field-hint wf-text-err';
   err.setAttribute('data-role', 'job-error');
   err.hidden = true;
 
@@ -2127,21 +2580,47 @@ function buildJobRowElement(job) {
 
   const sBadge = document.createElement('span');
   sBadge.setAttribute('data-role', 'job-status');
-  const actions = document.createElement('div');
-  actions.className = 'wf-inline-actions studio-job-actions';
-  actions.setAttribute('data-role', 'job-actions');
+
+  const menuBtn = document.createElement('button');
+  menuBtn.type = 'button';
+  menuBtn.className = 'btn btn--ghost btn--icon studio-row-menu-btn';
+  menuBtn.setAttribute('data-action', 'job-menu');
+  menuBtn.setAttribute('aria-haspopup', 'menu');
+  menuBtn.setAttribute('aria-expanded', 'false');
+  menuBtn.setAttribute('aria-label', 'Job actions');
+  menuBtn.title = 'Job actions';
+  menuBtn.innerHTML = ICONS.chevronDown;
+
+  menuBtn.addEventListener('click', (event) => {
+    event.stopPropagation?.();
+    const isKeyboardClick = event.detail === 0;
+    openJobRowMenu(menuBtn, row, { focusMode: isKeyboardClick ? 'first' : 'menu' });
+  });
+  menuBtn.addEventListener('keydown', (event) => {
+    if (
+      event.key === 'ArrowDown' ||
+      event.key === 'ArrowUp' ||
+      event.key === 'Enter' ||
+      event.key === ' '
+    ) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      openJobRowMenu(menuBtn, row, { focusMode: event.key === 'ArrowUp' ? 'last' : 'first' });
+    }
+  });
 
   right.appendChild(sBadge);
-  right.appendChild(actions);
+  right.appendChild(menuBtn);
 
   row.appendChild(main);
   row.appendChild(right);
 
-  populateJobRow(row, job);
+  patchQueueRow(row, job);
   return row;
 }
 
-function populateJobRow(row, job) {
+function patchQueueRow(row, job) {
+  row._job = job;
   const meta = JOB_STATE_META[job.state] || JOB_STATE_META.queued;
   const isRunning = RUNNING_JOB_STATES.has(job.state);
   syncRowBorderGlow(row, isRunning);
@@ -2153,7 +2632,19 @@ function populateJobRow(row, job) {
     accountAliasOf(job.accountId || job.accountPref)
   );
   setTextIfChanged(row.querySelector('[data-role="job-time"]'), formatRelativeTime(job.updatedAt));
-  setTextIfChanged(row.querySelector('[data-role="job-prompt"]'), job.prompt || '');
+
+  const promptText = String(job.prompt || '');
+  const promptEl = row.querySelector('[data-role="job-prompt"]');
+  if (promptEl) {
+    setTextIfChanged(promptEl, promptText);
+    if (promptText.length > PROMPT_TOOLTIP_MIN_LEN) {
+      if (promptEl.getAttribute('title') !== promptText) {
+        promptEl.setAttribute('title', promptText);
+      }
+    } else if (promptEl.hasAttribute('title')) {
+      promptEl.removeAttribute('title');
+    }
+  }
 
   const errEl = row.querySelector('[data-role="job-error"]');
   if (errEl) {
@@ -2168,21 +2659,47 @@ function populateJobRow(row, job) {
     setTextIfChanged(statusEl, meta.label);
   }
 
-  const firstAsset = Array.isArray(job.assets) && job.assets.length > 0 ? job.assets[0] : null;
-  const actsSig = [
-    job.state || '',
-    job.errorClass || '',
-    job.boundAccountId ? 1 : 0,
-    isTaskTurnJob(job) ? 1 : 0,
-    firstAsset?.id || '',
-    firstAsset?.kind || ''
-  ].join('|');
-  if (row._actionsSig !== actsSig) {
-    row._actionsSig = actsSig;
-    buildJobActions(row.querySelector('[data-role="job-actions"]'), job);
+  const menuBtn = row.querySelector('[data-action="job-menu"]');
+  if (menuBtn) {
+    const isMenuOpen = activeStudioMenu?.triggerEl === menuBtn;
+    row.classList.toggle('is-menu-open', isMenuOpen);
+    menuBtn.setAttribute('aria-expanded', isMenuOpen ? 'true' : 'false');
+    if (isMenuOpen) {
+      menuBtn.removeAttribute('title');
+      menuBtn.removeAttribute('data-rj-saved-title');
+    } else if (!menuBtn.hasAttribute('title') && !menuBtn.hasAttribute('data-rj-saved-title')) {
+      menuBtn.title = 'Job actions';
+    }
   }
 
   row._sig = jobRowSig(job);
+}
+
+function reconcileCompactJobRows(container, jobs) {
+  const existing = new Map();
+  for (const child of container.children) {
+    const id = child.getAttribute?.('data-studio-job-id');
+    if (id) existing.set(id, child);
+  }
+
+  const nodes = [];
+  for (const job of jobs) {
+    const sig = jobRowSig(job);
+    let row = existing.get(job.id);
+    if (!row) {
+      row = createQueueRow(job);
+    } else if (row._sig !== sig) {
+      patchQueueRow(row, job);
+    } else {
+      row._job = job;
+      setTextIfChanged(
+        row.querySelector('[data-role="job-time"]'),
+        formatRelativeTime(job.updatedAt)
+      );
+    }
+    nodes.push(row);
+  }
+  reconcileKeyedChildren(container, nodes);
 }
 
 function getDisplayedQueueData(st) {
@@ -2277,33 +2794,85 @@ function renderQueueList(container, st) {
       container.innerHTML = '';
     }
 
-    const existing = new Map();
-    for (const child of container.children) {
-      const id = child.getAttribute?.('data-studio-job-id');
-      if (id) existing.set(id, child);
-    }
-
-    const nodes = [];
-    for (const job of jobs) {
-      const sig = jobRowSig(job);
-      let row = existing.get(job.id);
-      if (!row) {
-        row = buildJobRowElement(job);
-      } else if (row._sig !== sig) {
-        populateJobRow(row, job);
-      } else {
-        setTextIfChanged(
-          row.querySelector('[data-role="job-time"]'),
-          formatRelativeTime(job.updatedAt)
-        );
-      }
-      nodes.push(row);
-    }
-    reconcileKeyedChildren(container, nodes);
+    reconcileCompactJobRows(container, jobs);
   });
 }
 
-function buildBatchActions(acts, b) {
+function getBatchJobsEntry(batchId) {
+  let entry = batchJobsState.get(batchId);
+  if (!entry) {
+    entry = { items: [], loading: false, loaded: false, rev: -1, seq: 0 };
+    batchJobsState.set(batchId, entry);
+  }
+  return entry;
+}
+
+function renderBatchChildJobs(card, b) {
+  const jobsEl = card?.querySelector?.('[data-role="batch-jobs"]');
+  if (!jobsEl) return;
+  const entry = getBatchJobsEntry(b.id);
+  const fallbackItems = (getSnapshot().jobs || []).filter((j) => j.batchId === b.id);
+  const items = entry.loaded ? entry.items : fallbackItems;
+
+  if (items.length === 0) {
+    const msg = entry.loading && !entry.loaded
+      ? 'Loading batch jobs...'
+      : b.state === 'draft'
+        ? 'Draft batch — click Start to enqueue jobs.'
+        : 'No jobs in this batch.';
+    if (jobsEl._emptyMsg !== msg || jobsEl.childNodes.length === 0) {
+      jobsEl._emptyMsg = msg;
+      jobsEl.innerHTML = '';
+      const empty = document.createElement('div');
+      empty.className = 'wf-list-empty studio-batch-jobs-empty';
+      empty.textContent = msg;
+      jobsEl.appendChild(empty);
+    }
+    return;
+  }
+
+  if (jobsEl._emptyMsg) {
+    jobsEl._emptyMsg = null;
+    jobsEl.innerHTML = '';
+  }
+  reconcileCompactJobRows(jobsEl, items);
+}
+
+async function loadBatchJobs(batchId, snapRev = Number(getSnapshot().rev ?? 0)) {
+  const entry = getBatchJobsEntry(batchId);
+  const seq = ++entry.seq;
+  entry.loading = true;
+  entry.rev = snapRev;
+
+  let items = null;
+  if (hasServerJobQuery()) {
+    try {
+      const res = await studioApi.queryJobs({ batchId, limit: 100, offset: 0 });
+      if (seq !== entry.seq) return;
+      const raw = Array.isArray(res?.items) ? res.items : [];
+      items = raw.some((j) => j.batchId !== batchId)
+        ? raw.filter((j) => j.batchId === batchId)
+        : raw;
+    } catch {
+      if (seq !== entry.seq) return;
+      items = (getSnapshot().jobs || []).filter((j) => j.batchId === batchId);
+    }
+  } else {
+    items = (getSnapshot().jobs || []).filter((j) => j.batchId === batchId);
+  }
+
+  entry.items = items;
+  entry.loaded = true;
+  entry.loading = false;
+
+  if (!activeRoot || normalizeStudioTab(getState().studioTab) !== 'batches') return;
+  const card = activeRoot.querySelector(`[data-studio-batch-id="${batchId}"]`);
+  if (card && card._batch && expandedBatchIds.has(batchId)) {
+    renderBatchChildJobs(card, card._batch);
+  }
+}
+
+function buildBatchPrimaryAction(acts, b) {
   acts.innerHTML = '';
   const addBtn = (label, cls, fn, iconHtml = '') => {
     const btn = document.createElement('button');
@@ -2314,7 +2883,8 @@ function buildBatchActions(acts, b) {
     } else {
       btn.textContent = label;
     }
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', (event) => {
+      event.stopPropagation?.();
       btn.disabled = true;
       Promise.resolve(fn())
         .then(() => refreshStudioState())
@@ -2328,22 +2898,11 @@ function buildBatchActions(acts, b) {
 
   if (b.state === 'draft') {
     addBtn('Start', 'btn btn--primary btn--sm', () => studioApi.startBatch(b.id));
-    addBtn('Delete', 'btn btn--danger-quiet btn--sm', () => studioApi.deleteBatchDraft(b.id));
   } else if (b.state === 'running') {
     addBtn('Pause', 'btn btn--sm', () => studioApi.pauseBatch(b.id));
-    addBtn('Cancel Remaining', 'btn btn--danger-quiet btn--sm', () =>
-      studioApi.cancelBatchRemaining(b.id)
-    );
   } else if (b.state === 'paused') {
     addBtn('Resume', 'btn btn--accent-soft btn--sm', () => studioApi.resumeBatch(b.id));
-    addBtn('Cancel Remaining', 'btn btn--danger-quiet btn--sm', () =>
-      studioApi.cancelBatchRemaining(b.id)
-    );
-  }
-  if (Number(b.counts?.failed || 0) > 0) {
-    addBtn('Retry Failed', 'btn btn--sm', () => studioApi.retryBatchFailed(b.id));
-  }
-  if (b.state !== 'draft') {
+  } else if (b.state === 'completed' || b.state === 'failed' || b.state === 'cancelled') {
     addBtn(
       'Export CSV',
       'btn btn--sm',
@@ -2356,21 +2915,153 @@ function buildBatchActions(acts, b) {
   }
 }
 
-function createBatchCard(b) {
+function buildBatchMenuEntries(b) {
+  const entries = [];
+  const failedCount = Number(b.counts?.failed || 0);
+
+  if (failedCount > 0) {
+    entries.push({
+      action: 'retry-failed',
+      icon: ICONS.reload,
+      label: 'Retry Failed',
+      onSelect: async () => {
+        await studioApi.retryBatchFailed(b.id);
+        await refreshStudioState();
+      }
+    });
+  }
+
+  if (b.state === 'running' || b.state === 'paused') {
+    entries.push({
+      action: 'cancel-remaining',
+      icon: ICONS.xCircle,
+      label: 'Cancel Remaining',
+      onSelect: async () => {
+        await studioApi.cancelBatchRemaining(b.id);
+        await refreshStudioState();
+      }
+    });
+  }
+
+  if (b.state !== 'draft') {
+    entries.push({
+      action: 'export-csv',
+      icon: ICONS.download,
+      label: 'Export CSV',
+      onSelect: async () => {
+        const res = await studioApi.exportBatchCsv(b.id);
+        if (!res?.canceled) showToast('Exported batch CSV', 'ok');
+      }
+    });
+  }
+
+  if (DELETABLE_BATCH_STATES.has(b.state)) {
+    if (entries.length > 0) {
+      entries.push({ type: 'sep' });
+    }
+    entries.push({
+      action: 'delete-batch',
+      icon: ICONS.trash,
+      label: 'Delete Batch',
+      danger: true,
+      opensModal: true,
+      onSelect: () => {
+        openConfirmModal({
+          title: 'Delete batch?',
+          body: `Delete batch "${b.name}" and its job records from the queue? Generated media files in Library are kept.`,
+          confirmLabel: 'Delete Batch',
+          danger: true,
+          onOpenChange: overlayHook,
+          onConfirm: async () => {
+            const hasDeleteBatch = typeof globalThis.rjMusmul?.studio?.deleteBatch === 'function';
+            if (b.state === 'draft' && !hasDeleteBatch) {
+              await studioApi.deleteBatchDraft(b.id);
+            } else {
+              await studioApi.deleteBatch(b.id);
+            }
+            expandedBatchIds.delete(b.id);
+            batchJobsState.delete(b.id);
+            await refreshStudioState();
+            showToast('Deleted batch (Library media kept).', 'info');
+          }
+        });
+      }
+    });
+  }
+
+  return entries;
+}
+
+function openBatchRowMenu(triggerEl, card, { focusMode = 'menu' } = {}) {
+  const b = card?._batch;
+  if (!b) return;
+  openStudioRowMenu({
+    triggerEl,
+    hostEl: card,
+    ariaLabel: 'Batch actions',
+    defaultTitle: 'Batch actions',
+    entries: buildBatchMenuEntries(b),
+    focusMode
+  });
+}
+
+function toggleBatchExpanded(card) {
+  const b = card?._batch;
+  if (!b) return;
+  const isNowExpanded = !expandedBatchIds.has(b.id);
+  if (isNowExpanded) {
+    expandedBatchIds.add(b.id);
+  } else {
+    expandedBatchIds.delete(b.id);
+    if (activeStudioMenu && card.contains?.(activeStudioMenu.triggerEl)) {
+      closeStudioRowMenu({ restoreFocus: false });
+    }
+  }
+  const snapRev = Number(getSnapshot().rev ?? 0);
+  patchBatchCard(card, b, snapRev);
+  if (isNowExpanded) {
+    renderBatchChildJobs(card, b);
+    void loadBatchJobs(b.id, snapRev);
+  }
+}
+
+function createBatchCard(b, snapRev) {
   const card = document.createElement('div');
   card.className = 'studio-batch-card';
   card.setAttribute('data-studio-batch-id', b.id);
 
+  const head = document.createElement('div');
+  head.className = 'studio-batch-head';
+  head.setAttribute('data-role', 'batch-head');
+
   const main = document.createElement('div');
   main.className = 'studio-batch-main';
+
+  const chevronBtn = document.createElement('button');
+  chevronBtn.type = 'button';
+  chevronBtn.className = 'btn btn--ghost btn--icon studio-batch-chevron-btn';
+  chevronBtn.setAttribute('data-action', 'batch-toggle');
+  chevronBtn.setAttribute('aria-expanded', 'false');
+  chevronBtn.setAttribute('aria-label', 'Toggle batch jobs');
+  chevronBtn.innerHTML = ICONS.chevronRight;
+  chevronBtn.addEventListener('click', (event) => {
+    event.stopPropagation?.();
+    toggleBatchExpanded(card);
+  });
+
+  const textWrap = document.createElement('div');
+  textWrap.className = 'studio-batch-text';
   const name = document.createElement('span');
   name.className = 'wf-item-title';
   name.setAttribute('data-role', 'batch-name');
   const metaLine = document.createElement('div');
   metaLine.className = 'wf-item-meta tabular-nums';
   metaLine.setAttribute('data-role', 'batch-meta');
-  main.appendChild(name);
-  main.appendChild(metaLine);
+  textWrap.appendChild(name);
+  textWrap.appendChild(metaLine);
+
+  main.appendChild(chevronBtn);
+  main.appendChild(textWrap);
 
   const right = document.createElement('div');
   right.className = 'studio-batch-right';
@@ -2379,22 +3070,75 @@ function createBatchCard(b) {
   const acts = document.createElement('div');
   acts.className = 'wf-inline-actions studio-batch-actions';
   acts.setAttribute('data-role', 'batch-actions');
+
+  const menuBtn = document.createElement('button');
+  menuBtn.type = 'button';
+  menuBtn.className = 'btn btn--ghost btn--icon studio-batch-menu-btn';
+  menuBtn.setAttribute('data-action', 'batch-menu');
+  menuBtn.setAttribute('aria-haspopup', 'menu');
+  menuBtn.setAttribute('aria-expanded', 'false');
+  menuBtn.setAttribute('aria-label', 'Batch actions');
+  menuBtn.title = 'Batch actions';
+  menuBtn.innerHTML = ICONS.chevronDown;
+
+  menuBtn.addEventListener('click', (event) => {
+    event.stopPropagation?.();
+    const isKeyboardClick = event.detail === 0;
+    openBatchRowMenu(menuBtn, card, { focusMode: isKeyboardClick ? 'first' : 'menu' });
+  });
+  menuBtn.addEventListener('keydown', (event) => {
+    if (
+      event.key === 'ArrowDown' ||
+      event.key === 'ArrowUp' ||
+      event.key === 'Enter' ||
+      event.key === ' '
+    ) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      openBatchRowMenu(menuBtn, card, { focusMode: event.key === 'ArrowUp' ? 'last' : 'first' });
+    }
+  });
+
   right.appendChild(badge);
   right.appendChild(acts);
+  right.appendChild(menuBtn);
 
-  card.appendChild(main);
-  card.appendChild(right);
+  head.appendChild(main);
+  head.appendChild(right);
+  head.addEventListener('click', (event) => {
+    const target = event?.target;
+    if (target && (target.tagName === 'BUTTON' || target.closest?.('button'))) {
+      return;
+    }
+    toggleBatchExpanded(card);
+  });
 
-  patchBatchCard(card, b);
+  const body = document.createElement('div');
+  body.className = 'studio-batch-body';
+  body.setAttribute('data-role', 'batch-body');
+  body.hidden = true;
+
+  const jobsWrap = document.createElement('div');
+  jobsWrap.className = 'studio-batch-jobs';
+  jobsWrap.setAttribute('data-role', 'batch-jobs');
+  body.appendChild(jobsWrap);
+
+  card.appendChild(head);
+  card.appendChild(body);
+
+  patchBatchCard(card, b, snapRev);
   return card;
 }
 
-function patchBatchCard(card, b) {
+function patchBatchCard(card, b, snapRev = Number(getSnapshot().rev ?? 0)) {
+  card._batch = b;
   const meta = BATCH_STATE_META[b.state] || BATCH_STATE_META.draft;
   const c = b.counts || { total: 0, completed: 0, failed: 0, needsReview: 0 };
-  const actsSig = `${b.state}|${Number(c.failed || 0) > 0 ? 1 : 0}|${b.state !== 'draft' ? 1 : 0}`;
+  const actsSig = `${b.state}`;
+  const isExpanded = expandedBatchIds.has(b.id);
 
   syncRowBorderGlow(card, b.state === 'running');
+  card.classList.toggle('is-expanded', isExpanded);
   setTextIfChanged(card.querySelector('[data-role="batch-name"]'), b.name);
   const badgeEl = card.querySelector('[data-role="batch-badge"]');
   if (badgeEl) {
@@ -2403,12 +3147,42 @@ function patchBatchCard(card, b) {
   }
   if (card._actionsSig !== actsSig) {
     card._actionsSig = actsSig;
-    buildBatchActions(card.querySelector('[data-role="batch-actions"]'), b);
+    buildBatchPrimaryAction(card.querySelector('[data-role="batch-actions"]'), b);
   }
   setTextIfChanged(
     card.querySelector('[data-role="batch-meta"]'),
     `${c.completed}/${c.total} completed · Failed: ${c.failed} · Review: ${c.needsReview}`
   );
+
+  const chevronBtn = card.querySelector('[data-action="batch-toggle"]');
+  if (chevronBtn) {
+    chevronBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+  }
+  const bodyEl = card.querySelector('[data-role="batch-body"]');
+  if (bodyEl) {
+    bodyEl.hidden = !isExpanded;
+  }
+
+  const menuBtn = card.querySelector('[data-action="batch-menu"]');
+  if (menuBtn) {
+    const isMenuOpen = activeStudioMenu?.triggerEl === menuBtn;
+    card.classList.toggle('is-menu-open', isMenuOpen);
+    menuBtn.setAttribute('aria-expanded', isMenuOpen ? 'true' : 'false');
+    if (isMenuOpen) {
+      menuBtn.removeAttribute('title');
+      menuBtn.removeAttribute('data-rj-saved-title');
+    } else if (!menuBtn.hasAttribute('title') && !menuBtn.hasAttribute('data-rj-saved-title')) {
+      menuBtn.title = 'Batch actions';
+    }
+  }
+
+  if (isExpanded) {
+    renderBatchChildJobs(card, b);
+    const entry = getBatchJobsEntry(b.id);
+    if (!entry.loading && (!entry.loaded || entry.rev !== snapRev)) {
+      void loadBatchJobs(b.id, snapRev);
+    }
+  }
 }
 
 function renderBatchesPane(pane, st) {
@@ -2470,13 +3244,14 @@ function renderBatchesPane(pane, st) {
     if (id) existing.set(id, child);
   }
 
+  const snapRev = Number(snap.rev ?? 0);
   const nodes = [];
   for (const b of batches) {
     let card = existing.get(b.id);
     if (!card) {
-      card = createBatchCard(b);
+      card = createBatchCard(b, snapRev);
     } else {
-      patchBatchCard(card, b);
+      patchBatchCard(card, b, snapRev);
     }
     nodes.push(card);
   }
@@ -3334,7 +4109,10 @@ export function patchStudioLive(state = getState()) {
 }
 
 export function renderStudioPage(container, state = getState()) {
+  closeStudioRowMenu({ restoreFocus: false });
   selectedAssetIds.clear();
+  expandedBatchIds.clear();
+  batchJobsState.clear();
   lastAssetAnchorIdx = -1;
   clearQueueSearchTimer();
   lastQueueSnapshotRev = -1;
@@ -3378,6 +4156,7 @@ export function renderStudioPage(container, state = getState()) {
     }
     btn.addEventListener('click', () => {
       if (normalizeStudioTab(getState().studioTab) === id) return;
+      closeStudioRowMenu({ restoreFocus: false });
       CustomSelect.closeAll();
       setState({ studioTab: id });
       if (activeRoot) patchStudioLive(getState());
@@ -3409,6 +4188,7 @@ export function renderStudioPage(container, state = getState()) {
   void refreshStudioState({ includeAssets: initialState.studioTab === 'library' });
 
   return () => {
+    closeStudioRowMenu({ restoreFocus: false });
     clearQueueSearchTimer();
     const qBar = shell.querySelector('#studioQueuePagination');
     if (qBar) destroyPaginationBar(qBar);
@@ -3419,6 +4199,8 @@ export function renderStudioPage(container, state = getState()) {
       activeRoot = null;
     }
     selectedAssetIds.clear();
+    expandedBatchIds.clear();
+    batchJobsState.clear();
     lastAssetAnchorIdx = -1;
   };
 }

@@ -41,6 +41,8 @@ function createWorkforceStudioMock() {
     prioritizeJob: [],
     cancelJob: [],
     retryJob: [],
+    deleteJob: [],
+    clearFinishedJobs: [],
     resolveReview: [],
     saveBatchDraft: [],
     startBatch: [],
@@ -48,6 +50,8 @@ function createWorkforceStudioMock() {
     resumeBatch: [],
     cancelBatchRemaining: [],
     retryBatchFailed: [],
+    deleteBatch: [],
+    deleteBatchDraft: [],
     cancelChain: [],
     continueChain: [],
     favoriteAsset: [],
@@ -495,7 +499,10 @@ function createWorkforceStudioMock() {
         return ['job-new-1'];
       },
       createChatJob: async () => ({}),
-      queryJobs: async () => ({ items: jobs, total: jobs.length }),
+      queryJobs: async (q = {}) => {
+        const list = q?.batchId ? jobs.filter((j) => j.batchId === q.batchId) : jobs;
+        return { items: list, total: list.length };
+      },
       getJobDetail: async (id) => ({
         job: jobs.find((j) => j.id === id),
         attempts: [{ id: 'att-1', phase: 'generate', outcome: 'queued', accountId: 'acc-1', note: null }],
@@ -509,6 +516,14 @@ function createWorkforceStudioMock() {
       retryJob: async (id) => {
         calls.retryJob.push(id);
         return jobs[0];
+      },
+      deleteJob: async (id) => {
+        calls.deleteJob.push(id);
+        return { deleted: true };
+      },
+      clearFinishedJobs: async () => {
+        calls.clearFinishedJobs.push(true);
+        return { deleted: 1 };
       },
       retryNow: async () => jobs[0],
       prioritizeJob: async (id) => {
@@ -571,7 +586,14 @@ function createWorkforceStudioMock() {
         calls.retryBatchFailed.push(id);
         return batches[0];
       },
-      deleteBatchDraft: async () => ({ ok: true }),
+      deleteBatch: async (id) => {
+        calls.deleteBatch.push(id);
+        return { deleted: true };
+      },
+      deleteBatchDraft: async (id) => {
+        calls.deleteBatchDraft.push(id);
+        return { ok: true };
+      },
       listBatches: async () => batches,
       batchFromAssets: async () => batches[0],
       exportBatchCsv: async () => ({ canceled: false }),
@@ -794,16 +816,20 @@ test('Studio page handles 4 tabs, composer + merged queue actions, batches, chai
 
   const refusedRow = doc.querySelector('[data-studio-job-id="job-3"]');
   assert.ok(refusedRow);
-  const refusedButtons = refusedRow.querySelectorAll('button').map((b) => b.textContent);
-  assert.ok(!refusedButtons.includes('Retry'), 'CONTENT_REFUSED must not show Retry');
+  refusedRow.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+  const refusedMenuLabels = doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').map((b) => b.textContent.trim());
+  assert.ok(!refusedMenuLabels.includes('Retry'), 'CONTENT_REFUSED must not show Retry');
+  assert.ok(refusedMenuLabels.includes('Delete'), 'Failed job must show Delete');
 
   const queuedRow = doc.querySelector('[data-studio-job-id="job-1"]');
-  queuedRow.querySelectorAll('button').find((b) => b.textContent === 'Prioritize').dispatchEvent({ type: 'click' });
+  queuedRow.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+  doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').find((b) => b.textContent.trim() === 'Prioritize').dispatchEvent({ type: 'click' });
   await flush();
   assert.deepEqual(calls.prioritizeJob, ['job-1']);
 
   const reviewRow = doc.querySelector('[data-studio-job-id="job-2"]');
-  reviewRow.querySelectorAll('button').find((b) => b.textContent === 'Import').dispatchEvent({ type: 'click' });
+  reviewRow.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+  doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').find((b) => b.textContent.trim() === 'Import').dispatchEvent({ type: 'click' });
   await flush();
   assert.deepEqual(calls.resolveReview, [{ id: 'job-2', resolution: 'import' }]);
 
@@ -1319,8 +1345,9 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     assert.ok(batchCard.querySelector('.status-dot-badge'));
     assert.equal(batchCard.querySelector('.studio-progress-fill'), null, 'Obsolete progress bar fill must be removed');
     assert.equal(batchCard.querySelector('.studio-progress-track'), null, 'Obsolete progress bar track must be removed');
-    const exportCsvBtn = batchCard.querySelectorAll('button').find((b) => b.textContent.includes('Export CSV'));
-    assert.ok(exportCsvBtn && exportCsvBtn.classList.contains('btn') && !exportCsvBtn.classList.contains('btn--ghost'));
+    const pauseBatchBtn = batchCard.querySelectorAll('.studio-batch-actions button').find((b) => b.textContent.includes('Pause'));
+    assert.ok(pauseBatchBtn && pauseBatchBtn.classList.contains('btn') && !pauseBatchBtn.classList.contains('btn--ghost'));
+    assert.ok(batchCard.querySelector('.studio-batch-menu-btn'));
     assert.ok(batchCard.classList.contains('is-running'));
     const glowBefore = batchCard.querySelector('.row-border-glow');
     assert.ok(glowBefore);
@@ -1545,7 +1572,8 @@ test('CP2 Studio & Workforce refinements: Job Details Muse Reply, Library lightb
     await flush();
     const row1 = doc.querySelector('[data-studio-job-id="job-1"]');
     assert.ok(row1);
-    row1.querySelectorAll('button').find((b) => b.textContent === 'Details').dispatchEvent({ type: 'click' });
+    row1.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+    doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').find((b) => b.textContent.trim() === 'Details').dispatchEvent({ type: 'click' });
     await flush();
     const detailBody = doc.querySelector('.rc-modal-body');
     assert.ok(detailBody.textContent.includes('Muse Reply'));
@@ -1575,5 +1603,432 @@ test('CP2 Studio & Workforce refinements: Job Details Muse Reply, Library lightb
     closeAllModals({ immediate: true });
   } finally {
     globalThis.rjMusmul.studio.getJobDetail = origGetJobDetail;
+  }
+});
+
+test('Studio UX: compact Queue rows + popover menu actions, Clear Finished confirm modal, and Batches accordion + Delete Batch', async () => {
+  const { doc, calls, pushListeners } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { setState } = await import('../../frontend/state.js');
+
+  const origStudioSnap = globalThis.rjMusmul.studio.getSnapshot;
+  const origQueryJobs = globalThis.rjMusmul.studio.queryJobs;
+  const origDeleteJob = globalThis.rjMusmul.studio.deleteJob;
+  const origClearFinished = globalThis.rjMusmul.studio.clearFinishedJobs;
+  const origDeleteBatch = globalThis.rjMusmul.studio.deleteBatch;
+  const origDeleteBatchDraft = globalThis.rjMusmul.studio.deleteBatchDraft;
+
+  let currentJobs = [
+    {
+      seq: 10,
+      id: 'ux-job-done',
+      batchId: 'ux-b-done',
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Obsidian desk studio light with teal accent and reflections across matte metal',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      boundAccountId: null,
+      state: 'completed',
+      priority: 1,
+      errorClass: null,
+      errorMessage: null,
+      clientRequestId: 'ux-req-1',
+      createdAt: Date.now() - 90_000,
+      updatedAt: Date.now() - 60_000,
+      rev: 2,
+      assets: [
+        {
+          id: 'ast-ux-1',
+          kind: 'image',
+          filename: 'ux1.png',
+          bytes: 80_000,
+          width: 1024,
+          height: 1024,
+          missing: false
+        }
+      ]
+    },
+    {
+      seq: 11,
+      id: 'ux-job-queued',
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Short queued prompt',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      boundAccountId: null,
+      state: 'queued',
+      priority: 1,
+      errorClass: null,
+      errorMessage: null,
+      clientRequestId: 'ux-req-2',
+      createdAt: Date.now() - 55_000,
+      updatedAt: Date.now() - 50_000,
+      rev: 1,
+      assets: []
+    },
+    {
+      seq: 12,
+      id: 'ux-job-review',
+      batchId: 'ux-b-run',
+      kind: 'video',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Rain-lit neon window',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      boundAccountId: null,
+      state: 'needs_review',
+      priority: 1,
+      errorClass: 'AMBIGUOUS_SUBMIT',
+      errorMessage: 'Needs confirmation',
+      clientRequestId: 'ux-req-3',
+      createdAt: Date.now() - 45_000,
+      updatedAt: Date.now() - 40_000,
+      rev: 1,
+      assets: []
+    },
+    {
+      seq: 13,
+      id: 'ux-job-refused',
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Blocked by policy',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      boundAccountId: null,
+      state: 'failed',
+      priority: 1,
+      errorClass: 'CONTENT_REFUSED',
+      errorMessage: 'Muse refused this prompt',
+      clientRequestId: 'ux-req-4',
+      createdAt: Date.now() - 35_000,
+      updatedAt: Date.now() - 30_000,
+      rev: 1,
+      assets: []
+    },
+    {
+      seq: 14,
+      id: 'ux-job-failed-net',
+      batchId: 'ux-b-done',
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Transient network failure',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      boundAccountId: null,
+      state: 'failed',
+      priority: 1,
+      errorClass: 'NETWORK_ERROR',
+      errorMessage: 'Socket closed',
+      clientRequestId: 'ux-req-5',
+      createdAt: Date.now() - 25_000,
+      updatedAt: Date.now() - 20_000,
+      rev: 1,
+      assets: []
+    }
+  ];
+
+  let currentBatches = [
+    {
+      id: 'ux-b-run',
+      name: 'Active Batch',
+      createdAt: Date.now() - 100_000,
+      state: 'running',
+      settings: { kind: 'video', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: [],
+      counts: { total: 2, queued: 0, held: 0, running: 1, completed: 0, failed: 0, needsReview: 1, cancelled: 0 },
+      rev: 1
+    },
+    {
+      id: 'ux-b-done',
+      name: 'Settled Batch',
+      createdAt: Date.now() - 80_000,
+      state: 'completed',
+      settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: [],
+      counts: { total: 2, queued: 0, held: 0, running: 0, completed: 1, failed: 1, needsReview: 0, cancelled: 0 },
+      rev: 1
+    },
+    {
+      id: 'ux-b-draft',
+      name: 'Draft Batch',
+      createdAt: Date.now() - 60_000,
+      state: 'draft',
+      settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: [],
+      counts: { total: 1, queued: 0, held: 0, running: 0, completed: 0, failed: 0, needsReview: 0, cancelled: 0 },
+      rev: 1
+    }
+  ];
+
+  let snapRev = 10;
+  const makeSnap = () => ({
+    jobs: currentJobs,
+    batches: currentBatches,
+    chains: [],
+    counts: {
+      unfinished: currentJobs.filter((j) => ['queued', 'needs_review'].includes(j.state)).length,
+      review: currentJobs.filter((j) => j.state === 'needs_review').length,
+      failedUnseen: currentJobs.filter((j) => j.state === 'failed').length,
+      running: 1,
+      assets: 1
+    },
+    diskState: 'ok',
+    diskFreeBytes: 10_000_000_000,
+    compat: 'ok',
+    busyConversations: {},
+    rev: snapRev
+  });
+
+  globalThis.rjMusmul.studio.getSnapshot = async () => makeSnap();
+  globalThis.rjMusmul.studio.queryJobs = async (q = {}) => {
+    const items = q?.batchId
+      ? currentJobs.filter((j) => j.batchId === q.batchId)
+      : currentJobs;
+    return { items, total: items.length };
+  };
+  globalThis.rjMusmul.studio.deleteJob = async (id) => {
+    calls.deleteJob.push(id);
+    currentJobs = currentJobs.filter((j) => j.id !== id);
+    snapRev += 1;
+    return { deleted: true };
+  };
+  globalThis.rjMusmul.studio.clearFinishedJobs = async () => {
+    calls.clearFinishedJobs.push(true);
+    const before = currentJobs.length;
+    currentJobs = currentJobs.filter((j) => !['completed', 'failed', 'cancelled'].includes(j.state));
+    snapRev += 1;
+    return { deleted: before - currentJobs.length };
+  };
+  globalThis.rjMusmul.studio.deleteBatch = async (id) => {
+    calls.deleteBatch.push(id);
+    currentBatches = currentBatches.filter((b) => b.id !== id);
+    snapRev += 1;
+    return { deleted: true };
+  };
+  globalThis.rjMusmul.studio.deleteBatchDraft = async (id) => {
+    calls.deleteBatchDraft.push(id);
+    currentBatches = currentBatches.filter((b) => b.id !== id);
+    snapRev += 1;
+    return { ok: true };
+  };
+
+  try {
+    await bootstrapApp();
+    await flush();
+    setState({ studioTab: 'composer', studioQueueFilter: 'all', studioQueueSearch: '', studioQueuePage: 1 });
+    navigateTo('studio');
+    await flush();
+
+    // 1. Compact Queue row structure: .studio-job-right has ONLY .status-dot-badge and .studio-row-menu-btn
+    const doneRow = doc.querySelector('[data-studio-job-id="ux-job-done"]');
+    assert.ok(doneRow);
+    const rightCol = doneRow.querySelector('.studio-job-right');
+    assert.equal(rightCol.children.length, 2, '.studio-job-right must contain exactly 2 children');
+    assert.ok(rightCol.children[0].classList.contains('status-dot-badge'));
+    assert.ok(rightCol.children[1].classList.contains('studio-row-menu-btn'));
+
+    // Prompt tooltip only set when prompt length > 48
+    assert.equal(doneRow.querySelector('.studio-job-prompt').getAttribute('title'), currentJobs[0].prompt);
+    const queuedRow = doc.querySelector('[data-studio-job-id="ux-job-queued"]');
+    assert.equal(queuedRow.querySelector('.studio-job-prompt').hasAttribute('title'), false);
+
+    // 2. Popover opens on document.body, clears button title while open, restores on Escape close
+    const doneMenuBtn = doneRow.querySelector('.studio-row-menu-btn');
+    assert.equal(doneMenuBtn.getAttribute('title'), 'Job actions');
+    doneMenuBtn.dispatchEvent({ type: 'click' });
+    const openMenu = doc.getElementById('studioRowMenu');
+    assert.ok(openMenu && openMenu.parentNode === doc.body && openMenu.classList.contains('studio-row-menu'));
+    assert.equal(doneMenuBtn.hasAttribute('title'), false, 'Trigger title must be cleared while popover is open');
+    assert.equal(doneMenuBtn.getAttribute('aria-expanded'), 'true');
+    assert.ok(doneRow.classList.contains('is-menu-open'));
+    const doneMenuItems = openMenu.querySelectorAll('.studio-row-menu-item').map((el) => el.textContent.trim());
+    assert.deepEqual(doneMenuItems, ['Open Preview', 'Details', 'Delete']);
+    assert.ok(openMenu.querySelector('.studio-row-menu-sep'));
+
+    doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
+    assert.equal(doc.getElementById('studioRowMenu'), null);
+    assert.equal(doneMenuBtn.getAttribute('title'), 'Job actions', 'Trigger title must be restored on close');
+    assert.equal(doneMenuBtn.getAttribute('aria-expanded'), 'false');
+
+    // Contextual actions across job states
+    // Queued: Details, Prioritize, Change Account, Cancel (no Delete)
+    queuedRow.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+    const queuedLabels = doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').map((el) => el.textContent.trim());
+    assert.deepEqual(queuedLabels, ['Details', 'Prioritize', 'Change Account', 'Cancel']);
+
+    // Needs review: Details, Import, Resend, Dismiss (no Delete)
+    const reviewRow = doc.querySelector('[data-studio-job-id="ux-job-review"]');
+    reviewRow.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+    const reviewLabels = doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').map((el) => el.textContent.trim());
+    assert.deepEqual(reviewLabels, ['Details', 'Import', 'Resend', 'Dismiss']);
+
+    // CONTENT_REFUSED failed: Details, Delete (Retry omitted)
+    const refusedRow = doc.querySelector('[data-studio-job-id="ux-job-refused"]');
+    refusedRow.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+    const refusedLabels = doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').map((el) => el.textContent.trim());
+    assert.deepEqual(refusedLabels, ['Details', 'Delete']);
+
+    // Non-refused failed: Details, Retry, Delete -> click Delete calls studioApi.deleteJob
+    const netFailRow = doc.querySelector('[data-studio-job-id="ux-job-failed-net"]');
+    netFailRow.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+    const netFailLabels = doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').map((el) => el.textContent.trim());
+    assert.deepEqual(netFailLabels, ['Details', 'Retry', 'Delete']);
+    doc.querySelector('#studioRowMenu [data-menu-action="delete"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.deepEqual(calls.deleteJob, ['ux-job-failed-net']);
+    assert.equal(doc.querySelector('[data-studio-job-id="ux-job-failed-net"]'), null);
+
+    // 3. #studioClearFinishedBtn appears when finished jobs exist, opens confirm modal stating Library media is kept, and calls clearFinishedJobs
+    const clearBtn = doc.getElementById('studioClearFinishedBtn');
+    assert.ok(clearBtn && clearBtn.hidden === false);
+    clearBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const confirmModal = doc.querySelector('.rc-modal');
+    assert.ok(confirmModal);
+    assert.ok(confirmModal.textContent.includes('Library'));
+    assert.ok(confirmModal.textContent.includes('kept'));
+    confirmModal.querySelector('[data-action="confirm"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(calls.clearFinishedJobs.length, 1);
+    assert.equal(doc.getElementById('studioClearFinishedBtn').hidden, true);
+
+    // 4. Batches accordion: expand/collapse, child compact rows, survives snapshot re-renders, batch popover menu + Delete Batch
+    // Restore batch child jobs for accordion inspection
+    currentJobs = [
+      {
+        seq: 20,
+        id: 'ux-b-child-1',
+        batchId: 'ux-b-done',
+        kind: 'image',
+        mode: 'text',
+        operation: 'generate',
+        prompt: 'Batch child one completed',
+        referenceIds: [],
+        accountPref: 'auto',
+        accountId: 'acc-1',
+        boundAccountId: null,
+        state: 'completed',
+        priority: 1,
+        errorClass: null,
+        errorMessage: null,
+        clientRequestId: 'ux-bc-1',
+        createdAt: Date.now() - 40_000,
+        updatedAt: Date.now() - 35_000,
+        rev: 1,
+        assets: []
+      },
+      {
+        seq: 21,
+        id: 'ux-b-child-2',
+        batchId: 'ux-b-done',
+        kind: 'image',
+        mode: 'text',
+        operation: 'generate',
+        prompt: 'Batch child two failed',
+        referenceIds: [],
+        accountPref: 'auto',
+        accountId: 'acc-1',
+        boundAccountId: null,
+        state: 'failed',
+        priority: 1,
+        errorClass: 'NETWORK_ERROR',
+        errorMessage: 'Timeout',
+        clientRequestId: 'ux-bc-2',
+        createdAt: Date.now() - 30_000,
+        updatedAt: Date.now() - 25_000,
+        rev: 1,
+        assets: []
+      }
+    ];
+    snapRev += 1;
+
+    doc.querySelector('[data-studio-tab="batches"]').dispatchEvent({ type: 'click' });
+    await flush();
+
+    const settledBatchCard = doc.querySelector('[data-studio-batch-id="ux-b-done"]');
+    assert.ok(settledBatchCard);
+    assert.equal(settledBatchCard.classList.contains('is-expanded'), false);
+    assert.equal(settledBatchCard.querySelector('.studio-batch-body').hidden, true);
+    // Settled batch primary inline action is bordered Export CSV
+    const settledExportBtn = settledBatchCard.querySelector('.studio-batch-actions button');
+    assert.ok(settledExportBtn && settledExportBtn.textContent.includes('Export CSV') && !settledExportBtn.classList.contains('btn--ghost'));
+
+    // Click .studio-batch-head expands accordion and loads compact child job rows
+    settledBatchCard.querySelector('.studio-batch-head').dispatchEvent({ type: 'click', target: settledBatchCard.querySelector('.studio-batch-text') });
+    await flush();
+    assert.equal(settledBatchCard.classList.contains('is-expanded'), true);
+    assert.equal(settledBatchCard.querySelector('.studio-batch-chevron-btn').getAttribute('aria-expanded'), 'true');
+    assert.equal(settledBatchCard.querySelector('.studio-batch-body').hidden, false);
+    const childRows = settledBatchCard.querySelectorAll('.studio-batch-jobs .studio-job-row');
+    assert.equal(childRows.length, 2);
+    assert.equal(childRows[0].querySelector('.studio-job-right').children.length, 2);
+
+    // Expanded state survives live snapshot re-render
+    snapRev += 1;
+    pushListeners.get('rjmm:studioChanged')({ type: 'batch', payload: {} });
+    await flush();
+    assert.equal(settledBatchCard.classList.contains('is-expanded'), true);
+    assert.equal(settledBatchCard.querySelector('.studio-batch-body').hidden, false);
+    assert.equal(settledBatchCard.querySelectorAll('.studio-batch-jobs .studio-job-row').length, 2);
+
+    // Clicking .studio-batch-chevron-btn collapses it
+    settledBatchCard.querySelector('.studio-batch-chevron-btn').dispatchEvent({ type: 'click' });
+    assert.equal(settledBatchCard.classList.contains('is-expanded'), false);
+    assert.equal(settledBatchCard.querySelector('.studio-batch-body').hidden, true);
+
+    // Active batch menu: Cancel Remaining, Export CSV (no Delete Batch while running)
+    const runBatchCard = doc.querySelector('[data-studio-batch-id="ux-b-run"]');
+    runBatchCard.querySelector('.studio-batch-menu-btn').dispatchEvent({ type: 'click' });
+    const runBatchMenu = doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').map((el) => el.textContent.trim());
+    assert.deepEqual(runBatchMenu, ['Cancel Remaining', 'Export CSV']);
+
+    // Settled batch menu: Retry Failed, Export CSV, Delete Batch -> calls studioApi.deleteBatch
+    settledBatchCard.querySelector('.studio-batch-menu-btn').dispatchEvent({ type: 'click' });
+    const settledBatchMenu = doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').map((el) => el.textContent.trim());
+    assert.deepEqual(settledBatchMenu, ['Retry Failed', 'Export CSV', 'Delete Batch']);
+    doc.querySelector('#studioRowMenu [data-menu-action="delete-batch"]').dispatchEvent({ type: 'click' });
+    await flush();
+    const delBatchModal = doc.querySelector('.rc-modal');
+    assert.ok(delBatchModal && delBatchModal.textContent.includes('Library'));
+    delBatchModal.querySelector('[data-action="confirm"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.deepEqual(calls.deleteBatch, ['ux-b-done']);
+
+    // Draft batch fallback to deleteBatchDraft when rjMusmul.studio.deleteBatch is absent
+    globalThis.rjMusmul.studio.deleteBatch = undefined;
+    const draftBatchCard = doc.querySelector('[data-studio-batch-id="ux-b-draft"]');
+    draftBatchCard.querySelector('.studio-batch-menu-btn').dispatchEvent({ type: 'click' });
+    const draftBatchMenu = doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').map((el) => el.textContent.trim());
+    assert.deepEqual(draftBatchMenu, ['Delete Batch']);
+    doc.querySelector('#studioRowMenu [data-menu-action="delete-batch"]').dispatchEvent({ type: 'click' });
+    await flush();
+    doc.querySelector('.rc-modal [data-action="confirm"]').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.deepEqual(calls.deleteBatchDraft, ['ux-b-draft']);
+
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.rjMusmul.studio.getSnapshot = origStudioSnap;
+    globalThis.rjMusmul.studio.queryJobs = origQueryJobs;
+    globalThis.rjMusmul.studio.deleteJob = origDeleteJob;
+    globalThis.rjMusmul.studio.clearFinishedJobs = origClearFinished;
+    globalThis.rjMusmul.studio.deleteBatch = origDeleteBatch;
+    globalThis.rjMusmul.studio.deleteBatchDraft = origDeleteBatchDraft;
   }
 });

@@ -2949,6 +2949,28 @@ export class StudioCoordinator {
     this.store.markFailedSeen();
   }
 
+  deleteJob(jobId: string): { deleted: boolean } {
+    const j = this.store.getJob(jobId);
+    if (!j) return { deleted: false };
+    if (!TERMINAL.has(j.state)) {
+      throw new StudioCommandError('Cannot delete an active job. Cancel it first.', 'state');
+    }
+    const deleted = this.store.deleteJob(jobId);
+    if (deleted) {
+      this.d.emit('job.deleted', { id: jobId, batchId: j.batchId });
+      if (j.batchId) this.emitBatch(j.batchId);
+    }
+    return { deleted };
+  }
+
+  clearFinishedJobs(): { deleted: number } {
+    const deleted = this.store.clearFinishedJobs();
+    if (deleted > 0) {
+      this.d.emit('jobs.cleared', { deleted });
+    }
+    return { deleted };
+  }
+
   getTaskJobRecord(jobId: string): TaskJobRecord | null {
     const j = this.store.getJob(jobId);
     if (!j) return null;
@@ -3336,6 +3358,23 @@ export class StudioCoordinator {
     }
     this.store.deleteBatch(id);
     this.d.emit('batch.deleted', { id });
+  }
+
+  deleteBatch(batchId: string): { deleted: boolean } {
+    const b = this.store.getBatch(batchId);
+    if (!b) return { deleted: false };
+    if (b.state === 'running' || b.state === 'paused') {
+      throw new StudioCommandError(
+        'Cannot delete a running or paused batch. Cancel it first.',
+        'state'
+      );
+    }
+    const deleted = this.store.deleteBatch(batchId);
+    if (deleted) {
+      this.batchDoneNotified.delete(batchId);
+      this.d.emit('batch.deleted', { id: batchId });
+    }
+    return { deleted };
   }
 
   listBatches(): Batch[] {

@@ -1032,3 +1032,360 @@ test('classifyMuseReply safety/region refusals, webp thumb fallback, and unknown
     await h.cleanup();
   }
 });
+
+test('deleteJob removes settled jobs and attempts while preserving library assets and rejecting active jobs', async () => {
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt) => {
+          if (prompt.includes('REFUSE_ME')) {
+            return { text: 'This violates our content policy and cannot be created.', files: [] };
+          }
+          if (prompt.includes('REVIEW_ME')) {
+            return { text: 'Could you clarify the framing?', files: [] };
+          }
+          return {
+            text: 'Generated image',
+            files: [{ name: 'keep-me.png', mime: 'image/png', bytes: makePng(31) }]
+          };
+        }
+      }
+    }
+  });
+  try {
+    // Completed job with asset on disk.
+    const [completedId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Completed scene to delete from queue'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(completedId).job.state === 'completed',
+      4_000,
+      'completed job finishes'
+    );
+    const asset = h.coord.getJobDetail(completedId).assets[0];
+    assert.ok(asset && fs.existsSync(asset.path));
+    assert.ok(h.studioStore.attemptsForJob(completedId).length > 0);
+
+    // Failed job.
+    const [failedId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'REFUSE_ME prompt'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(failedId).job.state === 'failed',
+      4_000,
+      'failed job settles'
+    );
+
+    // Cancelled job.
+    const cancelledRow = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Cancelled prompt',
+      referenceIds: [],
+      accountPref: 'auto',
+      state: 'cancelled',
+      priority: 0,
+      clientRequestId: null,
+      now: Date.now()
+    });
+
+    // Needs review job (not settled -> must reject delete).
+    const [reviewId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'REVIEW_ME prompt'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(reviewId).job.state === 'needs_review',
+      4_000,
+      'review job enters needs_review'
+    );
+
+    // Active queued job (account held by swap lease so it stays queued).
+    const swapLease = h.leases.holdForSwap('acc-1', { label: 'hold-queued' });
+    const [queuedId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Active queued prompt'
+    });
+    assert.equal(h.coord.getJobDetail(queuedId).job.state, 'queued');
+
+    // Active generating job (holdTurns keeps it generating).
+    swapLease.release();
+    const cfg = h.channelFor('acc-1').cfg;
+    cfg.holdTurns = true;
+    const [generatingId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Active generating prompt'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(generatingId).job.state === 'generating',
+      4_000,
+      'generating job reaches generating state'
+    );
+
+    // Seed another queued job while acc-1 is busy at maxConcurrent or insert directly.
+    const queuedDirect = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Direct queued job',
+      referenceIds: [],
+      accountPref: 'auto',
+      state: 'queued',
+      priority: 0,
+      clientRequestId: null,
+      now: Date.now()
+    });
+
+    // Reject active states.
+    assert.throws(() => h.coord.deleteJob(queuedDirect.id), StudioCommandError);
+    assert.throws(() => h.coord.deleteJob(generatingId), StudioCommandError);
+    assert.throws(() => h.coord.deleteJob(reviewId), StudioCommandError);
+
+    // Missing job returns { deleted: false }.
+    assert.deepEqual(h.coord.deleteJob('jb_does_not_exist'), { deleted: false });
+
+    // Delete completed, failed, and cancelled jobs.
+    assert.deepEqual(h.coord.deleteJob(completedId), { deleted: true });
+    assert.deepEqual(h.coord.deleteJob(failedId), { deleted: true });
+    assert.deepEqual(h.coord.deleteJob(cancelledRow.id), { deleted: true });
+
+    // Jobs and attempts are removed.
+    assert.equal(h.studioStore.getJob(completedId), null);
+    assert.equal(h.studioStore.getJob(failedId), null);
+    assert.equal(h.studioStore.getJob(cancelledRow.id), null);
+    assert.equal(h.studioStore.attemptsForJob(completedId).length, 0);
+
+    // Library asset row and disk file remain intact.
+    const keptAsset = h.coord.getAsset(asset.id);
+    assert.ok(keptAsset);
+    assert.equal(keptAsset.path, asset.path);
+    assert.equal(fs.existsSync(asset.path), true);
+    assert.equal(h.coord.queryAssets({}).total, 1);
+
+    // Active jobs remain intact.
+    assert.ok(h.studioStore.getJob(queuedDirect.id));
+    assert.ok(h.studioStore.getJob(generatingId));
+    assert.ok(h.studioStore.getJob(reviewId));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('clearFinishedJobs removes all settled jobs while keeping active jobs and library assets intact', async () => {
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: () => ({
+          text: 'Done',
+          files: [{ name: 'clear-test.png', mime: 'image/png', bytes: makePng(77) }]
+        })
+      }
+    }
+  });
+  try {
+    // Nothing finished yet.
+    assert.deepEqual(h.coord.clearFinishedJobs(), { deleted: 0 });
+
+    // Create 1 completed job with a library asset on disk.
+    const [completedId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Completed job for clearFinishedJobs'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(completedId).job.state === 'completed',
+      4_000,
+      'completed job finishes'
+    );
+    const asset = h.coord.getJobDetail(completedId).assets[0];
+    assert.ok(asset && fs.existsSync(asset.path));
+
+    // Seed 1 failed, 1 cancelled, 1 queued, and 1 needs_review job.
+    const now = Date.now();
+    const failedJob = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Failed settled job',
+      referenceIds: [],
+      accountPref: 'auto',
+      state: 'failed',
+      priority: 0,
+      clientRequestId: null,
+      now
+    });
+    const cancelledJob = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Cancelled settled job',
+      referenceIds: [],
+      accountPref: 'auto',
+      state: 'cancelled',
+      priority: 0,
+      clientRequestId: null,
+      now
+    });
+    const queuedJob = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Queued active job',
+      referenceIds: [],
+      accountPref: 'auto',
+      state: 'queued',
+      priority: 0,
+      clientRequestId: null,
+      now
+    });
+    const reviewJob = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Needs review active job',
+      referenceIds: [],
+      accountPref: 'auto',
+      state: 'needs_review',
+      priority: 0,
+      clientRequestId: null,
+      now
+    });
+
+    const res = h.coord.clearFinishedJobs();
+    assert.deepEqual(res, { deleted: 3 });
+
+    // Settled jobs and their attempts are gone.
+    assert.equal(h.studioStore.getJob(completedId), null);
+    assert.equal(h.studioStore.getJob(failedJob.id), null);
+    assert.equal(h.studioStore.getJob(cancelledJob.id), null);
+    assert.equal(h.studioStore.attemptsForJob(completedId).length, 0);
+
+    // Active jobs remain.
+    assert.ok(h.studioStore.getJob(queuedJob.id));
+    assert.ok(h.studioStore.getJob(reviewJob.id));
+
+    // Library asset record and media file on disk are untouched.
+    const kept = h.coord.getAsset(asset.id);
+    assert.ok(kept);
+    assert.equal(fs.existsSync(kept.path), true);
+    assert.equal(h.coord.queryAssets({}).total, 1);
+
+    // Calling again returns 0.
+    assert.deepEqual(h.coord.clearFinishedJobs(), { deleted: 0 });
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('deleteBatch removes draft and settled batches while preserving library assets and rejecting running or paused batches', async () => {
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt) => ({
+          text: 'Batch asset',
+          files: [{ name: 'batch-out.png', mime: 'image/png', bytes: makePng(prompt.length + 50) }]
+        })
+      }
+    }
+  });
+  try {
+    // Missing batch returns { deleted: false }.
+    assert.deepEqual(h.coord.deleteBatch('bt_missing'), { deleted: false });
+
+    // Draft batch deletes cleanly.
+    const parsedDraft = h.coord.parseBatch('Draft prompt 1\n', {
+      kind: 'image',
+      mode: 'text',
+      repeat: 1
+    });
+    const draft = h.coord.saveBatchDraft({
+      name: 'Draft To Delete',
+      settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: parsedDraft.rows
+    });
+    assert.deepEqual(h.coord.deleteBatch(draft.id), { deleted: true });
+    assert.equal(h.studioStore.getBatch(draft.id), null);
+
+    // Settled completed batch: deletes batch, settled jobs, attempts; detaches and keeps assets + disk files.
+    const parsedDone = h.coord.parseBatch('Batch scene A\nBatch scene B\n', {
+      kind: 'image',
+      mode: 'text',
+      repeat: 1
+    });
+    const doneBatch = h.coord.saveBatchDraft({
+      name: 'Completed Batch',
+      settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: parsedDone.rows
+    });
+    await h.coord.startBatch(doneBatch.id);
+    await waitFor(
+      () => h.studioStore.getBatch(doneBatch.id)?.state === 'completed',
+      4_000,
+      'completed batch finishes'
+    );
+    const batchJobs = h.studioStore.jobsForBatch(doneBatch.id);
+    assert.equal(batchJobs.length, 2);
+    const batchAssets = h.coord.queryAssets({ batchId: doneBatch.id }).items;
+    assert.equal(batchAssets.length, 2);
+    for (const a of batchAssets) {
+      assert.equal(fs.existsSync(a.path), true);
+    }
+
+    assert.deepEqual(h.coord.deleteBatch(doneBatch.id), { deleted: true });
+    assert.equal(h.studioStore.getBatch(doneBatch.id), null);
+    for (const j of batchJobs) {
+      assert.equal(h.studioStore.getJob(j.id), null);
+      assert.equal(h.studioStore.attemptsForJob(j.id).length, 0);
+    }
+    for (const a of batchAssets) {
+      const kept = h.coord.getAsset(a.id);
+      assert.ok(kept, 'asset record must remain in library');
+      assert.equal(kept.batchId, null, 'asset batchId should be detached');
+      assert.equal(fs.existsSync(kept.path), true, 'asset file on disk must remain');
+    }
+    assert.equal(h.coord.queryAssets({}).total, 2);
+
+    // Running and paused batches must be rejected.
+    const cfg = h.channelFor('acc-1').cfg;
+    cfg.holdTurns = true;
+    const parsedRunning = h.coord.parseBatch('Running row 1\nRunning row 2\n', {
+      kind: 'image',
+      mode: 'text',
+      repeat: 1
+    });
+    const runningBatch = h.coord.saveBatchDraft({
+      name: 'Running Batch',
+      settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: parsedRunning.rows
+    });
+    await h.coord.startBatch(runningBatch.id);
+    assert.equal(h.studioStore.getBatch(runningBatch.id)?.state, 'running');
+    assert.throws(() => h.coord.deleteBatch(runningBatch.id), StudioCommandError);
+
+    h.coord.pauseBatch(runningBatch.id);
+    assert.equal(h.studioStore.getBatch(runningBatch.id)?.state, 'paused');
+    assert.throws(() => h.coord.deleteBatch(runningBatch.id), StudioCommandError);
+
+    // After cancelling remaining, batch becomes cancelled and can be deleted cleanly.
+    h.coord.cancelBatchRemaining(runningBatch.id);
+    assert.equal(h.studioStore.getBatch(runningBatch.id)?.state, 'cancelled');
+    assert.deepEqual(h.coord.deleteBatch(runningBatch.id), { deleted: true });
+    assert.equal(h.studioStore.getBatch(runningBatch.id), null);
+  } finally {
+    await h.cleanup();
+  }
+});

@@ -173,6 +173,8 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     resolveReview: (jobId: string, resolution: string) =>
       ipcRenderer.invoke('studio:resolveReview', jobId, resolution),
     markFailedSeen: () => ipcRenderer.invoke('studio:markFailedSeen'),
+    deleteJob: (jobId: string) => ipcRenderer.invoke('studio:deleteJob', jobId),
+    clearFinishedJobs: () => ipcRenderer.invoke('studio:clearFinishedJobs'),
     conversationView: (conversationId: string) =>
       ipcRenderer.invoke('studio:conversationView', conversationId),
     pickReferenceFile: () => ipcRenderer.invoke('studio:pickReferenceFile'),
@@ -191,6 +193,7 @@ contextBridge.exposeInMainWorld('rjMusmul', {
       ipcRenderer.invoke('studio:cancelBatchRemaining', batchId),
     retryBatchFailed: (batchId: string) => ipcRenderer.invoke('studio:retryBatchFailed', batchId),
     deleteBatchDraft: (batchId: string) => ipcRenderer.invoke('studio:deleteBatchDraft', batchId),
+    deleteBatch: (batchId: string) => ipcRenderer.invoke('studio:deleteBatch', batchId),
     listBatches: () => ipcRenderer.invoke('studio:listBatches'),
     batchFromAssets: (assetIds: string[]) => ipcRenderer.invoke('studio:batchFromAssets', assetIds),
     exportBatchCsv: (batchId: string) => ipcRenderer.invoke('studio:exportBatchCsv', batchId),
