@@ -15,6 +15,14 @@ import { ApiController, type ApiConfigPatch } from './api/controller';
 import type { ApiAccountSummary } from './api/service';
 import type { ApiScope } from './api/types';
 import {
+  MuseCodeController,
+  type MuseCodeProviderInput,
+  type MuseCodeProxyConfigPatch,
+  type MuseCodeTestInput
+} from './addons/museCodeProxy';
+import { UsageTracker, type UsageRange } from './addons/usageTracker';
+import { runBoundedTeardown } from './lifecycle/teardown';
+import {
   AutoApproveStore,
   DecisionInbox,
   type AutoApproveConfig,
@@ -131,6 +139,8 @@ const ALLOWED_HOTKEYS: Record<string, string | null> = {
 };
 
 const VALID_ROUTE_MODES = new Set<string>(['global_vpn', 'account_proxy', 'direct']);
+const VALID_USAGE_RANGES = new Set<UsageRange>(['24h', 'today', '7d', '30d', 'all']);
+const VALID_USAGE_SCOPES = new Set<'all' | 'muse' | 'byok'>(['all', 'muse', 'byok']);
 const STUDIO_SOUND_ENABLED_KEY = 'studio_sound_enabled';
 
 protocol.registerSchemesAsPrivileged([
@@ -217,6 +227,8 @@ let studioStore: StudioStore | null = null;
 let studioMedia: StudioMediaStore | null = null;
 let studioCoordinator: StudioCoordinator | null = null;
 let apiController: ApiController | null = null;
+let usageTracker: UsageTracker | null = null;
+let museCodeController: MuseCodeController | null = null;
 let workforceTimer: ReturnType<typeof setInterval> | null = null;
 const jobChangedListeners = new Set<(jobId: string) => void>();
 let overlayOpen = false;
@@ -443,7 +455,9 @@ function emitToRenderer(
     | 'rjmm:deckChanged'
     | 'rjmm:workforceChanged'
     | 'rjmm:studioChanged'
-    | 'rjmm:apiChanged',
+    | 'rjmm:apiChanged'
+    | 'rjmm:museCodeChanged'
+    | 'rjmm:usageChanged',
   payload: unknown
 ): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -524,10 +538,13 @@ async function stopWorkforceServices(): Promise<void> {
   }
   jobChangedListeners.clear();
   const api = apiController;
+  const museCode = museCodeController;
   const sc = studioCoordinator;
   const empSvc = employeeService;
   const taskSvc = taskService;
   apiController = null;
+  museCodeController = null;
+  usageTracker = null;
   studioCoordinator = null;
   studioStore = null;
   studioMedia = null;
@@ -538,6 +555,7 @@ async function stopWorkforceServices(): Promise<void> {
   empSvc?.stop();
   await Promise.allSettled([
     api ? api.stop() : Promise.resolve(),
+    museCode ? museCode.stop() : Promise.resolve(),
     sc ? sc.stop() : Promise.resolve(),
     empSvc ? empSvc.idle() : Promise.resolve()
   ]);
@@ -685,6 +703,9 @@ async function initWorkforceServices(): Promise<void> {
   });
   employeeService.recover();
   taskService.recover();
+  usageTracker = new UsageTracker(database, {
+    onChange: () => emitToRenderer('rjmm:usageChanged', usageTracker?.getSummary('7d') ?? null)
+  });
   if (vault) {
     apiController = new ApiController({
       db: database,
@@ -710,6 +731,14 @@ async function initWorkforceServices(): Promise<void> {
       }
     });
     await apiController.init();
+
+    museCodeController = new MuseCodeController({
+      db: database,
+      vault,
+      usage: usageTracker,
+      onChange: (status) => emitToRenderer('rjmm:museCodeChanged', status)
+    });
+    await museCodeController.init();
   }
   workforceTimer = setInterval(() => {
     employeeService?.tick();
@@ -2647,6 +2676,61 @@ function registerIpcHandlers(): void {
     return apiController.retryTunnel();
   });
 
+  // Muse Code hot-switch proxy and provider presets
+  ipcMain.handle('museCode:getStatus', () => museCodeController?.getStatus() ?? null);
+  ipcMain.handle('museCode:listPresets', () => museCodeController?.listPresets() ?? []);
+  ipcMain.handle('museCode:listProviders', () =>
+    museCodeController ? museCodeController.listProviders() : []
+  );
+  ipcMain.handle('museCode:saveProvider', (_event, input: MuseCodeProviderInput) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.saveProvider(input);
+  });
+  ipcMain.handle('museCode:deleteProvider', (_event, id: string) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.deleteProvider(id);
+  });
+  ipcMain.handle('museCode:applyProvider', (_event, providerId: string | null) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.applyProvider(providerId ?? null);
+  });
+  ipcMain.handle('museCode:restoreBackup', () => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.restoreBackup();
+  });
+  ipcMain.handle('museCode:testProvider', (_event, input: MuseCodeTestInput) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.testProvider(input ?? {});
+  });
+  ipcMain.handle('museCode:updateProxyConfig', (_event, patch: MuseCodeProxyConfigPatch) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.updateProxyConfig(patch ?? {});
+  });
+
+  // Usage analytics ledger
+  ipcMain.handle('usage:getSummary', (_event, range?: UsageRange) => {
+    if (!usageTracker) return null;
+    const validRange = range && VALID_USAGE_RANGES.has(range) ? range : '7d';
+    return usageTracker.getSummary(validRange);
+  });
+  ipcMain.handle('usage:getLedger', () => usageTracker?.snapshot() ?? null);
+  ipcMain.handle('usage:exportCsv', (_event, range?: UsageRange) => {
+    if (!usageTracker) throw new Error('Usage tracker is not ready.');
+    const validRange = range && VALID_USAGE_RANGES.has(range) ? range : '30d';
+    return usageTracker.exportCsv(validRange);
+  });
+  ipcMain.handle('usage:exportJson', (_event, range?: UsageRange) => {
+    if (!usageTracker) throw new Error('Usage tracker is not ready.');
+    const validRange = range && VALID_USAGE_RANGES.has(range) ? range : '30d';
+    return usageTracker.exportJson(validRange);
+  });
+  ipcMain.handle('usage:reset', (_event, scope?: 'all' | 'muse' | 'byok') => {
+    if (!usageTracker) throw new Error('Usage tracker is not ready.');
+    const validScope = scope && VALID_USAGE_SCOPES.has(scope) ? scope : 'all';
+    usageTracker.reset(validScope);
+    return { ok: true };
+  });
+
   // Encrypted backup export / import
   ipcMain.handle(
     'backup:export',
@@ -2972,6 +3056,20 @@ app.whenReady().then(async () => {
             'UPDATE accounts SET weekly_used_pct=?, additional_millions=?, updated_at=? WHERE id=?'
           )
           .run(usage.weeklyUsedPct, usage.additionalMillions, nowSecs, accountId);
+        if (usageTracker && typeof usage.weeklyUsedPct === 'number') {
+          try {
+            const accRow = database
+              .prepare('SELECT name FROM accounts WHERE id=?')
+              .get(accountId) as { name?: string } | undefined;
+            usageTracker.recordMuseQuota(
+              accountId,
+              accRow?.name || accountId,
+              usage.weeklyUsedPct
+            );
+          } catch {
+            // Keep live radar telemetry resilient to transient usage DB errors.
+          }
+        }
       }
       emitDeckChanged('radar');
     },
@@ -3082,21 +3180,48 @@ app.on('before-quit', (event) => {
   const router = hybridRouter;
   hybridRouter = null;
   void (async () => {
-    await stopWorkforceServices();
-    accountLeases?.abortAll('app-quit');
-    gatewayManager?.disposeAll();
-    deckManager?.disposeAll();
-    boundsController?.detachAll();
-    if (router) {
-      await router.shutdown().catch(() => undefined);
-    }
-    if (database) {
-      try {
-        database.close();
-      } catch {
-        // Ignore close error on shutdown.
+    const results = await runBoundedTeardown(
+      [
+        {
+          name: 'stopWorkforceServices',
+          run: () => stopWorkforceServices()
+        },
+        {
+          name: 'disposeViewsAndGateways',
+          run: () => {
+            accountLeases?.abortAll('app-quit');
+            gatewayManager?.disposeAll();
+            deckManager?.disposeAll();
+            boundsController?.detachAll();
+          }
+        },
+        {
+          name: 'routerShutdown',
+          run: async () => {
+            if (router) {
+              await router.shutdown();
+            }
+          }
+        },
+        {
+          name: 'closeDatabase',
+          run: () => {
+            const dbToClose = database;
+            database = null;
+            if (dbToClose) {
+              dbToClose.close();
+            }
+          }
+        }
+      ],
+      2500
+    );
+    for (const res of results) {
+      if (!res.ok) {
+        console.error(
+          `[teardown:${res.name}] ${res.timedOut ? 'timed out' : 'failed'} (${res.durationMs}ms): ${res.error ?? 'unknown error'}`
+        );
       }
-      database = null;
     }
     app.quit();
   })();

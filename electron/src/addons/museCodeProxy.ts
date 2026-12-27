@@ -1,0 +1,1501 @@
+// Local loopback hot-switch HTTP proxy for Muse Code CLI (:18421/v1) and its controller.
+// Pure TypeScript / Node built-ins only; English-only; zero native emoji.
+
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import http from 'node:http';
+import type net from 'node:net';
+import type { SqliteDatabase } from '../storage/db';
+import type { AsyncVault } from '../storage/vault';
+import {
+  MUSE_CODE_PRESETS,
+  applyProviderAt,
+  isMuseCodeAuthMode,
+  isMuseCodePresetKind,
+  maskApiKey,
+  normalizeBaseUrl,
+  readStatusAt,
+  restoreBackupAt,
+  settingsFilePath,
+  testProvider as runTestProvider,
+  validateHttpBaseUrl,
+  type MuseCodeAuthMode,
+  type MuseCodePreset,
+  type MuseCodePresetKind,
+  type MuseCodeProviderRecord,
+  type MuseCodeProviderSecret,
+  type MuseCodeProxyStatus,
+  type MuseCodeStatus,
+  type MuseCodeTestResult
+} from './museCodeConfig';
+import { estimateTokens, type ExternalApiUsage, type UsageTracker } from './usageTracker';
+
+export const MUSE_CODE_PROXY_DEFAULT_PORT = 18421;
+export const MUSE_CODE_PROXY_MIN_PORT = 1024;
+export const MUSE_CODE_PROXY_MAX_PORT = 65535;
+export const MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024;
+export const MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const MAX_SSE_ESTIMATE_BYTES = 256 * 1024;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 300_000;
+
+export const MUSE_CODE_SETTING_KEYS = {
+  proxyEnabled: 'muse_code_proxy_enabled',
+  proxyPort: 'muse_code_proxy_port',
+  proxyAuthEnabled: 'muse_code_proxy_auth_enabled',
+  activeProviderId: 'muse_code_active_provider_id'
+} as const;
+
+export const MUSE_CODE_VAULT_KEYS = {
+  keyPrefix: 'muse_code_key:',
+  proxyToken: 'muse_code_proxy_token'
+} as const;
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'host',
+  'authorization',
+  'content-length',
+  'connection',
+  'transfer-encoding',
+  'accept-encoding',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'upgrade'
+]);
+
+export interface MuseCodeProxyServerOptions {
+  onChange?: () => void;
+  fetchImpl?: typeof fetch;
+  upstreamTimeoutMs?: number;
+}
+
+export interface MuseCodeVaultLike {
+  get(ref: string): Promise<string | null> | string | null;
+  set(ref: string, value: string): Promise<void> | void;
+  delete(ref: string): Promise<void> | void;
+}
+
+export interface MuseCodeProviderInput {
+  id?: string;
+  name: string;
+  preset?: MuseCodePresetKind;
+  baseUrl: string;
+  model?: string;
+  authMode?: MuseCodeAuthMode;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  lastLatencyMs?: number | null;
+  availableModels?: string[];
+}
+
+export interface MuseCodeTestInput {
+  providerId?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  authMode?: MuseCodeAuthMode;
+  timeoutMs?: number;
+}
+
+export interface MuseCodeProxyConfigPatch {
+  enabled?: boolean;
+  port?: number;
+  requireLocalAuth?: boolean;
+  rotateToken?: boolean;
+}
+
+export interface MuseCodeControllerOptions {
+  db: SqliteDatabase;
+  vault: AsyncVault | MuseCodeVaultLike;
+  usage: UsageTracker;
+  settingsPath?: string;
+  onChange?: (status: MuseCodeStatus) => void;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+interface ProviderDbRow {
+  id: string;
+  name: string;
+  preset: string;
+  base_url: string;
+  model: string;
+  auth_mode: string;
+  last_latency_ms: number | null;
+  available_models: string;
+  created_at: number;
+  updated_at: number;
+}
+
+function isAllowedLoopbackHost(hostHeader: string | undefined): boolean {
+  if (hostHeader === undefined) {
+    return true;
+  }
+  const raw = hostHeader.trim().toLowerCase();
+  if (!raw) {
+    return true;
+  }
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx === -1) return false;
+    const hostOnly = raw.slice(1, closeIdx);
+    const rest = raw.slice(closeIdx + 1);
+    if (rest && !/^:\d{1,5}$/.test(rest)) {
+      return false;
+    }
+    return hostOnly === '::1';
+  }
+  const parts = raw.split(':');
+  if (parts.length > 2) {
+    return false;
+  }
+  if (parts.length === 2 && !/^\d{1,5}$/.test(parts[1])) {
+    return false;
+  }
+  return parts[0] === '127.0.0.1' || parts[0] === 'localhost';
+}
+
+function verifyBearerToken(authHeader: string | undefined, expectedToken: string): boolean {
+  if (!authHeader || !expectedToken) {
+    return false;
+  }
+  if (!authHeader.toLowerCase().startsWith('bearer ')) {
+    return false;
+  }
+  const candidate = authHeader.slice(7).trim();
+  if (!candidate) {
+    return false;
+  }
+  const a = createHash('sha256').update(candidate, 'utf8').digest();
+  const b = createHash('sha256').update(expectedToken, 'utf8').digest();
+  return timingSafeEqual(a, b);
+}
+
+function resolveUpstreamUrl(baseUrl: string, reqPath: string): string | null {
+  const cleanBase = normalizeBaseUrl(baseUrl);
+  if (!cleanBase) {
+    return null;
+  }
+  let sub: string;
+  if (reqPath.startsWith('/v1/')) {
+    sub = `/${reqPath.slice(4)}`;
+  } else if (reqPath === '/v1') {
+    sub = '';
+  } else if (reqPath.startsWith('/v1?')) {
+    sub = reqPath.slice(3);
+  } else {
+    sub = reqPath;
+  }
+  if (!sub) {
+    return cleanBase;
+  }
+  if (sub.startsWith('/') || sub.startsWith('?')) {
+    return `${cleanBase}${sub}`;
+  }
+  return `${cleanBase}/${sub}`;
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const part of content) {
+      if (typeof part === 'string') {
+        parts.push(part);
+      } else if (part && typeof part === 'object' && !Array.isArray(part)) {
+        const text = (part as { text?: unknown }).text;
+        if (typeof text === 'string') {
+          parts.push(text);
+        }
+      }
+    }
+    return parts.join('\n');
+  }
+  return '';
+}
+
+function extractEstimatedInputText(json: Record<string, unknown>): string {
+  const chunks: string[] = [];
+  if (Array.isArray(json.messages)) {
+    for (const msg of json.messages) {
+      if (msg && typeof msg === 'object' && !Array.isArray(msg)) {
+        const text = extractTextFromContent((msg as { content?: unknown }).content);
+        if (text) {
+          chunks.push(text);
+        }
+      }
+    }
+  } else if (typeof json.input === 'string') {
+    chunks.push(json.input);
+  } else if (Array.isArray(json.input)) {
+    for (const item of json.input) {
+      if (typeof item === 'string') {
+        chunks.push(item);
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const text = extractTextFromContent((item as { content?: unknown }).content);
+        if (text) {
+          chunks.push(text);
+        }
+      }
+    }
+  } else if (typeof json.prompt === 'string') {
+    chunks.push(json.prompt);
+  }
+  return chunks.join('\n');
+}
+
+function extractUsageObject(
+  usageObj: unknown
+): { inputTokens: number; outputTokens: number; totalTokens: number } | null {
+  if (!usageObj || typeof usageObj !== 'object' || Array.isArray(usageObj)) {
+    return null;
+  }
+  const u = usageObj as Record<string, unknown>;
+  const rawIn = u.prompt_tokens ?? u.input_tokens;
+  const rawOut = u.completion_tokens ?? u.output_tokens;
+  const rawTot = u.total_tokens;
+  const inputTokens = typeof rawIn === 'number' && Number.isFinite(rawIn) && rawIn > 0 ? Math.trunc(rawIn) : 0;
+  const outputTokens = typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut > 0 ? Math.trunc(rawOut) : 0;
+  const totalCandidate =
+    typeof rawTot === 'number' && Number.isFinite(rawTot) && rawTot > 0
+      ? Math.trunc(rawTot)
+      : inputTokens + outputTokens;
+  const totalTokens = Math.max(totalCandidate, inputTokens + outputTokens);
+  if (inputTokens === 0 && outputTokens === 0 && totalTokens === 0) {
+    return null;
+  }
+  return { inputTokens, outputTokens, totalTokens };
+}
+
+function extractChoiceContent(val: Record<string, unknown>, isDelta: boolean): string {
+  const choices = val.choices;
+  if (Array.isArray(choices) && choices.length > 0) {
+    const first = choices[0];
+    if (first && typeof first === 'object' && !Array.isArray(first)) {
+      const fObj = first as Record<string, unknown>;
+      if (isDelta) {
+        const delta = fObj.delta;
+        if (delta && typeof delta === 'object' && !Array.isArray(delta)) {
+          const c = (delta as { content?: unknown }).content;
+          if (typeof c === 'string') return c;
+        }
+      } else {
+        const msg = fObj.message;
+        if (msg && typeof msg === 'object' && !Array.isArray(msg)) {
+          const c = (msg as { content?: unknown }).content;
+          if (typeof c === 'string') return c;
+        }
+        if (typeof fObj.text === 'string') {
+          return fObj.text;
+        }
+      }
+    }
+  }
+  if (!isDelta && typeof val.output_text === 'string') {
+    return val.output_text;
+  }
+  return '';
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+    Connection: 'close'
+  });
+  res.end(body);
+}
+
+function sendJsonError(res: http.ServerResponse, status: number, message: string): void {
+  sendJson(res, status, {
+    error: {
+      message,
+      type: 'rj_musmul_proxy_error'
+    }
+  });
+}
+
+function validateProxyPort(port: number): number {
+  if (
+    typeof port !== 'number' ||
+    !Number.isInteger(port) ||
+    (port !== 0 && (port < MUSE_CODE_PROXY_MIN_PORT || port > MUSE_CODE_PROXY_MAX_PORT))
+  ) {
+    throw new Error(
+      `Proxy port must be 0 or an integer between ${MUSE_CODE_PROXY_MIN_PORT} and ${MUSE_CODE_PROXY_MAX_PORT}.`
+    );
+  }
+  return port;
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Request body exceeds the 16 MiB limit.');
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+async function readBoundedRequestBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const clHeader = req.headers['content-length'];
+  if (clHeader !== undefined) {
+    const declared = Number(Array.isArray(clHeader) ? clHeader[0] : clHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume();
+      throw new PayloadTooLargeError();
+    }
+  }
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        req.pause();
+        reject(new PayloadTooLargeError());
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total));
+    });
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+
+    req.on('aborted', () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('Client request aborted.'));
+    });
+  });
+}
+
+// ------------------------------------------------------------------ MuseCodeProxyServer
+
+export class MuseCodeProxyServer {
+  private server: http.Server | null = null;
+  private readonly sockets = new Set<net.Socket>();
+  private enabled = false;
+  private running = false;
+  private port = MUSE_CODE_PROXY_DEFAULT_PORT;
+  private activeProvider: MuseCodeProviderSecret | null = null;
+  private localBearerToken: string | null = null;
+  private requestsHandled = 0;
+  private lastError: string | null = null;
+  private readonly fetchImpl: typeof fetch;
+  private readonly upstreamTimeoutMs: number;
+  private readonly onChange?: () => void;
+
+  constructor(
+    private readonly usage: UsageTracker,
+    opts: MuseCodeProxyServerOptions = {}
+  ) {
+    this.onChange = opts.onChange;
+    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+    this.upstreamTimeoutMs = opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+  }
+
+  setActiveProvider(provider: MuseCodeProviderSecret | null): void {
+    this.activeProvider = provider ? { ...provider } : null;
+    this.onChange?.();
+  }
+
+  setLocalBearerToken(token: string | null): void {
+    const cleaned = token ? token.trim() : '';
+    this.localBearerToken = cleaned.length > 0 ? cleaned : null;
+    this.onChange?.();
+  }
+
+  status(): MuseCodeProxyStatus {
+    return {
+      enabled: this.enabled,
+      running: this.running,
+      port: this.port,
+      baseUrl: `http://127.0.0.1:${this.port}/v1`,
+      requireLocalAuth: this.localBearerToken !== null,
+      hasLocalToken: this.localBearerToken !== null,
+      activeProviderId: this.activeProvider?.id ?? null,
+      activeProviderName: this.activeProvider?.name ?? null,
+      activeModel: this.activeProvider?.model.trim() || null,
+      requestsHandled: this.requestsHandled,
+      lastError: this.lastError
+    };
+  }
+
+  async start(port?: number): Promise<number> {
+    const targetPort = port !== undefined ? validateProxyPort(port) : this.port;
+    if (this.server && this.running && targetPort !== 0 && this.port === targetPort) {
+      this.enabled = true;
+      return this.port;
+    }
+
+    if (this.server) {
+      await this.stop();
+    }
+
+    const srv = http.createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+
+    srv.on('connection', (socket: net.Socket) => {
+      this.sockets.add(socket);
+      socket.on('close', () => {
+        this.sockets.delete(socket);
+      });
+    });
+
+    this.server = srv;
+    this.enabled = true;
+
+    try {
+      const actualPort = await new Promise<number>((resolve, reject) => {
+        const onError = (err: Error) => {
+          srv.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          srv.off('error', onError);
+          const addr = srv.address();
+          if (addr && typeof addr === 'object') {
+            resolve(addr.port);
+          } else {
+            resolve(targetPort);
+          }
+        };
+        srv.once('error', onError);
+        srv.once('listening', onListening);
+        srv.listen(targetPort, '127.0.0.1');
+      });
+
+      this.port = actualPort;
+      this.running = true;
+      this.lastError = null;
+      this.onChange?.();
+      return actualPort;
+    } catch (err) {
+      this.server = null;
+      this.running = false;
+      this.enabled = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastError = `Failed to bind 127.0.0.1:${targetPort}: ${msg}`;
+      this.destroySockets();
+      try {
+        srv.close();
+      } catch {
+        // Ignore close errors after failed bind.
+      }
+      this.onChange?.();
+      throw err;
+    }
+  }
+
+  async stop(): Promise<void> {
+    const srv = this.server;
+    this.server = null;
+    this.enabled = false;
+    this.running = false;
+    this.destroySockets();
+
+    if (!srv) {
+      this.onChange?.();
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      try {
+        srv.close(() => resolve());
+        if (typeof srv.closeAllConnections === 'function') {
+          srv.closeAllConnections();
+        }
+      } catch {
+        resolve();
+      }
+    });
+    this.onChange?.();
+  }
+
+  private destroySockets(): void {
+    for (const socket of this.sockets) {
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore socket destroy errors during teardown.
+      }
+    }
+    this.sockets.clear();
+  }
+
+  private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    try {
+      // 1. Reject cross-origin browser requests (no CORS headers ever).
+      if (req.headers.origin !== undefined) {
+        sendJsonError(res, 403, 'Forbidden: cross-origin requests are not allowed.');
+        return;
+      }
+
+      // 2. Reject non-loopback Host headers (DNS rebinding guard).
+      const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+      if (!isAllowedLoopbackHost(hostHeader)) {
+        sendJsonError(res, 403, 'Forbidden: loopback host required.');
+        return;
+      }
+
+      const method = (req.method || 'GET').toUpperCase();
+      const reqPath = req.url || '/';
+      const pathname = reqPath.split('?')[0];
+
+      // 3. Health endpoints (bypass optional local auth).
+      if (method === 'GET' && (pathname === '/health' || pathname === '/v1/health')) {
+        sendJson(res, 200, { ok: true, service: 'rj-musmul-muse-code-proxy' });
+        return;
+      }
+
+      // 4. Optional local bearer token check (R-04).
+      const requiredToken = this.localBearerToken;
+      if (requiredToken !== null) {
+        const authHeader = Array.isArray(req.headers.authorization)
+          ? req.headers.authorization[0]
+          : req.headers.authorization;
+        if (!verifyBearerToken(authHeader, requiredToken)) {
+          sendJsonError(res, 401, 'Unauthorized: valid local proxy bearer token required.');
+          return;
+        }
+      }
+
+      // 5. Active provider check.
+      const provider = this.activeProvider;
+      if (!provider) {
+        sendJsonError(
+          res,
+          503,
+          'No active Muse Code provider selected. Enable a provider before sending requests.'
+        );
+        return;
+      }
+
+      const targetUrl = resolveUpstreamUrl(provider.baseUrl, reqPath);
+      if (!targetUrl) {
+        sendJsonError(res, 500, 'Active provider has an invalid base URL.');
+        return;
+      }
+
+      // 6. Read request body with 16 MiB cap.
+      let originalBody: Buffer;
+      try {
+        originalBody = await readBoundedRequestBody(req, MAX_PROXY_BODY_BYTES);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJsonError(res, 413, err.message);
+          return;
+        }
+        sendJsonError(res, 400, 'Failed to read request body.');
+        return;
+      }
+
+      const isChatOrComp =
+        method === 'POST' &&
+        (pathname.includes('/chat/completions') ||
+          pathname.includes('/responses') ||
+          pathname.includes('/completions'));
+
+      let requestedModel = provider.model.trim();
+      let isStream = false;
+      let injectedStreamOptions = false;
+      let bodyToSend = originalBody;
+      let estInputText = '';
+
+      if (isChatOrComp && originalBody.length > 0) {
+        try {
+          const parsed = JSON.parse(originalBody.toString('utf8')) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const json = parsed as Record<string, unknown>;
+            let modified = false;
+            if (typeof json.model === 'string' && json.model.trim()) {
+              requestedModel = json.model.trim();
+            } else if (provider.model.trim()) {
+              json.model = provider.model.trim();
+              requestedModel = provider.model.trim();
+              modified = true;
+            }
+            isStream = json.stream === true;
+            estInputText = extractEstimatedInputText(json);
+            if (
+              isStream &&
+              pathname.includes('/chat/completions') &&
+              json.stream_options === undefined
+            ) {
+              json.stream_options = { include_usage: true };
+              injectedStreamOptions = true;
+              modified = true;
+            }
+            if (modified) {
+              bodyToSend = Buffer.from(JSON.stringify(json), 'utf8');
+            }
+          }
+        } catch {
+          // Forward non-JSON payloads verbatim.
+        }
+      }
+
+      // 7. Build sanitized upstream headers (never forward local bearer token).
+      const buildHeaders = (): Record<string, string> => {
+        const out: Record<string, string> = {};
+        for (const [rawKey, rawVal] of Object.entries(req.headers)) {
+          const key = rawKey.toLowerCase();
+          if (HOP_BY_HOP_HEADERS.has(key) || rawVal === undefined) {
+            continue;
+          }
+          out[key] = Array.isArray(rawVal) ? rawVal.join(', ') : rawVal;
+        }
+        out['accept-encoding'] = 'identity';
+        if (provider.authMode !== 'none') {
+          const upstreamKey = provider.apiKey.trim();
+          if (upstreamKey) {
+            out.authorization = `Bearer ${upstreamKey}`;
+          } else if (requiredToken === null) {
+            // Only pass through client authorization if local proxy auth is NOT active.
+            const incAuth = Array.isArray(req.headers.authorization)
+              ? req.headers.authorization[0]
+              : req.headers.authorization;
+            if (incAuth && incAuth.trim()) {
+              out.authorization = incAuth.trim();
+            }
+          }
+        }
+        return out;
+      };
+
+      const sendUpstream = async (bodyBuf: Buffer): Promise<Response> => {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), this.upstreamTimeoutMs);
+        timer.unref?.();
+        const onClientClose = () => {
+          if (!res.writableEnded) {
+            ac.abort();
+          }
+        };
+        res.once('close', onClientClose);
+        try {
+          const init: RequestInit = {
+            method,
+            headers: buildHeaders(),
+            signal: ac.signal
+          };
+          if (method !== 'GET' && method !== 'HEAD' && bodyBuf.length > 0) {
+            init.body = new Uint8Array(bodyBuf);
+          }
+          return await this.fetchImpl(targetUrl, init);
+        } finally {
+          clearTimeout(timer);
+          res.off('close', onClientClose);
+        }
+      };
+
+      let upstreamResp: Response;
+      try {
+        upstreamResp = await sendUpstream(bodyToSend);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.lastError = `Upstream request failed: ${msg}`;
+        this.onChange?.();
+        sendJsonError(res, 502, this.lastError);
+        return;
+      }
+
+      // 8. Automatic single retry if upstream rejects injected stream_options with 400.
+      if (upstreamResp.status === 400 && injectedStreamOptions) {
+        const errText = await upstreamResp.text().catch(() => '');
+        if (errText.toLowerCase().includes('stream_options')) {
+          try {
+            upstreamResp = await sendUpstream(originalBody);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.lastError = `Upstream retry failed: ${msg}`;
+            this.onChange?.();
+            sendJsonError(res, 502, this.lastError);
+            return;
+          }
+        } else {
+          const ct400 = upstreamResp.headers.get('content-type') || 'application/json';
+          const raw400 = Buffer.from(errText, 'utf8');
+          res.writeHead(400, {
+            'Content-Type': ct400,
+            'Content-Length': String(raw400.length),
+            Connection: 'close'
+          });
+          res.end(raw400);
+          return;
+        }
+      }
+
+      const statusCode = upstreamResp.status;
+      const contentType =
+        upstreamResp.headers.get('content-type') ||
+        (isStream ? 'text/event-stream' : 'application/json');
+      const isSse = contentType.toLowerCase().includes('event-stream');
+
+      if (isSse) {
+        await this.forwardSseResponse(
+          res,
+          upstreamResp,
+          statusCode,
+          contentType,
+          provider,
+          requestedModel,
+          estInputText,
+          isChatOrComp
+        );
+      } else {
+        await this.forwardBufferedResponse(
+          res,
+          upstreamResp,
+          statusCode,
+          contentType,
+          provider,
+          requestedModel,
+          estInputText,
+          isChatOrComp
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastError = `Proxy internal error: ${msg}`;
+      if (!res.headersSent) {
+        sendJsonError(res, 500, this.lastError);
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    }
+  }
+
+  private async forwardSseResponse(
+    res: http.ServerResponse,
+    upstreamResp: Response,
+    statusCode: number,
+    contentType: string,
+    provider: MuseCodeProviderSecret,
+    requestedModel: string,
+    estInputText: string,
+    isChatOrComp: boolean
+  ): Promise<void> {
+    res.writeHead(statusCode, {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-cache',
+      Connection: 'close'
+    });
+
+    let exactIn = 0;
+    let exactOut = 0;
+    let exactTot = 0;
+    let sawExact = false;
+    let outText = '';
+    let resolvedModel = requestedModel;
+    let lineBuf = '';
+    let lineBufOverflowed = false;
+    const decoder = new TextDecoder('utf-8');
+
+    const processLine = (rawLine: string): void => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      try {
+        const parsed = JSON.parse(payload) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        const val = parsed as Record<string, unknown>;
+        if (typeof val.model === 'string' && val.model.trim()) {
+          resolvedModel = val.model.trim();
+        }
+        const usage = extractUsageObject(val.usage);
+        if (usage) {
+          exactIn = usage.inputTokens;
+          exactOut = usage.outputTokens;
+          exactTot = usage.totalTokens;
+          sawExact = true;
+        }
+        const delta = extractChoiceContent(val, true);
+        if (delta && outText.length < MAX_SSE_ESTIMATE_BYTES) {
+          const remaining = MAX_SSE_ESTIMATE_BYTES - outText.length;
+          outText += delta.length <= remaining ? delta : delta.slice(0, remaining);
+        }
+      } catch {
+        // Ignore partial or non-JSON SSE data lines.
+      }
+    };
+
+    const feedText = (text: string): void => {
+      if (!text) return;
+      let start = 0;
+      for (;;) {
+        const nl = text.indexOf('\n', start);
+        if (nl === -1) {
+          const tail = text.slice(start);
+          if (!lineBufOverflowed) {
+            if (lineBuf.length + tail.length <= MAX_SSE_ESTIMATE_BYTES) {
+              lineBuf += tail;
+            } else {
+              lineBuf = '';
+              lineBufOverflowed = true;
+            }
+          }
+          break;
+        }
+        const seg = text.slice(start, nl);
+        if (!lineBufOverflowed) {
+          processLine(lineBuf + seg);
+        }
+        lineBuf = '';
+        lineBufOverflowed = false;
+        start = nl + 1;
+      }
+    };
+
+    const bodyStream = upstreamResp.body;
+    if (bodyStream) {
+      const reader = bodyStream.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+          }
+          feedText(decoder.decode(value, { stream: true }));
+        }
+        feedText(decoder.decode());
+        if (!lineBufOverflowed && lineBuf.trim()) {
+          processLine(lineBuf);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.lastError = `Upstream stream interrupted: ${msg}`;
+        this.onChange?.();
+        if (!res.destroyed) {
+          res.destroy();
+        }
+        return;
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors.
+        }
+      }
+    }
+
+    if (!res.destroyed && !res.writableEnded) {
+      res.end();
+    }
+
+    if (statusCode >= 200 && statusCode <= 299 && isChatOrComp) {
+      const recUsage: ExternalApiUsage = sawExact
+        ? {
+            inputTokens: exactIn,
+            outputTokens: exactOut,
+            totalTokens: exactTot,
+            exact: true
+          }
+        : (() => {
+            const inputTokens = estimateTokens(estInputText);
+            const outputTokens = estimateTokens(outText);
+            return {
+              inputTokens,
+              outputTokens,
+              totalTokens: inputTokens + outputTokens,
+              exact: false
+            };
+          })();
+
+      this.requestsHandled += 1;
+      this.lastError = null;
+      this.usage.recordByok(
+        'muse_code',
+        provider.id,
+        provider.name,
+        resolvedModel || 'default',
+        recUsage
+      );
+      this.onChange?.();
+    }
+  }
+
+  private async forwardBufferedResponse(
+    res: http.ServerResponse,
+    upstreamResp: Response,
+    statusCode: number,
+    contentType: string,
+    provider: MuseCodeProviderSecret,
+    requestedModel: string,
+    estInputText: string,
+    isChatOrComp: boolean
+  ): Promise<void> {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+
+    if (upstreamResp.body) {
+      const reader = upstreamResp.body.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_PROXY_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            this.lastError = 'Upstream response exceeds the 16 MiB limit.';
+            this.onChange?.();
+            sendJsonError(res, 502, this.lastError);
+            return;
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.lastError = `Failed to read upstream response: ${msg}`;
+        this.onChange?.();
+        sendJsonError(res, 502, this.lastError);
+        return;
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors.
+        }
+      }
+    }
+
+    const body = chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, totalBytes);
+    res.writeHead(statusCode, {
+      'Content-Type': contentType,
+      'Content-Length': String(body.length),
+      Connection: 'close'
+    });
+    res.end(body);
+
+    if (statusCode >= 200 && statusCode <= 299 && isChatOrComp) {
+      try {
+        const parsed = JSON.parse(body.toString('utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const val = parsed as Record<string, unknown>;
+          const resolvedModel =
+            typeof val.model === 'string' && val.model.trim()
+              ? val.model.trim()
+              : requestedModel || 'default';
+          const exact = extractUsageObject(val.usage);
+          const recUsage: ExternalApiUsage = exact
+            ? {
+                inputTokens: exact.inputTokens,
+                outputTokens: exact.outputTokens,
+                totalTokens: exact.totalTokens,
+                exact: true
+              }
+            : (() => {
+                const outContent = extractChoiceContent(val, false);
+                const inputTokens = estimateTokens(estInputText);
+                const outputTokens = estimateTokens(outContent);
+                return {
+                  inputTokens,
+                  outputTokens,
+                  totalTokens: inputTokens + outputTokens,
+                  exact: false
+                };
+              })();
+
+          this.requestsHandled += 1;
+          this.lastError = null;
+          this.usage.recordByok('muse_code', provider.id, provider.name, resolvedModel, recUsage);
+          this.onChange?.();
+        }
+      } catch {
+        // Non-JSON response: skip usage accounting.
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------------ MuseCodeController
+
+export class MuseCodeController {
+  readonly proxy: MuseCodeProxyServer;
+  private readonly settingsPath: string;
+  private readonly now: () => number;
+  private readonly keyMetaCache = new Map<
+    string,
+    { hasApiKey: boolean; maskedApiKey: string | null }
+  >();
+  private stopped = false;
+
+  constructor(private readonly opts: MuseCodeControllerOptions) {
+    this.settingsPath = opts.settingsPath ?? settingsFilePath();
+    this.now = opts.now ?? Date.now;
+    this.proxy = new MuseCodeProxyServer(opts.usage, {
+      fetchImpl: opts.fetchImpl,
+      onChange: () => this.emitChange()
+    });
+  }
+
+  private getSetting(key: string, fallback: string): string {
+    const row = this.opts.db.prepare('SELECT value FROM settings WHERE key=?').get(key) as
+      | { value?: string }
+      | undefined;
+    return row?.value ?? fallback;
+  }
+
+  private setSetting(key: string, value: string): void {
+    this.opts.db
+      .prepare(
+        'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+      )
+      .run(key, value);
+  }
+
+  private keyVaultRef(providerId: string): string {
+    return `${MUSE_CODE_VAULT_KEYS.keyPrefix}${providerId}`;
+  }
+
+  private async safeVaultGet(ref: string): Promise<string | null> {
+    try {
+      return await this.opts.vault.get(ref);
+    } catch {
+      return null;
+    }
+  }
+
+  private rowToPublic(row: ProviderDbRow): MuseCodeProviderRecord {
+    const meta = this.keyMetaCache.get(row.id) ?? { hasApiKey: false, maskedApiKey: null };
+    let availableModels: string[] = [];
+    try {
+      const parsed = JSON.parse(row.available_models) as unknown;
+      if (Array.isArray(parsed)) {
+        availableModels = parsed.filter((m): m is string => typeof m === 'string');
+      }
+    } catch {
+      availableModels = [];
+    }
+    const preset: MuseCodePresetKind = isMuseCodePresetKind(row.preset) ? row.preset : 'custom';
+    const authMode: MuseCodeAuthMode = isMuseCodeAuthMode(row.auth_mode) ? row.auth_mode : 'bearer';
+    return {
+      id: row.id,
+      name: row.name,
+      preset,
+      baseUrl: row.base_url,
+      model: row.model,
+      authMode,
+      hasApiKey: meta.hasApiKey,
+      maskedApiKey: meta.maskedApiKey,
+      lastLatencyMs: row.last_latency_ms ?? null,
+      availableModels,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  private queryProviderRows(): ProviderDbRow[] {
+    return this.opts.db
+      .prepare(
+        'SELECT id, name, preset, base_url, model, auth_mode, last_latency_ms, available_models, created_at, updated_at FROM muse_code_providers ORDER BY created_at ASC, id ASC'
+      )
+      .all() as ProviderDbRow[];
+  }
+
+  private queryProviderRow(id: string): ProviderDbRow | null {
+    const row = this.opts.db
+      .prepare(
+        'SELECT id, name, preset, base_url, model, auth_mode, last_latency_ms, available_models, created_at, updated_at FROM muse_code_providers WHERE id=?'
+      )
+      .get(id) as ProviderDbRow | undefined;
+    return row ?? null;
+  }
+
+  private async refreshKeyMeta(providerId: string): Promise<string> {
+    const rawKey = (await this.safeVaultGet(this.keyVaultRef(providerId)))?.trim() ?? '';
+    this.keyMetaCache.set(providerId, {
+      hasApiKey: rawKey.length > 0,
+      maskedApiKey: maskApiKey(rawKey)
+    });
+    return rawKey;
+  }
+
+  private async loadProviderSecret(id: string): Promise<MuseCodeProviderSecret | null> {
+    const row = this.queryProviderRow(id);
+    if (!row) return null;
+    const apiKey = await this.refreshKeyMeta(row.id);
+    return {
+      ...this.rowToPublic(row),
+      apiKey
+    };
+  }
+
+  private readProxyPortSetting(): number {
+    const raw = Number(
+      this.getSetting(MUSE_CODE_SETTING_KEYS.proxyPort, String(MUSE_CODE_PROXY_DEFAULT_PORT))
+    );
+    if (
+      Number.isInteger(raw) &&
+      (raw === 0 || (raw >= MUSE_CODE_PROXY_MIN_PORT && raw <= MUSE_CODE_PROXY_MAX_PORT))
+    ) {
+      return raw;
+    }
+    return MUSE_CODE_PROXY_DEFAULT_PORT;
+  }
+
+  private async ensureLocalBearerToken(rotate = false): Promise<string> {
+    if (!rotate) {
+      const existing = (await this.safeVaultGet(MUSE_CODE_VAULT_KEYS.proxyToken))?.trim();
+      if (existing) {
+        return existing;
+      }
+    }
+    const generated = randomBytes(32).toString('base64url');
+    await this.opts.vault.set(MUSE_CODE_VAULT_KEYS.proxyToken, generated);
+    return generated;
+  }
+
+  private emitChange(): void {
+    if (this.stopped) return;
+    try {
+      this.opts.onChange?.(this.getStatus());
+    } catch {
+      // Ignore observer errors.
+    }
+  }
+
+  async init(): Promise<void> {
+    this.stopped = false;
+    const rows = this.queryProviderRows();
+    for (const row of rows) {
+      await this.refreshKeyMeta(row.id);
+    }
+
+    const activeId = this.getSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '').trim();
+    if (activeId) {
+      const secret = await this.loadProviderSecret(activeId);
+      this.proxy.setActiveProvider(secret);
+    } else {
+      this.proxy.setActiveProvider(null);
+    }
+
+    const requireLocalAuth =
+      this.getSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, '0') === '1';
+    if (requireLocalAuth) {
+      const token = await this.ensureLocalBearerToken(false);
+      this.proxy.setLocalBearerToken(token);
+    } else {
+      this.proxy.setLocalBearerToken(null);
+    }
+
+    // OFF by default on boot unless explicitly enabled in settings.
+    const enabled = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, '0') === '1';
+    if (enabled) {
+      const port = this.readProxyPortSetting();
+      try {
+        await this.proxy.start(port);
+      } catch {
+        // Proxy server already records lastError and resets running state; do not abort boot.
+      }
+    }
+
+    this.emitChange();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await this.proxy.stop();
+  }
+
+  getStatus(): MuseCodeStatus {
+    const rows = this.queryProviderRows();
+    const providers = rows.map((row) => this.rowToPublic(row));
+    const savedActiveId = this.getSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '').trim() || null;
+    const proxyStatus = this.proxy.status();
+    const configuredPort = this.readProxyPortSetting();
+    const configuredEnabled = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, '0') === '1';
+    const configuredAuth = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, '0') === '1';
+
+    const effectiveProxy: MuseCodeProxyStatus = {
+      ...proxyStatus,
+      enabled: proxyStatus.running ? true : configuredEnabled,
+      port: proxyStatus.running ? proxyStatus.port : configuredPort,
+      baseUrl: `http://127.0.0.1:${proxyStatus.running ? proxyStatus.port : configuredPort}/v1`,
+      requireLocalAuth: configuredAuth
+    };
+
+    return readStatusAt(this.settingsPath, providers, savedActiveId, effectiveProxy);
+  }
+
+  listPresets(): MuseCodePreset[] {
+    return MUSE_CODE_PRESETS.map((p) => ({ ...p }));
+  }
+
+  async listProviders(): Promise<MuseCodeProviderRecord[]> {
+    const rows = this.queryProviderRows();
+    const out: MuseCodeProviderRecord[] = [];
+    for (const row of rows) {
+      await this.refreshKeyMeta(row.id);
+      out.push(this.rowToPublic(row));
+    }
+    return out;
+  }
+
+  async saveProvider(input: MuseCodeProviderInput): Promise<MuseCodeProviderRecord> {
+    if (!input || typeof input !== 'object') {
+      throw new Error('Provider payload must be an object.');
+    }
+    const name = String(input.name ?? '').trim();
+    if (!name) {
+      throw new Error('Provider name is required.');
+    }
+    const cleanBase = validateHttpBaseUrl(input.baseUrl);
+    const preset: MuseCodePresetKind = isMuseCodePresetKind(input.preset) ? input.preset : 'custom';
+    const authMode: MuseCodeAuthMode = isMuseCodeAuthMode(input.authMode) ? input.authMode : 'bearer';
+    const model = String(input.model ?? '').trim();
+    const now = this.now();
+
+    const requestedId = input.id?.trim();
+    const existing = requestedId ? this.queryProviderRow(requestedId) : null;
+    const id = existing ? existing.id : requestedId || `mcp_${randomBytes(8).toString('hex')}`;
+    const createdAt = existing ? existing.created_at : now;
+
+    const lastLatencyMs =
+      input.lastLatencyMs !== undefined
+        ? input.lastLatencyMs === null
+          ? null
+          : Math.max(0, Math.trunc(Number(input.lastLatencyMs)))
+        : (existing?.last_latency_ms ?? null);
+
+    let availableModelsJson = existing?.available_models ?? '[]';
+    if (Array.isArray(input.availableModels)) {
+      const cleaned = [
+        ...new Set(
+          input.availableModels
+            .filter((m): m is string => typeof m === 'string')
+            .map((m) => m.trim())
+            .filter(Boolean)
+        )
+      ].slice(0, 200);
+      availableModelsJson = JSON.stringify(cleaned);
+    }
+
+    // Store secret exclusively in AsyncVault, never in SQLite.
+    if (input.clearApiKey === true) {
+      await this.opts.vault.delete(this.keyVaultRef(id));
+    } else if (typeof input.apiKey === 'string' && input.apiKey.trim().length > 0) {
+      await this.opts.vault.set(this.keyVaultRef(id), input.apiKey.trim());
+    }
+
+    this.opts.db
+      .prepare(
+        `INSERT INTO muse_code_providers(
+          id, name, preset, base_url, model, auth_mode, last_latency_ms, available_models, created_at, updated_at
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name=excluded.name,
+          preset=excluded.preset,
+          base_url=excluded.base_url,
+          model=excluded.model,
+          auth_mode=excluded.auth_mode,
+          last_latency_ms=excluded.last_latency_ms,
+          available_models=excluded.available_models,
+          updated_at=excluded.updated_at`
+      )
+      .run(id, name, preset, cleanBase, model, authMode, lastLatencyMs, availableModelsJson, createdAt, now);
+
+    const secret = await this.loadProviderSecret(id);
+    if (!secret) {
+      throw new Error('Failed to load saved provider.');
+    }
+
+    const activeId = this.getSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '').trim();
+    if (activeId === id) {
+      this.proxy.setActiveProvider(secret);
+    }
+
+    this.emitChange();
+    const { apiKey: _redacted, ...publicRecord } = secret;
+    return publicRecord;
+  }
+
+  async deleteProvider(id: string): Promise<boolean> {
+    const cleanId = String(id ?? '').trim();
+    if (!cleanId) return false;
+    const existing = this.queryProviderRow(cleanId);
+    if (!existing) return false;
+
+    this.opts.db.prepare('DELETE FROM muse_code_providers WHERE id=?').run(cleanId);
+    await this.opts.vault.delete(this.keyVaultRef(cleanId));
+    this.keyMetaCache.delete(cleanId);
+
+    const activeId = this.getSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '').trim();
+    if (activeId === cleanId) {
+      this.setSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '');
+      this.proxy.setActiveProvider(null);
+    }
+
+    this.emitChange();
+    return true;
+  }
+
+  async applyProvider(providerId: string | null): Promise<MuseCodeStatus> {
+    const cleanId = providerId ? providerId.trim() : '';
+    if (!cleanId || cleanId === 'official') {
+      applyProviderAt(this.settingsPath, null, null);
+      this.setSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '');
+      this.proxy.setActiveProvider(null);
+      this.emitChange();
+      return this.getStatus();
+    }
+
+    const secret = await this.loadProviderSecret(cleanId);
+    if (!secret) {
+      throw new Error(`Muse Code provider not found: ${cleanId}`);
+    }
+
+    this.setSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, secret.id);
+    this.proxy.setActiveProvider(secret);
+
+    const proxyEnabled = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, '0') === '1';
+    if (proxyEnabled) {
+      const requireLocalAuth =
+        this.getSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, '0') === '1';
+      let localBearerToken: string | null = null;
+      if (requireLocalAuth) {
+        localBearerToken = await this.ensureLocalBearerToken(false);
+        this.proxy.setLocalBearerToken(localBearerToken);
+      } else {
+        this.proxy.setLocalBearerToken(null);
+      }
+
+      const proxyStatus = this.proxy.status();
+      const proxyPort = proxyStatus.running ? proxyStatus.port : this.readProxyPortSetting();
+      applyProviderAt(this.settingsPath, secret, {
+        baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
+        localBearerToken
+      });
+    } else {
+      applyProviderAt(this.settingsPath, secret, null);
+    }
+
+    this.emitChange();
+    return this.getStatus();
+  }
+
+  restoreBackup(): MuseCodeStatus {
+    restoreBackupAt(this.settingsPath);
+    this.emitChange();
+    return this.getStatus();
+  }
+
+  async testProvider(input: MuseCodeTestInput): Promise<MuseCodeTestResult> {
+    let baseUrl = input.baseUrl ?? '';
+    let authMode: MuseCodeAuthMode = isMuseCodeAuthMode(input.authMode) ? input.authMode : 'bearer';
+    let apiKey = input.apiKey ?? '';
+
+    const providerId = input.providerId?.trim();
+    if (providerId) {
+      const secret = await this.loadProviderSecret(providerId);
+      if (secret) {
+        if (!baseUrl.trim()) baseUrl = secret.baseUrl;
+        if (!input.authMode) authMode = secret.authMode;
+        if (!apiKey.trim()) apiKey = secret.apiKey;
+      }
+    }
+
+    const result = await runTestProvider(baseUrl, apiKey, authMode, {
+      timeoutMs: input.timeoutMs,
+      fetchImpl: this.opts.fetchImpl
+    });
+
+    if (providerId && result.ok) {
+      const row = this.queryProviderRow(providerId);
+      if (row) {
+        const modelsJson =
+          result.models.length > 0 ? JSON.stringify(result.models) : row.available_models;
+        this.opts.db
+          .prepare(
+            'UPDATE muse_code_providers SET last_latency_ms=?, available_models=?, updated_at=? WHERE id=?'
+          )
+          .run(result.latencyMs, modelsJson, this.now(), providerId);
+        this.emitChange();
+      }
+    }
+
+    return result;
+  }
+
+  async updateProxyConfig(patch: MuseCodeProxyConfigPatch): Promise<MuseCodeStatus> {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new Error('Proxy config patch must be an object.');
+    }
+
+    let enabled = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, '0') === '1';
+    let port = this.readProxyPortSetting();
+    let requireLocalAuth =
+      this.getSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, '0') === '1';
+    let portChanged = false;
+
+    if (patch.enabled !== undefined) {
+      if (typeof patch.enabled !== 'boolean') {
+        throw new Error('`enabled` must be a boolean.');
+      }
+      enabled = patch.enabled;
+      this.setSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, enabled ? '1' : '0');
+    }
+
+    if (patch.port !== undefined) {
+      const validPort = validateProxyPort(patch.port);
+      portChanged = validPort !== port;
+      port = validPort;
+      this.setSetting(MUSE_CODE_SETTING_KEYS.proxyPort, String(port));
+    }
+
+    if (patch.requireLocalAuth !== undefined) {
+      if (typeof patch.requireLocalAuth !== 'boolean') {
+        throw new Error('`requireLocalAuth` must be a boolean.');
+      }
+      requireLocalAuth = patch.requireLocalAuth;
+      this.setSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, requireLocalAuth ? '1' : '0');
+    }
+
+    if (requireLocalAuth) {
+      const token = await this.ensureLocalBearerToken(patch.rotateToken === true);
+      this.proxy.setLocalBearerToken(token);
+    } else {
+      if (patch.rotateToken === true) {
+        await this.ensureLocalBearerToken(true);
+      }
+      this.proxy.setLocalBearerToken(null);
+    }
+
+    if (!enabled) {
+      await this.proxy.stop();
+    } else {
+      const cur = this.proxy.status();
+      if (!cur.running || portChanged) {
+        const boundPort = await this.proxy.start(port);
+        if (port !== 0 && boundPort !== port) {
+          this.setSetting(MUSE_CODE_SETTING_KEYS.proxyPort, String(boundPort));
+        }
+      }
+    }
+
+    this.emitChange();
+    return this.getStatus();
+  }
+}

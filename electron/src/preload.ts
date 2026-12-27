@@ -27,7 +27,9 @@ const ALLOWED_PUSH_CHANNELS = new Set([
   'rjmm:deckChanged',
   'rjmm:workforceChanged',
   'rjmm:studioChanged',
-  'rjmm:apiChanged'
+  'rjmm:apiChanged',
+  'rjmm:museCodeChanged',
+  'rjmm:usageChanged'
 ]);
 
 contextBridge.exposeInMainWorld('rjMusmul', {
@@ -228,6 +230,25 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     setTunnelToken: (token: string) => ipcRenderer.invoke('api:setTunnelToken', token),
     clearTunnelToken: () => ipcRenderer.invoke('api:clearTunnelToken'),
     retryTunnel: () => ipcRenderer.invoke('api:retryTunnel')
+  },
+  museCode: {
+    getStatus: () => ipcRenderer.invoke('museCode:getStatus'),
+    listPresets: () => ipcRenderer.invoke('museCode:listPresets'),
+    listProviders: () => ipcRenderer.invoke('museCode:listProviders'),
+    saveProvider: (input: unknown) => ipcRenderer.invoke('museCode:saveProvider', input),
+    deleteProvider: (id: string) => ipcRenderer.invoke('museCode:deleteProvider', id),
+    applyProvider: (providerId: string | null) =>
+      ipcRenderer.invoke('museCode:applyProvider', providerId),
+    restoreBackup: () => ipcRenderer.invoke('museCode:restoreBackup'),
+    testProvider: (input: unknown) => ipcRenderer.invoke('museCode:testProvider', input),
+    updateProxyConfig: (patch: unknown) => ipcRenderer.invoke('museCode:updateProxyConfig', patch)
+  },
+  usage: {
+    getSummary: (range?: string) => ipcRenderer.invoke('usage:getSummary', range),
+    getLedger: () => ipcRenderer.invoke('usage:getLedger'),
+    exportCsv: (range?: string) => ipcRenderer.invoke('usage:exportCsv', range),
+    exportJson: (range?: string) => ipcRenderer.invoke('usage:exportJson', range),
+    reset: (scope?: string) => ipcRenderer.invoke('usage:reset', scope)
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),

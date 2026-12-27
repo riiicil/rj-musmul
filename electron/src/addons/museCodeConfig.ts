@@ -1,0 +1,583 @@
+// Muse Code CLI configuration, provider presets, backup management, and endpoint testing.
+// Pure TypeScript / Node built-ins only; English-only; zero native emoji.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export type MuseCodePresetKind =
+  | 'magpie'
+  | 'openrouter'
+  | 'gemini'
+  | 'openai'
+  | 'claude'
+  | 'deepseek'
+  | 'custom';
+
+export type MuseCodeAuthMode = 'bearer' | 'none';
+
+export interface MuseCodePreset {
+  preset: MuseCodePresetKind;
+  label: string;
+  defaultName: string;
+  baseUrl: string;
+  authMode: MuseCodeAuthMode;
+  defaultModel: string;
+  hint: string;
+}
+
+export interface MuseCodeProviderRecord {
+  id: string;
+  name: string;
+  preset: MuseCodePresetKind;
+  baseUrl: string;
+  model: string;
+  authMode: MuseCodeAuthMode;
+  hasApiKey: boolean;
+  maskedApiKey: string | null;
+  lastLatencyMs: number | null;
+  availableModels: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MuseCodeProviderSecret extends MuseCodeProviderRecord {
+  apiKey: string;
+}
+
+export interface MuseCodeProxyStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  baseUrl: string;
+  requireLocalAuth: boolean;
+  hasLocalToken: boolean;
+  activeProviderId: string | null;
+  activeProviderName: string | null;
+  activeModel: string | null;
+  requestsHandled: number;
+  lastError: string | null;
+}
+
+export interface MuseCodeStatus {
+  cliInstalled: boolean;
+  cliPath: string | null;
+  settingsPath: string;
+  settingsExists: boolean;
+  hasBackup: boolean;
+  backupPath: string;
+  activeProviderId: string | null;
+  currentBaseUrl: string | null;
+  currentAuth: string | null;
+  currentModel: string | null;
+  usingProxy: boolean;
+  proxy: MuseCodeProxyStatus | null;
+}
+
+export interface MuseCodeTestResult {
+  ok: boolean;
+  latencyMs: number;
+  statusCode: number | null;
+  models: string[];
+  message: string;
+}
+
+export interface MuseCodeProxyApplyOptions {
+  baseUrl: string;
+  localBearerToken?: string | null;
+}
+
+export const MUSE_CODE_PRESETS: readonly MuseCodePreset[] = [
+  {
+    preset: 'magpie',
+    label: 'Local Magpie',
+    defaultName: 'Magpie Local Gateway',
+    baseUrl: 'http://127.0.0.1:3425/v1',
+    authMode: 'none',
+    defaultModel: '',
+    hint: 'Zero-config local Magpie gateway (auth: none).'
+  },
+  {
+    preset: 'openrouter',
+    label: 'OpenRouter',
+    defaultName: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    authMode: 'bearer',
+    defaultModel: 'google/gemini-2.5-pro',
+    hint: 'One key for Gemini, GPT, Claude, and DeepSeek.'
+  },
+  {
+    preset: 'gemini',
+    label: 'Gemini OpenAI-Compat',
+    defaultName: 'Google Gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    authMode: 'bearer',
+    defaultModel: 'gemini-2.5-pro',
+    hint: 'Direct Google AI Studio OpenAI-compatible endpoint.'
+  },
+  {
+    preset: 'openai',
+    label: 'OpenAI / GPT',
+    defaultName: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    authMode: 'bearer',
+    defaultModel: 'gpt-4.1',
+    hint: 'Direct OpenAI API endpoint.'
+  },
+  {
+    preset: 'claude',
+    label: 'Claude (Compat Gateway)',
+    defaultName: 'Claude (OpenRouter)',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    authMode: 'bearer',
+    defaultModel: 'anthropic/claude-sonnet-4',
+    hint: 'Muse Code requires OpenAI-compatible endpoints: use OpenRouter, local Magpie, or a compatible relay (direct api.anthropic.com is unsupported).'
+  },
+  {
+    preset: 'deepseek',
+    label: 'DeepSeek',
+    defaultName: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    authMode: 'bearer',
+    defaultModel: 'deepseek-chat',
+    hint: 'Direct DeepSeek API endpoint.'
+  },
+  {
+    preset: 'custom',
+    label: 'Custom Relay / Local',
+    defaultName: 'Custom API',
+    baseUrl: '',
+    authMode: 'bearer',
+    defaultModel: '',
+    hint: 'Any OpenAI-compatible relay, CLIProxyAPI, or Ollama.'
+  }
+];
+
+const VALID_PRESETS = new Set<string>(MUSE_CODE_PRESETS.map((p) => p.preset));
+
+export function isMuseCodePresetKind(value: unknown): value is MuseCodePresetKind {
+  return typeof value === 'string' && VALID_PRESETS.has(value);
+}
+
+export function isMuseCodeAuthMode(value: unknown): value is MuseCodeAuthMode {
+  return value === 'bearer' || value === 'none';
+}
+
+export function normalizeBaseUrl(raw: string): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+export function validateHttpBaseUrl(raw: string): string {
+  const clean = normalizeBaseUrl(raw);
+  if (!clean) {
+    throw new Error('Base URL is required and must be a valid http or https URL.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error('Base URL must be a valid http or https URL.');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    throw new Error('Base URL must use http or https with a valid host.');
+  }
+  return clean;
+}
+
+export function settingsFilePath(): string {
+  const xdg = process.env.XDG_CONFIG_HOME?.trim();
+  if (xdg) {
+    return path.join(xdg, 'muse', 'settings.json');
+  }
+  const home = process.env.USERPROFILE?.trim() || process.env.HOME?.trim() || os.homedir() || '.';
+  return path.join(home, '.config', 'muse', 'settings.json');
+}
+
+export function backupFilePathFor(settingsPath: string): string {
+  return path.join(path.dirname(settingsPath), 'settings.json.rjmusmul.bak');
+}
+
+function isFileSafe(target: string): boolean {
+  try {
+    return fs.statSync(target).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function detectCliPath(): string | null {
+  const candidates: string[] = [];
+  const home = process.env.USERPROFILE?.trim() || process.env.HOME?.trim() || os.homedir();
+  if (home) {
+    candidates.push(
+      path.join(home, '.local', 'bin', 'muse.exe'),
+      path.join(home, '.local', 'bin', 'muse'),
+      path.join(home, '.muse', 'bin', 'muse.exe'),
+      path.join(home, '.muse', 'bin', 'muse')
+    );
+  }
+  const localApp = process.env.LOCALAPPDATA?.trim();
+  if (localApp) {
+    candidates.push(
+      path.join(localApp, 'Programs', 'muse', 'muse.exe'),
+      path.join(localApp, 'muse', 'muse.exe')
+    );
+  }
+  const pathEnv = process.env.PATH ?? '';
+  if (pathEnv) {
+    for (const dir of pathEnv.split(path.delimiter)) {
+      const trimmed = dir.trim();
+      if (!trimmed) continue;
+      candidates.push(
+        path.join(trimmed, 'muse.exe'),
+        path.join(trimmed, 'muse.cmd'),
+        path.join(trimmed, 'muse')
+      );
+    }
+  }
+  for (const candidate of candidates) {
+    if (isFileSafe(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function maskAuthValue(auth: string | null | undefined): string | null {
+  if (auth === null || auth === undefined) {
+    return null;
+  }
+  const trimmed = String(auth);
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.toLowerCase().startsWith('bearer ')) {
+    const chars = [...trimmed];
+    if (chars.length > 14) {
+      const suffix = chars.slice(-4).join('');
+      return `Bearer ****${suffix}`;
+    }
+    return 'Bearer ****';
+  }
+  return trimmed;
+}
+
+export function maskApiKey(apiKey: string | null | undefined): string | null {
+  const trimmed = String(apiKey ?? '').trim();
+  if (!trimmed) {
+    return null;
+  }
+  const chars = [...trimmed];
+  if (chars.length > 6) {
+    return `****${chars.slice(-4).join('')}`;
+  }
+  return '****';
+}
+
+export function readStatusAt(
+  settingsPath: string,
+  providers: readonly MuseCodeProviderRecord[],
+  savedActiveId?: string | null,
+  proxyStatus?: MuseCodeProxyStatus | null
+): MuseCodeStatus {
+  const backupPath = backupFilePathFor(settingsPath);
+  const cliPath = detectCliPath();
+  const settingsExists = isFileSafe(settingsPath);
+  const hasBackup = isFileSafe(backupPath);
+
+  let currentBaseUrl: string | null = null;
+  let currentAuth: string | null = null;
+  let currentModel: string | null = null;
+
+  if (settingsExists) {
+    try {
+      const raw = fs.readFileSync(settingsPath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        const transport = obj.endpoint_transport;
+        if (transport && typeof transport === 'object' && !Array.isArray(transport)) {
+          const tObj = transport as Record<string, unknown>;
+          if (typeof tObj.base_url === 'string' && tObj.base_url.trim()) {
+            currentBaseUrl = tObj.base_url.trim();
+          }
+          if (typeof tObj.auth === 'string' && tObj.auth.trim()) {
+            currentAuth = tObj.auth.trim();
+          }
+        }
+        if (typeof obj.model === 'string' && obj.model.trim()) {
+          currentModel = obj.model.trim();
+        }
+      }
+    } catch {
+      // Ignore malformed settings.json during status read.
+    }
+  }
+
+  let usingProxy = false;
+  let activeProviderId: string | null = null;
+
+  if (currentBaseUrl) {
+    const normCur = normalizeBaseUrl(currentBaseUrl);
+    const matchesProxy =
+      proxyStatus !== null &&
+      proxyStatus !== undefined &&
+      normalizeBaseUrl(proxyStatus.baseUrl) === normCur;
+
+    if (matchesProxy) {
+      usingProxy = true;
+      if (savedActiveId && providers.some((p) => p.id === savedActiveId)) {
+        activeProviderId = savedActiveId;
+      } else {
+        activeProviderId = proxyStatus?.activeProviderId ?? null;
+      }
+    } else if (
+      savedActiveId &&
+      providers.some((p) => p.id === savedActiveId && normalizeBaseUrl(p.baseUrl) === normCur)
+    ) {
+      activeProviderId = savedActiveId;
+    } else {
+      const exactMatch = providers.find(
+        (p) =>
+          normalizeBaseUrl(p.baseUrl) === normCur &&
+          (currentModel === null || p.model === currentModel)
+      );
+      const baseMatch =
+        exactMatch ?? providers.find((p) => normalizeBaseUrl(p.baseUrl) === normCur);
+      activeProviderId = baseMatch?.id ?? null;
+    }
+  } else {
+    activeProviderId = 'official';
+  }
+
+  return {
+    cliInstalled: cliPath !== null,
+    cliPath,
+    settingsPath,
+    settingsExists,
+    hasBackup,
+    backupPath,
+    activeProviderId,
+    currentBaseUrl,
+    currentAuth: maskAuthValue(currentAuth),
+    currentModel,
+    usingProxy,
+    proxy: proxyStatus ?? null
+  };
+}
+
+function atomicWriteFile(targetPath: string, data: string | Buffer): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `${path.basename(targetPath)}.rjmusmul.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, data, { mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, targetPath);
+    } catch {
+      fs.rmSync(targetPath, { force: true });
+      fs.renameSync(tmpPath, targetPath);
+    }
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp cleanup failure.
+    }
+    throw err;
+  }
+}
+
+export function applyProviderAt(
+  settingsPath: string,
+  provider: MuseCodeProviderSecret | null,
+  proxyOpts?: MuseCodeProxyApplyOptions | null
+): void {
+  const dir = path.dirname(settingsPath);
+  if (!dir) {
+    throw new Error('Unable to resolve settings directory.');
+  }
+  fs.mkdirSync(dir, { recursive: true });
+
+  const backupPath = backupFilePathFor(settingsPath);
+  let root: Record<string, unknown> = {};
+
+  if (isFileSafe(settingsPath)) {
+    if (!isFileSafe(backupPath)) {
+      fs.copyFileSync(settingsPath, backupPath);
+    }
+    try {
+      const raw = fs.readFileSync(settingsPath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        root = { ...(parsed as Record<string, unknown>) };
+      }
+    } catch {
+      root = {};
+    }
+  }
+
+  root.schema_version = 1;
+
+  if (provider === null) {
+    delete root.endpoint_transport;
+    delete root.model;
+  } else {
+    const cleanBase = validateHttpBaseUrl(provider.baseUrl);
+    const proxyBaseRaw = proxyOpts?.baseUrl ? normalizeBaseUrl(proxyOpts.baseUrl) : '';
+    if (proxyBaseRaw) {
+      const cleanProxyBase = validateHttpBaseUrl(proxyBaseRaw);
+      const localToken = proxyOpts?.localBearerToken?.trim() ?? '';
+      root.endpoint_transport = {
+        base_url: cleanProxyBase,
+        auth: localToken ? `Bearer ${localToken}` : 'none'
+      };
+    } else {
+      let authVal: string;
+      if (provider.authMode === 'none') {
+        authVal = 'none';
+      } else {
+        const key = provider.apiKey.trim();
+        authVal = key ? `Bearer ${key}` : 'bearer';
+      }
+      root.endpoint_transport = {
+        base_url: cleanBase,
+        auth: authVal
+      };
+    }
+
+    const cleanModel = provider.model.trim();
+    if (cleanModel) {
+      root.model = cleanModel;
+    } else {
+      delete root.model;
+    }
+  }
+
+  const pretty = `${JSON.stringify(root, null, 2)}\n`;
+  atomicWriteFile(settingsPath, pretty);
+}
+
+export function restoreBackupAt(settingsPath: string): void {
+  const backupPath = backupFilePathFor(settingsPath);
+  if (!isFileSafe(backupPath)) {
+    throw new Error('No automatic backup file found.');
+  }
+  const raw = fs.readFileSync(backupPath);
+  atomicWriteFile(settingsPath, raw);
+}
+
+export async function testProvider(
+  baseUrl: string,
+  apiKey: string,
+  authMode: MuseCodeAuthMode | string,
+  opts: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}
+): Promise<MuseCodeTestResult> {
+  let cleanBase: string;
+  try {
+    cleanBase = validateHttpBaseUrl(baseUrl);
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      statusCode: null,
+      models: [],
+      message: err instanceof Error ? err.message : 'Base URL must be a valid http or https URL.'
+    };
+  }
+
+  const target = `${cleanBase}/models`;
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  const timeoutMs =
+    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? Math.trunc(opts.timeoutMs)
+      : 12_000;
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json'
+  };
+  const cleanKey = String(apiKey ?? '').trim();
+  if (authMode !== 'none' && cleanKey) {
+    headers.Authorization = `Bearer ${cleanKey}`;
+  }
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  timer.unref?.();
+
+  const start = Date.now();
+  try {
+    const resp = await fetchFn(target, {
+      method: 'GET',
+      headers,
+      signal: ac.signal
+    });
+    const latencyMs = Math.max(1, Date.now() - start);
+    const statusCode = resp.status;
+    let body = '';
+    try {
+      body = await resp.text();
+    } catch {
+      body = '';
+    }
+
+    if (statusCode < 200 || statusCode >= 300) {
+      const snippet = body.trim().slice(0, 180);
+      return {
+        ok: false,
+        latencyMs,
+        statusCode,
+        models: [],
+        message: snippet ? `HTTP ${statusCode}: ${snippet}` : `HTTP ${statusCode}`
+      };
+    }
+
+    const modelSet = new Set<string>();
+    try {
+      const parsed = JSON.parse(body) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const data = (parsed as { data?: unknown }).data;
+        if (Array.isArray(data)) {
+          for (const item of data) {
+            if (item && typeof item === 'object' && !Array.isArray(item)) {
+              const id = (item as { id?: unknown }).id;
+              if (typeof id === 'string' && id.trim()) {
+                modelSet.add(id.trim());
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-JSON or non-standard response still counts as reachable HTTP 2xx.
+    }
+
+    const models = [...modelSet].sort().slice(0, 200);
+    const message =
+      models.length === 0
+        ? `Connected (${latencyMs}ms), no model list returned.`
+        : `Connected (${latencyMs}ms), loaded ${models.length} model${models.length === 1 ? '' : 's'}.`;
+
+    return {
+      ok: true,
+      latencyMs,
+      statusCode,
+      models,
+      message
+    };
+  } catch (err) {
+    const latencyMs = Math.max(1, Date.now() - start);
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      latencyMs,
+      statusCode: null,
+      models: [],
+      message: `Connection failed: ${detail}`
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}

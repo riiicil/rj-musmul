@@ -17,7 +17,7 @@ export interface SqliteModule {
   DatabaseSync: new (filePath: string, opts?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const CONNECTION_PRAGMAS =
   'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;';
@@ -501,6 +501,58 @@ CREATE TABLE IF NOT EXISTS oauth_consents(
   decided_at INTEGER,
   decision TEXT
 );
+`,
+  6: `
+CREATE TABLE IF NOT EXISTS muse_code_providers(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  preset TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  auth_mode TEXT NOT NULL DEFAULT 'bearer',
+  last_latency_ms INTEGER,
+  available_models TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_daily(
+  date TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  provider_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  turns INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  exact_requests INTEGER NOT NULL DEFAULT 0,
+  quota_delta_percent INTEGER NOT NULL DEFAULT 0,
+  last_seen_used_percent INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(date, kind, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_daily_date ON usage_daily(date);
+CREATE TABLE IF NOT EXISTS usage_hourly(
+  hour_start_ms INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  provider_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  turns INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  exact_requests INTEGER NOT NULL DEFAULT 0,
+  quota_delta_percent INTEGER NOT NULL DEFAULT 0,
+  last_seen_used_percent INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(hour_start_ms, kind, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_hourly_ts ON usage_hourly(hour_start_ms);
 `
 };
 

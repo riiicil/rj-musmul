@@ -167,16 +167,18 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ### Phase 3: Agent API, Muse Code Proxy & Analytics (`task/agent-api-proxy-analytics`) `[IN_PROGRESS]`
 
-#### Sub-Phase 3.1 — `feat(api): add hardened rest v1, stateless mcp 33 tools, and oauth 2.1` *(pending)* `[COMPLETE]`
+#### Sub-Phase 3.1 — `feat(api): add hardened rest v1, stateless mcp 33 tools, and oauth 2.1` (`17b4e68`) `[COMPLETE]`
 - [x] Bumped SQLite schema to v5 (`api_keys`, `api_requests`, `api_replies`, `oauth_clients`, `oauth_codes`, `oauth_tokens`, `oauth_consents`) and added zero-dep Agent API stack under `electron/src/api/{types,store,service,openapi,mcp,oauth,tunnel,server,controller}.ts` (35 REST `/v1` routes in exact 1:1 parity with `openApiDocument`, 33 stateless Streamable HTTP MCP tools across `2026-07-28` and legacy `2025-11-25`/`06-18`/`03-26`, pure-Node ES256 OAuth 2.1 with PKCE S256, 6-digit pairing gate, opt-in `staff` scope, and refresh reuse family revocation, plus pinned SHA-256 on-demand `cloudflared` tunnel manager).
 - [x] Wired `ApiController` into `electron/src/main.ts` (`initWorkforceServices`/`stopWorkforceServices`, 13 `api:*` IPC handlers, `'rjmm:apiChanged'` push) and `electron/src/preload.ts` (`window.rjMusmul.api`), keeping the server off by default on boot and secrets in `AsyncVault`.
 - [x] Built standalone zero-dep Node 22+ CLI `cli/rjmusmul.mjs` (15 REST `/v1` commands, `--url`, `--token`, `--json`, `--help`).
 - [x] Landed Phase 3 hardening items `F-01` (case-insensitive Windows `isPathInsideDir` containment on `app://rjmm/__media/*` + `rerootLibraryAssetPath` portability in `StudioCoordinator` & `StudioStore`) and `F-02` (`StudioCoordinator.saveBatchDraft` input validation returning `StudioCommandError('validation')`).
 - [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`: `147` emoji-scan files / `0` emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc` + `esbuild` build, `175/175` core tests incl. `api_openapi_and_routes`, `api_mcp_and_scopes`, `api_oauth_and_tunnel`, `22/22` frontend tests); `electron/src/preload-muse.ts` untouched.
 
-#### Sub-Phase 3.2 — `feat(proxy): implement muse code hot-switch proxy and usage analytics` `[PLANNED]`
-- [ ] Port `addons/{museCodeConfig,museCodeProxy,usageTracker}.ts` (with local bearer token option and `stream_options` 400 retry).
-- [ ] Gate: `node --test tests/core/muse_code_proxy.test.mjs tests/core/usage_tracker.test.mjs`.
+#### Sub-Phase 3.2 — `feat(proxy): implement muse code hot-switch proxy and usage analytics` *(pending)* `[COMPLETE]`
+- [x] Bumped SQLite schema to v6 (`muse_code_providers`, `usage_daily` + `idx_usage_daily_date`, `usage_hourly` + `idx_usage_hourly_ts`) and updated `tests/core/storage.test.mjs` (`7/7`).
+- [x] Implemented `electron/src/addons/{museCodeConfig,museCodeProxy,usageTracker}.ts` (7 English presets, atomic `settings.json` + one-time `.rjmusmul.bak`, loopback `:18421/v1` hot-switch proxy off by default with Origin/Host `403` and zero CORS, optional SHA-256/`timingSafeEqual` local bearer token `R-04`, 16 MiB caps, `stream_options` auto-inject + 400 retry, SSE + JSON BYOK token tracking, SQLite daily/hourly usage ledger with 365d/168h pruning, RFC 4180 CSV & JSON exports, and scoped resets).
+- [x] Implemented `F-03` bounded shutdown teardown (`electron/src/lifecycle/teardown.ts`) and wired `app.on('before-quit')`, `MuseCodeController`, and `UsageTracker` into `electron/src/main.ts` and `electron/src/preload.ts` (`9` `museCode:*` + `5` `usage:*` IPC handlers and `'rjmm:museCodeChanged'`/`'rjmm:usageChanged'` push channels).
+- [x] Gate: `node --test tests/core/muse_code_proxy.test.mjs tests/core/usage_tracker.test.mjs` (`4/4` + `8/8`), `scripts/check.ps1` (`[CHECK_OK]`: `153` emoji-scan files / `0` emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc` + `esbuild` build, `187/187` core tests, `22/22` frontend tests); `electron/src/preload-muse.ts` untouched.
 
 #### Sub-Phase 3.3 — `feat(ui): build connect, api keys, proxy presets, and analytics dashboard` `[PLANNED]`
 - [ ] Add `Connect` route to the progressive left rail and implement `frontend/pages/connect.js`.

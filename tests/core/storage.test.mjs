@@ -69,7 +69,16 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(tables.includes('oauth_codes'));
       assert.ok(tables.includes('oauth_tokens'));
       assert.ok(tables.includes('oauth_consents'));
-      assert.equal(SCHEMA_VERSION, 5);
+      assert.ok(tables.includes('muse_code_providers'));
+      assert.ok(tables.includes('usage_daily'));
+      assert.ok(tables.includes('usage_hourly'));
+      const indexes = res.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+        .all()
+        .map((r) => r.name);
+      assert.ok(indexes.includes('idx_usage_daily_date'));
+      assert.ok(indexes.includes('idx_usage_hourly_ts'));
+      assert.equal(SCHEMA_VERSION, 6);
     } finally {
       res.db.close();
     }
@@ -116,7 +125,7 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
   }
 });
 
-test('openDatabase upgrades v1 and v3 databases to v5 with pre-upgrade backup', () => {
+test('openDatabase upgrades v1 and v3 databases to v6 with pre-upgrade backup', () => {
   const dir = makeTempDir('rjmm-v1v4-');
   try {
     const dbFile = path.join(dir, 'store.sqlite3');
@@ -171,7 +180,10 @@ test('openDatabase upgrades v1 and v3 databases to v5 with pre-upgrade backup', 
         'oauth_clients',
         'oauth_codes',
         'oauth_tokens',
-        'oauth_consents'
+        'oauth_consents',
+        'muse_code_providers',
+        'usage_daily',
+        'usage_hourly'
       ]) {
         assert.ok(tables.includes(name), `missing ${name}`);
       }
@@ -211,7 +223,10 @@ test('openDatabase upgrades v1 and v3 databases to v5 with pre-upgrade backup', 
         'oauth_clients',
         'oauth_codes',
         'oauth_tokens',
-        'oauth_consents'
+        'oauth_consents',
+        'muse_code_providers',
+        'usage_daily',
+        'usage_hourly'
       ]) {
         assert.ok(v3Tables.includes(name), `missing ${name}`);
       }
