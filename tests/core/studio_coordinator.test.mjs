@@ -20,6 +20,7 @@ const {
   IMAGE_INLINE_MAX_BYTES,
   PRIORITY_BUMPED,
   StudioCommandError,
+  classifyMuseReply,
   fitImage,
   fittedName,
   looksLikeSegment,
@@ -54,6 +55,25 @@ function makeMp4(seed = 0, durationMs = 10_000, padBytes = 0) {
   b.writeUInt32BE(seed >>> 0, 32);
   b.write('DURA', 40, 'ascii');
   b.writeUInt32BE(Math.max(1, Math.round(durationMs)), 44);
+  return new Uint8Array(b);
+}
+
+function makeWebp(seed = 0, width = 64, height = 64) {
+  const b = Buffer.alloc(34);
+  b.write('RIFF', 0, 'ascii');
+  b.writeUInt32LE(26, 4);
+  b.write('WEBP', 8, 'ascii');
+  b.write('VP8X', 12, 'ascii');
+  b.writeUInt32LE(10, 16);
+  const w = Math.max(0, width - 1);
+  const h = Math.max(0, height - 1);
+  b[24] = w & 0xff;
+  b[25] = (w >> 8) & 0xff;
+  b[26] = (w >> 16) & 0xff;
+  b[27] = h & 0xff;
+  b[28] = (h >> 8) & 0xff;
+  b[29] = (h >> 16) & 0xff;
+  b.writeUInt32BE(seed >>> 0, 30);
   return new Uint8Array(b);
 }
 
@@ -904,6 +924,110 @@ test('staffed Auto media rotation: busy stays queued, idle runs image and video 
     assert.equal(h.coord.getJobDetail(imgJobId).job.accountId, 'acc-1');
     assert.equal(h.coord.getJobDetail(vidJobId).job.accountId, 'acc-1');
     assert.equal(h.coord.getJobDetail(chatJobId).job.state, 'queued');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('classifyMuseReply safety/region refusals, webp thumb fallback, and unknown no-media reply persistence', async () => {
+  const safetyReply = "That image request was blocked by the safety check, so I couldn't generate it.";
+  const regionReply =
+    "video generation still isn't available for this account in its country/region, and retrying won't fix it.";
+  const unknownReply = 'I need a bit more detail about the lighting and framing before creating that.';
+
+  assert.equal(classifyMuseReply(safetyReply), 'refused');
+  assert.equal(classifyMuseReply(regionReply), 'refused');
+  assert.equal(classifyMuseReply(unknownReply), 'unknown');
+
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt) => {
+          if (prompt.includes('SAFETY_BLOCK')) {
+            return { text: safetyReply, files: [] };
+          }
+          if (prompt.includes('REGION_BLOCK')) {
+            return { text: regionReply, files: [] };
+          }
+          if (prompt.includes('UNKNOWN_NO_MEDIA')) {
+            return { text: unknownReply, files: [] };
+          }
+          return {
+            text: 'Generated WebP image',
+            files: [{ name: 'scene.webp', mime: 'image/webp', bytes: makeWebp(42) }]
+          };
+        }
+      }
+    }
+  });
+  try {
+    // Safety refusal fails as non-retryable CONTENT_REFUSED.
+    const [safetyJobId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'SAFETY_BLOCK test'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(safetyJobId).job.state === 'failed',
+      4_000,
+      'safety refusal job fails'
+    );
+    const safetyJob = h.coord.getJobDetail(safetyJobId).job;
+    assert.equal(safetyJob.errorClass, 'CONTENT_REFUSED');
+    assert.equal(safetyJob.resultText, safetyReply);
+    assert.throws(() => h.coord.retryJob(safetyJobId), StudioCommandError);
+
+    // Region unavailability fails as non-retryable CONTENT_REFUSED.
+    const [regionJobId] = h.coord.createJobs({
+      kind: 'video',
+      mode: 'text',
+      prompt: 'REGION_BLOCK test'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(regionJobId).job.state === 'failed',
+      4_000,
+      'region refusal job fails'
+    );
+    const regionJob = h.coord.getJobDetail(regionJobId).job;
+    assert.equal(regionJob.errorClass, 'CONTENT_REFUSED');
+    assert.equal(regionJob.resultText, regionReply);
+    assert.throws(() => h.coord.retryJob(regionJobId), StudioCommandError);
+
+    // Unknown no-media text reply includes snippet in errorMessage and stores resultText.
+    const [unknownJobId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'UNKNOWN_NO_MEDIA test'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(unknownJobId).job.state === 'needs_review',
+      4_000,
+      'unknown no-media job enters needs_review'
+    );
+    const unknownJob = h.coord.getJobDetail(unknownJobId).job;
+    assert.equal(unknownJob.errorClass, 'UNKNOWN');
+    assert.equal(unknownJob.resultText, unknownReply);
+    assert.equal(unknownJob.errorMessage, `Muse returned no media: "${unknownReply}"`);
+
+    // WebP image asset without a JPEG thumbnail falls back to a.path in getAssetThumbPath.
+    const [webpJobId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'WEBP_IMAGE test'
+    });
+    await waitFor(
+      () => h.coord.getJobDetail(webpJobId).job.state === 'completed',
+      4_000,
+      'webp image job completes'
+    );
+    const webpAsset = h.coord.getJobDetail(webpJobId).assets[0];
+    assert.equal(webpAsset.kind, 'image');
+    assert.equal(webpAsset.mime, 'image/webp');
+    assert.equal(fs.existsSync(h.media.thumbPath(webpAsset.sha256)), false);
+    const thumbPath = await h.coord.getAssetThumbPath(webpAsset.id);
+    assert.equal(thumbPath, webpAsset.path);
   } finally {
     await h.cleanup();
   }

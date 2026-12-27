@@ -2031,7 +2031,13 @@ export class StudioCoordinator {
       if (files.length && job.kind === 'video' && files.some((f) => f.mime?.startsWith('image/'))) {
         throw new TurnFailedError('UNKNOWN', 'Muse returned an image instead of a video.', true);
       }
-      throw new TurnFailedError('UNKNOWN', 'Muse returned no media file.', Boolean(text.trim()));
+      throw new TurnFailedError(
+        'UNKNOWN',
+        text.trim()
+          ? `Muse returned no media: "${text.trim().slice(0, 260)}"`
+          : 'Muse returned no media file.',
+        Boolean(text.trim())
+      );
     }
 
     let picked: Array<{ f: GwFile; bytes: Uint8Array | null }> = wanted.map((f) => ({
@@ -3475,7 +3481,10 @@ export class StudioCoordinator {
     const thumb = this.media.thumbPath(a.sha256);
     if (fs.existsSync(thumb)) return thumb;
     if (!fs.existsSync(a.path)) return null;
-    return this.media.regenerateThumb(a.path, a.mime, a.sha256).catch(() => null);
+    const generated = await this.media.regenerateThumb(a.path, a.mime, a.sha256).catch(() => null);
+    if (generated) return generated;
+    if (a.kind === 'image' && fs.existsSync(a.path)) return a.path;
+    return null;
   }
 
   openAssetFolder(assetId: string): boolean {
