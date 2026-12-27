@@ -36,8 +36,8 @@ contextBridge.exposeInMainWorld('rjMusmul', {
   getVersion: () => ipcRenderer.invoke('app:getVersion') as Promise<string>,
   getPlatform: () => ipcRenderer.invoke('app:getPlatform') as Promise<string>,
   getAppStatus: () => ipcRenderer.invoke('app:getStatus') as Promise<AppStatusPayload>,
-  setOverlayOpen: (open: boolean) =>
-    ipcRenderer.invoke('deck:setOverlayOpen', Boolean(open)) as Promise<boolean>,
+  setOverlayOpen: (open: boolean, seq?: number) =>
+    ipcRenderer.invoke('deck:setOverlayOpen', Boolean(open), seq) as Promise<boolean>,
   setRoute: (route: string) =>
     ipcRenderer.invoke('deck:setRoute', String(route || 'deck')) as Promise<string>,
   setInsets: (insets: Record<string, number>) =>

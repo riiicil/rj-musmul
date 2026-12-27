@@ -36,7 +36,12 @@ import {
   type ManagedView,
   type StageInsets
 } from './deck/bounds';
-import { DeckManager, partitionForAccount, type DeckAccountRecord } from './deck/deckManager';
+import {
+  DeckManager,
+  isPersistableAccountUrl,
+  partitionForAccount,
+  type DeckAccountRecord
+} from './deck/deckManager';
 import { DownloadFinalizer } from './deck/downloadFinalizer';
 import {
   NEW_CHAT_URL,
@@ -232,6 +237,7 @@ let museCodeController: MuseCodeController | null = null;
 let workforceTimer: ReturnType<typeof setInterval> | null = null;
 const jobChangedListeners = new Set<(jobId: string) => void>();
 let overlayOpen = false;
+let lastOverlaySeq = 0;
 let dataDirPath = '';
 let runtimeDirPath = '';
 let localToolsDirPath = '';
@@ -530,7 +536,7 @@ function getWorkforceAccount(id: string): WorkforceAccount | null {
   return row ? readWorkforceAccount(row) : null;
 }
 
-async function stopWorkforceServices(): Promise<void> {
+async function stopWorkforceServices(opts?: { fast?: boolean }): Promise<void> {
   workforceReady = false;
   if (workforceTimer) {
     clearInterval(workforceTimer);
@@ -553,8 +559,11 @@ async function stopWorkforceServices(): Promise<void> {
   employeeStore = null;
   taskSvc?.stop();
   empSvc?.stop();
+  if (opts?.fast) {
+    api?.killNow();
+  }
   await Promise.allSettled([
-    api ? api.stop() : Promise.resolve(),
+    api ? (opts?.fast ? api.server.close() : api.stop()) : Promise.resolve(),
     museCode ? museCode.stop() : Promise.resolve(),
     sc ? sc.stop() : Promise.resolve(),
     empSvc ? empSvc.idle() : Promise.resolve()
@@ -1148,7 +1157,7 @@ function registerAppProtocol(frontendRoot: string): void {
       const rawPath = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
       const safeRelative = rawPath.replace(/^\/+/, '');
       const targetPath = path.resolve(normalizedRoot, safeRelative);
-      if (!targetPath.startsWith(normalizedRoot + path.sep) && targetPath !== normalizedRoot) {
+      if (!isPathInsideDir(targetPath, normalizedRoot)) {
         return new Response('Forbidden', { status: 403 });
       }
       if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
@@ -1295,7 +1304,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle('app:getPlatform', () => process.platform);
   ipcMain.handle('app:getStatus', () => buildAppStatus());
 
-  ipcMain.handle('deck:setOverlayOpen', (_event, open: boolean) => {
+  ipcMain.handle('deck:setOverlayOpen', (_event, open: boolean, seq?: number) => {
+    if (typeof seq === 'number' && Number.isFinite(seq)) {
+      if (seq < lastOverlaySeq) {
+        return overlayOpen;
+      }
+      lastOverlaySeq = seq;
+    }
     overlayOpen = Boolean(open);
     boundsController?.setOverlayOpen(overlayOpen);
     return overlayOpen;
@@ -1523,10 +1538,18 @@ function registerIpcHandlers(): void {
         .get(accountId) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
       const routeOpen = row ? isRowRouteOpen(row) : false;
       if (action === 'back') {
-        return deckManager.navigateBack(accountId);
+        const ok = deckManager.navigateBack(accountId);
+        if (ok) {
+          emitDeckChanged('navigate');
+        }
+        return ok;
       }
       if (action === 'forward') {
-        return deckManager.navigateForward(accountId);
+        const ok = deckManager.navigateForward(accountId);
+        if (ok) {
+          emitDeckChanged('navigate');
+        }
+        return ok;
       }
       if (action === 'reload') {
         const ok = deckManager.reloadAccount(accountId, { routeOpen });
@@ -1537,7 +1560,11 @@ function registerIpcHandlers(): void {
         if (!routeOpen) {
           return false;
         }
-        return deckManager.loadAccountUrl(accountId, url);
+        const ok = deckManager.loadAccountUrl(accountId, url);
+        if (ok) {
+          emitDeckChanged('navigate');
+        }
+        return ok;
       }
       return false;
     }
@@ -2872,6 +2899,11 @@ function createMainWindow(): BrowserWindow {
       event.preventDefault();
     }
   });
+  win.webContents.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace && url.startsWith(`${APP_PROTOCOL_SCHEME}://${APP_PROTOCOL_HOST}/`)) {
+      lastOverlaySeq = 0;
+    }
+  });
 
   win.once('ready-to-show', () => {
     if (process.env.RJ_MUSMUL_HEADLESS_SMOKE !== '1') {
@@ -2888,6 +2920,11 @@ function createMainWindow(): BrowserWindow {
   win.on('closed', () => {
     boundsController?.setHost(null);
     mainWindow = null;
+    if (!isQuitting) {
+      gatewayManager?.disposeAll();
+      deckManager?.disposeAll();
+      app.quit();
+    }
   });
 
   void win.loadURL(`${APP_PROTOCOL_SCHEME}://${APP_PROTOCOL_HOST}/index.html`);
@@ -3022,10 +3059,60 @@ app.whenReady().then(async () => {
         void shell.openExternal(url);
       }
     },
+    onSwitchSignal: (target) => {
+      if (!database || !deckManager) {
+        return;
+      }
+      const rows = database
+        .prepare(
+          'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts ORDER BY pinned DESC, created_at ASC'
+        )
+        .all() as AccountDbRow[];
+      if (rows.length === 0) {
+        return;
+      }
+      let nextRow: AccountDbRow | undefined;
+      if (target === 'next' || target === 'prev') {
+        const activeId = deckManager.getActiveAccountId();
+        const curIdx = activeId ? rows.findIndex((r) => r.id === activeId) : -1;
+        if (curIdx === -1) {
+          nextRow = target === 'next' ? rows[0] : rows[rows.length - 1];
+        } else {
+          const delta = target === 'next' ? 1 : -1;
+          nextRow = rows[(curIdx + delta + rows.length) % rows.length];
+        }
+      } else if (/^[1-9]$/.test(target)) {
+        nextRow = rows[Number(target) - 1];
+      }
+      if (!nextRow) {
+        return;
+      }
+      if (nextRow.sleeping) {
+        deckManager.activateAccount(buildDeckRecord(nextRow), {
+          routeOpen: isRowRouteOpen(nextRow),
+          wake: false
+        });
+      } else {
+        const nowSecs = Math.floor(Date.now() / 1000);
+        database
+          .prepare('UPDATE accounts SET last_active_at=?, updated_at=? WHERE id=?')
+          .run(nowSecs, nowSecs, nextRow.id);
+        const updatedRow = { ...nextRow, last_active_at: nowSecs };
+        deckManager.activateAccount(buildDeckRecord(updatedRow), {
+          routeOpen: isRowRouteOpen(updatedRow),
+          wake: true
+        });
+        radarTracker?.markViewed(nextRow.id, nowSecs);
+      }
+      emitDeckChanged('switch-signal');
+    },
     onActiveCountChange: () => {
       emitDeckChanged('active-count');
     },
     onUrlChange: (accountId, url) => {
+      if (!isPersistableAccountUrl(url)) {
+        return;
+      }
       if (lastReportedUrls.get(accountId) === url) {
         return;
       }
@@ -3037,11 +3124,22 @@ app.whenReady().then(async () => {
       }
       emitDeckChanged('url-change');
     },
+    onNavigationChange: () => {
+      emitDeckChanged('navigation');
+    },
     onLoadFailed: () => {
       emitDeckChanged('load-failed');
     },
     onLoadRecovered: () => {
       emitDeckChanged('load-recovered');
+    },
+    onRenderProcessGone: (accountId) => {
+      if (database) {
+        database
+          .prepare('UPDATE accounts SET sleeping=1, updated_at=? WHERE id=?')
+          .run(Math.floor(Date.now() / 1000), accountId);
+      }
+      emitDeckChanged('render-process-gone');
     },
     onRadarSignal: (accountId, signal) => {
       if (!radarTracker) {
@@ -3184,7 +3282,7 @@ app.on('before-quit', (event) => {
       [
         {
           name: 'stopWorkforceServices',
-          run: () => stopWorkforceServices()
+          run: () => stopWorkforceServices({ fast: true })
         },
         {
           name: 'disposeViewsAndGateways',
@@ -3221,6 +3319,15 @@ app.on('before-quit', (event) => {
         console.error(
           `[teardown:${res.name}] ${res.timedOut ? 'timed out' : 'failed'} (${res.durationMs}ms): ${res.error ?? 'unknown error'}`
         );
+      }
+    }
+    for (const win of BrowserWindow.getAllWindows()) {
+      try {
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+      } catch {
+        // Ignore already-destroyed window errors during final exit.
       }
     }
     app.quit();

@@ -16,6 +16,7 @@ const ROUTE_LABELS = {
 
 const renderers = new Map();
 let currentCleanup = null;
+let overlaySeq = 0;
 
 function runCleanup() {
   if (typeof currentCleanup === 'function') {
@@ -38,7 +39,8 @@ export function registerRoute(name, renderFn) {
 export function syncOverlayState() {
   const st = getState();
   const shouldHideDeckView = st.route !== 'deck' || st.overlayCount > 0;
-  return notifyOverlayOpen(shouldHideDeckView);
+  overlaySeq += 1;
+  return notifyOverlayOpen(shouldHideDeckView, overlaySeq);
 }
 
 export function setModalOverlayDelta(delta) {

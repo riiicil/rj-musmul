@@ -11,12 +11,15 @@ const {
   DeckBoundsController
 } = require('../../electron/dist/deck/bounds.js');
 const {
+  MUSE_HOME_URL,
   MIN_ZOOM_FACTOR,
   MAX_ZOOM_FACTOR,
   DEFAULT_ZOOM_FACTOR,
   DeckManager,
   clampZoomFactor,
+  isPersistableAccountUrl,
   partitionForAccount,
+  sanitizeChromeUserAgent,
   shouldAutoSleep
 } = require('../../electron/dist/deck/deckManager.js');
 const { DownloadFinalizer } = require('../../electron/dist/deck/downloadFinalizer.js');
@@ -149,12 +152,21 @@ function makeFakeElectron() {
   const sessions = new Map();
   const makeSession = (partition) => {
     if (!sessions.has(partition)) {
-      sessions.set(partition, {
+      const sess = {
         partition,
+        userAgent:
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) rj-musmul/0.1.0 Chrome/136.0.0.0 Electron/45.6.1 Safari/537.36',
+        getUserAgent() {
+          return this.userAgent;
+        },
+        setUserAgent(ua) {
+          this.userAgent = ua;
+        },
         setPermissionCheckHandler() {},
         setPermissionRequestHandler() {},
         on() {}
-      });
+      };
+      sessions.set(partition, sess);
     }
     return sessions.get(partition);
   };
@@ -166,11 +178,29 @@ function makeFakeElectron() {
       this.loads = [];
       this.reloads = 0;
       this.currentUrl = '';
+      this.visibleHistory = [];
+      this.invalidateCount = 0;
+      this.windowOpenHandler = null;
+      this.canBack = false;
+      this.canForward = false;
+      this.backCalls = 0;
+      this.forwardCalls = 0;
       const self = this;
       this.webContents = {
-        navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+        navigationHistory: {
+          canGoBack: () => self.canBack,
+          canGoForward: () => self.canForward,
+          goBack: () => {
+            self.backCalls += 1;
+          },
+          goForward: () => {
+            self.forwardCalls += 1;
+          }
+        },
         setWebRTCIPHandlingPolicy() {},
-        setWindowOpenHandler() {},
+        setWindowOpenHandler(fn) {
+          self.windowOpenHandler = fn;
+        },
         on(event, fn) {
           const list = self.listeners.get(event) || [];
           list.push(fn);
@@ -189,6 +219,9 @@ function makeFakeElectron() {
         reload: () => {
           self.reloads += 1;
         },
+        invalidate: () => {
+          self.invalidateCount += 1;
+        },
         executeJavaScript: async () => undefined,
         setZoomFactor() {},
         isDestroyed: () => false,
@@ -199,10 +232,14 @@ function makeFakeElectron() {
     setBackgroundColor(color) {
       this.backgroundColor = color;
     }
+    setVisible(v) {
+      this.visibleHistory.push(Boolean(v));
+    }
     setBounds() {}
   }
   return {
     createdViews,
+    sessions,
     loader: () => ({
       session: { fromPartition: makeSession },
       WebContentsView: FakeWebContentsView,
@@ -262,29 +299,40 @@ test('DeckManager guards blocked viewport, sets #07080a background, handles did-
   assert.equal(loadErrors.length, 1);
   assert.equal(mgr.getLoadError('a1')?.errorCode, -130);
 
-  // Reloading when routeOpen=true clears error and re-attaches; did-finish-load clears recovery state.
+  // Reloading after a failed load uses loadURL (never wc.reload() on error document) and re-attaches.
   assert.equal(mgr.reloadAccount('a1', { routeOpen: false }), false);
   assert.equal(bounds.getState().attached, false);
+  const loadsBeforeReload = view.loads.length;
   assert.equal(mgr.reloadAccount('a1', { routeOpen: true }), true);
   assert.equal(bounds.getState().attached, true);
   assert.equal(mgr.getLoadError('a1'), null);
-  assert.equal(view.reloads, 1);
+  assert.equal(view.loads.length, loadsBeforeReload + 1);
+  assert.equal(view.reloads, 0);
 
-  // Route drop detaches and marks reload-on-resume; re-opening reloads.
+  // Route drop detaches and marks reload-on-resume; re-opening reloads live view.
   assert.equal(mgr.syncAccountRouteOpen({ id: 'a1', name: 'A1' }, false), false);
   assert.equal(bounds.getState().attached, false);
   assert.equal(mgr.syncAccountRouteOpen({ id: 'a1', name: 'A1' }, true), true);
   assert.equal(bounds.getState().attached, true);
-  assert.equal(view.reloads, 2);
+  assert.equal(view.reloads, 1);
 
-  // Verify did-finish-load recovery event clears error and ignores chrome-error://.
+  // RC-1: Same-generation did-finish-load on Chromium's empty error document (even with currentUrl='https://muse.ai/') must NOT recover.
   view.webContents.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://muse.ai/', true);
   view.currentUrl = 'chrome-error://chromewebdata/';
   view.webContents.emit('did-finish-load');
   assert.ok(mgr.getLoadError('a1'));
   view.currentUrl = 'https://muse.ai/';
   view.webContents.emit('did-finish-load');
+  assert.ok(mgr.getLoadError('a1'), 'same-gen did-finish-load must not clear loadError');
+  assert.equal(bounds.getState().attached, false);
+  assert.deepEqual(recovered, []);
+
+  // After a new navigation starts (loadAccountUrl), did-finish-load DOES recover cleanly.
+  assert.equal(mgr.loadAccountUrl('a1', 'https://muse.ai/home'), true);
+  view.currentUrl = 'https://muse.ai/home';
+  view.webContents.emit('did-finish-load');
   assert.equal(mgr.getLoadError('a1'), null);
+  assert.equal(bounds.getState().attached, true);
   assert.deepEqual(recovered, ['a1']);
 
   mgr.disposeAll();
@@ -332,10 +380,14 @@ test('2.0c: DeckManager guards onPrepareSession resolution, surfaces rejection, 
   await new Promise((r) => setTimeout(r, 15));
   assert.deepEqual(v2.loads, ['https://muse.ai/thread/new']);
 
-  // Case 3: did-finish-load recovery re-attaches active view when routeOpen.
+  // Case 3: RC-1 same-gen did-finish-load stays detached; new load recovers and re-attaches when routeOpen.
   v2.webContents.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://muse.ai/', true);
   assert.equal(bounds.getState().attached, false);
   v2.currentUrl = 'https://muse.ai/';
+  v2.webContents.emit('did-finish-load');
+  assert.equal(bounds.getState().attached, false, 'same-gen error document finish must stay detached');
+  assert.equal(mgr.loadAccountUrl('a2', 'https://muse.ai/thread/recovered'), true);
+  v2.currentUrl = 'https://muse.ai/thread/recovered';
   v2.webContents.emit('did-finish-load');
   assert.equal(bounds.getState().attached, true);
 
@@ -392,48 +444,56 @@ test('2.1: DeckManager activateAccount with wake: false selects sleeping account
   mgr.disposeAll();
 });
 
-test('2.2 P2D-12: did-redirect-navigation triggers onUrlChange and duplicate URLs are deduplicated', () => {
+test('3.4 RC-2: did-redirect-navigation and ephemeral auth URLs never persist while valid muse.ai URLs deduplicate', () => {
   const host = makeFakeHost(1280, 820);
   const bounds = new DeckBoundsController();
   bounds.setHost(host);
   const downloads = new DownloadFinalizer();
   const fake = makeFakeElectron();
   const urlEvents = [];
+  const navEvents = [];
 
   const mgr = new DeckManager({
     bounds,
     downloads,
     downloadDir: '.',
     electronLoader: fake.loader,
-    onUrlChange: (accountId, url) => urlEvents.push({ accountId, url })
+    onUrlChange: (accountId, url) => urlEvents.push({ accountId, url }),
+    onNavigationChange: (accountId) => navEvents.push(accountId)
   });
 
-  mgr.activateAccount({ id: 'a1', name: 'A1', lastUrl: 'https://muse.ai/' }, { routeOpen: true });
+  // Stale non-persistable OAuth lastUrl in DB falls back to MUSE_HOME_URL on boot.
+  mgr.activateAccount(
+    { id: 'a1', name: 'A1', lastUrl: 'https://www.facebook.com/login/?next=https%3A%2F%2Fmuse.ai' },
+    { routeOpen: true }
+  );
   const view = fake.createdViews[0];
+  assert.deepEqual(view.loads, [MUSE_HOME_URL]);
 
-  // Duplicate initial URL on did-navigate is suppressed.
-  view.webContents.emit('did-navigate', {}, 'https://muse.ai/');
-  assert.deepEqual(urlEvents, []);
-
-  // Subframe redirect is ignored; main-frame redirect emits once.
-  view.webContents.emit('did-redirect-navigation', {}, 'https://muse.ai/sub', false, false);
-  view.webContents.emit('did-redirect-navigation', {}, 'https://muse.ai/login', false, true);
-  assert.deepEqual(urlEvents, [{ accountId: 'a1', url: 'https://muse.ai/login' }]);
-
-  // Subsequent did-navigate / did-redirect / did-navigate-in-page with same URL are deduplicated.
+  // Ephemeral redirects and auth/login URLs must NEVER call onUrlChange.
+  view.webContents.emit('did-redirect-navigation', {}, 'https://muse.ai/auth/callback?code=abc&state=1', false, true);
   view.webContents.emit('did-navigate', {}, 'https://muse.ai/login');
-  view.webContents.emit('did-redirect-navigation', {}, 'https://muse.ai/login', false, true);
-  view.webContents.emit('did-navigate-in-page', {}, 'https://muse.ai/login', true);
-  assert.equal(urlEvents.length, 1);
+  view.webContents.emit('did-navigate', {}, 'https://accounts.google.com/o/oauth2/v2/auth');
+  view.webContents.emit('did-navigate', {}, 'https://muse.ai/?code=one-time-token');
+  assert.deepEqual(urlEvents, []);
+  assert.ok(navEvents.length >= 3, 'live navigation changes should still notify toolbar');
 
-  // Empty URL is ignored; new main-frame in-page URL emits once.
-  view.webContents.emit('did-navigate-in-page', {}, '', true);
-  view.webContents.emit('did-navigate-in-page', {}, 'https://muse.ai/thread/1', false);
+  // Persistable muse.ai workspace URLs emit once and deduplicate across did-navigate / did-navigate-in-page.
+  view.webContents.emit('did-navigate', {}, 'https://muse.ai/thread/1');
+  view.webContents.emit('did-navigate', {}, 'https://muse.ai/thread/1');
   view.webContents.emit('did-navigate-in-page', {}, 'https://muse.ai/thread/1', true);
+  view.webContents.emit('did-navigate-in-page', {}, '', true);
+  view.webContents.emit('did-navigate-in-page', {}, 'https://muse.ai/thread/2', false);
+  view.webContents.emit('did-navigate-in-page', {}, 'https://muse.ai/thread/2', true);
   assert.deepEqual(urlEvents, [
-    { accountId: 'a1', url: 'https://muse.ai/login' },
-    { accountId: 'a1', url: 'https://muse.ai/thread/1' }
+    { accountId: 'a1', url: 'https://muse.ai/thread/1' },
+    { accountId: 'a1', url: 'https://muse.ai/thread/2' }
   ]);
+
+  assert.equal(isPersistableAccountUrl('https://muse.ai/chat/123'), true);
+  assert.equal(isPersistableAccountUrl('https://muse.ai/auth/callback'), false);
+  assert.equal(isPersistableAccountUrl('https://muse.ai/?state=xyz'), false);
+  assert.equal(isPersistableAccountUrl('https://meta.com/aymh'), false);
 
   mgr.disposeAll();
 });
@@ -565,6 +625,139 @@ test('2.2 P2D-13: getViewAccounting reports totalViews, pinned overflow, and det
     detachedBlockedViews: 2,
     maxActiveViews: 2
   });
+
+  mgr.disposeAll();
+});
+
+test('3.4 RC-3 & RC-4: UA stripping, window.opener auth popup auto-close, will-redirect, reload prepare guard, repaint, and render-process-gone', async () => {
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+  const navChanges = [];
+  const goneEvents = [];
+  const externalUrls = [];
+  let releasePrepare;
+
+  assert.equal(
+    sanitizeChromeUserAgent(
+      'Mozilla/5.0 Chrome/136.0.0.0 rj-musmul/0.1.0 Electron/45.6.1 Safari/537.36'
+    ),
+    'Mozilla/5.0 Chrome/136.0.0.0 Safari/537.36'
+  );
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: fake.loader,
+    onPrepareSession: () =>
+      new Promise((resolve) => {
+        releasePrepare = resolve;
+      }),
+    onNavigationChange: (id) => navChanges.push(id),
+    onRenderProcessGone: (id) => goneEvents.push(id),
+    onOpenExternal: (u) => externalUrls.push(u)
+  });
+
+  mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: true });
+  const view = fake.createdViews[0];
+  const sess = fake.sessions.get('persist:acc-a1');
+  assert.ok(!sess.userAgent.includes('Electron/'), 'session UA must strip Electron token');
+  assert.ok(!sess.userAgent.includes('rj-musmul/'), 'session UA must strip app token');
+
+  // DeckBoundsController calls setVisible(true) and invalidate() on initial attach.
+  assert.equal(view.visibleHistory.at(-1), true);
+  assert.equal(view.invalidateCount, 1);
+
+  // RC-4: Reload while onPrepareSession is still pending must wait until prepare resolves.
+  assert.equal(mgr.reloadAccount('a1', { routeOpen: true }), true);
+  assert.equal(view.loads.length, 0, 'reload must not loadURL before onPrepareSession completes');
+  releasePrepare?.();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(view.loads, [MUSE_HOME_URL]);
+
+  // RC-3: setWindowOpenHandler allows auth popups & about:blank (preserving window.opener) and denies external links.
+  const googleRes = view.windowOpenHandler({ url: 'https://accounts.google.com/signin' });
+  assert.equal(googleRes.action, 'allow');
+  assert.equal(googleRes.overrideBrowserWindowOptions.webPreferences.sandbox, true);
+  assert.equal(view.windowOpenHandler({ url: 'about:blank' }).action, 'allow');
+  assert.equal(view.windowOpenHandler({ url: 'https://example.com/blog' }).action, 'deny');
+  assert.deepEqual(externalUrls, ['https://example.com/blog']);
+
+  // RC-3: did-create-window guards popup will-redirect and auto-closes after returning from auth host to muse.ai.
+  const popupListeners = new Map();
+  const popupWinListeners = new Map();
+  let popupClosed = false;
+  let popupUrl = 'https://accounts.google.com/signin';
+  const fakePopup = {
+    setMenu() {},
+    isDestroyed: () => popupClosed,
+    close() {
+      popupClosed = true;
+      for (const fn of popupWinListeners.get('closed') || []) fn();
+    },
+    destroy() {
+      popupClosed = true;
+    },
+    on(evt, fn) {
+      const list = popupWinListeners.get(evt) || [];
+      list.push(fn);
+      popupWinListeners.set(evt, list);
+    },
+    webContents: {
+      setWebRTCIPHandlingPolicy() {},
+      setWindowOpenHandler() {},
+      isDestroyed: () => popupClosed,
+      getURL: () => popupUrl,
+      on(evt, fn) {
+        const list = popupListeners.get(evt) || [];
+        list.push(fn);
+        popupListeners.set(evt, list);
+      }
+    }
+  };
+  view.webContents.emit('did-create-window', fakePopup);
+  // Disallowed main-frame redirect in popup is prevented.
+  let popupRedirectPrevented = false;
+  for (const fn of popupListeners.get('will-redirect') || []) {
+    fn({ preventDefault: () => { popupRedirectPrevented = true; } }, 'https://evil.example.org/', false, true);
+  }
+  assert.equal(popupRedirectPrevented, true);
+  // Visit Google auth host then land back on persistable muse.ai -> auto-closes popup.
+  for (const fn of popupListeners.get('did-navigate') || []) fn({}, 'https://accounts.google.com/signin');
+  popupUrl = 'https://muse.ai/';
+  for (const fn of popupListeners.get('did-navigate') || []) fn({}, 'https://muse.ai/');
+  await new Promise((r) => setTimeout(r, 560));
+  assert.equal(popupClosed, true, 'auth popup should auto-close after returning to muse.ai');
+
+  // RC-3: Main-view will-redirect blocks disallowed host on main frame, ignores subframe.
+  let mainRedirectPrevented = false;
+  view.webContents.emit(
+    'will-redirect',
+    { preventDefault: () => { mainRedirectPrevented = true; } },
+    'https://evil.example.org/phish',
+    false,
+    true
+  );
+  assert.equal(mainRedirectPrevented, true);
+
+  // RC-4: navigateBack / navigateForward / did-finish-load emit onNavigationChange.
+  navChanges.length = 0;
+  view.canBack = true;
+  view.canForward = true;
+  assert.equal(mgr.navigateBack('a1'), true);
+  assert.equal(mgr.navigateForward('a1'), true);
+  view.currentUrl = 'https://muse.ai/thread/9';
+  view.webContents.emit('did-finish-load');
+  assert.deepEqual(navChanges, ['a1', 'a1', 'a1']);
+
+  // RC-4: render-process-gone fires onRenderProcessGone and detaches view with setVisible(false).
+  view.webContents.emit('render-process-gone');
+  assert.deepEqual(goneEvents, ['a1']);
+  assert.equal(view.visibleHistory.at(-1), false);
+  assert.equal(mgr.hasView('a1'), false);
 
   mgr.disposeAll();
 });

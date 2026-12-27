@@ -123,10 +123,12 @@ export async function fetchAppStatus() {
   return bridge.getAppStatus();
 }
 
-export async function notifyOverlayOpen(open) {
+export async function notifyOverlayOpen(open, seq) {
   const bridge = getBridge();
   if (bridge && typeof bridge.setOverlayOpen === 'function') {
-    return bridge.setOverlayOpen(Boolean(open));
+    return seq !== undefined
+      ? bridge.setOverlayOpen(Boolean(open), seq)
+      : bridge.setOverlayOpen(Boolean(open));
   }
   return Boolean(open);
 }

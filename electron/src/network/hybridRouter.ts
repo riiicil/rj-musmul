@@ -871,17 +871,21 @@ export class HybridNetworkRouter {
     for (const state of this.scopes.values()) {
       this.cancelScopeInFlight(state);
     }
+    const stopTasks: Array<Promise<unknown>> = [];
     for (const state of this.scopes.values()) {
       if (state.sidecar) {
         const s = state.sidecar;
         state.sidecar = null;
-        await s.stop();
+        stopTasks.push(s.stop());
       }
       if (state.forwarder) {
         const f = state.forwarder;
         state.forwarder = null;
-        await f.close();
+        stopTasks.push(f.close());
       }
+    }
+    if (stopTasks.length > 0) {
+      await Promise.allSettled(stopTasks);
     }
     await this.sidecars.stopAll();
     this.accounts.clear();

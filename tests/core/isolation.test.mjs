@@ -196,6 +196,14 @@ test('navigationOutcome, externalTarget, and signal parsing prevent leaks and fo
   assert.equal(navigationOutcome('https://muse.ai/chat/1'), 'allow_in_app');
   assert.equal(navigationOutcome('https://muse.ai./chat/1'), 'allow_in_app');
   assert.equal(navigationOutcome('https://accounts.google.com/signin'), 'allow_in_app');
+  assert.equal(navigationOutcome('https://meta.ai/auth'), 'allow_in_app');
+  assert.equal(navigationOutcome('https://idmsa.apple.com/auth'), 'allow_in_app');
+  assert.equal(navigationOutcome('https://login.live.com/oauth20_authorize.srf'), 'allow_in_app');
+  assert.equal(navigationOutcome('https://challenges.cloudflare.com/turnstile/v0/api.js'), 'allow_in_app');
+  assert.equal(isAuthPopupHost('meta.ai'), true);
+  assert.equal(isAuthPopupHost('idmsa.apple.com'), true);
+  assert.equal(isAuthPopupHost('login.live.com'), true);
+  assert.equal(isAuthPopupHost('challenges.cloudflare.com'), true);
   assert.equal(navigationOutcome('about:blank'), 'allow_in_app');
   assert.equal(navigationOutcome('http://127.0.0.1:1234/leak', false), 'allow_in_app');
   assert.equal(navigationOutcome('http://127.0.0.1:1234/', false), 'deny');

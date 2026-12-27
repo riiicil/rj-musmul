@@ -32,7 +32,11 @@ const {
 } = require('../../electron/dist/workforce/studioRules.js');
 const { StudioMediaStore } = require('../../electron/dist/workforce/studioMedia.js');
 const { StudioStore } = require('../../electron/dist/workforce/studioStore.js');
-const { StudioCoordinator } = require('../../electron/dist/workforce/studioCoordinator.js');
+const {
+  StudioCoordinator,
+  isPathInsideDir,
+  rerootLibraryAssetPath
+} = require('../../electron/dist/workforce/studioCoordinator.js');
 
 const PNG_1PX = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -1386,6 +1390,119 @@ test('deleteBatch removes draft and settled batches while preserving library ass
     assert.deepEqual(h.coord.deleteBatch(runningBatch.id), { deleted: true });
     assert.equal(h.studioStore.getBatch(runningBatch.id), null);
   } finally {
+    await h.cleanup();
+  }
+});
+
+test('3.4 F-01-LIVE: relocated library assets prefer in-dataDir reroot even when original path exists, and readers use resolveAssetPath', async () => {
+  const h = makeHarness();
+  const externalRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rjmm-f01-orig-'));
+  try {
+    const extLibDir = path.join(externalRoot, 'library', '2026-12');
+    fs.mkdirSync(extLibDir, { recursive: true });
+    const extImgPath = path.join(extLibDir, 'orig.png');
+    const extTxtPath = path.join(extLibDir, 'note.txt');
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    fs.writeFileSync(extImgPath, pngBytes);
+    fs.writeFileSync(extTxtPath, 'original-external-content', 'utf8');
+
+    // Cloned copies inside the active harness libraryDir.
+    const localLibDir = path.join(h.media.libraryDir(), '2026-12');
+    fs.mkdirSync(localLibDir, { recursive: true });
+    const localImgPath = path.join(localLibDir, 'orig.png');
+    const localTxtPath = path.join(localLibDir, 'note.txt');
+    fs.writeFileSync(localImgPath, pngBytes);
+    fs.writeFileSync(localTxtPath, 'cloned-local-content', 'utf8');
+
+    const imgAsset = h.studioStore.insertAsset({
+      jobId: 'jb_f01_img',
+      batchId: null,
+      path: extImgPath,
+      sha256: 'a'.repeat(64),
+      kind: 'image',
+      mime: 'image/png',
+      filename: 'orig.png',
+      width: 1,
+      height: 1,
+      durationMs: null,
+      bytes: pngBytes.length,
+      accountAlias: 'acc-1',
+      prompt: 'Relocated portrait',
+      createdAt: Date.now()
+    });
+    const txtAsset = h.studioStore.insertAsset({
+      jobId: 'jb_f01_txt',
+      batchId: null,
+      path: extTxtPath,
+      sha256: 'b'.repeat(64),
+      kind: 'file',
+      mime: 'text/plain',
+      filename: 'note.txt',
+      width: 0,
+      height: 0,
+      durationMs: null,
+      bytes: 20,
+      accountAlias: 'acc-1',
+      prompt: 'Relocated note',
+      createdAt: Date.now()
+    });
+
+    // Even though extImgPath STILL exists on disk, resolveAssetPath must reroot into h.media.libraryDir().
+    assert.equal(h.coord.getAssetFilePath(imgAsset.id), localImgPath);
+    assert.equal(rerootLibraryAssetPath(extImgPath, h.media.libraryDir()), localImgPath);
+    assert.equal(isPathInsideDir(localImgPath, h.media.libraryDir()), true);
+    assert.equal(isPathInsideDir(extImgPath, h.media.libraryDir()), false);
+
+    // readChatText, referenceFromAsset, and batchFromAssets must all read from the rerooted local path.
+    const chatPreview = h.coord.readChatText(txtAsset.id);
+    assert.equal(chatPreview.text, 'cloned-local-content');
+
+    const refRow = await h.coord.referenceFromAsset(imgAsset.id);
+    assert.ok(refRow.id);
+
+    const batch = h.coord.batchFromAssets([imgAsset.id]);
+    assert.equal(batch.rows.length, 1);
+    assert.equal(batch.rows[0].reference, localImgPath);
+
+    // Unrerootable external file outside libraryDir must resolve to null (never leak external paths).
+    const outsideOnly = path.join(externalRoot, 'secret.txt');
+    fs.writeFileSync(outsideOnly, 'do-not-read', 'utf8');
+    const badAsset = h.studioStore.insertAsset({
+      jobId: 'jb_f01_bad',
+      batchId: null,
+      path: outsideOnly,
+      sha256: 'c'.repeat(64),
+      kind: 'file',
+      mime: 'text/plain',
+      filename: 'secret.txt',
+      width: 0,
+      height: 0,
+      durationMs: null,
+      bytes: 11,
+      accountAlias: 'acc-1',
+      prompt: 'Bad external path',
+      createdAt: Date.now()
+    });
+    assert.equal(h.coord.getAssetFilePath(badAsset.id), null);
+    assert.throws(() => h.coord.readChatText(badAsset.id), StudioCommandError);
+
+    // Realpath containment check rejects symlink/junction escaping baseDir when supported by OS.
+    const escapeLink = path.join(localLibDir, 'escape-link');
+    try {
+      fs.symlinkSync(externalRoot, escapeLink, process.platform === 'win32' ? 'junction' : 'dir');
+      assert.equal(
+        isPathInsideDir(path.join(escapeLink, 'secret.txt'), h.media.libraryDir()),
+        false,
+        'symlink/junction escaping libraryDir must be rejected by realpath check'
+      );
+    } catch {
+      // Skip symlink assertion only if filesystem disallows junctions/symlinks.
+    }
+  } finally {
+    fs.rmSync(externalRoot, { recursive: true, force: true });
     await h.cleanup();
   }
 });

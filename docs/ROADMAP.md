@@ -11,7 +11,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | **Phase 0** | `task/repo-bootstrap-governance` | Repo bootstrap, `.gitignore`, licenses, Raycast `DESIGN.md`, governance docs, Electron 45 shell, `node:sqlite`, `safeStorage` vault, spikes `S-01`/`S-04` | `[COMPLETE]` |
 | **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[COMPLETE]` |
 | **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), CTA/sleep/folder/modal polish (`2.1`), HUD/sync/launchers (`2.2`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway (`2.3`), AI Employees/Account Swap/Tasks (`2.4`), Studio Image 2 / Video 2 queue (`2.5`), Workforce & Studio UI (`2.6`), lease/auto-connect/error/launcher hardening (`2.7`), Deck/Studio/Workforce UI polish (`2.8`), Studio UX polish (`4a04a38`, merged to `dev` at `2e4c50c`) | `[COMPLETE]` |
-| **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics, Connect UI | `[COMPLETE]` |
+| **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics, Connect UI, and live E2E audit remediations (`3.4`–`3.5`) | `[IN_PROGRESS]` |
 | **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio, E2EE Mobile Companion PWA Relay (`4.3` Supabase Room deferred to `0.2.x+`) | `[PLANNED]` |
 | **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, `verify_electron_fuses.mjs` gate, CDP smoke test, `v0.1.0` release | `[PLANNED]` |
 
@@ -165,7 +165,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ---
 
-### Phase 3: Agent API, Muse Code Proxy & Analytics (`task/agent-api-proxy-analytics`) `[COMPLETE]`
+### Phase 3: Agent API, Muse Code Proxy & Analytics (`task/agent-api-proxy-analytics`) `[IN_PROGRESS]`
 
 #### Sub-Phase 3.1 — `feat(api): add hardened rest v1, stateless mcp 33 tools, and oauth 2.1` (`17b4e68`) `[COMPLETE]`
 - [x] Bumped SQLite schema to v5 (`api_keys`, `api_requests`, `api_replies`, `oauth_clients`, `oauth_codes`, `oauth_tokens`, `oauth_consents`) and added zero-dep Agent API stack under `electron/src/api/{types,store,service,openapi,mcp,oauth,tunnel,server,controller}.ts` (35 REST `/v1` routes in exact 1:1 parity with `openApiDocument`, 33 stateless Streamable HTTP MCP tools across `2026-07-28` and legacy `2025-11-25`/`06-18`/`03-26`, pure-Node ES256 OAuth 2.1 with PKCE S256, 6-digit pairing gate, opt-in `staff` scope, and refresh reuse family revocation, plus pinned SHA-256 on-demand `cloudflared` tunnel manager).
@@ -180,10 +180,19 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Implemented `F-03` bounded shutdown teardown (`electron/src/lifecycle/teardown.ts`) and wired `app.on('before-quit')`, `MuseCodeController`, and `UsageTracker` into `electron/src/main.ts` and `electron/src/preload.ts` (`9` `museCode:*` + `5` `usage:*` IPC handlers and `'rjmm:museCodeChanged'`/`'rjmm:usageChanged'` push channels).
 - [x] Gate: `node --test tests/core/muse_code_proxy.test.mjs tests/core/usage_tracker.test.mjs` (`4/4` + `8/8`), `scripts/check.ps1` (`[CHECK_OK]`: `153` emoji-scan files / `0` emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc` + `esbuild` build, `187/187` core tests, `22/22` frontend tests); `electron/src/preload-muse.ts` untouched.
 
-#### Sub-Phase 3.3 — `feat(ui): build connect, api keys, proxy presets, and analytics dashboard` *(pending)* `[COMPLETE]`
+#### Sub-Phase 3.3 — `feat(ui): build connect, api keys, proxy presets, and analytics` (`ac40b29`) `[COMPLETE]`
 - [x] Added `Connect` (`Alt+4`) route to the progressive left rail (`frontend/index.html`, `frontend/router.js`, `frontend/app.js`, `frontend/state.js`, `frontend/components/icons.js`) and wrapped `connectApi`, `museCodeApi`, `usageApi`, and `'rjmm:{api,museCode,usage}Changed'` push channels in `frontend/services/ipc_bridge.js`.
 - [x] Built 3-tab `frontend/pages/connect.js` + `frontend/styles/pages.css` (`Agent API` server/keys/one-time token/OAuth 2.1 6-digit pairing/Tunnel/docked paginated requests, `Muse Code Proxy` 7 presets/provider CRUD+test+apply/proxy toggle + `R-04` local bearer auth, and `Usage Analytics` 24h/14d inline SVG stacked trend chart/CSV+JSON export/scoped reset + `diskFree` diagnostics).
-- [x] Gate: `node --test tests/frontend/*.test.mjs` (`25/25`, incl. `3/3` `tests/frontend/connect.test.mjs`) + `scripts/check.ps1` (`[CHECK_OK]`, `187/187` core, `25/25` frontend, `155` emoji-scan files) + live headless Electron CDP smoke `[CDP_CONNECT_33_OK]` -> ready for `[OWNER CHECKPOINT 3]`.
+- [x] Gate: `node --test tests/frontend/*.test.mjs` (`25/25`, incl. `3/3` `tests/frontend/connect.test.mjs`) + `scripts/check.ps1` (`[CHECK_OK]`, `187/187` core, `25/25` frontend, `155` emoji-scan files) + live headless Electron CDP smoke `[CDP_CONNECT_33_OK]`.
+
+#### Sub-Phase 3.4 — `fix(deck): fix login flow, blank switch, f01 media, and quit hang` *(pending)* `[COMPLETE]`
+- [x] Fixed `RC-1` (`failedLoadGen` guard preventing Chromium error-document `did-finish-load` from re-attaching a blank failed view; `reloadEntryToTarget` uses `loadURL` after failed loads), `RC-2` (`isPersistableAccountUrl` blocking ephemeral OAuth/AYMH redirect hops from persisting to `accounts.last_url` and falling back stale DB URLs to `https://muse.ai/`), and `RC-3` (Chrome UA stripping, `window.opener`-preserving `{ action: 'allow' }` auth popups with `did-create-window` auto-close & `will-redirect`, expanded SSO/MFA hosts + `isMuseHost`).
+- [x] Fixed `RC-4` (`activateSelf` `nextSliceSeq` guard, `onNavigationChange` on `did-finish-load`/`navigateBack`/`navigateForward` + `account:navigate` emits, Reload waiting on pending `onPrepareSession`, `DeckBoundsController` `setVisible`/`invalidate` repaint, `onRenderProcessGone` DB sleep update, and `onSwitchSignal` wiring) and `RC-5` (monotonic `overlaySeq` in `router.js`/`ipc_bridge.js`/`preload.ts`/`main.ts` and immediate `notifyClose()` in `dialog_modal.js`).
+- [x] Fixed `F-03-LIVE` (`mainWindow.on('closed')` disposing hidden gateway/deck views and triggering `app.quit()`, `stopWorkforceServices({ fast: true })` calling `api.killNow()`, parallel `HybridNetworkRouter.shutdown()`, stray-window destroy on final exit) and `F-01-LIVE` (`isPathInsideDir` `realpathSync` symlink containment, `resolveAssetPath` preferring in-`libraryDir` reroot before fallback, `referenceFromAsset`/`readChatText`/`batchFromAssets` using `resolveAssetPath`, and `isPathInsideDir` on static `app://rjmm/` handler).
+- [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`: `0` native emoji across 155 files, `189/189` core tests, `26/26` frontend tests) + live headless Electron CDP smoke `[CDP_SMOKE_34_OK]` (`exitCode: 0` in `65ms`, `0` console/page errors, `0` stray processes).
+
+#### Sub-Phase 3.5 — `fix(connect): harden api, proxy streaming, csv export, and connect ui` `[PLANNED]`
+- [ ] Remediate Section `13.2` Connect UI (`P3U-01`..`P3U-08`) and API/Proxy/CSV security (`P3B-01`..`P3B-09`) findings with expanded unit/DOM tests and full verification -> `[OWNER CHECKPOINT 3]`.
 
 ---
 

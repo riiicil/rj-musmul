@@ -421,11 +421,13 @@ function globalPhaseMeta(routeGlobal) {
   };
 }
 
-async function refreshDeck(snapshot) {
+async function refreshDeck(snapshot, opts = {}) {
   let next;
   if (snapshot) {
-    const seq = bumpSliceSeq('deckSnapshot');
-    commitSliceIfCurrent('deckSnapshot', seq, snapshot);
+    if (!opts.committed) {
+      const seq = bumpSliceSeq('deckSnapshot');
+      commitSliceIfCurrent('deckSnapshot', seq, snapshot);
+    }
     next = snapshot;
   } else {
     const seq = nextSliceSeq('deckSnapshot');
@@ -1551,12 +1553,16 @@ function createAccountRowElement(account, globalPhase, folders, profiles) {
   row.appendChild(menuBtn);
 
   const activateSelf = async () => {
+    const seq = nextSliceSeq('deckSnapshot');
     try {
       const cur = row._accountCtx.account;
       const next = cur.sleeping
         ? await activateAccount(cur.id, { wake: false })
         : await activateAccount(cur.id);
-      await refreshDeck(next);
+      if (!commitSliceIfCurrent('deckSnapshot', seq, next)) {
+        return;
+      }
+      await refreshDeck(next, { committed: true });
     } catch (err) {
       showToast(formatIpcError(err), 'err');
     }

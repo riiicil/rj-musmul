@@ -332,6 +332,31 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+function resolveRealPathBestEffort(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    // Target may not exist yet; resolve nearest existing ancestor to catch symlinked parent dirs.
+    const missing: string[] = [];
+    let cur = resolved;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return resolved;
+      }
+      missing.push(path.basename(cur));
+      cur = parent;
+      try {
+        const realParent = fs.realpathSync(cur);
+        return path.join(realParent, ...missing.reverse());
+      } catch {
+        // Keep walking up.
+      }
+    }
+  }
+}
+
 export function isPathInsideDir(
   filePath: string,
   baseDir: string,
@@ -339,8 +364,12 @@ export function isPathInsideDir(
 ): boolean {
   if (!filePath || !baseDir) return false;
   const p = platform === 'win32' ? path.win32 : path.posix;
-  const resolvedBase = p.resolve(baseDir);
-  const resolvedFile = p.resolve(filePath);
+  let resolvedBase = p.resolve(baseDir);
+  let resolvedFile = p.resolve(filePath);
+  if (platform === process.platform) {
+    resolvedBase = resolveRealPathBestEffort(resolvedBase);
+    resolvedFile = resolveRealPathBestEffort(resolvedFile);
+  }
   const normBase = platform === 'win32' ? resolvedBase.toLowerCase() : resolvedBase;
   const normFile = platform === 'win32' ? resolvedFile.toLowerCase() : resolvedFile;
   const rel = p.relative(normBase, normFile);
@@ -3193,17 +3222,21 @@ export class StudioCoordinator {
   async referenceFromAsset(assetId: string): Promise<RefRow> {
     const a = this.store.getAsset(assetId);
     if (!a || a.trashedAt) throw new StudioCommandError('Asset not found.', 'not_found');
-    return this.addReferencePath(a.path);
+    const filePath = this.resolveAssetPath(a);
+    if (!filePath) throw new StudioCommandError('Asset file is missing.', 'not_found');
+    return this.addReferencePath(filePath);
   }
 
   readChatText(assetId: string): { text: string; filename: string } {
     const a = this.store.getAsset(assetId);
     if (!a || a.trashedAt) throw new StudioCommandError('Asset not found.', 'not_found');
-    const name = a.filename ?? path.basename(a.path);
+    const filePath = this.resolveAssetPath(a);
+    if (!filePath) throw new StudioCommandError('Asset file is missing.', 'not_found');
+    const name = a.filename ?? path.basename(filePath);
     if (!canPreviewText(name, a.bytes)) {
       throw new StudioCommandError('This file cannot be previewed inline.', 'unsupported_file');
     }
-    return { text: fs.readFileSync(a.path, 'utf8'), filename: name };
+    return { text: fs.readFileSync(filePath, 'utf8'), filename: name };
   }
 
   // ------------------------------------------------------------------ batches
@@ -3464,12 +3497,14 @@ export class StudioCoordinator {
     for (const id of assetIds) {
       const a = this.store.getAsset(id);
       if (!a || a.trashedAt || a.kind !== 'image' || a.missing) continue;
+      const filePath = this.resolveAssetPath(a);
+      if (!filePath) continue;
       rows.push({
         line,
         prompt: a.prompt,
         kind: 'video',
         mode: 'reference',
-        reference: a.path,
+        reference: filePath,
         repeat: 1,
         error: null
       });
@@ -3535,9 +3570,14 @@ export class StudioCoordinator {
   }
 
   resolveAssetPath(a: AssetRecord): string | null {
-    if (a.path && fs.existsSync(a.path)) return a.path;
-    const rerooted = rerootLibraryAssetPath(a.path, this.media.libraryDir());
-    if (rerooted && fs.existsSync(rerooted)) return rerooted;
+    const libDir = this.media.libraryDir();
+    if (a.path && isPathInsideDir(a.path, libDir) && fs.existsSync(a.path)) {
+      return a.path;
+    }
+    const rerooted = rerootLibraryAssetPath(a.path, libDir);
+    if (rerooted && isPathInsideDir(rerooted, libDir) && fs.existsSync(rerooted)) {
+      return rerooted;
+    }
     return null;
   }
 
