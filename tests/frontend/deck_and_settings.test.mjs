@@ -12,6 +12,7 @@ function makeFullMockBridge() {
   const overlayEvents = [];
   const activatedIds = [];
   const activatedCalls = [];
+  const trustCalls = { add: [], remove: [] };
   const pushListeners = new Map();
   let savedSettings = {
     globalHotkey: 'ctrl+alt+v',
@@ -219,6 +220,14 @@ function makeFullMockBridge() {
     },
     autoApprove: {
       saveConfig: async () => ({}),
+      addTrust: async (accountId, kind, value) => {
+        trustCalls.add.push({ accountId, kind, value });
+        return { ok: true };
+      },
+      removeTrust: async (accountId, kind, value) => {
+        trustCalls.remove.push({ accountId, kind, value });
+        return { ok: true };
+      },
       dismissPending: async () => true,
       clearLogs: async () => {}
     },
@@ -276,7 +285,7 @@ function makeFullMockBridge() {
     }
   };
 
-  return { bridge, overlayEvents, activatedIds, activatedCalls, pushListeners, getSavedSettings: () => savedSettings };
+  return { bridge, overlayEvents, activatedIds, activatedCalls, trustCalls, pushListeners, getSavedSettings: () => savedSettings };
 }
 
 function setupDom() {
@@ -1153,9 +1162,17 @@ test('2.1 UI polish: calibrated CTA tokens, read-only drawer card, split empty s
   assert.ok(pagesCss.includes('opacity: 0.85;'));
   assert.equal(doc.getElementById('deckAddAccountBtn').classList.contains('btn--accent-soft'), true);
 
-  // P2D-04 / P26U-02: Single-row layout keeps route/usage metadata out of row chrome and inside popover meta.
-  assert.equal(doc.querySelector('[data-account-id="a1"] [data-role="route-badge"]'), null);
-  assert.ok(doc.querySelector('[data-account-id="a1"]').getAttribute('title').includes('Global VPN'));
+  // P2D-04 / P26U-02 / CP2: Single-row layout omits full-row title (uses aria-label) and removes/restores menu button title while popover is open.
+  const rowA1 = doc.querySelector('[data-account-id="a1"]');
+  assert.equal(rowA1.querySelector('[data-role="route-badge"]'), null);
+  assert.equal(rowA1.hasAttribute('title'), false, 'Full account row must not carry native title');
+  assert.ok(rowA1.getAttribute('aria-label').includes('Global VPN'));
+  const rowA1MenuBtn = rowA1.querySelector('.deck-row-menu-btn');
+  assert.equal(rowA1MenuBtn.getAttribute('title'), 'Account actions');
+  rowA1MenuBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(rowA1MenuBtn.hasAttribute('title'), false, 'Menu button must remove title while popover is open');
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} });
+  assert.equal(rowA1MenuBtn.getAttribute('title'), 'Account actions', 'Menu button must restore title on popover close');
 
   // P2D-04: Zero trailing ellipsis "…" in input/textarea placeholders across deck.js and settings.js.
   const deckSrc = fs.readFileSync(path.resolve('frontend/pages/deck.js'), 'utf8');
@@ -1792,4 +1809,178 @@ test('2.9 core UI polish: modal viewport-fixed CustomSelect + keyboard highlight
     globalThis.rjMusmul.settings.update = origUpdate;
   }
   navigateTo('deck');
+});
+
+test('CP2 tooltip guardrails and Decision Inbox UX: focus-visible, ancestor title stashing, suppressed targets, active account switch label, quiet notice, Trusted Rules chips, and Trust Site', async () => {
+  const { doc, trustCalls } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { initTooltips } = await import('../../frontend/components/tooltip.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // --- 1. tooltip.js CP2 behaviors ---
+  const ctrl = initTooltips({ delayMs: 0 });
+  ctrl.dispose();
+  const tipCtrl = initTooltips({ delayMs: 0 });
+
+  // focusin without :focus-visible does NOT show tooltip (prevents mouse-click blink)
+  const focusBtn = doc.createElement('button');
+  focusBtn.setAttribute('title', 'Action tip');
+  focusBtn.matches = () => false;
+  doc.body.appendChild(focusBtn);
+  doc.dispatchEvent({ type: 'focusin', target: focusBtn });
+  assert.equal(tipCtrl.tipEl.classList.contains('is-visible'), false, 'focusin without :focus-visible must not show tooltip');
+
+  // focusin WITH :focus-visible DOES show tooltip
+  focusBtn.matches = (sel) => sel === ':focus-visible';
+  doc.dispatchEvent({ type: 'focusin', target: focusBtn });
+  assert.equal(tipCtrl.tipEl.classList.contains('is-visible'), true);
+  assert.equal(tipCtrl.tipEl.textContent, 'Action tip');
+  tipCtrl.hide();
+  assert.equal(focusBtn.getAttribute('title'), 'Action tip');
+
+  // Ancestor title is stashed on child hover and restored on hide
+  const ancestor = doc.createElement('div');
+  ancestor.setAttribute('title', 'Ancestor hint');
+  const childBtn = doc.createElement('button');
+  childBtn.setAttribute('title', 'Child hint');
+  ancestor.appendChild(childBtn);
+  doc.body.appendChild(ancestor);
+
+  doc.dispatchEvent({ type: 'mouseover', target: childBtn });
+  assert.equal(tipCtrl.tipEl.classList.contains('is-visible'), true);
+  assert.equal(tipCtrl.tipEl.textContent, 'Child hint');
+  assert.equal(childBtn.getAttribute('title'), null);
+  assert.equal(childBtn.getAttribute('data-rj-saved-title'), 'Child hint');
+  assert.equal(ancestor.getAttribute('title'), null);
+  assert.equal(ancestor.getAttribute('data-rj-saved-title'), 'Ancestor hint');
+
+  doc.dispatchEvent({ type: 'mouseout', target: childBtn, relatedTarget: doc.body });
+  assert.equal(tipCtrl.tipEl.classList.contains('is-visible'), false);
+  assert.equal(childBtn.getAttribute('title'), 'Child hint');
+  assert.equal(ancestor.getAttribute('title'), 'Ancestor hint');
+  assert.equal(ancestor.getAttribute('data-rj-saved-title'), null);
+
+  // [aria-expanded="true"] is suppressed and still stashes ancestor title cleanly
+  const expandedBtn = doc.createElement('button');
+  expandedBtn.setAttribute('title', 'Menu actions');
+  expandedBtn.setAttribute('aria-expanded', 'true');
+  ancestor.appendChild(expandedBtn);
+  doc.dispatchEvent({ type: 'mouseover', target: expandedBtn });
+  assert.equal(tipCtrl.tipEl.classList.contains('is-visible'), false);
+  assert.equal(ancestor.getAttribute('title'), null);
+  assert.equal(ancestor.getAttribute('data-rj-saved-title'), 'Ancestor hint');
+  tipCtrl.hide();
+  assert.equal(ancestor.getAttribute('title'), 'Ancestor hint');
+
+  // Disabled control without [data-tooltip-disabled] is suppressed
+  const disBtn = doc.createElement('button');
+  disBtn.disabled = true;
+  disBtn.setAttribute('title', 'Hidden disabled tip');
+  doc.body.appendChild(disBtn);
+  doc.dispatchEvent({ type: 'mouseover', target: disBtn });
+  assert.equal(tipCtrl.tipEl.classList.contains('is-visible'), false);
+  tipCtrl.hide();
+
+  // Disabled control WITH [data-tooltip-disabled="true"] shows its reason tooltip
+  const disReasonBtn = doc.createElement('button');
+  disReasonBtn.disabled = true;
+  disReasonBtn.setAttribute('title', 'Attach an account first');
+  disReasonBtn.setAttribute('data-tooltip-disabled', 'true');
+  doc.body.appendChild(disReasonBtn);
+  doc.dispatchEvent({ type: 'mouseover', target: disReasonBtn });
+  assert.equal(tipCtrl.tipEl.classList.contains('is-visible'), true);
+  assert.equal(tipCtrl.tipEl.textContent, 'Attach an account first');
+  tipCtrl.hide();
+  assert.equal(disReasonBtn.getAttribute('title'), 'Attach an account first');
+
+  focusBtn.remove();
+  ancestor.remove();
+  disBtn.remove();
+  disReasonBtn.remove();
+  tipCtrl.dispose();
+
+  // --- 2. Decision Inbox CP2 upgrades ---
+  const baseSnap = getState().deckSnapshot;
+  const enrichedSnap = {
+    ...baseSnap,
+    autoApproveConfig: {
+      enabled: true,
+      smart: false,
+      warned: true,
+      trustedSites: ['docs.example.com'],
+      trustedCategories: ['open-site'],
+      trustedChats: ['/thread/trusted-1']
+    },
+    pendingDecisions: [
+      {
+        accountId: 'a1',
+        fingerprint: 'fp-non-checkout',
+        site: 'assets.example.com',
+        category: 'open-site',
+        chat: '/thread/abc12345',
+        summary: 'Open assets.example.com',
+        checkout: false,
+        firstSeen: 100
+      },
+      {
+        accountId: 'a1',
+        fingerprint: 'fp-checkout',
+        site: 'pay.example.com',
+        category: 'checkout',
+        chat: '/thread/pay99',
+        summary: 'Confirm checkout payment',
+        checkout: true,
+        firstSeen: 101
+      }
+    ]
+  };
+  const origGetSnap = globalThis.rjMusmul.deck.getSnapshot;
+  globalThis.rjMusmul.deck.getSnapshot = async () => enrichedSnap;
+  try {
+    setState({ deckSnapshot: enrichedSnap });
+
+    doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
+    const modalBody = doc.querySelector('.rc-modal-body');
+    assert.ok(modalBody);
+
+    // Switch label names active account
+    assert.equal(doc.getElementById('aaEnabledLabel').textContent, 'Enable Auto-Approve for @scriptwriter');
+
+    // Compact .inbox-notice-quiet when warned === true, still containing U-02 [UNVERIFIED]
+    const quietNotice = modalBody.querySelector('.inbox-notice-quiet');
+    assert.ok(quietNotice, 'Expected .inbox-notice-quiet when warned === true');
+    assert.equal(modalBody.querySelector('.notice-banner'), null);
+    assert.ok(quietNotice.textContent.includes('U-02 [UNVERIFIED]'));
+
+    // Trusted Rules chips render and remove via autoApproveApi.removeTrust
+    const trustRegion = doc.getElementById('inboxTrustRegion');
+    assert.ok(trustRegion);
+    assert.ok(trustRegion.textContent.includes('Trusted Rules (3)'));
+    const chips = trustRegion.querySelectorAll('.inbox-trust-chip');
+    assert.equal(chips.length, 3);
+    const siteChip = chips.find((c) => c.getAttribute('data-trust-kind') === 'site');
+    assert.ok(siteChip && siteChip.getAttribute('data-trust-value') === 'docs.example.com');
+    siteChip.querySelector('.inbox-trust-chip-remove').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(trustCalls.remove, [{ accountId: 'a1', kind: 'site', value: 'docs.example.com' }]);
+
+    // Trust Site appears on non-checkout pending cards and calls autoApproveApi.addTrust, omitted on checkout cards
+    const pendingCards = doc.getElementById('inboxPendingRegion').querySelectorAll('.inbox-item');
+    assert.equal(pendingCards.length, 2);
+    const trustBtns = doc.getElementById('inboxPendingRegion').querySelectorAll('[data-trust-site="1"]');
+    assert.equal(trustBtns.length, 1, 'Only non-checkout pending card should show Trust Site');
+    assert.equal(trustBtns[0].textContent.trim(), 'Trust Site');
+    trustBtns[0].dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(trustCalls.add, [{ accountId: 'a1', kind: 'site', value: 'assets.example.com' }]);
+
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.rjMusmul.deck.getSnapshot = origGetSnap;
+    setState({ deckSnapshot: baseSnap });
+  }
 });

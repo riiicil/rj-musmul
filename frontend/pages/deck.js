@@ -108,6 +108,9 @@ function closeRowMenu({ restoreFocus = false, keepOverlay = false } = {}) {
   if (menu.triggerEl) {
     menu.triggerEl.setAttribute('aria-expanded', 'false');
     menu.triggerEl.removeAttribute('aria-controls');
+    if (menu.savedTriggerTitle) {
+      menu.triggerEl.setAttribute('title', menu.savedTriggerTitle);
+    }
   }
   if (!keepOverlay) {
     setRowMenuOverlay(false);
@@ -288,6 +291,13 @@ function openRowMenu(triggerEl, rowEl, { focusMode = 'menu' } = {}) {
   positionRowPopover(popover, triggerEl);
   popover.style.visibility = '';
 
+  const savedTriggerTitle =
+    triggerEl.getAttribute('title') ||
+    triggerEl.getAttribute('data-rj-saved-title') ||
+    'Account actions';
+  triggerEl.removeAttribute('title');
+  triggerEl.removeAttribute('data-rj-saved-title');
+
   rowEl.classList.add('is-menu-open');
   triggerEl.setAttribute('aria-expanded', 'true');
   triggerEl.setAttribute('aria-controls', popover.id);
@@ -358,6 +368,7 @@ function openRowMenu(triggerEl, rowEl, { focusMode = 'menu' } = {}) {
     accountId: account.id,
     rowEl,
     triggerEl,
+    savedTriggerTitle,
     popoverEl: popover,
     cleanup: () => {
       document.removeEventListener('mousedown', onOutsidePointer, true);
@@ -1102,6 +1113,8 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
 function openDecisionInboxModal(snapshotInput) {
   const outerSnap = getState().deckSnapshot || snapshotInput || {};
   const activeId = outerSnap.activeAccountId || null;
+  const activeAccount = (outerSnap.accounts || []).find((a) => a.id === activeId);
+  const activeName = activeAccount?.name || 'active account';
   const activeCfg = outerSnap.autoApproveConfig || {
     enabled: false,
     smart: false,
@@ -1120,7 +1133,7 @@ function openDecisionInboxModal(snapshotInput) {
       const initSnap = getState().deckSnapshot || snapshotInput || {};
 
       const notice = document.createElement('div');
-      notice.className = 'notice-banner';
+      notice.className = activeCfg.warned ? 'field-hint inbox-notice-quiet' : 'notice-banner';
       notice.textContent =
         'U-02 [UNVERIFIED]: Live muse.ai approval-card selectors are heuristic. Auto-approve stays strictly opt-in, off by default, and always blocks checkout, payment, and destructive keywords.';
       body.appendChild(notice);
@@ -1130,7 +1143,7 @@ function openDecisionInboxModal(snapshotInput) {
         cfgCard.className = 'inbox-item';
         cfgCard.innerHTML = `
           <label class="toggle-row rc-settings-row-clickable">
-            <span>Enable Auto-Approve for active account</span>
+            <span id="aaEnabledLabel"></span>
             <span class="rj-switch"><input type="checkbox" id="aaEnabledChk" /><span class="rj-switch-track"></span></span>
           </label>
           <label class="toggle-row rc-settings-row-clickable">
@@ -1142,10 +1155,18 @@ function openDecisionInboxModal(snapshotInput) {
             <input type="checkbox" class="rj-checkbox" id="aaWarnedChk" />
           </label>
         `;
+        cfgCard.querySelector('#aaEnabledLabel').textContent = `Enable Auto-Approve for ${activeName}`;
         cfgCard.querySelector('#aaEnabledChk').checked = Boolean(activeCfg.enabled);
         cfgCard.querySelector('#aaSmartChk').checked = Boolean(activeCfg.smart);
         cfgCard.querySelector('#aaWarnedChk').checked = Boolean(activeCfg.warned);
         body.appendChild(cfgCard);
+      }
+
+      const trustRegion = document.createElement('div');
+      trustRegion.id = 'inboxTrustRegion';
+      trustRegion.className = 'inbox-trust-region';
+      if (activeId) {
+        body.appendChild(trustRegion);
       }
 
       const pendingRegion = document.createElement('div');
@@ -1162,6 +1183,85 @@ function openDecisionInboxModal(snapshotInput) {
         const snap = snapInput || {};
         const pending = snap.pendingDecisions || [];
         const logs = snap.autoApproveLogs || [];
+
+        if (activeId) {
+          const liveCfg = snap.autoApproveConfig || activeCfg || {};
+          const trustItems = [
+            ...(liveCfg.trustedSites || []).map((value) => ({ kind: 'site', label: 'Site', value })),
+            ...(liveCfg.trustedCategories || []).map((value) => ({
+              kind: 'category',
+              label: 'Category',
+              value
+            })),
+            ...(liveCfg.trustedChats || []).map((value) => ({ kind: 'chat', label: 'Chat', value }))
+          ];
+          const trustKey = JSON.stringify(trustItems.map((t) => [t.kind, t.value]));
+          if (trustRegion._lastKey !== trustKey) {
+            trustRegion._lastKey = trustKey;
+            trustRegion.innerHTML = '';
+            const trustLabel = document.createElement('div');
+            trustLabel.className = 'field-label mb-sm';
+            trustLabel.textContent = `Trusted Rules (${trustItems.length})`;
+            trustRegion.appendChild(trustLabel);
+
+            if (trustItems.length === 0) {
+              const emptyTrust = document.createElement('div');
+              emptyTrust.className = 'field-hint';
+              emptyTrust.textContent = 'No trusted rules yet.';
+              trustRegion.appendChild(emptyTrust);
+            } else {
+              const chips = document.createElement('div');
+              chips.className = 'inbox-trust-chips';
+              for (const rule of trustItems) {
+                const chip = document.createElement('span');
+                chip.className = 'inbox-trust-chip';
+                chip.setAttribute('data-trust-kind', rule.kind);
+                chip.setAttribute('data-trust-value', rule.value);
+
+                const kindEl = document.createElement('span');
+                kindEl.className = 'inbox-trust-chip-kind';
+                kindEl.textContent = rule.label;
+
+                const valEl = document.createElement('span');
+                valEl.className = 'inbox-trust-chip-value';
+                valEl.textContent = rule.value;
+
+                const rmBtn = document.createElement('button');
+                rmBtn.type = 'button';
+                rmBtn.className = 'inbox-trust-chip-remove';
+                rmBtn.setAttribute('aria-label', `Remove trusted ${rule.kind} ${rule.value}`);
+                rmBtn.title = `Remove ${rule.value}`;
+                rmBtn.innerHTML = ICONS.close;
+                rmBtn.addEventListener('click', async () => {
+                  if (rmBtn.disabled || ctx.isClosed()) {
+                    return;
+                  }
+                  rmBtn.disabled = true;
+                  try {
+                    await autoApproveApi.removeTrust(activeId, rule.kind, rule.value);
+                    if (!ctx.isClosed()) {
+                      await refreshDeck();
+                    }
+                  } catch (err) {
+                    if (!ctx.isClosed()) {
+                      showToast(formatIpcError(err), 'err');
+                    }
+                  } finally {
+                    if (!ctx.isClosed()) {
+                      rmBtn.disabled = false;
+                    }
+                  }
+                });
+
+                chip.appendChild(kindEl);
+                chip.appendChild(valEl);
+                chip.appendChild(rmBtn);
+                chips.appendChild(chip);
+              }
+              trustRegion.appendChild(chips);
+            }
+          }
+        }
 
         const pendingKey = JSON.stringify(pending.map((i) => [i.accountId, i.fingerprint, i.site, i.category, i.summary, Boolean(i.checkout)]));
         if (pendingRegion._lastKey !== pendingKey) {
@@ -1187,13 +1287,47 @@ function openDecisionInboxModal(snapshotInput) {
                   <span class="badge ${item.checkout ? 'badge--err' : 'badge--warn'}">${item.checkout ? 'blocked-checkout' : escapeText(item.category || 'review')}</span>
                 </div>
                 <div class="field-hint"></div>
-                <div class="inline-actions inline-actions--tight">
-                  <button type="button" class="btn btn--sm" data-dismiss="1">Dismiss</button>
-                </div>
+                <div class="inline-actions inline-actions--tight"></div>
               `;
               card.querySelector('strong').textContent = item.site || item.accountId;
               card.querySelector('.field-hint').textContent = item.summary;
-              const dismissBtn = card.querySelector('[data-dismiss]');
+              const actionsEl = card.querySelector('.inline-actions');
+
+              if (item.site && !item.checkout) {
+                const trustBtn = document.createElement('button');
+                trustBtn.type = 'button';
+                trustBtn.className = 'btn btn--accent-soft btn--sm';
+                trustBtn.setAttribute('data-trust-site', '1');
+                trustBtn.textContent = 'Trust Site';
+                trustBtn.addEventListener('click', async () => {
+                  if (trustBtn.disabled || ctx.isClosed()) {
+                    return;
+                  }
+                  trustBtn.disabled = true;
+                  try {
+                    await autoApproveApi.addTrust(item.accountId, 'site', item.site);
+                    if (!ctx.isClosed()) {
+                      showToast(`Trusted site: ${item.site}`, 'ok');
+                      await refreshDeck();
+                    }
+                  } catch (err) {
+                    if (!ctx.isClosed()) {
+                      showToast(formatIpcError(err), 'err');
+                    }
+                  } finally {
+                    if (!ctx.isClosed()) {
+                      trustBtn.disabled = false;
+                    }
+                  }
+                });
+                actionsEl.appendChild(trustBtn);
+              }
+
+              const dismissBtn = document.createElement('button');
+              dismissBtn.type = 'button';
+              dismissBtn.className = 'btn btn--sm';
+              dismissBtn.setAttribute('data-dismiss', '1');
+              dismissBtn.textContent = 'Dismiss';
               dismissBtn.addEventListener('click', async () => {
                 if (dismissBtn.disabled || ctx.isClosed()) {
                   return;
@@ -1204,12 +1338,17 @@ function openDecisionInboxModal(snapshotInput) {
                   if (!ctx.isClosed()) {
                     await refreshDeck();
                   }
+                } catch (err) {
+                  if (!ctx.isClosed()) {
+                    showToast(formatIpcError(err), 'err');
+                  }
                 } finally {
                   if (!ctx.isClosed()) {
                     dismissBtn.disabled = false;
                   }
                 }
               });
+              actionsEl.appendChild(dismissBtn);
               pendingRegion.appendChild(card);
             }
           }
@@ -1274,8 +1413,9 @@ function openDecisionInboxModal(snapshotInput) {
     },
     onSubmit: activeId
       ? async (body, _close, ctx) => {
+          const latestCfg = getState().deckSnapshot?.autoApproveConfig || activeCfg;
           const nextCfg = {
-            ...activeCfg,
+            ...latestCfg,
             enabled: body.querySelector('#aaEnabledChk').checked,
             smart: body.querySelector('#aaSmartChk').checked,
             warned: body.querySelector('#aaWarnedChk').checked
@@ -1315,11 +1455,12 @@ function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
   const stMeta = accountStatusMeta(account);
   const routeMeta = accountRouteMeta(account);
   const hasUsage = account.weeklyUsedPct !== null && account.weeklyUsedPct !== undefined;
-  const tipParts = [account.name, stMeta.label, routeMeta.text];
+  const labelParts = [account.name, stMeta.label, routeMeta.text];
   if (hasUsage) {
-    tipParts.push(`${account.weeklyUsedPct}% weekly`);
+    labelParts.push(`${account.weeklyUsedPct}% weekly`);
   }
-  row.title = tipParts.join(' - ');
+  row.setAttribute('aria-label', labelParts.join(' - '));
+  row.removeAttribute('title');
 
   const dot = row.querySelector('[data-role="account-dot"]');
   if (dot) {
@@ -1333,11 +1474,7 @@ function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
   const pinIcon = row.querySelector('[data-role="pin-icon"]');
   if (pinIcon) {
     pinIcon.hidden = !account.pinned;
-    if (account.pinned) {
-      pinIcon.title = 'Pinned';
-    } else {
-      pinIcon.removeAttribute('title');
-    }
+    pinIcon.removeAttribute('title');
   }
 
   const stateBadge = row.querySelector('[data-role="state-badge"]');
@@ -1350,6 +1487,12 @@ function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
   if (menuBtn) {
     menuBtn.setAttribute('aria-expanded', isMenuOpen ? 'true' : 'false');
     menuBtn.setAttribute('aria-label', `Actions for ${account.name}`);
+    if (isMenuOpen) {
+      menuBtn.removeAttribute('title');
+      menuBtn.removeAttribute('data-rj-saved-title');
+    } else if (!menuBtn.hasAttribute('title') && !menuBtn.hasAttribute('data-rj-saved-title')) {
+      menuBtn.title = 'Account actions';
+    }
   }
 }
 

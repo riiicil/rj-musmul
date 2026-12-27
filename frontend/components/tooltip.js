@@ -15,32 +15,35 @@ function isSuppressedTooltipTarget(el) {
   if (el.hasAttribute?.('data-tooltip')) {
     return true;
   }
-  if (el.classList?.contains('rj-select-trigger') && el.getAttribute?.('aria-expanded') === 'true') {
+  if (el.getAttribute?.('aria-expanded') === 'true') {
+    return true;
+  }
+  const isDisabled =
+    Boolean(el.disabled) || el.getAttribute?.('aria-disabled') === 'true';
+  if (isDisabled && !el.hasAttribute?.('data-tooltip-disabled')) {
     return true;
   }
   return false;
 }
 
-function findTooltipTarget(node) {
-  if (!node || typeof node.closest !== 'function') {
-    return null;
+function resolveTooltipTarget(node, docRef) {
+  let cur = node && node.nodeType === 1 ? node : node?.parentNode || null;
+  while (cur && cur.nodeType === 1 && cur !== docRef?.documentElement) {
+    if (cur.hasAttribute?.('data-tooltip')) {
+      return { target: null, suppressedEl: cur, preserveSelfTitle: true };
+    }
+    if (isSuppressedTooltipTarget(cur)) {
+      return { target: null, suppressedEl: cur, preserveSelfTitle: false };
+    }
+    if (cur.hasAttribute?.('title') || cur.hasAttribute?.('data-rj-saved-title')) {
+      return { target: cur, suppressedEl: null, preserveSelfTitle: false };
+    }
+    if (cur === docRef?.body) {
+      break;
+    }
+    cur = cur.parentNode;
   }
-  const el = node.closest('[title], [data-rj-saved-title]');
-  if (!el || isSuppressedTooltipTarget(el)) {
-    return null;
-  }
-  return el;
-}
-
-function readAndStashTooltipText(el) {
-  const existingTitle = el.getAttribute('title');
-  if (existingTitle && existingTitle.trim()) {
-    el.setAttribute('data-rj-saved-title', existingTitle);
-    el.removeAttribute('title');
-    return existingTitle.trim();
-  }
-  const stashed = el.getAttribute('data-rj-saved-title');
-  return stashed && stashed.trim() ? stashed.trim() : '';
+  return { target: null, suppressedEl: null, preserveSelfTitle: false };
 }
 
 function restoreStashedTitle(el) {
@@ -142,6 +145,7 @@ export function initTooltips({ delayMs = 240 } = {}) {
 
   const docRef = document;
   let currentTarget = null;
+  let stashedNodes = [];
   let showTimer = null;
   let lastHiddenAt = 0;
 
@@ -152,6 +156,52 @@ export function initTooltips({ delayMs = 240 } = {}) {
     }
   };
 
+  const stashNodeTitle = (el) => {
+    if (!el || typeof el.getAttribute !== 'function') {
+      return '';
+    }
+    const existingTitle = el.getAttribute('title');
+    if (existingTitle && existingTitle.trim()) {
+      el.setAttribute('data-rj-saved-title', existingTitle);
+      el.removeAttribute('title');
+      if (!stashedNodes.includes(el)) {
+        stashedNodes.push(el);
+      }
+      return existingTitle.trim();
+    }
+    const stashed = el.getAttribute('data-rj-saved-title');
+    if (stashed && stashed.trim()) {
+      if (!stashedNodes.includes(el)) {
+        stashedNodes.push(el);
+      }
+      return stashed.trim();
+    }
+    return '';
+  };
+
+  const stashWithAncestors = (startEl) => {
+    let cur = startEl;
+    while (cur && cur.nodeType === 1 && cur !== docRef.documentElement) {
+      if (!cur.hasAttribute?.('data-tooltip')) {
+        const t = cur.getAttribute?.('title');
+        if (t && t.trim()) {
+          stashNodeTitle(cur);
+        }
+      }
+      if (cur === docRef.body) {
+        break;
+      }
+      cur = cur.parentNode;
+    }
+  };
+
+  const restoreAllStashed = () => {
+    for (const node of stashedNodes) {
+      restoreStashedTitle(node);
+    }
+    stashedNodes = [];
+  };
+
   const hide = ({ restoreTarget = true } = {}) => {
     clearTimer();
     const wasVisible = tipEl.classList.contains('is-visible');
@@ -160,8 +210,8 @@ export function initTooltips({ delayMs = 240 } = {}) {
     if (wasVisible) {
       lastHiddenAt = Date.now();
     }
-    if (restoreTarget && currentTarget) {
-      restoreStashedTitle(currentTarget);
+    if (restoreTarget) {
+      restoreAllStashed();
       currentTarget = null;
     }
   };
@@ -182,19 +232,20 @@ export function initTooltips({ delayMs = 240 } = {}) {
       hide();
       return;
     }
-    if (currentTarget && currentTarget !== targetEl) {
-      restoreStashedTitle(currentTarget);
-    }
-    const text = readAndStashTooltipText(targetEl);
+    restoreAllStashed();
+    const text = stashNodeTitle(targetEl);
     if (!text) {
       hide();
       return;
+    }
+    if (targetEl.parentNode) {
+      stashWithAncestors(targetEl.parentNode);
     }
     currentTarget = targetEl;
     clearTimer();
 
     const recentlyOpen = tipEl.classList.contains('is-visible') || Date.now() - lastHiddenAt < 180;
-    const waitMs = immediate ? 0 : recentlyOpen ? 40 : delayMs;
+    const waitMs = immediate ? 0 : recentlyOpen ? Math.min(delayMs, 40) : delayMs;
     if (waitMs <= 0) {
       showNow(targetEl, text);
     } else {
@@ -208,7 +259,23 @@ export function initTooltips({ delayMs = 240 } = {}) {
   };
 
   const onMouseOver = (evt) => {
-    const targetEl = findTooltipTarget(evt.target);
+    const { target: targetEl, suppressedEl, preserveSelfTitle } = resolveTooltipTarget(
+      evt.target,
+      docRef
+    );
+    if (suppressedEl) {
+      if (currentTarget === suppressedEl && !tipEl.classList.contains('is-visible')) {
+        return;
+      }
+      hide();
+      if (!preserveSelfTitle) {
+        stashWithAncestors(suppressedEl);
+      } else if (suppressedEl.parentNode) {
+        stashWithAncestors(suppressedEl.parentNode);
+      }
+      currentTarget = suppressedEl;
+      return;
+    }
     if (!targetEl || targetEl === currentTarget) {
       return;
     }
@@ -227,8 +294,17 @@ export function initTooltips({ delayMs = 240 } = {}) {
   };
 
   const onFocusIn = (evt) => {
-    const targetEl = findTooltipTarget(evt.target);
-    if (!targetEl) {
+    const { target: targetEl } = resolveTooltipTarget(evt.target, docRef);
+    if (!targetEl || typeof targetEl.matches !== 'function') {
+      return;
+    }
+    let isFocusVisible = false;
+    try {
+      isFocusVisible = targetEl.matches(':focus-visible');
+    } catch {
+      isFocusVisible = false;
+    }
+    if (!isFocusVisible) {
       return;
     }
     scheduleFor(targetEl, { immediate: false });

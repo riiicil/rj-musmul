@@ -1961,7 +1961,7 @@ function renderMainHeader(headerEl, emp) {
 
   const accountSummary = emp.accountAlias ? `Attached: ${emp.accountAlias}` : 'Unbound';
   headerEl.setAttribute('aria-label', `${emp.name} (${accountSummary})`);
-  headerEl.title = `${emp.name} (@${emp.handle})${emp.description ? ` - ${emp.description}` : ''}`;
+  headerEl.removeAttribute('title');
 
   let right = headerEl.querySelector('#wfHeaderActions');
   if (!right) {
@@ -1977,7 +1977,6 @@ function renderMainHeader(headerEl, emp) {
     accPill.className = 'badge badge--warn wf-topbar-badge';
     accPill.id = 'wfHeaderAccount';
     accPill.textContent = 'Unbound';
-    accPill.title = `${emp.name} has no attached account`;
     right.appendChild(accPill);
   }
 
@@ -1994,12 +1993,10 @@ function renderMainHeader(headerEl, emp) {
   syncBtn.disabled = isUnbound || isSyncing || emp.status === 'swapping';
   if (isUnbound) {
     syncBtn.title = 'Attach an account first';
-  } else if (emp.status === 'swapping') {
-    syncBtn.title = `Swap in progress for ${emp.name}`;
-  } else if (isSyncing) {
-    syncBtn.title = `Sync in progress for ${emp.name}`;
+    syncBtn.setAttribute('data-tooltip-disabled', 'true');
   } else {
-    syncBtn.title = `Sync profile files for ${emp.name}`;
+    syncBtn.removeAttribute('title');
+    syncBtn.removeAttribute('data-tooltip-disabled');
   }
   syncBtn.addEventListener('click', async () => {
     syncingEmployeeIds.add(emp.id);
@@ -2033,7 +2030,6 @@ function renderMainHeader(headerEl, emp) {
   swapBtn.className = 'btn btn--accent-soft btn--sm';
   swapBtn.id = 'wfSwapBtn';
   const swapLabel = isUnbound ? `Attach account to ${emp.name}` : `Swap account for ${emp.name}`;
-  swapBtn.title = swapLabel;
   swapBtn.setAttribute('aria-label', swapLabel);
   swapBtn.innerHTML = `${ICONS.swap}<span>${isUnbound ? 'Attach' : 'Swap'}</span>`;
   swapBtn.addEventListener('click', () => openSwapAccountModal(emp));
@@ -2042,7 +2038,6 @@ function renderMainHeader(headerEl, emp) {
   expBtn.type = 'button';
   expBtn.className = 'btn btn--sm';
   expBtn.id = 'wfExportZipBtn';
-  expBtn.title = `Export ZIP for ${emp.name}`;
   expBtn.setAttribute('aria-label', `Export ZIP for ${emp.name}`);
   expBtn.innerHTML = `${ICONS.download}<span>Export</span>`;
   expBtn.addEventListener('click', async () => {

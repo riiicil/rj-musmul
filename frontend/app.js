@@ -225,7 +225,14 @@ function bindNavigation() {
   if (queuePill && boundQueuePill !== queuePill) {
     boundQueuePill = queuePill;
     queuePill.addEventListener('click', () => {
-      setState({ studioTab: 'queue' });
+      const counts = getState().studioSnapshot?.counts;
+      const review = Number(counts?.review || 0);
+      const running = Number(counts?.running || 0);
+      setState({
+        studioTab: 'composer',
+        studioQueueFilter: review > 0 ? 'review' : running > 0 ? 'active' : 'all',
+        studioQueuePage: 1
+      });
       if (getState().route === 'studio') {
         patchStudioLive(getState());
       } else {

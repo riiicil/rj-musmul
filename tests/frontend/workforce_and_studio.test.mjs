@@ -747,11 +747,11 @@ test('Workforce page renders employees, guards dirty markdown on push, edits ski
   assert.equal(calls.createEmployee[0].name, 'Designer');
 });
 
-test('Studio page handles 5 tabs, composer, queue actions, batches, chains, library handoff, extend modal, and HUD queue pill', async () => {
+test('Studio page handles 4 tabs, composer + merged queue actions, batches, chains, library handoff, extend modal, and HUD queue pill', async () => {
   const { doc, calls, pushListeners } = setupDom();
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
-  const { getState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
   await bootstrapApp();
   await flush();
@@ -759,9 +759,14 @@ test('Studio page handles 5 tabs, composer, queue actions, batches, chains, libr
   assert.equal(doc.getElementById('hudQueuePill').hidden, false);
   assert.equal(doc.getElementById('hudQueueText').textContent, 'Queue: 1 review');
 
+  // Legacy studioTab === 'queue' normalizes to 'composer'
+  setState({ studioTab: 'queue' });
   navigateTo('studio');
   await flush();
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Studio');
+  assert.equal(getState().studioTab, 'composer');
+  const studioTabs = doc.querySelectorAll('[data-studio-tab]').map((el) => el.getAttribute('data-studio-tab'));
+  assert.deepEqual(studioTabs, ['composer', 'batches', 'chains', 'library']);
 
   // Composer: switch to video + reference, pick ref, queue job
   doc.querySelector('[data-studio-kind="video"]').dispatchEvent({ type: 'click' });
@@ -778,9 +783,15 @@ test('Studio page handles 5 tabs, composer, queue actions, batches, chains, libr
   assert.equal(calls.createJobs[0].mode, 'reference');
   assert.deepEqual(calls.createJobs[0].referenceIds, ['ref-1']);
 
-  // Queue tab: filter, prioritize queued, resolve review, CONTENT_REFUSED has no Retry
-  doc.querySelector('[data-studio-tab="queue"]').dispatchEvent({ type: 'click' });
-  await flush();
+  // Merged Queue panel on Composer tab: filter, prioritize queued, resolve review, CONTENT_REFUSED has no Retry
+  const queuePanel = doc.querySelector('.studio-queue-panel');
+  assert.ok(queuePanel);
+  assert.ok(queuePanel.querySelector('#studioQueueSearch'));
+  assert.ok(queuePanel.querySelector('#studioMarkSeenBtn'));
+  assert.ok(queuePanel.querySelector('#studioQueueList'));
+  assert.ok(queuePanel.querySelector('#studioQueuePagination'));
+  assert.equal(queuePanel.querySelectorAll('[data-studio-qfilter]').length, 5);
+
   const refusedRow = doc.querySelector('[data-studio-job-id="job-3"]');
   assert.ok(refusedRow);
   const refusedButtons = refusedRow.querySelectorAll('button').map((b) => b.textContent);
@@ -1064,7 +1075,7 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     await flush();
 
     // --- WORKFORCE 2.8 ---
-    setState({ workforceTab: 'tasks', workforceSelectedId: 'em_1', studioTab: 'composer', studioComposerMode: 'text' });
+    setState({ workforceTab: 'tasks', workforceSelectedId: 'em_1', studioTab: 'composer', studioComposerMode: 'text', studioComposerRefs: [] });
     navigateTo('workforce');
     await flush();
 
@@ -1179,17 +1190,22 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     await flush();
     closeAllModals({ immediate: true });
 
-    // P26U-10: Unbound employee shows calm amber Unbound badge, Attach label, disabled Sync with title
+    // P26U-10 / CP2: Unbound employee shows calm amber Unbound badge, Attach label, disabled Sync with title + data-tooltip-disabled, and removes redundant titles
     doc.querySelector('[data-wf-emp-id="em_unbound"]').dispatchEvent({ type: 'click' });
     await flush();
     const unboundRow = doc.querySelector('[data-wf-emp-id="em_unbound"]');
     assert.ok(unboundRow.querySelector('.badge--warn').textContent.includes('Unbound'));
     assert.ok(doc.getElementById('wfHeader').querySelector('.badge--warn').textContent.includes('Unbound'));
+    assert.equal(doc.getElementById('wfHeader').hasAttribute('title'), false);
     const syncBtn = doc.getElementById('wfSyncBtn');
     assert.equal(syncBtn.disabled, true);
     assert.equal(syncBtn.getAttribute('title'), 'Attach an account first');
+    assert.equal(syncBtn.getAttribute('data-tooltip-disabled'), 'true');
     const swapBtn = doc.getElementById('wfSwapBtn');
     assert.equal(swapBtn.textContent.trim(), 'Attach');
+    assert.equal(swapBtn.hasAttribute('title'), false);
+    assert.equal(doc.getElementById('wfExportZipBtn').hasAttribute('title'), false);
+    assert.ok(doc.getElementById('wfOptionsBtn').getAttribute('title').includes('Employee options'));
     swapBtn.dispatchEvent({ type: 'click' });
     await flush();
     assert.ok(doc.querySelector('.rc-modal-title').textContent.includes('Attach Account'));
@@ -1245,17 +1261,19 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     assert.equal(refPanel.classList.contains('is-drag-over'), false);
     assert.equal(addedRefBytes.length, 1);
     assert.equal(addedRefBytes[0].name, 'drop.png');
+    assert.equal(doc.getElementById('studioRefLimit').textContent, '1 / 50');
 
-    // Empty queue renders balanced .studio-empty-card
-    const emptySnap = { ...(await origStudioSnap()), jobs: [] };
+    // Empty queue renders balanced .studio-empty-card inside #studioQueueList
+    const emptySnap = { ...(await origStudioSnap()), jobs: [], counts: { unfinished: 0, review: 0, failedUnseen: 0, running: 0, assets: 0 }, rev: 50 };
     globalThis.rjMusmul.studio.getSnapshot = async () => emptySnap;
+    globalThis.rjMusmul.studio.queryJobs = async () => ({ items: [], total: 0 });
     setState({ studioSnapshot: emptySnap });
     pushListeners.get('rjmm:studioChanged')({ type: 'job', payload: {} });
     await flush();
-    assert.ok(doc.querySelector('#studioRecentList .studio-empty-card'));
+    assert.ok(doc.querySelector('#studioQueueList .studio-empty-card'));
     globalThis.rjMusmul.studio.getSnapshot = origStudioSnap;
 
-    // Queue server-side docked pagination (mountPaginationBar / .rc-ac-pagination)
+    // Queue server-side docked pagination (mountPaginationBar / .rc-ac-pagination) inside merged Composer right panel
     const baseSnap = await origStudioSnap();
     globalThis.rjMusmul.studio.queryJobs = async (q) => {
       const limit = Number(q?.limit) || 50;
@@ -1265,32 +1283,47 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
         ...baseSnap.jobs[idx % baseSnap.jobs.length],
         id: `job-pg-${idx + 1}`,
         seq: idx + 1,
-        state: idx === 0 ? 'completed' : idx === 1 ? 'cancelled' : baseSnap.jobs[idx % baseSnap.jobs.length].state
+        state: idx === 0 ? 'completed' : idx === 1 ? 'cancelled' : idx === 2 ? 'generating' : baseSnap.jobs[idx % baseSnap.jobs.length].state
       }));
       return { items: all.slice(offset, offset + limit), total };
     };
     setState({ studioQueueFilter: 'all', studioQueueSearch: '', studioQueuePage: 1, studioQueuePageSize: 25 });
-    doc.querySelector('[data-studio-tab="queue"]').dispatchEvent({ type: 'click' });
+    pushListeners.get('rjmm:studioChanged')({ type: 'job', payload: {} });
     await flush();
     const queueDock = doc.getElementById('studioQueuePagination');
     assert.ok(queueDock.querySelector('.rc-ac-pagination'));
     assert.ok(queueDock.textContent.includes('Showing 1-25 of 60'));
     assert.ok(queueDock.textContent.includes('Page 1 of 3'));
     assert.equal(doc.getElementById('studioQueueLoadMoreBtn'), null);
-    // Settled rows carry .is-settled dimming class
+    // Settled rows carry .is-settled dimming class, running row carries .is-running + .row-border-glow
     assert.ok(doc.querySelector('[data-studio-job-id="job-pg-1"]').classList.contains('is-settled'));
     assert.ok(doc.querySelector('[data-studio-job-id="job-pg-2"]').classList.contains('is-settled'));
+    const runningRow = doc.querySelector('[data-studio-job-id="job-pg-3"]');
+    assert.ok(runningRow.classList.contains('is-running'));
+    assert.ok(runningRow.querySelector('.row-border-glow'));
+    assert.ok(runningRow.querySelector('.studio-job-main'));
+    assert.ok(runningRow.querySelector('.studio-job-right'));
+    assert.ok(runningRow.querySelector('.status-dot-badge'));
     // Next page button advances to Page 2
     queueDock.querySelector('[data-page-action="next"]').dispatchEvent({ type: 'click', bubbles: true });
     await flush();
     assert.ok(queueDock.textContent.includes('Showing 26-50 of 60'));
     assert.ok(queueDock.textContent.includes('Page 2 of 3'));
 
-    // Batches tab: fingerprinted .studio-progress-fill node preserved on live update + Batch .txt/.csv file picker
+    // Batches tab: 2-column .studio-batch-card with .status-dot-badge, bordered Export CSV, .is-running + preserved .row-border-glow, zero .studio-progress-fill
     doc.querySelector('[data-studio-tab="batches"]').dispatchEvent({ type: 'click' });
     await flush();
-    const fillBefore = doc.querySelector('[data-studio-batch-id="b-1"] .studio-progress-fill');
-    assert.ok(fillBefore);
+    const batchCard = doc.querySelector('[data-studio-batch-id="b-1"]');
+    assert.ok(batchCard.querySelector('.studio-batch-main'));
+    assert.ok(batchCard.querySelector('.studio-batch-right'));
+    assert.ok(batchCard.querySelector('.status-dot-badge'));
+    assert.equal(batchCard.querySelector('.studio-progress-fill'), null, 'Obsolete progress bar fill must be removed');
+    assert.equal(batchCard.querySelector('.studio-progress-track'), null, 'Obsolete progress bar track must be removed');
+    const exportCsvBtn = batchCard.querySelectorAll('button').find((b) => b.textContent.includes('Export CSV'));
+    assert.ok(exportCsvBtn && exportCsvBtn.classList.contains('btn') && !exportCsvBtn.classList.contains('btn--ghost'));
+    assert.ok(batchCard.classList.contains('is-running'));
+    const glowBefore = batchCard.querySelector('.row-border-glow');
+    assert.ok(glowBefore);
     const updatedBatchSnap = {
       ...baseSnap,
       rev: 99,
@@ -1305,14 +1338,22 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     globalThis.rjMusmul.studio.getSnapshot = async () => updatedBatchSnap;
     pushListeners.get('rjmm:studioChanged')({ type: 'batch', payload: {} });
     await flush();
-    const fillAfter = doc.querySelector('[data-studio-batch-id="b-1"] .studio-progress-fill');
-    assert.equal(fillAfter, fillBefore, 'Progress bar fill DOM node must be preserved for smooth CSS transitions');
+    const glowAfter = doc.querySelector('[data-studio-batch-id="b-1"] .row-border-glow');
+    assert.equal(glowAfter, glowBefore, 'Running border glow node must be preserved across live updates');
 
-    // Batch Builder modal has .rj-select CustomSelect wrappers and #studioBatchFileInput
+    // Batch Builder modal has .rj-select CustomSelect wrappers, #studioBatchFileInput, and #studioBatchRefHint in Reference mode
     doc.getElementById('studioNewBatchBtn').dispatchEvent({ type: 'click' });
     await flush();
     assert.ok(doc.getElementById('studioBatchFileInput'));
     assert.ok(doc.querySelectorAll('.rc-modal .rj-select-wrapper').length >= 3);
+    const batchRefHint = doc.getElementById('studioBatchRefHint');
+    assert.ok(batchRefHint);
+    assert.equal(batchRefHint.hidden, true);
+    const batchModeSel = doc.getElementById('studioBatchMode');
+    batchModeSel.value = 'reference';
+    batchModeSel.dispatchEvent({ type: 'change' });
+    assert.equal(batchRefHint.hidden, false);
+    assert.ok(batchRefHint.textContent.includes('prompt,reference'));
     closeAllModals({ immediate: true });
 
     // Extend modal: syncStepper updates bounds/buttons when planType changes
@@ -1448,5 +1489,91 @@ test('2.9 Workforce & Studio polish: slim .wf-topbar, unified .wf-composer Ctrl+
     assert.ok(doc.querySelector('.studio-selection-bar').textContent.includes('3 selected'));
   } finally {
     globalThis.rjMusmul.studio.queryAssets = origQueryAssets;
+  }
+});
+
+test('CP2 Studio & Workforce refinements: Job Details Muse Reply, Library lightbox modal, and Workforce header/button title cleanup', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { setState } = await import('../../frontend/state.js');
+
+  const origGetJobDetail = globalThis.rjMusmul.studio.getJobDetail;
+  globalThis.rjMusmul.studio.getJobDetail = async (id) => ({
+    job: {
+      id,
+      kind: 'image',
+      state: 'completed',
+      prompt: 'Obsidian studio desk',
+      resultText: 'Generated a crisp 1024x1024 still with teal rim light.',
+      accountId: 'acc-1',
+      accountPref: 'auto'
+    },
+    attempts: [{ id: 'att-1', phase: 'generate', outcome: 'ok', accountId: 'acc-1', note: null }],
+    assets: [
+      {
+        id: 'ast-img-1',
+        kind: 'image',
+        filename: 'img1.png',
+        bytes: 120_000,
+        width: 1024,
+        height: 1024,
+        missing: false
+      }
+    ]
+  });
+
+  try {
+    await bootstrapApp();
+    await flush();
+
+    // 1. Workforce bound employee: no redundant title on #wfHeader, #wfSyncBtn, #wfSwapBtn, #wfExportZipBtn
+    setState({ workforceSelectedEmployeeId: 'em_1', workforceTab: 'tasks' });
+    navigateTo('workforce');
+    await flush();
+    assert.equal(doc.getElementById('wfHeader').hasAttribute('title'), false);
+    assert.equal(doc.getElementById('wfSyncBtn').hasAttribute('title'), false);
+    assert.equal(doc.getElementById('wfSyncBtn').hasAttribute('data-tooltip-disabled'), false);
+    assert.equal(doc.getElementById('wfSwapBtn').hasAttribute('title'), false);
+    assert.equal(doc.getElementById('wfExportZipBtn').hasAttribute('title'), false);
+    assert.ok(doc.getElementById('wfOptionsBtn').getAttribute('title').includes('Employee options'));
+
+    // 2. Studio Job Details shows Muse Reply when resultText is present
+    setState({ studioTab: 'composer' });
+    navigateTo('studio');
+    await flush();
+    const row1 = doc.querySelector('[data-studio-job-id="job-1"]');
+    assert.ok(row1);
+    row1.querySelectorAll('button').find((b) => b.textContent === 'Details').dispatchEvent({ type: 'click' });
+    await flush();
+    const detailBody = doc.querySelector('.rc-modal-body');
+    assert.ok(detailBody.textContent.includes('Muse Reply'));
+    assert.ok(detailBody.textContent.includes('Generated a crisp 1024x1024 still with teal rim light.'));
+    closeAllModals({ immediate: true });
+
+    // 3. Studio Library clicking .studio-asset-thumb opens openMediaPreviewModal lightbox
+    doc.querySelector('[data-studio-tab="library"]').dispatchEvent({ type: 'click' });
+    await flush();
+    const imgCard = doc.querySelector('[data-studio-asset-id="ast-img-1"]');
+    assert.ok(imgCard);
+    const thumb = imgCard.querySelector('.studio-asset-thumb');
+    assert.ok(thumb && thumb.classList.contains('is-previewable'));
+    // Clicking checkbox inside thumb does NOT open lightbox
+    const chk = thumb.querySelector('.studio-asset-check');
+    thumb.dispatchEvent({ type: 'click', target: chk });
+    assert.equal(doc.querySelector('.studio-lightbox-stage'), null);
+    // Clicking thumb itself opens lightbox with app://rjmm/__media/asset/... + Open External + Reveal in Folder
+    thumb.dispatchEvent({ type: 'click', target: thumb });
+    await flush();
+    const lightboxImg = doc.querySelector('.studio-lightbox-img');
+    assert.ok(lightboxImg, 'Expected .studio-lightbox-img inside lightbox modal');
+    assert.equal(lightboxImg.getAttribute('src') || lightboxImg.src, 'app://rjmm/__media/asset/ast-img-1');
+    const footerLeft = doc.querySelector('.rc-modal-footer-left');
+    assert.ok(footerLeft && footerLeft.textContent.includes('Open External'));
+    assert.ok(footerLeft.textContent.includes('Reveal in Folder'));
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.rjMusmul.studio.getJobDetail = origGetJobDetail;
   }
 });

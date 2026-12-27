@@ -228,7 +228,6 @@ function updateSelectedVisual(instance, selectedIdx, options) {
   const selectedOptMeta = options[selectedIdx];
   const activeText = getOptionText(selectedOptMeta) || 'Select…';
   triggerText.textContent = activeText;
-  trigger.title = activeText;
   trigger.classList.toggle(
     'is-mixed',
     Boolean(selectedOptMeta && getOptionValue(selectedOptMeta) === '__mixed__')
@@ -544,7 +543,6 @@ export class CustomSelect {
     const selectedOptMeta = options[selectedIndex];
     const activeText = getOptionText(selectedOptMeta) || 'Select…';
     triggerText.textContent = activeText;
-    trigger.title = activeText;
     trigger.classList.toggle(
       'is-mixed',
       Boolean(selectedOptMeta && getOptionValue(selectedOptMeta) === '__mixed__')

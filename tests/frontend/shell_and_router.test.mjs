@@ -179,17 +179,46 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
   assert.equal(doc.getElementById('hudStoragePill').hidden, true);
   assert.equal(doc.getElementById('hudStoragePill').hasAttribute('hidden'), true);
 
-  // 2.6 HUD queue pill lifecycle and workforce/studio route switching
+  // 2.6 / CP2 HUD queue pill lifecycle and workforce/studio route switching
   updateHudQueue({ counts: { running: 0, unfinished: 0, review: 0 } });
   assert.equal(doc.getElementById('hudQueuePill').hidden, true);
-  updateHudQueue({ counts: { running: 1, unfinished: 3, review: 0 } });
+
+  // Active running jobs -> routes to studio composer with studioQueueFilter === 'active'
+  const runningSnap = { counts: { running: 1, unfinished: 3, review: 0 } };
+  setState({ studioSnapshot: runningSnap });
+  updateHudQueue(runningSnap);
   assert.equal(doc.getElementById('hudQueuePill').hidden, false);
   assert.equal(doc.getElementById('hudQueueText').textContent, 'Queue: 1 running');
   assert.equal(doc.getElementById('hudQueueDot').className, 'status-dot status-dot--warn');
   doc.getElementById('hudQueuePill').dispatchEvent({ type: 'click' });
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Studio');
-  assert.equal(getState().studioTab, 'queue');
+  assert.equal(getState().studioTab, 'composer');
+  assert.equal(getState().studioQueueFilter, 'active');
+  assert.equal(getState().studioQueuePage, 1);
   assert.equal(overlayEvents[overlayEvents.length - 1], true);
+
+  // Review jobs take precedence -> routes to studio composer with studioQueueFilter === 'review'
+  navigateTo('deck');
+  const reviewSnap = { counts: { running: 1, unfinished: 2, review: 2 } };
+  setState({ studioSnapshot: reviewSnap });
+  updateHudQueue(reviewSnap);
+  assert.equal(doc.getElementById('hudQueueText').textContent, 'Queue: 2 review');
+  assert.equal(doc.getElementById('hudQueueDot').className, 'status-dot status-dot--err');
+  doc.getElementById('hudQueuePill').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Studio');
+  assert.equal(getState().studioTab, 'composer');
+  assert.equal(getState().studioQueueFilter, 'review');
+
+  // Queued-only jobs (0 review, 0 running) -> routes to studio composer with studioQueueFilter === 'all'
+  navigateTo('deck');
+  const queuedOnlySnap = { counts: { running: 0, unfinished: 4, review: 0 } };
+  setState({ studioSnapshot: queuedOnlySnap });
+  updateHudQueue(queuedOnlySnap);
+  assert.equal(doc.getElementById('hudQueueText').textContent, 'Queue: 4 queued');
+  doc.getElementById('hudQueuePill').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Studio');
+  assert.equal(getState().studioTab, 'composer');
+  assert.equal(getState().studioQueueFilter, 'all');
 
   navigateTo('workforce');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Workforce');
