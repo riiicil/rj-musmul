@@ -62,7 +62,14 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(tables.includes('assets'));
       assert.ok(tables.includes('extend_chains'));
       assert.ok(tables.includes('muse_conversations'));
-      assert.equal(SCHEMA_VERSION, 4);
+      assert.ok(tables.includes('api_keys'));
+      assert.ok(tables.includes('api_requests'));
+      assert.ok(tables.includes('api_replies'));
+      assert.ok(tables.includes('oauth_clients'));
+      assert.ok(tables.includes('oauth_codes'));
+      assert.ok(tables.includes('oauth_tokens'));
+      assert.ok(tables.includes('oauth_consents'));
+      assert.equal(SCHEMA_VERSION, 5);
     } finally {
       res.db.close();
     }
@@ -109,7 +116,7 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
   }
 });
 
-test('openDatabase upgrades v1 and v3 databases to v4 with pre-upgrade backup', () => {
+test('openDatabase upgrades v1 and v3 databases to v5 with pre-upgrade backup', () => {
   const dir = makeTempDir('rjmm-v1v4-');
   try {
     const dbFile = path.join(dir, 'store.sqlite3');
@@ -157,7 +164,14 @@ test('openDatabase upgrades v1 and v3 databases to v4 with pre-upgrade backup', 
         'remote_sources',
         'assets',
         'extend_chains',
-        'muse_conversations'
+        'muse_conversations',
+        'api_keys',
+        'api_requests',
+        'api_replies',
+        'oauth_clients',
+        'oauth_codes',
+        'oauth_tokens',
+        'oauth_consents'
       ]) {
         assert.ok(tables.includes(name), `missing ${name}`);
       }
@@ -185,7 +199,20 @@ test('openDatabase upgrades v1 and v3 databases to v4 with pre-upgrade backup', 
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")
         .all()
         .map((r) => r.name);
-      for (const name of ['batches', 'jobs', 'assets', 'extend_chains', 'muse_conversations']) {
+      for (const name of [
+        'batches',
+        'jobs',
+        'assets',
+        'extend_chains',
+        'muse_conversations',
+        'api_keys',
+        'api_requests',
+        'api_replies',
+        'oauth_clients',
+        'oauth_codes',
+        'oauth_tokens',
+        'oauth_consents'
+      ]) {
         assert.ok(v3Tables.includes(name), `missing ${name}`);
       }
     } finally {

@@ -11,6 +11,9 @@ import {
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ApiController, type ApiConfigPatch } from './api/controller';
+import type { ApiAccountSummary } from './api/service';
+import type { ApiScope } from './api/types';
 import {
   AutoApproveStore,
   DecisionInbox,
@@ -47,7 +50,7 @@ import { EmployeeService } from './workforce/employeeService';
 import { EmployeeStore } from './workforce/employeeStore';
 import { MuseFiles } from './workforce/museFiles';
 import { TaskService, type TaskListQuery } from './workforce/taskService';
-import { StudioCoordinator } from './workforce/studioCoordinator';
+import { StudioCoordinator, isPathInsideDir } from './workforce/studioCoordinator';
 import { StudioMediaStore } from './workforce/studioMedia';
 import { StudioStore, type AssetQuery, type JobQuery } from './workforce/studioStore';
 import {
@@ -213,7 +216,9 @@ let taskService: TaskService | null = null;
 let studioStore: StudioStore | null = null;
 let studioMedia: StudioMediaStore | null = null;
 let studioCoordinator: StudioCoordinator | null = null;
+let apiController: ApiController | null = null;
 let workforceTimer: ReturnType<typeof setInterval> | null = null;
+const jobChangedListeners = new Set<(jobId: string) => void>();
 let overlayOpen = false;
 let dataDirPath = '';
 let runtimeDirPath = '';
@@ -433,7 +438,12 @@ function formatRouteLabel(hud: HudRouteSummary | null): string {
 }
 
 function emitToRenderer(
-  channel: 'rjmm:routeStatus' | 'rjmm:deckChanged' | 'rjmm:workforceChanged' | 'rjmm:studioChanged',
+  channel:
+    | 'rjmm:routeStatus'
+    | 'rjmm:deckChanged'
+    | 'rjmm:workforceChanged'
+    | 'rjmm:studioChanged'
+    | 'rjmm:apiChanged',
   payload: unknown
 ): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -477,6 +487,23 @@ function listWorkforceAccounts(): WorkforceAccount[] {
   return rows.map(readWorkforceAccount);
 }
 
+function listApiAccounts(): ApiAccountSummary[] {
+  if (!database) {
+    return [];
+  }
+  const rows = database
+    .prepare(
+      'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts ORDER BY created_at, rowid'
+    )
+    .all() as AccountDbRow[];
+  return rows.map((row) => ({
+    ...readWorkforceAccount(row),
+    mediaWhenStaffed: true,
+    weeklyUsedPct: row.weekly_used_pct,
+    additionalMillions: row.additional_millions
+  }));
+}
+
 function getWorkforceAccount(id: string): WorkforceAccount | null {
   if (!database) {
     return null;
@@ -495,9 +522,12 @@ async function stopWorkforceServices(): Promise<void> {
     clearInterval(workforceTimer);
     workforceTimer = null;
   }
+  jobChangedListeners.clear();
+  const api = apiController;
   const sc = studioCoordinator;
   const empSvc = employeeService;
   const taskSvc = taskService;
+  apiController = null;
   studioCoordinator = null;
   studioStore = null;
   studioMedia = null;
@@ -507,6 +537,7 @@ async function stopWorkforceServices(): Promise<void> {
   taskSvc?.stop();
   empSvc?.stop();
   await Promise.allSettled([
+    api ? api.stop() : Promise.resolve(),
     sc ? sc.stop() : Promise.resolve(),
     empSvc ? empSvc.idle() : Promise.resolve()
   ]);
@@ -565,6 +596,9 @@ async function initWorkforceServices(): Promise<void> {
     notify: (n) => emitStudioChanged('notify', n),
     jobChanged: (job) => {
       taskService?.onJob(job);
+      for (const fn of jobChangedListeners) {
+        fn(job.id);
+      }
     },
     log: (level, scope, msg, data) => {
       if (level === 'error') {
@@ -651,6 +685,32 @@ async function initWorkforceServices(): Promise<void> {
   });
   employeeService.recover();
   taskService.recover();
+  if (vault) {
+    apiController = new ApiController({
+      db: database,
+      studio: sc,
+      employees: employeeService,
+      tasks: taskService,
+      vault,
+      accounts: listApiAccounts,
+      subscribeJobChanged: (fn) => {
+        jobChangedListeners.add(fn);
+        return () => {
+          jobChangedListeners.delete(fn);
+        };
+      },
+      version: resolveAppVersion(),
+      toolsDir: path.join(dataDirPath, 'tools'),
+      dataDir: dataDirPath,
+      onChange: (status) => emitToRenderer('rjmm:apiChanged', status),
+      log: (level, scope, msg, data) => {
+        if (level === 'error') {
+          console.error(`[api:${scope}] ${msg}`, data ?? '');
+        }
+      }
+    });
+    await apiController.init();
+  }
   workforceTimer = setInterval(() => {
     employeeService?.tick();
     taskService?.tick();
@@ -1035,7 +1095,7 @@ function registerAppProtocol(frontendRoot: string): void {
         }
         const resolvedData = path.resolve(dataDirPath);
         const resolvedFile = path.resolve(targetFile);
-        if (!resolvedFile.startsWith(resolvedData + path.sep)) {
+        if (!isPathInsideDir(resolvedFile, resolvedData)) {
           return new Response('Forbidden', { status: 403 });
         }
         const ext = path.extname(resolvedFile).toLowerCase();
@@ -2547,6 +2607,44 @@ function registerIpcHandlers(): void {
   ipcMain.handle('studio:readChatText', (_event, assetId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     return studioCoordinator.readChatText(assetId);
+  });
+
+  // Local Agent API, OAuth 2.1, and Cloudflare tunnel
+  ipcMain.handle('api:getStatus', () => apiController?.getStatus() ?? null);
+  ipcMain.handle('api:updateConfig', (_event, patch: ApiConfigPatch) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.updateConfig(patch ?? {});
+  });
+  ipcMain.handle('api:listKeys', () => apiController?.listKeys() ?? []);
+  ipcMain.handle('api:createKey', (_event, name: string, scope: ApiScope) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.createKey(name, scope);
+  });
+  ipcMain.handle('api:revokeKey', (_event, id: string) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.revokeKey(id);
+  });
+  ipcMain.handle('api:recentRequests', (_event, limit?: number) =>
+    apiController?.recentRequests(limit) ?? []
+  );
+  ipcMain.handle('api:listOAuthClients', () => apiController?.listOAuthClients() ?? []);
+  ipcMain.handle('api:revokeOAuthClient', (_event, id: string) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.revokeOAuthClient(id);
+  });
+  ipcMain.handle('api:pendingConsents', () => apiController?.pendingConsents() ?? []);
+  ipcMain.handle('api:getTunnelStatus', () => apiController?.getTunnelStatus() ?? null);
+  ipcMain.handle('api:setTunnelToken', (_event, token: string) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.setTunnelToken(token);
+  });
+  ipcMain.handle('api:clearTunnelToken', () => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.clearTunnelToken();
+  });
+  ipcMain.handle('api:retryTunnel', () => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.retryTunnel();
   });
 
   // Encrypted backup export / import

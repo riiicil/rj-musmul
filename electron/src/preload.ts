@@ -26,7 +26,8 @@ const ALLOWED_PUSH_CHANNELS = new Set([
   'rjmm:routeStatus',
   'rjmm:deckChanged',
   'rjmm:workforceChanged',
-  'rjmm:studioChanged'
+  'rjmm:studioChanged',
+  'rjmm:apiChanged'
 ]);
 
 contextBridge.exposeInMainWorld('rjMusmul', {
@@ -212,6 +213,21 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     openAssetFolder: (assetId: string) => ipcRenderer.invoke('studio:openAssetFolder', assetId),
     openAssetFile: (assetId: string) => ipcRenderer.invoke('studio:openAssetFile', assetId),
     readChatText: (assetId: string) => ipcRenderer.invoke('studio:readChatText', assetId)
+  },
+  api: {
+    getStatus: () => ipcRenderer.invoke('api:getStatus'),
+    updateConfig: (patch: unknown) => ipcRenderer.invoke('api:updateConfig', patch),
+    listKeys: () => ipcRenderer.invoke('api:listKeys'),
+    createKey: (name: string, scope: string) => ipcRenderer.invoke('api:createKey', name, scope),
+    revokeKey: (id: string) => ipcRenderer.invoke('api:revokeKey', id),
+    recentRequests: (limit?: number) => ipcRenderer.invoke('api:recentRequests', limit),
+    listOAuthClients: () => ipcRenderer.invoke('api:listOAuthClients'),
+    revokeOAuthClient: (id: string) => ipcRenderer.invoke('api:revokeOAuthClient', id),
+    pendingConsents: () => ipcRenderer.invoke('api:pendingConsents'),
+    getTunnelStatus: () => ipcRenderer.invoke('api:getTunnelStatus'),
+    setTunnelToken: (token: string) => ipcRenderer.invoke('api:setTunnelToken', token),
+    clearTunnelToken: () => ipcRenderer.invoke('api:clearTunnelToken'),
+    retryTunnel: () => ipcRenderer.invoke('api:retryTunnel')
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),

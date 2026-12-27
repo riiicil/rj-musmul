@@ -10,8 +10,8 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | :---: | :--- | :--- | :---: |
 | **Phase 0** | `task/repo-bootstrap-governance` | Repo bootstrap, `.gitignore`, licenses, Raycast `DESIGN.md`, governance docs, Electron 45 shell, `node:sqlite`, `safeStorage` vault, spikes `S-01`/`S-04` | `[COMPLETE]` |
 | **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[COMPLETE]` |
-| **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), CTA/sleep/folder/modal polish (`2.1`), HUD/sync/launchers (`2.2`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway (`2.3`), AI Employees/Account Swap/Tasks (`2.4`), Studio Image 2 / Video 2 queue (`2.5`), Workforce & Studio UI (`2.6`), lease/auto-connect/error/launcher hardening (`2.7`), Deck/Studio/Workforce UI polish (`2.8`) | `[IN_PROGRESS]` |
-| **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics | `[PLANNED]` |
+| **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), CTA/sleep/folder/modal polish (`2.1`), HUD/sync/launchers (`2.2`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway (`2.3`), AI Employees/Account Swap/Tasks (`2.4`), Studio Image 2 / Video 2 queue (`2.5`), Workforce & Studio UI (`2.6`), lease/auto-connect/error/launcher hardening (`2.7`), Deck/Studio/Workforce UI polish (`2.8`), Studio UX polish (`4a04a38`, merged to `dev` at `2e4c50c`) | `[COMPLETE]` |
+| **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics | `[IN_PROGRESS]` |
 | **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio, E2EE Mobile Companion PWA Relay (`4.3` Supabase Room deferred to `0.2.x+`) | `[PLANNED]` |
 | **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, `verify_electron_fuses.mjs` gate, CDP smoke test, `v0.1.0` release | `[PLANNED]` |
 
@@ -67,7 +67,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ---
 
-### Phase 2: UI Polish (`2.0a`–`2.0d`), Direct Muse Gateway, AI Workforce & Studio Queue `[IN_PROGRESS]`
+### Phase 2: UI Polish (`2.0a`–`2.0d`), Direct Muse Gateway, AI Workforce & Studio Queue `[COMPLETE]` (merged to `dev` at `2e4c50c`)
 
 #### Entry Remediation (`task/deck-viewport-and-ui-polish`)
 
@@ -157,19 +157,22 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Hardened `tooltip.js` (`:focus-visible`-only keyboard trigger, ancestor `title` `stashedNodes`, `[aria-expanded="true"]` & disabled suppression with `[data-tooltip-disabled]` opt-in), removed redundant `title` attributes across `CustomSelect`/Deck/Workforce/Studio, and upgraded Decision Inbox (active account name on switch, quiet warned notice, live `#inboxTrustRegion` chips, one-click `Trust Site` on non-checkout cards) (`3b8a78c`).
 - [x] Gate: `scripts/check.ps1` (`160/160` core, `21/21` frontend, `134` emoji-scan files, `[CHECK_OK]`) + live Electron CDP verification (`--remote-debugging-port=9230`, `1280x800` & `960x720`, real `.webp` thumb & lightbox verified, 0 errors/overflow/stray processes) `[PASS]`.
 
-#### Studio Queue & Batches UX Polish — `feat(studio): compact queue chevron menu, job delete, batch accordion` *(pending)* `[COMPLETE]`
+#### Studio Queue & Batches UX Polish — `feat(studio): compact queue chevron menu, job delete, batch accordion` (`4a04a38`) `[COMPLETE]`
 - [x] Implemented safe transactional `StudioStore.{deleteJob,clearFinishedJobs,deleteBatch}`, `StudioCoordinator.{deleteJob,clearFinishedJobs,deleteBatch}`, and `studio:{deleteJob,clearFinishedJobs,deleteBatch}` IPC (`45` Studio methods) preserving all Library `assets` rows (detaching `assets.batch_id = NULL` on batch delete) and disk media files.
 - [x] Added conditional `#studioClearFinishedBtn` (`Clear Finished` confirm modal), compact 1-line Queue rows (`createQueueRow`/`patchQueueRow`, `.studio-job-prompt` `title` only when `> 48` chars, `.studio-job-err`, `.status-dot-badge` + `.studio-row-menu-btn` opening viewport-fixed `#studioRowMenu.studio-row-menu` on `document.body` with contextual actions & `.is-danger` `Delete`).
 - [x] Upgraded Batches to an expandable accordion (`expandedBatchIds` surviving live snapshots, clickable `.studio-batch-head` + `.studio-batch-chevron-btn`, single concise primary action, `.studio-batch-menu-btn` popover incl. `Delete Batch`, and `.studio-batch-body`/`.studio-batch-jobs` rendering indented child rows via `queryJobs({ batchId })` while preserving `.is-running` + `.row-border-glow`).
-- [x] Gate: `scripts/check.ps1` (`163/163` core incl. `12/12` `studio_coordinator.test.mjs`, `22/22` frontend incl. `7/7` `workforce_and_studio.test.mjs`, `134` emoji-scan files, `[CHECK_OK]`) + live Electron CDP verification (`--remote-debugging-port=9230`, `1280x800` & `960x720`, `[CDP_UX_VERIFY_OK]`, 3 screenshots verified, 0 errors/overflow/stray processes) `[PASS]` -> awaiting `[OWNER CHECKPOINT 2]`.
+- [x] Gate: `scripts/check.ps1` (`163/163` core incl. `12/12` `studio_coordinator.test.mjs`, `22/22` frontend incl. `7/7` `workforce_and_studio.test.mjs`, `134` emoji-scan files, `[CHECK_OK]`) + live Electron CDP verification (`--remote-debugging-port=9230`, `1280x800` & `960x720`, `[CDP_UX_VERIFY_OK]`, 3 screenshots verified, 0 errors/overflow/stray processes) `[PASS]` -> Phase 2 merged `--no-ff` to `dev` at `2e4c50c`.
 
 ---
 
-### Phase 3: Agent API, Muse Code Proxy & Analytics (`task/agent-api-proxy-analytics`) `[PLANNED]`
+### Phase 3: Agent API, Muse Code Proxy & Analytics (`task/agent-api-proxy-analytics`) `[IN_PROGRESS]`
 
-#### Sub-Phase 3.1 — `feat(api): add hardened rest v1, stateless mcp 33 tools, and oauth 2.1` `[PLANNED]`
-- [ ] Implement `api/{server,mcp,openapi,oauth,tunnel}.ts` and standalone zero-dep `cli/rjmusmul.mjs` (Node 22+).
-- [ ] Gate: OpenAPI-vs-routes parity, MCP 33-tool schema & scope isolation tests pass.
+#### Sub-Phase 3.1 — `feat(api): add hardened rest v1, stateless mcp 33 tools, and oauth 2.1` *(pending)* `[COMPLETE]`
+- [x] Bumped SQLite schema to v5 (`api_keys`, `api_requests`, `api_replies`, `oauth_clients`, `oauth_codes`, `oauth_tokens`, `oauth_consents`) and added zero-dep Agent API stack under `electron/src/api/{types,store,service,openapi,mcp,oauth,tunnel,server,controller}.ts` (35 REST `/v1` routes in exact 1:1 parity with `openApiDocument`, 33 stateless Streamable HTTP MCP tools across `2026-07-28` and legacy `2025-11-25`/`06-18`/`03-26`, pure-Node ES256 OAuth 2.1 with PKCE S256, 6-digit pairing gate, opt-in `staff` scope, and refresh reuse family revocation, plus pinned SHA-256 on-demand `cloudflared` tunnel manager).
+- [x] Wired `ApiController` into `electron/src/main.ts` (`initWorkforceServices`/`stopWorkforceServices`, 13 `api:*` IPC handlers, `'rjmm:apiChanged'` push) and `electron/src/preload.ts` (`window.rjMusmul.api`), keeping the server off by default on boot and secrets in `AsyncVault`.
+- [x] Built standalone zero-dep Node 22+ CLI `cli/rjmusmul.mjs` (15 REST `/v1` commands, `--url`, `--token`, `--json`, `--help`).
+- [x] Landed Phase 3 hardening items `F-01` (case-insensitive Windows `isPathInsideDir` containment on `app://rjmm/__media/*` + `rerootLibraryAssetPath` portability in `StudioCoordinator` & `StudioStore`) and `F-02` (`StudioCoordinator.saveBatchDraft` input validation returning `StudioCommandError('validation')`).
+- [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`: `147` emoji-scan files / `0` emoji, `VERSION_OK 0.1.0-dev.0`, Electron `tsc` + `esbuild` build, `175/175` core tests incl. `api_openapi_and_routes`, `api_mcp_and_scopes`, `api_oauth_and_tunnel`, `22/22` frontend tests); `electron/src/preload-muse.ts` untouched.
 
 #### Sub-Phase 3.2 — `feat(proxy): implement muse code hot-switch proxy and usage analytics` `[PLANNED]`
 - [ ] Port `addons/{museCodeConfig,museCodeProxy,usageTracker}.ts` (with local bearer token option and `stream_options` 400 retry).

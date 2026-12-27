@@ -17,7 +17,7 @@ export interface SqliteModule {
   DatabaseSync: new (filePath: string, opts?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const CONNECTION_PRAGMAS =
   'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;';
@@ -419,6 +419,87 @@ CREATE TABLE IF NOT EXISTS muse_conversations(
   unresolved_job_id TEXT,
   busy_job_id TEXT,
   PRIMARY KEY(account_id, conversation)
+);
+`,
+  5: `
+CREATE TABLE IF NOT EXISTS api_keys(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  name_key TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  token_sha256 TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_active_name ON api_keys(name_key) WHERE revoked_at IS NULL;
+CREATE TABLE IF NOT EXISTS api_requests(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  key_id TEXT,
+  method TEXT NOT NULL,
+  route TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  code TEXT,
+  ip_masked TEXT,
+  via TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_api_requests_ts ON api_requests(ts);
+CREATE TABLE IF NOT EXISTS api_replies(
+  client_request_id TEXT PRIMARY KEY,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_clients(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  redirect_uris TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  grant_types TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS oauth_codes(
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  code_sha256 TEXT NOT NULL,
+  challenge TEXT NOT NULL,
+  method TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS oauth_tokens(
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  family TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  refresh_sha256 TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at INTEGER,
+  replaced_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS oauth_consents(
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  client_name TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  challenge TEXT NOT NULL,
+  method TEXT NOT NULL,
+  state TEXT,
+  pairing TEXT NOT NULL,
+  tries INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  decision TEXT
 );
 `
 };
