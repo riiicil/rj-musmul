@@ -447,10 +447,9 @@ export function splitJwt(token: string): {
   }
 }
 
-export function verifyAccessTokenJwt(
+export function verifyJwtSignature(
   token: string,
-  keys: KeyPair,
-  expect: { iss?: string; aud?: string; now: number }
+  keys: KeyPair
 ): JwtVerifyResult {
   const jws = splitJwt(token);
   if (!jws) {
@@ -471,6 +470,19 @@ export function verifyAccessTokenJwt(
   ) {
     return { ok: false, error: 'invalid_token' };
   }
+  return { ok: true, claims: c as AccessClaims, jti: c.jti };
+}
+
+export function verifyAccessTokenJwt(
+  token: string,
+  keys: KeyPair,
+  expect: { iss?: string; aud?: string; now: number }
+): JwtVerifyResult {
+  const signed = verifyJwtSignature(token, keys);
+  if (!signed.ok) {
+    return signed;
+  }
+  const c = signed.claims;
   if (expect.iss !== undefined && c.iss !== expect.iss) {
     return { ok: false, error: 'invalid_token' };
   }
@@ -486,7 +498,7 @@ export function verifyAccessTokenJwt(
   if (typeof c.iat === 'number' && c.iat * 1000 > expect.now + 60_000) {
     return { ok: false, error: 'invalid_token' };
   }
-  return { ok: true, claims: c as AccessClaims, jti: c.jti };
+  return signed;
 }
 
 // ------------------------------------------------------------------ SQLite store
@@ -1145,6 +1157,17 @@ export class OAuthService {
     return this.d.store.pendingConsents(now).map((c) => this.consentView(c));
   }
 
+  getPendingConsent(id: string, now = this.now()): ConsentView | null {
+    if (!id) {
+      return null;
+    }
+    const row = this.d.store.getConsent(id);
+    if (!row || row.decidedAt !== null || row.expiresAt <= now) {
+      return null;
+    }
+    return this.consentView(row);
+  }
+
   consentView(c: OAuthConsentRow): ConsentView {
     return {
       id: c.id,
@@ -1302,6 +1325,14 @@ export class OAuthService {
     if (!code) {
       fail(400, 'invalid_request', 'code is required.');
     }
+    const clientId = typeof params.client_id === 'string' ? params.client_id : '';
+    if (!clientId.trim()) {
+      fail(400, 'invalid_request', 'client_id is required.');
+    }
+    const redirectUri = typeof params.redirect_uri === 'string' ? params.redirect_uri : '';
+    if (!redirectUri.trim()) {
+      fail(400, 'invalid_request', 'redirect_uri is required.');
+    }
     const row = this.d.store.consumeCode(digestSha256(code), now);
     if (!row) {
       fail(400, 'invalid_grant', 'Authorization code is invalid, expired, or already used.');
@@ -1310,10 +1341,10 @@ export class OAuthService {
     if (!client || client.revokedAt !== null) {
       fail(400, 'invalid_grant', 'Client is unknown or revoked.');
     }
-    if ('client_id' in params && params.client_id !== row.clientId) {
+    if (clientId !== row.clientId) {
       fail(400, 'invalid_grant', 'client_id does not match the authorization code.');
     }
-    if ('redirect_uri' in params && params.redirect_uri !== row.redirectUri) {
+    if (redirectUri !== row.redirectUri) {
       fail(400, 'invalid_grant', 'redirect_uri does not match the authorization request.');
     }
     if (!pkceMatches(params.code_verifier ?? '', row.challenge, row.method)) {
@@ -1451,18 +1482,11 @@ export class OAuthService {
       });
       return;
     }
-    const direct = this.d.store.tokenById(token);
-    if (direct) {
-      this.d.store.revokeToken(direct.id, now);
-      this.d.onChange?.();
-      return;
-    }
     if (looksLikeJwt(token)) {
-      const split = splitJwt(token);
-      const jti = typeof split?.payload?.jti === 'string' ? split.payload.jti : null;
-      if (jti) {
-        const byJti = this.d.store.tokenById(jti);
-        if (byJti) {
+      const verified = verifyJwtSignature(token, this.keys);
+      if (verified.ok) {
+        const byJti = this.d.store.tokenById(verified.jti);
+        if (byJti && byJti.clientId === verified.claims.client_id) {
           this.d.store.revokeToken(byJti.id, now);
           this.d.onChange?.();
         }
@@ -1747,7 +1771,7 @@ export class OAuthHttp {
         const form = parseForm(buf.toString('utf8'));
         const id = form.authorization_id ?? '';
         const decision = form.decision === 'approve' ? 'approve' : 'deny';
-        const pendingBefore = this.d.svc.pendingConsents().find((c) => c.id === id) ?? null;
+        const pendingBefore = this.d.svc.getPendingConsent(id);
         try {
           const out = this.d.svc.decideConsent(id, decision, form.pairing ?? null, form.grant_staff === '1');
           if (out.decision === 'deny') {
@@ -1770,7 +1794,7 @@ export class OAuthHttp {
         } catch (err) {
           if (err instanceof OAuthError) {
             if (err.retryable) {
-              const waiting = this.d.svc.pendingConsents().find((c) => c.id === id);
+              const waiting = this.d.svc.getPendingConsent(id);
               if (waiting) {
                 return this.sendHtml(
                   res,

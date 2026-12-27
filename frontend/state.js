@@ -58,6 +58,7 @@ const sliceIssuedSeq = {
   studioSnapshot: 0,
   studioAssets: 0,
   connectApiStatus: 0,
+  connectApiRequests: 0,
   connectMuseCodeStatus: 0,
   connectUsageSummary: 0
 };
@@ -71,6 +72,7 @@ const sliceCommittedSeq = {
   studioSnapshot: 0,
   studioAssets: 0,
   connectApiStatus: 0,
+  connectApiRequests: 0,
   connectMuseCodeStatus: 0,
   connectUsageSummary: 0
 };

@@ -29,6 +29,7 @@ import { navigateTo, registerRoute, rerenderCurrentRoute, setModalOverlayDelta }
 import {
   activateAccount,
   bindWindowControls,
+  connectApi,
   fetchAppStatus,
   fetchDeckSnapshot,
   fetchSettings,
@@ -65,6 +66,7 @@ let pushRefreshNeeds = {
   workforce: false,
   studio: false,
   connectApi: false,
+  connectApiRequests: false,
   connectMuseCode: false,
   connectUsage: false
 };
@@ -210,6 +212,33 @@ export function updateHudQueue(studioSnapshot) {
   }
 }
 
+export function updateConnectNavBadge(apiStatus) {
+  const badge = document.getElementById('navConnectBadge');
+  const btn = document.getElementById('navConnectBtn');
+  const pendingCount = Array.isArray(apiStatus?.oauth?.pending)
+    ? apiStatus.oauth.pending.length
+    : 0;
+  if (badge) {
+    if (pendingCount > 0) {
+      badge.textContent = pendingCount > 9 ? '9+' : String(pendingCount);
+      badge.hidden = false;
+      badge.removeAttribute('hidden');
+    } else {
+      badge.textContent = '';
+      badge.hidden = true;
+      badge.setAttribute('hidden', '');
+    }
+  }
+  if (btn) {
+    const label =
+      pendingCount > 0
+        ? `Connect (Alt+4) - ${pendingCount} pending OAuth request${pendingCount === 1 ? '' : 's'}`
+        : 'Connect (Alt+4)';
+    btn.setAttribute('data-tooltip', label);
+    btn.setAttribute('aria-label', label);
+  }
+}
+
 function bindNavigation() {
   for (const btn of document.querySelectorAll('.nav-btn[data-route]')) {
     btn.addEventListener('click', () => {
@@ -341,6 +370,7 @@ function bindNavigation() {
 export function applyLiveRoutePatch() {
   const st = getState();
   updateHudQueue(st.studioSnapshot);
+  updateConnectNavBadge(st.connectApiStatus);
   if (st.overlayCount > 0) {
     pendingLivePatch = true;
     if (st.route === 'deck') {
@@ -381,6 +411,7 @@ function schedulePushRefresh({
   workforce = false,
   studio = false,
   connectApi = false,
+  connectApiRequests = false,
   connectMuseCode = false,
   connectUsage = false
 }) {
@@ -390,6 +421,7 @@ function schedulePushRefresh({
   pushRefreshNeeds.workforce = pushRefreshNeeds.workforce || workforce;
   pushRefreshNeeds.studio = pushRefreshNeeds.studio || studio;
   pushRefreshNeeds.connectApi = pushRefreshNeeds.connectApi || connectApi;
+  pushRefreshNeeds.connectApiRequests = pushRefreshNeeds.connectApiRequests || connectApiRequests;
   pushRefreshNeeds.connectMuseCode = pushRefreshNeeds.connectMuseCode || connectMuseCode;
   pushRefreshNeeds.connectUsage = pushRefreshNeeds.connectUsage || connectUsage;
   if (pushRefreshScheduled) {
@@ -410,6 +442,7 @@ function schedulePushRefresh({
       workforce: false,
       studio: false,
       connectApi: false,
+      connectApiRequests: false,
       connectMuseCode: false,
       connectUsage: false
     };
@@ -471,14 +504,27 @@ function schedulePushRefresh({
           .catch(() => undefined)
       );
     }
-    if (needs.connectApi || needs.connectMuseCode || needs.connectUsage) {
+    if (
+      needs.connectApi ||
+      needs.connectApiRequests ||
+      needs.connectMuseCode ||
+      needs.connectUsage
+    ) {
       tasks.push(
         refreshConnectState({
           api: needs.connectApi,
           museCode: needs.connectMuseCode,
           usage: needs.connectUsage,
-          requests: needs.connectApi && getState().route === 'connect' && getState().connectTab === 'api'
-        }).catch(() => undefined)
+          requests:
+            needs.connectApiRequests ||
+            (needs.connectApi && getState().route === 'connect' && getState().connectTab === 'api')
+        })
+          .then(() => {
+            if (epoch === refreshEpoch && needs.connectApi) {
+              updateConnectNavBadge(getState().connectApiStatus);
+            }
+          })
+          .catch(() => undefined)
       );
     }
     void Promise.all(tasks).then(() => {
@@ -499,6 +545,7 @@ export async function bootstrapApp() {
     workforce: false,
     studio: false,
     connectApi: false,
+    connectApiRequests: false,
     connectMuseCode: false,
     connectUsage: false
   };
@@ -524,10 +571,15 @@ export async function bootstrapApp() {
   let prevWfEmps = getState().workforceEmployees;
   let prevStudioSnap = getState().studioSnapshot;
   let prevApiStatus = getState().connectApiStatus;
+  let prevApiReqs = getState().connectApiRequests;
   let prevMcStatus = getState().connectMuseCodeStatus;
+  let prevMcProviders = getState().connectMuseCodeProviders;
   let prevUsageSummary = getState().connectUsageSummary;
   unsubscribeOverlay = subscribe((st) => {
     const nextOverlay = st.overlayCount;
+    if (st.connectApiStatus !== prevApiStatus) {
+      updateConnectNavBadge(st.connectApiStatus);
+    }
     if (
       nextOverlay > 0 &&
       (st.deckSnapshot !== prevDeckSnap ||
@@ -536,7 +588,9 @@ export async function bootstrapApp() {
         st.workforceEmployees !== prevWfEmps ||
         st.studioSnapshot !== prevStudioSnap ||
         st.connectApiStatus !== prevApiStatus ||
+        st.connectApiRequests !== prevApiReqs ||
         st.connectMuseCodeStatus !== prevMcStatus ||
+        st.connectMuseCodeProviders !== prevMcProviders ||
         st.connectUsageSummary !== prevUsageSummary)
     ) {
       pendingLivePatch = true;
@@ -547,7 +601,9 @@ export async function bootstrapApp() {
     prevWfEmps = st.workforceEmployees;
     prevStudioSnap = st.studioSnapshot;
     prevApiStatus = st.connectApiStatus;
+    prevApiReqs = st.connectApiRequests;
     prevMcStatus = st.connectMuseCodeStatus;
+    prevMcProviders = st.connectMuseCodeProviders;
     prevUsageSummary = st.connectUsageSummary;
     if (prevOverlayCount > 0 && nextOverlay === 0 && pendingLivePatch) {
       pendingLivePatch = false;
@@ -573,12 +629,14 @@ export async function bootstrapApp() {
   const settingsSeq = nextSliceSeq('settingsData');
   const wfSeq = nextSliceSeq('workforceEmployees');
   const studioSeq = nextSliceSeq('studioSnapshot');
-  const [status, deckSnapshot, settingsData, wfEmps, studioSnap] = await Promise.all([
+  const apiSeq = nextSliceSeq('connectApiStatus');
+  const [status, deckSnapshot, settingsData, wfEmps, studioSnap, apiStatus] = await Promise.all([
     fetchAppStatus(),
     fetchDeckSnapshot(),
     fetchSettings(),
     workforceApi.listEmployees().catch(() => []),
-    studioApi.getSnapshot().catch(() => null)
+    studioApi.getSnapshot().catch(() => null),
+    connectApi.getStatus().catch(() => null)
   ]);
   commitSliceIfCurrent('status', statusSeq, status);
   commitSliceIfCurrent('deckSnapshot', deckSeq, deckSnapshot);
@@ -587,8 +645,18 @@ export async function bootstrapApp() {
   if (studioSnap) {
     commitSliceIfCurrent('studioSnapshot', studioSeq, studioSnap);
   }
+  if (apiStatus && typeof apiStatus === 'object') {
+    commitSliceIfCurrent('connectApiStatus', apiSeq, apiStatus);
+    const initialPending = Array.isArray(apiStatus.oauth?.pending) ? apiStatus.oauth.pending : [];
+    for (const consent of initialPending) {
+      if (consent?.id) {
+        seenOAuthConsentIds.add(consent.id);
+      }
+    }
+  }
   updateHud(getState().status);
   updateHudQueue(getState().studioSnapshot);
+  updateConnectNavBadge(getState().connectApiStatus);
   navigateTo('deck');
 
   if (typeof unsubscribePush === 'function') {
@@ -646,20 +714,35 @@ export async function bootstrapApp() {
     },
     onApiChanged: (payload) => {
       if (payload && typeof payload === 'object') {
+        updateConnectNavBadge(payload);
         const pending = Array.isArray(payload.oauth?.pending) ? payload.oauth.pending : [];
+        const isOffRoute = getState().route !== 'connect';
         for (const consent of pending) {
           if (consent?.id && !seenOAuthConsentIds.has(consent.id)) {
             seenOAuthConsentIds.add(consent.id);
-            showToast(
-              `OAuth pairing request from ${consent.clientName || 'Client'} (Code: ${consent.pairing || '------'})`,
-              'info'
-            );
+            const client = consent.clientName || 'Client';
+            const code = consent.pairing || '------';
+            if (isOffRoute) {
+              showToast(
+                `OAuth pairing request from ${client} — Code: ${code} (Open Connect Alt+4)`,
+                'warn',
+                { durationMs: 8000 }
+              );
+            } else {
+              showToast(
+                `OAuth pairing request from ${client} (Code: ${code})`,
+                'info'
+              );
+            }
           }
         }
         const seq = bumpSliceSeq('connectApiStatus');
         commitSliceIfCurrent('connectApiStatus', seq, payload);
         if (getState().route === 'connect') {
-          schedulePushRefresh({ connectApi: true });
+          applyLiveRoutePatch();
+          if (getState().connectTab === 'api') {
+            schedulePushRefresh({ connectApiRequests: true });
+          }
         }
       } else {
         schedulePushRefresh({ connectApi: true });
@@ -669,8 +752,10 @@ export async function bootstrapApp() {
       if (payload && typeof payload === 'object') {
         const seq = bumpSliceSeq('connectMuseCodeStatus');
         commitSliceIfCurrent('connectMuseCodeStatus', seq, payload);
-      }
-      if (getState().route === 'connect') {
+        if (getState().route === 'connect') {
+          applyLiveRoutePatch();
+        }
+      } else if (getState().route === 'connect') {
         schedulePushRefresh({ connectMuseCode: true });
       }
     },

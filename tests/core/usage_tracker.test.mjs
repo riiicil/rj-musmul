@@ -379,6 +379,99 @@ test('exportCsv escapes commas/quotes per RFC 4180 and exportJson produces valid
   }
 });
 
+test('P3B-01: exportCsv neutralizes formula triggers (=, +, -, @, tab, CR) in Muse alias and BYOK provider/model', () => {
+  const { db, cleanup } = openUsageDb();
+  try {
+    const nowMs = Date.UTC(2026, 4, 20, 12, 0, 0);
+    const tracker = new UsageTracker(db, { now: () => nowMs });
+
+    // Muse aliases with every formula trigger prefix (plus comma/quote combo).
+    tracker.recordMuseTurn('acc-eq', '=CMD("calc",1)', 'hello world', 'hello world');
+    tracker.recordMuseTurn('acc-plus', '+1+1', 'hello world', 'hello world');
+    tracker.recordMuseTurn('acc-minus', '-2+3', 'hello world', 'hello world');
+    tracker.recordMuseTurn('acc-at', '@SUM(A1:A2)', 'hello world', 'hello world');
+    tracker.recordMuseTurn('acc-tab', '\t=1', 'hello world', 'hello world');
+    tracker.recordMuseTurn('acc-cr', '\r=1', 'hello world', 'hello world');
+
+    // BYOK provider and model names with formula triggers.
+    tracker.recordByok('muse_code', 'p-formula-1', '=CMD("calc")', '+1', {
+      inputTokens: 100,
+      outputTokens: 50,
+      totalTokens: 150,
+      exact: true
+    });
+    tracker.recordByok('muse_code', 'p-formula-2', '-2', '@SUM(B1:B2)', {
+      inputTokens: 60,
+      outputTokens: 40,
+      totalTokens: 100,
+      exact: true
+    });
+    tracker.recordByok('muse_code', 'p-formula-3', '\t=1', '-2', {
+      inputTokens: 20,
+      outputTokens: 10,
+      totalTokens: 30,
+      exact: false
+    });
+    tracker.recordByok('muse_code', 'p-formula-4', '\r=1', '=CMD("m")', {
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+      exact: false
+    });
+
+    const csv = tracker.exportCsv('30d');
+
+    // Every formula trigger is prefixed with a single quote BEFORE RFC 4180 quoting.
+    assert.ok(csv.includes('muse_account,muse_web,"\'=CMD(""calc"",1)",acc-eq,1,3,3,6,0,estimated'));
+    assert.ok(csv.includes("muse_account,muse_web,'+1+1,acc-plus,1,3,3,6,0,estimated"));
+    assert.ok(csv.includes("muse_account,muse_web,'-2+3,acc-minus,1,3,3,6,0,estimated"));
+    assert.ok(csv.includes("muse_account,muse_web,'@SUM(A1:A2),acc-at,1,3,3,6,0,estimated"));
+    assert.ok(csv.includes("muse_account,muse_web,'\t=1,acc-tab,1,3,3,6,0,estimated"));
+    assert.ok(csv.includes('muse_account,muse_web,"\'\r=1",acc-cr,1,3,3,6,0,estimated'));
+
+    assert.ok(csv.includes('byok_external,muse_code,"\'=CMD(""calc"")",\'+1,1,100,50,150,,exact'));
+    assert.ok(csv.includes("byok_external,muse_code,'-2,'@SUM(B1:B2),1,60,40,100,,exact"));
+    assert.ok(csv.includes("byok_external,muse_code,'\t=1,'-2,1,20,10,30,,estimated"));
+    assert.ok(csv.includes('byok_external,muse_code,"\'\r=1","\'=CMD(""m"")",1,10,5,15,,estimated'));
+
+    // Also verify usageSummaryToCsv directly for untrimmed \t=1 and \r=1 in BYOK model cells.
+    const directCsv = usageSummaryToCsv({
+      ...tracker.getSummary('30d'),
+      museRows: [],
+      byokRows: [
+        {
+          key: 'k1',
+          source: 'muse_code',
+          providerId: 'p-d',
+          providerName: 'SafeProv',
+          model: '\t=1',
+          requests: 1,
+          inputTokens: 1,
+          outputTokens: 2,
+          totalTokens: 3,
+          exactRequests: 1
+        },
+        {
+          key: 'k2',
+          source: 'muse_code',
+          providerId: 'p-d',
+          providerName: 'SafeProv',
+          model: '\r=1',
+          requests: 1,
+          inputTokens: 1,
+          outputTokens: 2,
+          totalTokens: 3,
+          exactRequests: 1
+        }
+      ]
+    });
+    assert.ok(directCsv.includes("byok_external,muse_code,SafeProv,'\t=1,1,1,2,3,,exact"));
+    assert.ok(directCsv.includes('byok_external,muse_code,SafeProv,"\'\r=1",1,1,2,3,,exact'));
+  } finally {
+    cleanup();
+  }
+});
+
 test('UsageTracker reset clears muse, byok, or all scopes cleanly', () => {
   const { db, cleanup } = openUsageDb();
   try {

@@ -1,4 +1,8 @@
-import { makeSwitchControl } from '../components/custom_controls.js';
+import {
+  enhanceNumberStepper,
+  makeSwitchControl,
+  syncStepper
+} from '../components/custom_controls.js';
 import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
@@ -61,6 +65,116 @@ const RESET_SCOPE_OPTIONS = Object.freeze([
 
 let busyAction = null;
 let lastExportedPayload = null;
+let lastConnectTab = null;
+let lastPaneFingerprint = null;
+let pendingConnectRepaint = false;
+let boundFocusOutPane = null;
+let focusOutHandler = null;
+
+function unbindFocusOutGuard() {
+  if (boundFocusOutPane && focusOutHandler) {
+    boundFocusOutPane.removeEventListener('focusout', focusOutHandler);
+  }
+  boundFocusOutPane = null;
+  focusOutHandler = null;
+}
+
+function resetConnectRenderCache() {
+  lastConnectTab = null;
+  lastPaneFingerprint = null;
+  pendingConnectRepaint = false;
+  unbindFocusOutGuard();
+}
+
+function isEditableControl(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = String(el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const type = String(el.getAttribute?.('type') || el.type || 'text').toLowerCase();
+    return type !== 'checkbox' && type !== 'radio' && type !== 'button' && type !== 'submit';
+  }
+  return false;
+}
+
+function hasActiveEditableInside(pane) {
+  if (!pane || typeof document === 'undefined') return false;
+  const active = document.activeElement;
+  if (!active || !isEditableControl(active)) return false;
+  return typeof pane.contains === 'function' ? pane.contains(active) : false;
+}
+
+function armFocusOutGuard(pane) {
+  if (!pane || boundFocusOutPane === pane) return;
+  unbindFocusOutGuard();
+  const handler = (evt) => {
+    unbindFocusOutGuard();
+    const related = evt?.relatedTarget;
+    if (related && pane.contains?.(related) && isEditableControl(related)) {
+      armFocusOutGuard(pane);
+      return;
+    }
+    if (!pendingConnectRepaint) return;
+    const flush = () => {
+      if (!pendingConnectRepaint) return;
+      if (getState().route !== 'connect' || getState().overlayCount > 0) return;
+      const livePane = document.getElementById('connectPaneHost');
+      if (!livePane) return;
+      if (hasActiveEditableInside(livePane)) {
+        armFocusOutGuard(livePane);
+        return;
+      }
+      pendingConnectRepaint = false;
+      patchConnectLive(getState());
+    };
+    if (hasActiveEditableInside(pane)) {
+      queueMicrotask(flush);
+    } else {
+      flush();
+    }
+  };
+  boundFocusOutPane = pane;
+  focusOutHandler = handler;
+  pane.addEventListener('focusout', handler);
+}
+
+function computeConnectFingerprint(tab, st) {
+  if (tab === 'proxy') {
+    return JSON.stringify({
+      tab,
+      busyAction,
+      mc: st.connectMuseCodeStatus || null,
+      presets: st.connectMuseCodePresets || [],
+      providers: st.connectMuseCodeProviders || []
+    });
+  }
+  if (tab === 'analytics') {
+    const appStatus = st.status || {};
+    return JSON.stringify({
+      tab,
+      busyAction,
+      range: st.connectUsageRange || '7d',
+      summary: st.connectUsageSummary || null,
+      diskFreeBytes: st.studioSnapshot?.diskFreeBytes ?? null,
+      diskState: st.studioSnapshot?.diskState || 'ok',
+      dbMode: appStatus.dbMode || 'WAL',
+      dbSchemaVersion: appStatus.dbSchemaVersion || 0,
+      vault: appStatus.vault || null,
+      activeViews: appStatus.activeViews ?? 0,
+      maxViews: appStatus.maxViews ?? 8,
+      sidecars: st.settingsData?.sidecars || null,
+      tunnelState: st.connectApiStatus?.tunnel?.state || 'off'
+    });
+  }
+  return JSON.stringify({
+    tab: 'api',
+    busyAction,
+    api: st.connectApiStatus || null,
+    requests: st.connectApiRequests || [],
+    page: st.connectApiRequestsPage || 1,
+    pageSize: st.connectApiRequestsPageSize || 25
+  });
+}
 
 function overlayHook(open) {
   void setModalOverlayDelta(open ? 1 : -1);
@@ -91,6 +205,7 @@ function formatNumber(val) {
 function formatCompactTokens(val) {
   const n = Number(val || 0);
   if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(Math.round(n));
@@ -225,16 +340,18 @@ export async function refreshConnectState({
         })
         .catch(() => undefined)
     );
-    if (requests) {
-      tasks.push(
-        connectApi
-          .recentRequests(200)
-          .then((list) => {
-            setState({ connectApiRequests: Array.isArray(list) ? list : [] });
-          })
-          .catch(() => undefined)
-      );
-    }
+  }
+
+  if (requests) {
+    const reqSeq = nextSliceSeq('connectApiRequests');
+    tasks.push(
+      connectApi
+        .recentRequests(200)
+        .then((list) => {
+          commitSliceIfCurrent('connectApiRequests', reqSeq, Array.isArray(list) ? list : []);
+        })
+        .catch(() => undefined)
+    );
   }
 
   if (museCode) {
@@ -440,9 +557,9 @@ function openCreateApiKeyModal() {
       appendAll(scopeRow, scopeLbl, scopeSelect, scopeHint);
 
       appendAll(body, nameRow, scopeRow);
-      CustomSelect.initAll(body, { overlay: true });
+      CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
     },
-    onSubmit: async () => {
+    onSubmit: async (_body, close, ctx) => {
       const name = String(nameInput?.value || '').trim();
       const scope = scopeSelect?.value || 'generate';
       if (!name) {
@@ -450,9 +567,18 @@ function openCreateApiKeyModal() {
       }
       const created = await connectApi.createKey(name, scope);
       await refreshConnectState({ api: true, museCode: false, usage: false, requests: false });
-      patchConnectLive(getState());
-      setTimeout(() => openOneTimeTokenModal(created), 20);
-      return true;
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
+      if (!ctx?.isClosed?.()) {
+        close({ immediate: true });
+        queueMicrotask(() => {
+          if (getState().route === 'connect') {
+            openOneTimeTokenModal(created);
+          }
+        });
+      }
+      return false;
     }
   });
 }
@@ -492,7 +618,9 @@ function openTunnelTokenModal() {
       const next = await connectApi.setTunnelToken(token);
       const seq = nextSliceSeq('connectApiStatus');
       commitSliceIfCurrent('connectApiStatus', seq, next);
-      patchConnectLive(getState());
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
       showToast('Tunnel token saved to OS Vault.', 'ok');
       return true;
     }
@@ -650,6 +778,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
         clearKeyCheckbox = document.createElement('input');
         clearKeyCheckbox.type = 'checkbox';
         clearKeyCheckbox.id = 'mcProvClearKeyCheck';
+        clearKeyCheckbox.className = 'rj-checkbox';
         const txt = document.createElement('span');
         txt.textContent = 'Remove saved API key from vault';
         appendAll(clearRow, clearKeyCheckbox, txt);
@@ -692,7 +821,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
           if (modelInput) modelInput.value = chosen.defaultModel || '';
           if (authModeSelect) {
             authModeSelect.value = chosen.authMode || 'bearer';
-            CustomSelect.sync(authModeSelect);
+            CustomSelect.refresh(authModeSelect);
           }
         }
       });
@@ -701,7 +830,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
         nameInput.dataset.userEdited = '1';
       });
 
-      CustomSelect.initAll(body, { overlay: true });
+      CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
     },
     onSubmit: async () => {
       const payload = {
@@ -722,7 +851,9 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       }
       await museCodeApi.saveProvider(payload);
       await refreshConnectState({ api: false, museCode: true, usage: false, requests: false });
-      patchConnectLive(getState());
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
       showToast(isEdit ? `Updated ${payload.name}.` : `Added ${payload.name}.`, 'ok');
       return true;
     }
@@ -759,13 +890,15 @@ function openUsageResetModal() {
       );
       appendAll(group, lbl, scopeSelect);
       appendAll(body, warn, group);
-      CustomSelect.initAll(body, { overlay: true });
+      CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
     },
     onSubmit: async () => {
       const scope = scopeSelect?.value || 'all';
       await usageApi.reset(scope);
       await refreshConnectState({ api: false, museCode: false, usage: true, requests: false });
-      patchConnectLive(getState());
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
       showToast(`Cleared usage records (${scope}).`, 'ok');
       return true;
     }
@@ -841,7 +974,9 @@ function renderApiPane(paneEl, st) {
   });
   enableSwitch.input.disabled = busyAction === 'apiConfig';
   enableSwitch.input.addEventListener('change', async () => {
+    if (busyAction === 'apiConfig') return;
     busyAction = 'apiConfig';
+    enableSwitch.input.disabled = true;
     try {
       const next = await connectApi.updateConfig({ enabled: Boolean(enableSwitch.input.checked) });
       const seq = nextSliceSeq('connectApiStatus');
@@ -854,7 +989,10 @@ function renderApiPane(paneEl, st) {
       showToast(formatIpcError(err), 'err');
     } finally {
       busyAction = null;
-      patchConnectLive(getState());
+      enableSwitch.input.disabled = false;
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
     }
   });
   appendAll(enableLabel, enableText, enableSwitch.wrap);
@@ -873,16 +1011,25 @@ function renderApiPane(paneEl, st) {
       fixBtn.type = 'button';
       fixBtn.id = 'connectApiSuggestedPortBtn';
       fixBtn.className = 'btn btn--sm btn--accent-soft';
+      fixBtn.disabled = busyAction === 'apiConfig';
       fixBtn.textContent = `Use Port ${api.suggestedPort}`;
       fixBtn.addEventListener('click', async () => {
+        if (busyAction === 'apiConfig') return;
+        busyAction = 'apiConfig';
+        fixBtn.disabled = true;
         try {
           const next = await connectApi.updateConfig({ port: api.suggestedPort, enabled: true });
           const seq = nextSliceSeq('connectApiStatus');
           commitSliceIfCurrent('connectApiStatus', seq, next);
-          patchConnectLive(getState());
           showToast(`Switched Agent API to port ${api.suggestedPort}.`, 'ok');
         } catch (err) {
           showToast(formatIpcError(err), 'err');
+        } finally {
+          busyAction = null;
+          fixBtn.disabled = false;
+          if (getState().overlayCount === 0) {
+            patchConnectLive(getState());
+          }
         }
       });
       errBox.appendChild(fixBtn);
@@ -904,32 +1051,57 @@ function renderApiPane(paneEl, st) {
   const portInput = document.createElement('input');
   portInput.id = 'connectApiPortInput';
   portInput.type = 'number';
-  portInput.min = '1024';
-  portInput.max = '65535';
+  portInput.setAttribute('min', '1024');
+  portInput.setAttribute('max', '65535');
+  portInput.setAttribute('step', '1');
+  portInput.setAttribute('data-stepper', 'true');
+  portInput.setAttribute('data-stepper-size', 'compact');
   portInput.className = 'field-input mono';
   portInput.value = String(api.port || 47821);
+  portInput.disabled = busyAction === 'apiPort';
   const portSaveBtn = document.createElement('button');
   portSaveBtn.type = 'button';
   portSaveBtn.id = 'connectApiPortSaveBtn';
   portSaveBtn.className = 'btn btn--sm';
+  portSaveBtn.disabled = busyAction === 'apiPort';
   portSaveBtn.textContent = 'Apply';
-  portSaveBtn.addEventListener('click', async () => {
+  const submitApiPort = async ({ fromEnter = false } = {}) => {
+    if (busyAction === 'apiPort') return;
     const portVal = Number(portInput.value);
     if (!Number.isInteger(portVal) || portVal < 1024 || portVal > 65535) {
       showToast('Port must be an integer between 1024 and 65535.', 'err');
       return;
     }
+    busyAction = 'apiPort';
+    portSaveBtn.disabled = true;
+    portInput.disabled = true;
+    syncStepper(portInput);
     try {
       const next = await connectApi.updateConfig({ port: portVal });
       const seq = nextSliceSeq('connectApiStatus');
       commitSliceIfCurrent('connectApiStatus', seq, next);
-      patchConnectLive(getState());
       showToast(`Agent API port set to ${portVal}.`, next?.error ? 'warn' : 'ok');
     } catch (err) {
       showToast(formatIpcError(err), 'err');
+    } finally {
+      busyAction = null;
+      portSaveBtn.disabled = false;
+      portInput.disabled = false;
+      syncStepper(portInput);
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState(), { ignoreFocus: fromEnter });
+      }
+    }
+  };
+  portSaveBtn.addEventListener('click', () => void submitApiPort());
+  portInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault?.();
+      void submitApiPort({ fromEnter: true });
     }
   });
   appendAll(portInline, portInput, portSaveBtn);
+  enhanceNumberStepper(portInput);
   appendAll(portGroup, portLbl, portInline);
 
   const accessGroup = document.createElement('div');
@@ -944,15 +1116,26 @@ function renderApiPane(paneEl, st) {
     api.access || 'local',
     'Agent API bind scope'
   );
+  accessSel.disabled = busyAction === 'apiAccess';
   accessSel.addEventListener('change', async () => {
+    if (busyAction === 'apiAccess') return;
+    busyAction = 'apiAccess';
+    accessSel.disabled = true;
+    CustomSelect.refresh(accessSel);
     try {
       const next = await connectApi.updateConfig({ access: accessSel.value });
       const seq = nextSliceSeq('connectApiStatus');
       commitSliceIfCurrent('connectApiStatus', seq, next);
-      patchConnectLive(getState());
       showToast(`Agent API access mode updated to ${accessSel.value}.`, 'ok');
     } catch (err) {
       showToast(formatIpcError(err), 'err');
+    } finally {
+      busyAction = null;
+      accessSel.disabled = false;
+      CustomSelect.refresh(accessSel);
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
     }
   });
   appendAll(accessGroup, accessLbl, accessSel);
@@ -1070,7 +1253,9 @@ function renderApiPane(paneEl, st) {
               const next = await connectApi.revokeKey(k.id);
               const seq = nextSliceSeq('connectApiStatus');
               commitSliceIfCurrent('connectApiStatus', seq, next);
-              patchConnectLive(getState());
+              if (getState().overlayCount === 0) {
+                patchConnectLive(getState());
+              }
               showToast(`Revoked key "${k.name}".`, 'ok');
               return true;
             }
@@ -1195,7 +1380,9 @@ function renderApiPane(paneEl, st) {
             const next = await connectApi.revokeOAuthClient(cl.id);
             const seq = nextSliceSeq('connectApiStatus');
             commitSliceIfCurrent('connectApiStatus', seq, next);
-            patchConnectLive(getState());
+            if (getState().overlayCount === 0) {
+              patchConnectLive(getState());
+            }
             showToast(`Revoked OAuth client "${cl.name}".`, 'ok');
             return true;
           }
@@ -1251,16 +1438,25 @@ function renderApiPane(paneEl, st) {
     retryBtn.type = 'button';
     retryBtn.id = 'connectTunnelRetryBtn';
     retryBtn.className = 'btn btn--sm';
+    retryBtn.disabled = busyAction === 'tunnelRetry';
     retryBtn.innerHTML = `${ICONS.reload} Retry`;
     retryBtn.addEventListener('click', async () => {
+      if (busyAction === 'tunnelRetry') return;
+      busyAction = 'tunnelRetry';
+      retryBtn.disabled = true;
       try {
         const next = await connectApi.retryTunnel();
         const seq = nextSliceSeq('connectApiStatus');
         commitSliceIfCurrent('connectApiStatus', seq, next);
-        patchConnectLive(getState());
         showToast('Retrying Cloudflare tunnel…', 'info');
       } catch (err) {
         showToast(formatIpcError(err), 'err');
+      } finally {
+        busyAction = null;
+        retryBtn.disabled = false;
+        if (getState().overlayCount === 0) {
+          patchConnectLive(getState());
+        }
       }
     });
     tunActions.appendChild(retryBtn);
@@ -1282,15 +1478,26 @@ function renderApiPane(paneEl, st) {
     api.tunnelMode || 'off',
     'Cloudflare tunnel mode'
   );
+  modeSel.disabled = busyAction === 'tunnelMode';
   modeSel.addEventListener('change', async () => {
+    if (busyAction === 'tunnelMode') return;
+    busyAction = 'tunnelMode';
+    modeSel.disabled = true;
+    CustomSelect.refresh(modeSel);
     try {
       const next = await connectApi.updateConfig({ tunnelMode: modeSel.value });
       const seq = nextSliceSeq('connectApiStatus');
       commitSliceIfCurrent('connectApiStatus', seq, next);
-      patchConnectLive(getState());
       showToast(`Tunnel mode set to ${modeSel.value}.`, 'ok');
     } catch (err) {
       showToast(formatIpcError(err), 'err');
+    } finally {
+      busyAction = null;
+      modeSel.disabled = false;
+      CustomSelect.refresh(modeSel);
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
     }
   });
   appendAll(modeGroup, modeLbl, modeSel);
@@ -1311,20 +1518,39 @@ function renderApiPane(paneEl, st) {
     hostInput.className = 'field-input mono';
     hostInput.placeholder = 'api.example.com';
     hostInput.value = api.tunnelHostname || '';
+    hostInput.disabled = busyAction === 'tunnelHost';
     const hostSaveBtn = document.createElement('button');
     hostSaveBtn.type = 'button';
     hostSaveBtn.id = 'connectTunnelHostSaveBtn';
     hostSaveBtn.className = 'btn btn--sm';
+    hostSaveBtn.disabled = busyAction === 'tunnelHost';
     hostSaveBtn.textContent = 'Save';
-    hostSaveBtn.addEventListener('click', async () => {
+    const submitTunnelHost = async ({ fromEnter = false } = {}) => {
+      if (busyAction === 'tunnelHost') return;
+      busyAction = 'tunnelHost';
+      hostSaveBtn.disabled = true;
+      hostInput.disabled = true;
       try {
         const next = await connectApi.updateConfig({ tunnelHostname: hostInput.value.trim() });
         const seq = nextSliceSeq('connectApiStatus');
         commitSliceIfCurrent('connectApiStatus', seq, next);
-        patchConnectLive(getState());
         showToast('Tunnel hostname saved.', 'ok');
       } catch (err) {
         showToast(formatIpcError(err), 'err');
+      } finally {
+        busyAction = null;
+        hostSaveBtn.disabled = false;
+        hostInput.disabled = false;
+        if (getState().overlayCount === 0) {
+          patchConnectLive(getState(), { ignoreFocus: fromEnter });
+        }
+      }
+    };
+    hostSaveBtn.addEventListener('click', () => void submitTunnelHost());
+    hostInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault?.();
+        void submitTunnelHost({ fromEnter: true });
       }
     });
     appendAll(hostInline, hostInput, hostSaveBtn);
@@ -1356,16 +1582,25 @@ function renderApiPane(paneEl, st) {
       clearTokBtn.type = 'button';
       clearTokBtn.id = 'connectTunnelClearTokenBtn';
       clearTokBtn.className = 'btn btn--sm btn--danger-quiet';
+      clearTokBtn.disabled = busyAction === 'tunnelClearToken';
       clearTokBtn.textContent = 'Clear Token';
       clearTokBtn.addEventListener('click', async () => {
+        if (busyAction === 'tunnelClearToken') return;
+        busyAction = 'tunnelClearToken';
+        clearTokBtn.disabled = true;
         try {
           const next = await connectApi.clearTunnelToken();
           const seq = nextSliceSeq('connectApiStatus');
           commitSliceIfCurrent('connectApiStatus', seq, next);
-          patchConnectLive(getState());
           showToast('Tunnel token cleared.', 'ok');
         } catch (err) {
           showToast(formatIpcError(err), 'err');
+        } finally {
+          busyAction = null;
+          clearTokBtn.disabled = false;
+          if (getState().overlayCount === 0) {
+            patchConnectLive(getState());
+          }
         }
       });
       tokBtns.appendChild(clearTokBtn);
@@ -1415,10 +1650,21 @@ function renderApiPane(paneEl, st) {
   reqRefreshBtn.type = 'button';
   reqRefreshBtn.id = 'connectApiReqRefreshBtn';
   reqRefreshBtn.className = 'btn btn--sm';
+  reqRefreshBtn.disabled = busyAction === 'apiReqRefresh';
   reqRefreshBtn.innerHTML = `${ICONS.reload} Refresh`;
   reqRefreshBtn.addEventListener('click', async () => {
-    await refreshConnectState({ api: true, museCode: false, usage: false, requests: true });
-    patchConnectLive(getState());
+    if (busyAction === 'apiReqRefresh') return;
+    busyAction = 'apiReqRefresh';
+    reqRefreshBtn.disabled = true;
+    try {
+      await refreshConnectState({ api: true, museCode: false, usage: false, requests: true });
+    } finally {
+      busyAction = null;
+      reqRefreshBtn.disabled = false;
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
+    }
   });
   appendAll(reqHead, reqTitle, reqRefreshBtn);
   reqCard.appendChild(reqHead);
@@ -1461,9 +1707,11 @@ function renderApiPane(paneEl, st) {
           : r.status >= 400
             ? 'badge--err'
             : 'badge--warn';
+      const routeText = String(r.route ?? '');
+      const routeTitle = routeText.length > 36 ? ` title="${escapeHtml(routeText)}"` : '';
       tr.innerHTML = `
         <td class="mono">${escapeHtml(r.method)}</td>
-        <td class="mono connect-cell-truncate" title="${escapeHtml(r.route)}">${escapeHtml(r.route)}</td>
+        <td class="mono connect-cell-truncate"${routeTitle}>${escapeHtml(routeText)}</td>
         <td><span class="badge ${statusTone} tabular-nums">${escapeHtml(r.status)}</span></td>
         <td class="mono tabular-nums">${escapeHtml(r.durationMs)} ms</td>
         <td class="mono">${escapeHtml(r.via || 'local')}</td>
@@ -1499,7 +1747,7 @@ function renderApiPane(paneEl, st) {
     }
   });
 
-  CustomSelect.initAll(paneEl);
+  CustomSelect.initAll(paneEl, { overlay: true, onOpenChange: overlayHook });
 }
 
 // ------------------------------------------------------------------ Tab 2: Muse Code Proxy
@@ -1575,16 +1823,25 @@ function renderProxyPane(paneEl, st) {
   officialBtn.type = 'button';
   officialBtn.id = 'connectMcOfficialBtn';
   officialBtn.className = 'btn btn--sm';
+  officialBtn.disabled = busyAction === 'mcOfficial';
   officialBtn.textContent = 'Switch to Official';
   officialBtn.addEventListener('click', async () => {
+    if (busyAction === 'mcOfficial') return;
+    busyAction = 'mcOfficial';
+    officialBtn.disabled = true;
     try {
       const next = await museCodeApi.applyProvider(null);
       const seq = nextSliceSeq('connectMuseCodeStatus');
       commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-      patchConnectLive(getState());
       showToast('Reverted Muse Code CLI to Official Muse endpoint.', 'ok');
     } catch (err) {
       showToast(formatIpcError(err), 'err');
+    } finally {
+      busyAction = null;
+      officialBtn.disabled = false;
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
     }
   });
   headActions.appendChild(officialBtn);
@@ -1605,7 +1862,9 @@ function renderProxyPane(paneEl, st) {
         const next = await museCodeApi.restoreBackup();
         const seq = nextSliceSeq('connectMuseCodeStatus');
         commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-        patchConnectLive(getState());
+        if (getState().overlayCount === 0) {
+          patchConnectLive(getState());
+        }
         showToast('Restored Muse Code settings backup.', 'ok');
         return true;
       }
@@ -1620,14 +1879,17 @@ function renderProxyPane(paneEl, st) {
   const proxySwitch = makeSwitchControl('connectMcProxyEnableSwitch', Boolean(proxy.enabled), {
     ariaLabel: 'Enable Muse Code local hot-switch proxy'
   });
+  proxySwitch.input.disabled = busyAction === 'mcProxyToggle';
   proxySwitch.input.addEventListener('change', async () => {
+    if (busyAction === 'mcProxyToggle') return;
+    busyAction = 'mcProxyToggle';
+    proxySwitch.input.disabled = true;
     try {
       const next = await museCodeApi.updateProxyConfig({
         enabled: Boolean(proxySwitch.input.checked)
       });
       const seq = nextSliceSeq('connectMuseCodeStatus');
       commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-      patchConnectLive(getState());
       showToast(
         next?.proxy?.running
           ? `Muse Code proxy running on ${next.proxy.baseUrl}.`
@@ -1636,7 +1898,12 @@ function renderProxyPane(paneEl, st) {
       );
     } catch (err) {
       showToast(formatIpcError(err), 'err');
-      patchConnectLive(getState());
+    } finally {
+      busyAction = null;
+      proxySwitch.input.disabled = false;
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
     }
   });
   appendAll(proxySwitchLabel, proxySwitchText, proxySwitch.wrap);
@@ -1691,32 +1958,57 @@ function renderProxyPane(paneEl, st) {
   const portInput = document.createElement('input');
   portInput.id = 'connectMcProxyPortInput';
   portInput.type = 'number';
-  portInput.min = '1024';
-  portInput.max = '65535';
+  portInput.setAttribute('min', '1024');
+  portInput.setAttribute('max', '65535');
+  portInput.setAttribute('step', '1');
+  portInput.setAttribute('data-stepper', 'true');
+  portInput.setAttribute('data-stepper-size', 'compact');
   portInput.className = 'field-input mono';
   portInput.value = String(proxy.port || 18421);
+  portInput.disabled = busyAction === 'mcProxyPort';
   const portSaveBtn = document.createElement('button');
   portSaveBtn.type = 'button';
   portSaveBtn.id = 'connectMcProxyPortSaveBtn';
   portSaveBtn.className = 'btn btn--sm';
+  portSaveBtn.disabled = busyAction === 'mcProxyPort';
   portSaveBtn.textContent = 'Save Port';
-  portSaveBtn.addEventListener('click', async () => {
+  const submitMcProxyPort = async ({ fromEnter = false } = {}) => {
+    if (busyAction === 'mcProxyPort') return;
     const portVal = Number(portInput.value);
     if (!Number.isInteger(portVal) || portVal < 1024 || portVal > 65535) {
       showToast('Proxy port must be an integer between 1024 and 65535.', 'err');
       return;
     }
+    busyAction = 'mcProxyPort';
+    portSaveBtn.disabled = true;
+    portInput.disabled = true;
+    syncStepper(portInput);
     try {
       const next = await museCodeApi.updateProxyConfig({ port: portVal });
       const seq = nextSliceSeq('connectMuseCodeStatus');
       commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-      patchConnectLive(getState());
       showToast(`Muse Code proxy port set to ${portVal}.`, 'ok');
     } catch (err) {
       showToast(formatIpcError(err), 'err');
+    } finally {
+      busyAction = null;
+      portSaveBtn.disabled = false;
+      portInput.disabled = false;
+      syncStepper(portInput);
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState(), { ignoreFocus: fromEnter });
+      }
+    }
+  };
+  portSaveBtn.addEventListener('click', () => void submitMcProxyPort());
+  portInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault?.();
+      void submitMcProxyPort({ fromEnter: true });
     }
   });
   appendAll(portInline, portInput, portSaveBtn);
+  enhanceNumberStepper(portInput);
   appendAll(portGroup, portLbl, portInline);
 
   const authGroup = document.createElement('div');
@@ -1731,14 +2023,17 @@ function renderProxyPane(paneEl, st) {
     Boolean(proxy.requireLocalAuth),
     { ariaLabel: 'Require local bearer token for Muse Code proxy' }
   );
+  authSwitch.input.disabled = busyAction === 'mcProxyAuth';
   authSwitch.input.addEventListener('change', async () => {
+    if (busyAction === 'mcProxyAuth') return;
+    busyAction = 'mcProxyAuth';
+    authSwitch.input.disabled = true;
     try {
       const next = await museCodeApi.updateProxyConfig({
         requireLocalAuth: Boolean(authSwitch.input.checked)
       });
       const seq = nextSliceSeq('connectMuseCodeStatus');
       commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-      patchConnectLive(getState());
       showToast(
         authSwitch.input.checked
           ? 'Local bearer auth enabled for Muse Code proxy.'
@@ -1747,7 +2042,12 @@ function renderProxyPane(paneEl, st) {
       );
     } catch (err) {
       showToast(formatIpcError(err), 'err');
-      patchConnectLive(getState());
+    } finally {
+      busyAction = null;
+      authSwitch.input.disabled = false;
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
     }
   });
   const authTxt = document.createElement('span');
@@ -1759,8 +2059,12 @@ function renderProxyPane(paneEl, st) {
   rotateBtn.type = 'button';
   rotateBtn.id = 'connectMcProxyRotateBtn';
   rotateBtn.className = 'btn btn--sm';
+  rotateBtn.disabled = busyAction === 'mcProxyRotate';
   rotateBtn.textContent = 'Rotate Token';
   rotateBtn.addEventListener('click', async () => {
+    if (busyAction === 'mcProxyRotate') return;
+    busyAction = 'mcProxyRotate';
+    rotateBtn.disabled = true;
     try {
       const next = await museCodeApi.updateProxyConfig({
         requireLocalAuth: true,
@@ -1768,10 +2072,15 @@ function renderProxyPane(paneEl, st) {
       });
       const seq = nextSliceSeq('connectMuseCodeStatus');
       commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-      patchConnectLive(getState());
       showToast('Rotated local proxy bearer token. Re-apply active provider to update settings.json.', 'ok');
     } catch (err) {
       showToast(formatIpcError(err), 'err');
+    } finally {
+      busyAction = null;
+      rotateBtn.disabled = false;
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
     }
   });
   appendAll(authRow, authSwitch.wrap, authTxt, rotateBtn);
@@ -1902,16 +2211,25 @@ function renderProxyPane(paneEl, st) {
       applyBtn.type = 'button';
       applyBtn.className = isActive ? 'btn btn--sm' : 'btn btn--sm btn--accent-soft';
       applyBtn.dataset.applyProviderId = p.id;
+      applyBtn.disabled = busyAction === `applyProvider:${p.id}`;
       applyBtn.textContent = isActive ? 'Re-Apply' : 'Apply';
       applyBtn.addEventListener('click', async () => {
+        if (busyAction === `applyProvider:${p.id}`) return;
+        busyAction = `applyProvider:${p.id}`;
+        applyBtn.disabled = true;
         try {
           const next = await museCodeApi.applyProvider(p.id);
           const seq = nextSliceSeq('connectMuseCodeStatus');
           commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-          patchConnectLive(getState());
           showToast(`Applied ${p.name} to Muse Code CLI.`, 'ok');
         } catch (err) {
           showToast(formatIpcError(err), 'err');
+        } finally {
+          busyAction = null;
+          applyBtn.disabled = false;
+          if (getState().overlayCount === 0) {
+            patchConnectLive(getState());
+          }
         }
       });
 
@@ -1919,18 +2237,24 @@ function renderProxyPane(paneEl, st) {
       testBtn.type = 'button';
       testBtn.className = 'btn btn--sm';
       testBtn.dataset.testProviderId = p.id;
+      testBtn.disabled = busyAction === `testProvider:${p.id}`;
       testBtn.textContent = 'Test';
       testBtn.addEventListener('click', async () => {
+        if (busyAction === `testProvider:${p.id}`) return;
+        busyAction = `testProvider:${p.id}`;
         testBtn.disabled = true;
         try {
           const res = await museCodeApi.testProvider({ providerId: p.id });
           showToast(res?.message || (res?.ok ? 'Connected.' : 'Test failed.'), res?.ok ? 'ok' : 'err');
           await refreshConnectState({ api: false, museCode: true, usage: false, requests: false });
-          patchConnectLive(getState());
         } catch (err) {
           showToast(formatIpcError(err), 'err');
         } finally {
+          busyAction = null;
           testBtn.disabled = false;
+          if (getState().overlayCount === 0) {
+            patchConnectLive(getState());
+          }
         }
       });
 
@@ -1958,7 +2282,9 @@ function renderProxyPane(paneEl, st) {
           onConfirm: async () => {
             await museCodeApi.deleteProvider(p.id);
             await refreshConnectState({ api: false, museCode: true, usage: false, requests: false });
-            patchConnectLive(getState());
+            if (getState().overlayCount === 0) {
+              patchConnectLive(getState());
+            }
             showToast(`Deleted provider "${p.name}".`, 'ok');
             return true;
           }
@@ -1973,7 +2299,7 @@ function renderProxyPane(paneEl, st) {
   provCard.appendChild(provList);
   paneEl.appendChild(provCard);
 
-  CustomSelect.initAll(paneEl);
+  CustomSelect.initAll(paneEl, { overlay: true, onOpenChange: overlayHook });
 }
 
 // ------------------------------------------------------------------ Tab 3: Usage Analytics
@@ -2005,8 +2331,8 @@ function buildUsageTrendSvg(summary, range) {
 
   const width = 680;
   const height = 180;
-  const padLeft = 44;
-  const padRight = 12;
+  const padLeft = 56;
+  const padRight = 16;
   const padTop = 14;
   const padBottom = 26;
   const plotW = width - padLeft - padRight;
@@ -2014,6 +2340,8 @@ function buildUsageTrendSvg(summary, range) {
   const slotW = plotW / points.length;
   const barW = Math.max(6, Math.min(28, slotW * 0.62));
   const tickStep = points.length > 16 ? 4 : points.length > 8 ? 2 : 1;
+  const lastIdx = points.length - 1;
+  const minLastGap = tickStep > 1 ? Math.max(2, Math.ceil(tickStep * 0.75)) : 1;
 
   const gridLines = [0, 0.5, 1].map((frac) => {
     const y = padTop + plotH * (1 - frac);
@@ -2027,20 +2355,32 @@ function buildUsageTrendSvg(summary, range) {
     const x = cx - barW / 2;
     const museH = total > 0 ? (p.muse / maxTotal) * plotH : 0;
     const byokH = total > 0 ? (p.byok / maxTotal) * plotH : 0;
-    const byokY = padTop + plotH - byokH;
-    const museY = byokY - museH;
+    let byokDrawH = byokH > 0 ? Math.max(2, byokH) : 0;
+    let museDrawH = museH > 0 ? Math.max(2, museH) : 0;
+    if (byokDrawH + museDrawH > plotH) {
+      const overflow = byokDrawH + museDrawH - plotH;
+      if (museDrawH >= byokDrawH) {
+        museDrawH = Math.max(byokDrawH > 0 ? 2 : 0, museDrawH - overflow);
+      } else {
+        byokDrawH = Math.max(museDrawH > 0 ? 2 : 0, byokDrawH - overflow);
+      }
+      if (byokDrawH + museDrawH > plotH) {
+        museDrawH = Math.max(0, plotH - byokDrawH);
+      }
+    }
+    const byokY = padTop + plotH - byokDrawH;
+    const museY = Math.max(padTop, byokY - museDrawH);
     const tip = `${p.label}: Muse ${formatNumber(p.muse)} est. tokens, BYOK ${formatNumber(p.byok)} tokens`;
 
-    const labelEl =
-      idx % tickStep === 0 || idx === points.length - 1
-        ? `<text x="${cx.toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="#9c9c9d" font-size="10" font-family="var(--font-mono)">${escapeHtml(p.label)}</text>`
-        : '';
+    const showLabel = idx === lastIdx || (idx % tickStep === 0 && lastIdx - idx >= minLastGap);
+    const labelEl = showLabel
+      ? `<text x="${cx.toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="#9c9c9d" font-size="10" font-family="var(--font-mono)">${escapeHtml(p.label)}</text>`
+      : '';
 
     return `
-      <g class="connect-chart-bar-group">
-        <title>${escapeHtml(tip)}</title>
-        ${byokH > 0 ? `<rect x="${x.toFixed(1)}" y="${byokY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, byokH).toFixed(1)}" rx="2" fill="#57c1ff" />` : ''}
-        ${museH > 0 ? `<rect x="${x.toFixed(1)}" y="${museY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, museH).toFixed(1)}" rx="2" fill="#14b8a6" />` : ''}
+      <g class="connect-chart-bar-group" aria-label="${escapeHtml(tip)}" title="${escapeHtml(tip)}">
+        ${byokDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${byokY.toFixed(1)}" width="${barW.toFixed(1)}" height="${byokDrawH.toFixed(1)}" rx="2" fill="#57c1ff" />` : ''}
+        ${museDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${museY.toFixed(1)}" width="${barW.toFixed(1)}" height="${museDrawH.toFixed(1)}" rx="2" fill="#14b8a6" />` : ''}
         ${labelEl}
       </g>
     `;
@@ -2104,8 +2444,12 @@ function renderAnalyticsPane(paneEl, st) {
   csvBtn.type = 'button';
   csvBtn.id = 'connectUsageCsvBtn';
   csvBtn.className = 'btn btn--sm';
+  csvBtn.disabled = busyAction === 'exportCsv';
   csvBtn.innerHTML = `${ICONS.download} Export CSV`;
   csvBtn.addEventListener('click', async () => {
+    if (busyAction === 'exportCsv') return;
+    busyAction = 'exportCsv';
+    csvBtn.disabled = true;
     try {
       const csv = await usageApi.exportCsv(getState().connectUsageRange || '7d');
       const ok = triggerTextDownload(
@@ -2116,6 +2460,9 @@ function renderAnalyticsPane(paneEl, st) {
       showToast(ok ? 'Usage CSV exported.' : 'Usage CSV prepared.', 'ok');
     } catch (err) {
       showToast(formatIpcError(err), 'err');
+    } finally {
+      busyAction = null;
+      csvBtn.disabled = false;
     }
   });
 
@@ -2123,8 +2470,12 @@ function renderAnalyticsPane(paneEl, st) {
   jsonBtn.type = 'button';
   jsonBtn.id = 'connectUsageJsonBtn';
   jsonBtn.className = 'btn btn--sm';
+  jsonBtn.disabled = busyAction === 'exportJson';
   jsonBtn.innerHTML = `${ICONS.download} Export JSON`;
   jsonBtn.addEventListener('click', async () => {
+    if (busyAction === 'exportJson') return;
+    busyAction = 'exportJson';
+    jsonBtn.disabled = true;
     try {
       const json = await usageApi.exportJson(getState().connectUsageRange || '7d');
       const ok = triggerTextDownload(
@@ -2135,6 +2486,9 @@ function renderAnalyticsPane(paneEl, st) {
       showToast(ok ? 'Usage JSON exported.' : 'Usage JSON prepared.', 'ok');
     } catch (err) {
       showToast(formatIpcError(err), 'err');
+    } finally {
+      busyAction = null;
+      jsonBtn.disabled = false;
     }
   });
 
@@ -2222,6 +2576,13 @@ function renderAnalyticsPane(paneEl, st) {
     chartWrap.appendChild(empty);
   }
   chartCard.appendChild(chartWrap);
+  if (range === '24h' && summary.hourlyFallbackUsed && !summary.hasHourlyData) {
+    const fbNote = document.createElement('p');
+    fbNote.id = 'connectHourlyFallbackNote';
+    fbNote.className = 'field-hint';
+    fbNote.textContent = 'Hourly buckets unavailable for this window; displaying daily totals.';
+    chartCard.appendChild(fbNote);
+  }
   paneEl.appendChild(chartCard);
 
   // --- Breakdown Tables (Muse + BYOK)
@@ -2279,9 +2640,14 @@ function renderAnalyticsPane(paneEl, st) {
           : row.exactRequests > 0
             ? { label: 'mixed', cls: 'badge--warn' }
             : { label: 'estimated', cls: 'badge--neutral' };
+      const displayLabel = `${row.providerName || ''} ${row.model || ''}`.trim();
+      const cellTitle =
+        displayLabel.length > 36
+          ? ` title="${escapeHtml(`${row.providerName} (${row.model})`)}"`
+          : '';
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td class="connect-cell-truncate" title="${escapeHtml(`${row.providerName} (${row.model})`)}">
+        <td class="connect-cell-truncate"${cellTitle}>
           <span>${escapeHtml(row.providerName)}</span>
           <span class="connect-list-meta mono"> ${escapeHtml(row.model)}</span>
         </td>
@@ -2315,6 +2681,21 @@ function renderAnalyticsPane(paneEl, st) {
     appStatus.vault?.level === 'os'
       ? `OS (${appStatus.vault?.backend || 'dpapi'})`
       : 'Plaintext';
+  const sidecars = st.settingsData?.sidecars || {};
+  const wpInfo = sidecars.wireproxy;
+  const xrInfo = sidecars.xray;
+  const cfInfo = sidecars.cloudflared;
+  const tunnelState = st.connectApiStatus?.tunnel?.state || 'off';
+  const wpVal = wpInfo ? (wpInfo.available ? wpInfo.source || 'ready' : 'missing') : 'unknown';
+  const xrVal = xrInfo ? (xrInfo.available ? xrInfo.source || 'ready' : 'missing') : 'unknown';
+  const cfVal =
+    tunnelState && tunnelState !== 'off'
+      ? tunnelState
+      : cfInfo
+        ? cfInfo.available
+          ? cfInfo.source || 'ready'
+          : 'on-demand'
+        : 'on-demand (off)';
 
   diagCard.innerHTML = `
     <div class="connect-card-head">
@@ -2341,13 +2722,27 @@ function renderAnalyticsPane(paneEl, st) {
         <span class="connect-diag-val mono tabular-nums">${escapeHtml(`${appStatus.activeViews ?? 0}/${appStatus.maxViews ?? 8}`)}</span>
       </div>
     </div>
+    <div class="connect-diag-strip connect-diag-strip--3">
+      <div class="connect-diag-item">
+        <span class="connect-diag-label">Sidecar: wireproxy</span>
+        <span class="connect-diag-val mono" id="connectDiagWireproxy">${escapeHtml(wpVal)}</span>
+      </div>
+      <div class="connect-diag-item">
+        <span class="connect-diag-label">Sidecar: xray</span>
+        <span class="connect-diag-val mono" id="connectDiagXray">${escapeHtml(xrVal)}</span>
+      </div>
+      <div class="connect-diag-item">
+        <span class="connect-diag-label">Sidecar: cloudflared</span>
+        <span class="connect-diag-val mono" id="connectDiagCloudflared">${escapeHtml(cfVal)}</span>
+      </div>
+    </div>
   `;
   paneEl.appendChild(diagCard);
 }
 
 // ------------------------------------------------------------------ Page Shell
 
-export function patchConnectLive(st = getState()) {
+export function patchConnectLive(st = getState(), { force = false, ignoreFocus = false } = {}) {
   const pane = document.getElementById('connectPaneHost');
   if (!pane) {
     return false;
@@ -2358,6 +2753,19 @@ export function patchConnectLive(st = getState()) {
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
   }
+  const fp = computeConnectFingerprint(tab, st);
+  if (!force && tab === lastConnectTab && fp === lastPaneFingerprint && pane.childNodes.length > 0) {
+    return true;
+  }
+  if (!ignoreFocus && tab === lastConnectTab && hasActiveEditableInside(pane)) {
+    pendingConnectRepaint = true;
+    armFocusOutGuard(pane);
+    return true;
+  }
+  pendingConnectRepaint = false;
+  unbindFocusOutGuard();
+  lastConnectTab = tab;
+  lastPaneFingerprint = fp;
   if (tab === 'proxy') {
     renderProxyPane(pane, st);
   } else if (tab === 'analytics') {
@@ -2369,6 +2777,7 @@ export function patchConnectLive(st = getState()) {
 }
 
 export function renderConnectPage(container, initialState = getState()) {
+  resetConnectRenderCache();
   const activeTab = CONNECT_TABS.some((t) => t.id === initialState.connectTab)
     ? initialState.connectTab
     : 'api';
@@ -2397,6 +2806,8 @@ export function renderConnectPage(container, initialState = getState()) {
     btn.innerHTML = `${ICONS[tab.icon] || ''}<span>${tab.label}</span>`;
     btn.addEventListener('click', () => {
       if (getState().connectTab === tab.id) return;
+      pendingConnectRepaint = false;
+      unbindFocusOutGuard();
       setState({ connectTab: tab.id });
       patchConnectLive(getState());
       void refreshConnectState({
@@ -2440,6 +2851,7 @@ export function renderConnectPage(container, initialState = getState()) {
 
   return () => {
     disposed = true;
+    resetConnectRenderCache();
     const pag = container.querySelector('#connectApiReqPagination');
     if (pag) destroyPaginationBar(pag);
     CustomSelect.destroyAll(container);

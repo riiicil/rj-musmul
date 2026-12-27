@@ -82,6 +82,13 @@ test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+connec
   assert.equal(storagePill.tagName, 'BUTTON');
   assert.equal(storagePill.hidden, true);
   assert.equal(storagePill.hasAttribute('hidden'), true);
+
+  // 3.5 P3U-07 Connect rail badge exists inside #navConnectBtn and is hidden at rest
+  const connectBadge = doc.getElementById('navConnectBadge');
+  assert.ok(connectBadge);
+  assert.equal(connectBadge.parentNode.id, 'navConnectBtn');
+  assert.equal(connectBadge.hidden, true);
+  assert.equal(connectBadge.hasAttribute('hidden'), true);
 });
 
 test('router switches routes cleanly and notifies overlay state for non-deck views', async () => {

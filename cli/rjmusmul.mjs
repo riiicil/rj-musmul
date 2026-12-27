@@ -6,6 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const DEFAULT_URL = 'http://127.0.0.1:47821';
+const MAX_WAIT_S = 50;
 
 const VALUE_FLAGS = new Set([
   '--url',
@@ -268,6 +269,25 @@ const JOB_ACTIVE_STATUSES = new Set(['queued', 'running', 'held', 'preparing', '
 const CHAIN_ACTIVE_STATUSES = new Set(['running', 'waiting']);
 const TASK_ACTIVE_STATUSES = new Set(['queued', 'running', 'waiting', 'in_progress', 'open']);
 
+function capWait(waitSec) {
+  if (waitSec === undefined) return undefined;
+  return Math.min(MAX_WAIT_S, waitSec);
+}
+
+async function pollJobUntilSettled(req, initialJob, started, waitSec, now) {
+  let current = initialJob;
+  const maxPolls = Math.max(10, Math.ceil(waitSec / MAX_WAIT_S) * 4);
+  for (let polls = 0; polls < maxPolls && current?.id && JOB_ACTIVE_STATUSES.has(current.status); polls += 1) {
+    const remaining = Math.ceil(waitSec - (now() - started) / 1000);
+    if (remaining <= 0) break;
+    const latest = await req('GET', `/v1/jobs/${encodeURIComponent(current.id)}`, {
+      query: { wait: Math.min(MAX_WAIT_S, remaining) }
+    });
+    current = latest?.job ?? latest;
+  }
+  return current;
+}
+
 function formatReadable(command, data) {
   if (data === null || data === undefined) return '';
   if (typeof data !== 'object') return String(data);
@@ -405,6 +425,7 @@ export async function runCli(argv, io = {}) {
   const stderr = io.stderr ?? process.stderr;
   const env = io.env ?? process.env;
   const fetchImpl = io.fetch ?? fetch;
+  const now = io.now ?? Date.now;
 
   try {
     const { flags, positionals } = parseArgv(argv);
@@ -458,9 +479,9 @@ export async function runCli(argv, io = {}) {
         if (repeat !== undefined) body.repeat = repeat;
         if (flags['--account']) body.account = flags['--account'];
 
-        const started = Date.now();
+        const started = now();
         result = await req('POST', '/v1/jobs', {
-          query: waitSec !== undefined ? { wait: waitSec } : undefined,
+          query: waitSec !== undefined ? { wait: capWait(waitSec) } : undefined,
           body,
           idempotencyKey: flags['--request-id']
         });
@@ -468,16 +489,7 @@ export async function runCli(argv, io = {}) {
         if (waitSec && waitSec > 0 && result && Array.isArray(result.jobs) && result.jobs.length > 0) {
           const updated = [];
           for (const j of result.jobs) {
-            const elapsedSec = (Date.now() - started) / 1000;
-            const remaining = Math.ceil(waitSec - elapsedSec);
-            if (j?.id && JOB_ACTIVE_STATUSES.has(j.status) && remaining > 0) {
-              const latest = await req('GET', `/v1/jobs/${encodeURIComponent(j.id)}`, {
-                query: { wait: remaining }
-              });
-              updated.push(latest?.job ?? latest);
-            } else {
-              updated.push(j);
-            }
+            updated.push(await pollJobUntilSettled(req, j, started, waitSec, now));
           }
           result = { ...result, jobs: updated };
         }
@@ -491,22 +503,16 @@ export async function runCli(argv, io = {}) {
         if (flags['--conversation']) body.conversation_id = flags['--conversation'];
         if (flags['--account']) body.account = flags['--account'];
 
-        const started = Date.now();
+        const started = now();
         result = await req('POST', '/v1/jobs', {
-          query: waitSec !== undefined ? { wait: waitSec } : undefined,
+          query: waitSec !== undefined ? { wait: capWait(waitSec) } : undefined,
           body,
           idempotencyKey: flags['--request-id']
         });
 
         if (waitSec && waitSec > 0 && result && Array.isArray(result.jobs) && result.jobs.length > 0) {
-          const j = result.jobs[0];
-          const remaining = Math.ceil(waitSec - (Date.now() - started) / 1000);
-          if (j?.id && JOB_ACTIVE_STATUSES.has(j.status) && remaining > 0) {
-            const latest = await req('GET', `/v1/jobs/${encodeURIComponent(j.id)}`, {
-              query: { wait: remaining }
-            });
-            result = { ...result, jobs: [latest?.job ?? latest] };
-          }
+          const settled = await pollJobUntilSettled(req, result.jobs[0], started, waitSec, now);
+          result = { ...result, jobs: [settled] };
         }
         break;
       }
@@ -514,9 +520,15 @@ export async function runCli(argv, io = {}) {
       case 'job': {
         const id = requireArg(args, 0, 'id');
         const waitSec = parseIntFlag(flags, '--wait', { min: 0 });
+        const started = now();
         result = await req('GET', `/v1/jobs/${encodeURIComponent(id)}`, {
-          query: waitSec !== undefined ? { wait: waitSec } : undefined
+          query: waitSec !== undefined ? { wait: capWait(waitSec) } : undefined
         });
+        if (waitSec && waitSec > 0) {
+          const initial = result?.job ?? result;
+          const settled = await pollJobUntilSettled(req, initial, started, waitSec, now);
+          result = result && typeof result === 'object' && 'job' in result ? { ...result, job: settled } : settled;
+        }
         break;
       }
 
@@ -556,22 +568,25 @@ export async function runCli(argv, io = {}) {
         if (mode !== undefined) body.mode = mode;
         if (flags['--directive'] !== undefined) body.directive = flags['--directive'];
 
-        const started = Date.now();
+        const started = now();
         result = await req('POST', `/v1/assets/${encodeURIComponent(assetId)}/extend`, {
-          query: waitSec !== undefined ? { wait: waitSec } : undefined,
+          query: waitSec !== undefined ? { wait: capWait(waitSec) } : undefined,
           body,
           idempotencyKey: flags['--request-id']
         });
 
-        const chain = result?.chain;
-        if (waitSec && waitSec > 0 && chain?.id && CHAIN_ACTIVE_STATUSES.has(chain.status)) {
-          const remaining = Math.ceil(waitSec - (Date.now() - started) / 1000);
-          if (remaining > 0) {
+        let chain = result?.chain;
+        if (waitSec && waitSec > 0 && chain?.id) {
+          const maxPolls = Math.max(10, Math.ceil(waitSec / MAX_WAIT_S) * 4);
+          for (let polls = 0; polls < maxPolls && CHAIN_ACTIVE_STATUSES.has(chain.status); polls += 1) {
+            const remaining = Math.ceil(waitSec - (now() - started) / 1000);
+            if (remaining <= 0) break;
             const latest = await req('GET', `/v1/extend-chains/${encodeURIComponent(chain.id)}`, {
-              query: { wait: remaining }
+              query: { wait: Math.min(MAX_WAIT_S, remaining) }
             });
-            result = { ...result, chain: latest?.chain ?? latest };
+            chain = latest?.chain ?? latest;
           }
+          result = { ...result, chain };
         }
         break;
       }
@@ -598,21 +613,28 @@ export async function runCli(argv, io = {}) {
         if (flags['--title'] !== undefined) body.title = flags['--title'];
         if (flags['--autonomous']) body.autonomous = true;
 
-        const started = Date.now();
+        const started = now();
         result = await req('POST', '/v1/tasks', {
-          query: waitSec !== undefined ? { wait: waitSec } : undefined,
+          query: waitSec !== undefined ? { wait: capWait(waitSec) } : undefined,
           body,
           idempotencyKey: flags['--request-id']
         });
 
-        const task = result?.task;
+        let task = result?.task;
         const code = task?.id ?? task?.code;
-        if (waitSec && waitSec > 0 && code && TASK_ACTIVE_STATUSES.has(task.status ?? task.state)) {
-          const remaining = Math.ceil(waitSec - (Date.now() - started) / 1000);
-          if (remaining > 0) {
+        if (waitSec && waitSec > 0 && code) {
+          const maxPolls = Math.max(10, Math.ceil(waitSec / MAX_WAIT_S) * 4);
+          for (
+            let polls = 0;
+            polls < maxPolls && TASK_ACTIVE_STATUSES.has(task?.status ?? task?.state);
+            polls += 1
+          ) {
+            const remaining = Math.ceil(waitSec - (now() - started) / 1000);
+            if (remaining <= 0) break;
             result = await req('GET', `/v1/tasks/${encodeURIComponent(code)}/wait`, {
-              query: { timeout: remaining }
+              query: { timeout: Math.min(MAX_WAIT_S, remaining) }
             });
+            task = result?.task ?? result;
           }
         }
         break;

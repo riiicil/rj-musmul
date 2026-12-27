@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -24,9 +25,12 @@ const {
   validateHttpBaseUrl
 } = require('../../electron/dist/addons/museCodeConfig.js');
 const {
+  MAX_PROXY_ERROR_BODY_BYTES,
   MUSE_CODE_VAULT_KEYS,
   MuseCodeController,
-  MuseCodeProxyServer
+  MuseCodeProxyServer,
+  isAllowedLoopbackHost,
+  resolveUpstreamUrl
 } = require('../../electron/dist/addons/museCodeProxy.js');
 const {
   runBoundedStep,
@@ -756,4 +760,494 @@ test('F-03 teardown: runBoundedStep & runBoundedTeardown enforce timeout bound a
 
   assert.deepEqual(order, ['fast-sync', 'step-ok', 'step-hang-started', 'step-throw', 'step-final']);
   assert.ok(elapsed < 1000, `Expected bounded teardown to complete quickly, took ${elapsed}ms`);
+});
+
+// ------------------------------------------------------------------ 5. P3B-05 Host & Path Traversal Guards
+
+test('P3B-05: isAllowedLoopbackHost and resolveUpstreamUrl reject empty Host, mismatched port, and path traversal', async () => {
+  // Unit checks for isAllowedLoopbackHost
+  assert.equal(isAllowedLoopbackHost(undefined, 18421), false);
+  assert.equal(isAllowedLoopbackHost('', 18421), false);
+  assert.equal(isAllowedLoopbackHost('   ', 18421), false);
+  assert.equal(isAllowedLoopbackHost('127.0.0.1', 18421), false);
+  assert.equal(isAllowedLoopbackHost('127.0.0.1:9999', 18421), false);
+  assert.equal(isAllowedLoopbackHost('localhost:9999', 18421), false);
+  assert.equal(isAllowedLoopbackHost('[::1]:9999', 18421), false);
+  assert.equal(isAllowedLoopbackHost('127.0.0.1:18421', 18421), true);
+  assert.equal(isAllowedLoopbackHost('localhost:18421', 18421), true);
+  assert.equal(isAllowedLoopbackHost('[::1]:18421', 18421), true);
+  assert.equal(isAllowedLoopbackHost('evil.example:18421', 18421), false);
+
+  // Unit checks for resolveUpstreamUrl
+  assert.equal(
+    resolveUpstreamUrl('https://api.example.com/v1', '/v1/chat/completions'),
+    'https://api.example.com/v1/chat/completions'
+  );
+  assert.equal(
+    resolveUpstreamUrl('https://api.example.com/api/v1/', '/v1/models?limit=5'),
+    'https://api.example.com/api/v1/models?limit=5'
+  );
+  assert.equal(resolveUpstreamUrl('https://api.example.com/v1', '/v1/../../admin'), null);
+  assert.equal(resolveUpstreamUrl('https://api.example.com/v1', '/v1/%2e%2e/secret'), null);
+  assert.equal(resolveUpstreamUrl('https://api.example.com/v1', '/v1/%2E%2E%2Fsecret'), null);
+  assert.equal(resolveUpstreamUrl('https://api.example.com/v1', '/v1/..\\admin'), null);
+  assert.equal(resolveUpstreamUrl('https://api.example.com/v1', '/v1/%5csecret'), null);
+  assert.equal(resolveUpstreamUrl('https://api.example.com/v1', '/v1//admin'), null);
+  assert.equal(resolveUpstreamUrl('https://api.example.com/v1', '/v1/https://evil.example/x'), null);
+
+  // Live proxy integration checks
+  const dir = makeTempDir('rjmm-mc-p3b05-');
+  const db = openTestDb(dir);
+  const usage = new UsageTracker(db);
+  let upstreamHits = 0;
+  const proxy = new MuseCodeProxyServer(usage, {
+    fetchImpl: async () => {
+      upstreamHits += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+  });
+  try {
+    const port = await proxy.start(0);
+    proxy.setActiveProvider({
+      id: 'p-sec',
+      name: 'SecTest',
+      preset: 'custom',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'gpt-5',
+      authMode: 'bearer',
+      hasApiKey: true,
+      maskedApiKey: '****1234',
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: 'sk-vault-secret-1234'
+    });
+
+    // Empty Host header (sent over raw TCP so Node http.request does not auto-fill Host) -> 403
+    const emptyHostStatus = await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+        sock.write('GET /v1/health HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n');
+      });
+      const chunks = [];
+      sock.on('data', (c) => chunks.push(c));
+      sock.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        const m = /^HTTP\/1\.\d\s+(\d{3})/.exec(text);
+        resolve(m ? Number(m[1]) : 0);
+      });
+      sock.on('error', reject);
+    });
+    assert.equal(emptyHostStatus, 403);
+
+    // Missing Host header (HTTP/1.0 without Host) -> 403
+    const missingHostStatus = await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+        sock.write('GET /v1/health HTTP/1.0\r\nConnection: close\r\n\r\n');
+      });
+      const chunks = [];
+      sock.on('data', (c) => chunks.push(c));
+      sock.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        const m = /^HTTP\/1\.\d\s+(\d{3})/.exec(text);
+        resolve(m ? Number(m[1]) : 0);
+      });
+      sock.on('error', reject);
+    });
+    assert.equal(missingHostStatus, 403);
+
+    // Mismatched port Host -> 403
+    const mismatchPortRes = await rawRequest(port, {
+      path: '/v1/health',
+      headers: { Host: '127.0.0.1:9999' }
+    });
+    assert.equal(mismatchPortRes.status, 403);
+
+    // Traversal paths -> 400 and NEVER reach upstream
+    const trav1 = await rawRequest(port, {
+      method: 'GET',
+      path: '/v1/../../admin'
+    });
+    assert.equal(trav1.status, 400);
+
+    const trav2 = await rawRequest(port, {
+      method: 'GET',
+      path: '/v1/%2e%2e/secret'
+    });
+    assert.equal(trav2.status, 400);
+
+    assert.equal(upstreamHits, 0);
+  } finally {
+    await proxy.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ 6. P3B-06 400 Retry Model Preservation & Bounded Error Body
+
+test('P3B-06: 400 retry preserves injected provider.model without stream_options and caps 400 error read', async () => {
+  const dir = makeTempDir('rjmm-mc-p3b06-');
+  const db = openTestDb(dir);
+  const usage = new UsageTracker(db);
+  const capturedBodies = [];
+  let mode = 'retry-model';
+
+  const proxy = new MuseCodeProxyServer(usage, {
+    fetchImpl: async (_url, init) => {
+      const text = init.body ? Buffer.from(init.body).toString('utf8') : '';
+      const json = text ? JSON.parse(text) : null;
+      capturedBodies.push(json);
+
+      if (mode === 'retry-model') {
+        if (json?.stream_options) {
+          return new Response(
+            JSON.stringify({ error: { message: 'stream_options is unsupported' } }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          'data: {"id":"c1","choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+        );
+      }
+
+      // Oversized 400 error body (> 256 KiB) not mentioning stream_options
+      const bigChunk = Buffer.alloc(64 * 1024, 'x');
+      let chunksLeft = 10; // 640 KiB total
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (chunksLeft > 0) {
+            chunksLeft -= 1;
+            controller.enqueue(new Uint8Array(bigChunk));
+          } else {
+            controller.close();
+          }
+        }
+      });
+      return new Response(stream, {
+        status: 400,
+        headers: { 'Content-Type': 'text/plain' }
+      });
+    }
+  });
+
+  try {
+    const port = await proxy.start(0);
+    proxy.setActiveProvider({
+      id: 'p-retry',
+      name: 'RetryTest',
+      preset: 'custom',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'injected-provider-model',
+      authMode: 'bearer',
+      hasApiKey: true,
+      maskedApiKey: '****1234',
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: 'sk-test-1234'
+    });
+
+    // Omit model in request so proxy injects provider.model AND stream_options.
+    const res1 = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: { stream: true, messages: [{ role: 'user', content: 'hi' }] }
+    });
+    assert.equal(res1.status, 200);
+    assert.equal(capturedBodies.length, 2);
+    assert.equal(capturedBodies[0].model, 'injected-provider-model');
+    assert.deepEqual(capturedBodies[0].stream_options, { include_usage: true });
+    // Retry MUST keep injected provider.model while omitting stream_options.
+    assert.equal(capturedBodies[1].model, 'injected-provider-model');
+    assert.equal(capturedBodies[1].stream_options, undefined);
+
+    // Oversized 400 body is byte-capped at MAX_PROXY_ERROR_BODY_BYTES (256 KiB).
+    mode = 'oversized-400';
+    const res2 = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: { stream: true, messages: [{ role: 'user', content: 'hi' }] }
+    });
+    assert.equal(res2.status, 400);
+    assert.equal(res2.raw.length, MAX_PROXY_ERROR_BODY_BYTES);
+  } finally {
+    await proxy.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ 7. P3B-02 SSE Client Abort & Stalled SSE Timeout
+
+test('P3B-02: mid-SSE client disconnect aborts upstream signal and stalled SSE times out cleanly', async () => {
+  const dir = makeTempDir('rjmm-mc-p3b02-');
+  const db = openTestDb(dir);
+  const usage = new UsageTracker(db);
+
+  let abortResolve = null;
+  let upstreamAbortedPromise = new Promise((r) => {
+    abortResolve = r;
+  });
+  let upstreamSignalAborted = false;
+  let streamCancelled = false;
+
+  const proxy = new MuseCodeProxyServer(usage, {
+    upstreamTimeoutMs: 180,
+    fetchImpl: async (_url, init) => {
+      const signal = init.signal;
+      if (signal) {
+        signal.addEventListener('abort', () => {
+          upstreamSignalAborted = true;
+          abortResolve?.();
+        });
+      }
+      let sentFirst = false;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (!sentFirst) {
+            sentFirst = true;
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"id":"sse-1","choices":[{"delta":{"content":"chunk1"}}]}\n\n'
+              )
+            );
+            return;
+          }
+          // Stall indefinitely until cancelled/aborted.
+          return new Promise(() => {});
+        },
+        cancel() {
+          streamCancelled = true;
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' }
+      });
+    }
+  });
+
+  try {
+    const port = await proxy.start(0);
+    proxy.setActiveProvider({
+      id: 'p-sse',
+      name: 'SseTest',
+      preset: 'custom',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'sse-model',
+      authMode: 'bearer',
+      hasApiKey: true,
+      maskedApiKey: '****1234',
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: 'sk-sse-1234'
+    });
+
+    // (a) Mid-SSE client disconnect immediately aborts upstream AbortSignal and cancels reader.
+    await new Promise((resolve, reject) => {
+      const payload = Buffer.from(
+        JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'abort me' }] }),
+        'utf8'
+      );
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: {
+            Host: `127.0.0.1:${port}`,
+            'Content-Type': 'application/json',
+            'Content-Length': String(payload.length)
+          }
+        },
+        (res) => {
+          assert.equal(res.statusCode, 200);
+          res.once('data', (chunk) => {
+            assert.ok(chunk.toString('utf8').includes('chunk1'));
+            req.destroy();
+            resolve();
+          });
+        }
+      );
+      req.on('error', () => {
+        // Expected after req.destroy().
+      });
+      req.write(payload);
+      req.end();
+    });
+
+    await Promise.race([
+      upstreamAbortedPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Upstream signal did not abort')), 1000))
+    ]);
+    assert.equal(upstreamSignalAborted, true);
+    assert.equal(streamCancelled, true);
+
+    // (b) Stalled SSE stream times out cleanly after upstreamTimeoutMs (~180ms).
+    upstreamSignalAborted = false;
+    streamCancelled = false;
+    upstreamAbortedPromise = new Promise((r) => {
+      abortResolve = r;
+    });
+
+    const startedAt = Date.now();
+    await new Promise((resolve) => {
+      const payload = Buffer.from(
+        JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'stall me' }] }),
+        'utf8'
+      );
+      let gotFirstChunk = false;
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: {
+            Host: `127.0.0.1:${port}`,
+            'Content-Type': 'application/json',
+            'Content-Length': String(payload.length)
+          }
+        },
+        (res) => {
+          res.on('data', (c) => {
+            if (c.toString('utf8').includes('chunk1')) gotFirstChunk = true;
+          });
+          res.on('close', () => {
+            assert.equal(gotFirstChunk, true);
+            resolve();
+          });
+          res.on('error', () => resolve());
+        }
+      );
+      req.on('error', () => resolve());
+      req.write(payload);
+      req.end();
+    });
+
+    const elapsed = Date.now() - startedAt;
+    await Promise.race([
+      upstreamAbortedPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Stalled SSE did not abort upstream')), 1000))
+    ]);
+    assert.equal(upstreamSignalAborted, true);
+    assert.equal(streamCancelled, true);
+    assert.ok(elapsed < 1500, `Expected stalled SSE to time out quickly, took ${elapsed}ms`);
+    assert.ok(proxy.status().lastError && proxy.status().lastError.includes('Upstream stream interrupted'));
+  } finally {
+    await proxy.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ 8. P3B-07 Settings Sync on updateProxyConfig & testProvider BaseUrl Override Guard
+
+test('P3B-07: updateProxyConfig re-applies settings.json and testProvider refuses vault key on overridden baseUrl', async () => {
+  const dir = makeTempDir('rjmm-mc-p3b07-');
+  const db = openTestDb(dir);
+  const vault = makePlainAsyncVault(dir);
+  await vault.init();
+  const usage = new UsageTracker(db);
+  const settingsPath = path.join(dir, 'muse', 'settings.json');
+  const seenFetches = [];
+
+  const ctrl = new MuseCodeController({
+    db,
+    vault,
+    usage,
+    settingsPath,
+    fetchImpl: async (url, init) => {
+      seenFetches.push({
+        url: String(url),
+        auth: init?.headers?.Authorization ?? null
+      });
+      return new Response(JSON.stringify({ data: [{ id: 'm1' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+  });
+
+  try {
+    await ctrl.init();
+    const saved = await ctrl.saveProvider({
+      name: 'OpenRouter Guard',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1/',
+      model: 'openai/gpt-5',
+      authMode: 'bearer',
+      apiKey: 'sk-vault-secret-do-not-leak'
+    });
+
+    // Enable proxy + auth, then apply provider.
+    const st1 = await ctrl.updateProxyConfig({ enabled: true, port: 0, requireLocalAuth: true });
+    await ctrl.applyProvider(saved.id);
+    const token1 = await vault.get(MUSE_CODE_VAULT_KEYS.proxyToken);
+    let disk = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    assert.equal(disk.endpoint_transport.base_url, st1.proxy.baseUrl);
+    assert.equal(disk.endpoint_transport.auth, `Bearer ${token1}`);
+
+    // Rotate local bearer token -> settings.json MUST be re-applied with the new token.
+    await ctrl.updateProxyConfig({ rotateToken: true });
+    const token2 = await vault.get(MUSE_CODE_VAULT_KEYS.proxyToken);
+    assert.notEqual(token2, token1);
+    disk = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    assert.equal(disk.endpoint_transport.auth, `Bearer ${token2}`);
+
+    // Disable local auth -> settings.json MUST update auth to 'none'.
+    await ctrl.updateProxyConfig({ requireLocalAuth: false });
+    disk = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    assert.equal(disk.endpoint_transport.auth, 'none');
+
+    // Disable proxy -> settings.json MUST switch to direct provider config.
+    await ctrl.updateProxyConfig({ enabled: false });
+    disk = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    assert.equal(disk.endpoint_transport.base_url, 'https://openrouter.ai/api/v1');
+    assert.equal(disk.endpoint_transport.auth, 'Bearer sk-vault-secret-do-not-leak');
+
+    // Re-enable proxy on a new ephemeral port -> settings.json MUST switch back to proxy URL.
+    const st2 = await ctrl.updateProxyConfig({ enabled: true, port: 0, requireLocalAuth: true });
+    const token3 = await vault.get(MUSE_CODE_VAULT_KEYS.proxyToken);
+    disk = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    assert.equal(disk.endpoint_transport.base_url, st2.proxy.baseUrl);
+    assert.equal(disk.endpoint_transport.auth, `Bearer ${token3}`);
+
+    // testProvider with same normalized baseUrl reuses vaulted apiKey.
+    await ctrl.testProvider({
+      providerId: saved.id,
+      baseUrl: 'https://openrouter.ai/api/v1///'
+    });
+    assert.equal(seenFetches[0].url, 'https://openrouter.ai/api/v1/models');
+    assert.equal(seenFetches[0].auth, 'Bearer sk-vault-secret-do-not-leak');
+
+    // testProvider with overridden baseUrl MUST NOT reuse vaulted apiKey.
+    await ctrl.testProvider({
+      providerId: saved.id,
+      baseUrl: 'https://evil.example/v1'
+    });
+    assert.equal(seenFetches[1].url, 'https://evil.example/v1/models');
+    assert.equal(seenFetches[1].auth, null);
+
+    // testProvider with overridden baseUrl AND explicit input.apiKey uses only the explicit key.
+    await ctrl.testProvider({
+      providerId: saved.id,
+      baseUrl: 'https://other.example/v1',
+      apiKey: 'sk-explicit-only'
+    });
+    assert.equal(seenFetches[2].url, 'https://other.example/v1/models');
+    assert.equal(seenFetches[2].auth, 'Bearer sk-explicit-only');
+  } finally {
+    await ctrl.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

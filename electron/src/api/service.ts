@@ -2589,7 +2589,8 @@ export class StaffApi {
   async exportZip(
     ref: string,
     auth: { ctx?: KeyCtx; sig?: string },
-    snapshotId?: string | null
+    snapshotId?: string | null,
+    onVerified?: (keyId: string) => void
   ): Promise<{ fileName: string; bytes: Buffer; files: number; ageMs: number | null; keyId: string }> {
     let id: string;
     let resolvedSnap: string | null = snapshotId ?? null;
@@ -2629,6 +2630,8 @@ export class StaffApi {
     } else {
       throw new ApiError(401, 'invalid_api_key', 'Missing API key or signed export token.');
     }
+
+    onVerified?.(keyId);
 
     const r = await this.runAsync(() => this.d.employees.exportZip(id, { snapshotId: resolvedSnap }));
     return {

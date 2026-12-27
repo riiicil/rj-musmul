@@ -3363,7 +3363,8 @@
     min-width: 0;
   }
 
-  .connect-inline-field > .field-input {
+  .connect-inline-field > .field-input,
+  .connect-inline-field > .rj-stepper {
     flex: 1;
     min-width: 0;
   }
@@ -3738,6 +3739,10 @@
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 10px;
+  }
+
+  .connect-diag-strip--3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .connect-diag-item {

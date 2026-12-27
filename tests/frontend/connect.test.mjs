@@ -487,3 +487,413 @@ test('Connect page Usage Analytics tab: 7d/24h SVG trend chart, CSV/JSON export,
   await new Promise((r) => setTimeout(r, 25));
   assert.ok(calls.some(([fn, arg]) => fn === 'usage:reset' && arg === 'byok'));
 });
+
+test('3.5 P3U-01, P3U-03, P3U-04: CustomSelect.refresh preset switch, .rj-checkbox, port steppers, and in-page overlayHook', async () => {
+  const { doc } = setupConnectEnv();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 25));
+
+  // P3U-03: #connectApiPortInput enhanced with compact .rj-stepper
+  const apiPortInp = doc.getElementById('connectApiPortInput');
+  assert.ok(apiPortInp);
+  assert.equal(apiPortInp.getAttribute('data-stepper'), 'true');
+  assert.equal(apiPortInp.getAttribute('data-stepper-size'), 'compact');
+  assert.equal(apiPortInp.getAttribute('min'), '1024');
+  assert.equal(apiPortInp.getAttribute('max'), '65535');
+  assert.equal(apiPortInp.getAttribute('step'), '1');
+  assert.ok(apiPortInp.parentNode.classList.contains('rj-stepper'));
+  assert.ok(apiPortInp.parentNode.classList.contains('is-compact'));
+
+  // P3U-04: in-page CustomSelect uses { overlay: true, onOpenChange: overlayHook }
+  const accessSel = doc.getElementById('connectApiAccessSelect');
+  const accessInst = CustomSelect.instances.get(accessSel);
+  assert.ok(accessInst, 'Expected CustomSelect instance on #connectApiAccessSelect');
+  assert.equal(accessInst.overlay, true);
+  assert.equal(typeof accessInst.onOpenChange, 'function');
+  const prevOverlay = getState().overlayCount;
+  CustomSelect.open(accessSel);
+  assert.equal(getState().overlayCount, prevOverlay + 1);
+  assert.ok(accessInst.dropdown.classList.contains('is-viewport-overlay'));
+  CustomSelect.close(accessSel);
+  assert.equal(getState().overlayCount, prevOverlay);
+
+  // Switch to Muse Code Proxy tab
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // P3U-03: #connectMcProxyPortInput enhanced with compact .rj-stepper
+  const proxyPortInp = doc.getElementById('connectMcProxyPortInput');
+  assert.ok(proxyPortInp);
+  assert.equal(proxyPortInp.getAttribute('data-stepper'), 'true');
+  assert.equal(proxyPortInp.getAttribute('data-stepper-size'), 'compact');
+  assert.ok(proxyPortInp.parentNode.classList.contains('rj-stepper'));
+
+  // P3U-01: changing #mcProvPresetSelect calls CustomSelect.refresh without TypeError
+  doc.getElementById('connectMcAddProviderBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const presetSel = doc.getElementById('mcProvPresetSelect');
+  const authSel = doc.getElementById('mcProvAuthSelect');
+  assert.ok(presetSel && authSel);
+  presetSel.value = 'openrouter';
+  presetSel.dispatchEvent({ type: 'change' });
+  assert.equal(authSel.value, 'bearer');
+  presetSel.value = 'magpie';
+  assert.doesNotThrow(() => {
+    presetSel.dispatchEvent({ type: 'change' });
+  });
+  assert.equal(authSel.value, 'none');
+  const authInst = CustomSelect.instances.get(authSel);
+  assert.ok(authInst.triggerText.textContent.includes('None'));
+
+  // Close Add modal and open Edit modal for p1 (hasApiKey: true) -> P3U-03 .rj-checkbox
+  doc.querySelector('.rc-modal-close')?.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const editBtn = doc
+    .querySelectorAll('#connectMcProvidersList button')
+    .find((b) => b.getAttribute('aria-label') === 'Edit OpenRouter Main');
+  assert.ok(editBtn);
+  editBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const clearCheck = doc.getElementById('mcProvClearKeyCheck');
+  assert.ok(clearCheck);
+  assert.ok(clearCheck.classList.contains('rj-checkbox'));
+  doc.querySelector('.rc-modal-close')?.dispatchEvent({ type: 'click' });
+});
+
+test('3.5 P3U-02 & P3U-05: fingerprinting no-op, activeElement focus guard + one-shot focusout flush, zero redundant IPC on push, and microtask token modal chaining', async () => {
+  const { doc, calls, listeners, apiState, mcState } = setupConnectEnv();
+  // Wrap getStatus / listProviders to count IPC calls directly
+  let apiGetStatusCount = 0;
+  let mcGetStatusCount = 0;
+  let mcListProvidersCount = 0;
+  const origApiGet = globalThis.rjMusmul.api.getStatus;
+  globalThis.rjMusmul.api.getStatus = async () => {
+    apiGetStatusCount += 1;
+    return origApiGet();
+  };
+  const origMcGet = globalThis.rjMusmul.museCode.getStatus;
+  globalThis.rjMusmul.museCode.getStatus = async () => {
+    mcGetStatusCount += 1;
+    return origMcGet();
+  };
+  const origMcList = globalThis.rjMusmul.museCode.listProviders;
+  globalThis.rjMusmul.museCode.listProviders = async () => {
+    mcListProvidersCount += 1;
+    return origMcList();
+  };
+
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { patchConnectLive } = await import('../../frontend/pages/connect.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Fingerprint no-op: identical state does not replace DOM nodes inside #connectPaneHost
+  const portBefore = doc.getElementById('connectApiPortInput');
+  patchConnectLive(getState());
+  assert.equal(doc.getElementById('connectApiPortInput'), portBefore);
+
+  // Focus guard: typing in #connectApiPortInput prevents wipe on incoming apiChanged push
+  const getCountBeforePush = apiGetStatusCount;
+  const reqCountBeforePush = calls.filter(([fn]) => fn === 'api:recentRequests').length;
+  portBefore.focus();
+  portBefore.value = '49123';
+  const nextApi = structuredClone(apiState);
+  nextApi.enabled = true;
+  nextApi.listening = true;
+  nextApi.port = 47821;
+  nextApi.localUrl = 'http://127.0.0.1:47821';
+  nextApi.urls = ['http://127.0.0.1:47821'];
+  for (const fn of listeners.get('rjmm:apiChanged') || []) {
+    fn(nextApi);
+  }
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Zero redundant api:getStatus IPC calls on object push (only recentRequests refreshed on api tab)
+  assert.equal(apiGetStatusCount, getCountBeforePush);
+  assert.equal(
+    calls.filter(([fn]) => fn === 'api:recentRequests').length,
+    reqCountBeforePush + 1
+  );
+  // Focused input was NOT wiped and kept typed value
+  assert.equal(doc.getElementById('connectApiPortInput'), portBefore);
+  assert.equal(portBefore.value, '49123');
+  assert.equal(doc.getElementById('connectApiStatusBadge').textContent, 'Stopped');
+
+  // Focus leaves -> one-shot focusout listener flushes deferred repaint
+  portBefore.blur();
+  portBefore.dispatchEvent({ type: 'focusout', bubbles: true });
+  assert.ok(doc.getElementById('connectApiStatusBadge').textContent.includes('Listening'));
+
+  // Proxy tab: object push on rjmm:museCodeChanged updates directly with zero redundant IPC / Vault reads
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  const mcGetBefore = mcGetStatusCount;
+  const mcProvBefore = mcListProvidersCount;
+  const nextMc = structuredClone(mcState);
+  nextMc.proxy.running = true;
+  nextMc.proxy.enabled = true;
+  for (const fn of listeners.get('rjmm:museCodeChanged') || []) {
+    fn(nextMc);
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(mcGetStatusCount, mcGetBefore);
+  assert.equal(mcListProvidersCount, mcProvBefore);
+  assert.ok(doc.getElementById('connectMcProxyBadge').textContent.includes('Running'));
+
+  // P3U-05: Create API key chains openOneTimeTokenModal via microtask (no 20ms timeout) and checks route
+  doc.getElementById('connectTab_api').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  doc.getElementById('connectCreateKeyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 5));
+  doc.getElementById('connectKeyNameInput').value = 'Microtask Key';
+  doc.querySelector('.rc-modal-footer .btn--primary').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(doc.getElementById('connectCreatedTokenInput'));
+  assert.equal(getState().overlayCount, 1);
+  doc.querySelector('.connect-modal-inline-actions .btn')?.dispatchEvent({ type: 'click' });
+  assert.equal(getState().overlayCount, 0);
+});
+
+test('3.5 P3U-06, P3U-07, P3U-08: SVG chart math/30d ticks/B suffix/no-<title>, OAuth nav badge & off-route toast, Enter submit & busy states, table title >36, sidecar diagnostics, and request slice-seq guard', async () => {
+  const { doc, calls, listeners, apiState } = setupConnectEnv();
+
+  // Provide settings with sidecars and a 30-day billion-scale usage summary with tiny stacked slices
+  globalThis.rjMusmul.settings = {
+    get: async () => ({
+      globalHotkey: 'ctrl+alt+v',
+      autoSleepMinutes: 0,
+      studioSoundEnabled: false,
+      defaultIsolation: {},
+      places: [],
+      sidecars: {
+        wireproxy: { available: true, source: 'bundled' },
+        xray: { available: false, source: 'missing' }
+      }
+    })
+  };
+
+  // Add one long route (>36 chars) and one short route (<=36 chars)
+  const longRoute = '/v1/employees/emp-1234567890/conversations/very-long-route-path';
+  const shortRoute = '/v1/status';
+  const customReqs = [
+    { seq: 1, ts: 1700000000000, keyName: 'K1', method: 'GET', route: shortRoute, status: 200, durationMs: 5, via: 'local' },
+    { seq: 2, ts: 1700000001000, keyName: 'K1', method: 'POST', route: longRoute, status: 200, durationMs: 9, via: 'local' }
+  ];
+  globalThis.rjMusmul.api.recentRequests = async (limit) => {
+    calls.push(['api:recentRequests', limit]);
+    return structuredClone(customReqs);
+  };
+
+  globalThis.rjMusmul.usage.getSummary = async (range) => {
+    calls.push(['usage:getSummary', range]);
+    return {
+      range,
+      dayCount: 30,
+      hasHourlyData: false,
+      hourlyFallbackUsed: range === '24h',
+      museTotalTurns: 50,
+      museEstimatedInputTokens: 500_000_000,
+      museEstimatedOutputTokens: 1_000_000_000,
+      museEstimatedTotalTokens: 1_500_000_000,
+      museTotalQuotaDeltaPercent: 40,
+      byokTotalRequests: 10,
+      byokExactRequests: 10,
+      byokInputTokens: 1000,
+      byokOutputTokens: 1000,
+      byokTotalTokens: 2000,
+      museRows: [],
+      byokRows: [
+        { key: 's1', source: 'muse_code', providerId: 'p1', providerName: 'Short', model: 'gpt-4.1', requests: 2, inputTokens: 100, outputTokens: 100, totalTokens: 200, exactRequests: 2 },
+        { key: 's2', source: 'muse_code', providerId: 'p2', providerName: 'OpenRouter Enterprise', model: 'anthropic/claude-sonnet-4-20250514', requests: 8, inputTokens: 900, outputTokens: 900, totalTokens: 1800, exactRequests: 8 }
+      ],
+      hourlySeries: [],
+      dailySeries: Array.from({ length: 30 }, (_, idx) => ({
+        date: `2026-11-${String(idx + 1).padStart(2, '0')}`,
+        museEstimatedTokens: idx === 0 ? 1_500_000_000 : idx === 1 ? 1 : 50_000_000,
+        byokTokens: idx === 0 ? 1 : idx === 1 ? 1 : 10_000_000,
+        museTurns: 1,
+        byokRequests: 1
+      }))
+    };
+  };
+
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { refreshConnectState } = await import('../../frontend/pages/connect.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // P3U-07: Initial load shows nav badge for pending OAuth consent (1)
+  const navBadge = doc.getElementById('navConnectBadge');
+  assert.ok(navBadge);
+  assert.equal(navBadge.hidden, false);
+  assert.equal(navBadge.textContent, '1');
+
+  // P3U-07: Off-route new pending OAuth consent updates badge and shows toast with client + code + (Open Connect Alt+4)
+  assert.equal(getState().route, 'deck');
+  const withNewConsent = structuredClone(apiState);
+  withNewConsent.oauth.pending.push({
+    id: 'cons2',
+    clientName: 'Cursor MCP',
+    redirectHost: '127.0.0.1',
+    scopes: ['read'],
+    pairing: '918273',
+    expiresAt: 1700010000000,
+    triesLeft: 5
+  });
+  for (const fn of listeners.get('rjmm:apiChanged') || []) {
+    fn(withNewConsent);
+  }
+  assert.equal(navBadge.textContent, '2');
+  const toastText = doc.getElementById('toastRegion').textContent;
+  assert.ok(toastText.includes('Cursor MCP'));
+  assert.ok(toastText.includes('918273'));
+  assert.ok(toastText.includes('(Open Connect Alt+4)'));
+
+  // Navigate to Connect -> API tab
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 25));
+
+  // P3U-08: Table cell title only set when > 36 chars
+  const routeCells = doc.querySelectorAll('.connect-table td.connect-cell-truncate');
+  assert.equal(routeCells.length, 2);
+  assert.equal(routeCells[0].getAttribute('title'), null, 'Short route <=36 chars must not set title');
+  assert.equal(routeCells[1].getAttribute('title'), longRoute, 'Long route >36 chars must set title');
+
+  // P3U-08: Enter submit on #connectApiPortInput + busy disabled state during flight
+  let resolvePortUpdate;
+  const origUpdateCfg = globalThis.rjMusmul.api.updateConfig;
+  globalThis.rjMusmul.api.updateConfig = (patch) =>
+    new Promise((resolve) => {
+      calls.push(['api:updateConfig', patch]);
+      resolvePortUpdate = () => resolve(origUpdateCfg(patch));
+    });
+  const portInp = doc.getElementById('connectApiPortInput');
+  const portBtn = doc.getElementById('connectApiPortSaveBtn');
+  portInp.value = '48111';
+  portInp.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  assert.equal(portBtn.disabled, true, 'Port Apply button must be disabled while in flight');
+  resolvePortUpdate();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(doc.getElementById('connectApiPortSaveBtn').disabled, false);
+  assert.ok(calls.some(([fn, arg]) => fn === 'api:updateConfig' && arg?.port === 48111));
+  globalThis.rjMusmul.api.updateConfig = origUpdateCfg;
+
+  // P3U-08: Enter submit on #connectTunnelHostInput
+  const tunSel = doc.getElementById('connectTunnelModeSelect');
+  tunSel.value = 'named';
+  tunSel.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+  const hostInp = doc.getElementById('connectTunnelHostInput');
+  assert.ok(hostInp);
+  hostInp.value = 'mcp.example.com';
+  hostInp.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calls.some(([fn, arg]) => fn === 'api:updateConfig' && arg?.tunnelHostname === 'mcp.example.com'));
+
+  // P3U-08: Enter submit on #connectMcProxyPortInput
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  const mcPortInp = doc.getElementById('connectMcProxyPortInput');
+  mcPortInp.value = '18499';
+  mcPortInp.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calls.some(([fn, arg]) => fn === 'museCode:updateProxyConfig' && arg?.port === 18499));
+
+  // Switch to Analytics tab -> P3U-06 & P3U-08 checks
+  doc.getElementById('connectTab_analytics').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  doc.querySelector('[data-usage-range="30d"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  const svg = doc.getElementById('connectUsageChartSvg');
+  assert.ok(svg);
+  // B suffix + widened padLeft=56
+  assert.ok(svg.textContent.includes('1.5B'), 'Expected 1.5B compact token label');
+  const firstLine = svg.querySelector('line');
+  assert.equal(firstLine.getAttribute('x1'), '56');
+
+  // Zero native SVG <title> child elements; aria-label + title on <g>
+  assert.equal(svg.querySelectorAll('title').length, 0, 'Must not contain native SVG <title> elements');
+  const barGroups = svg.querySelectorAll('g.connect-chart-bar-group');
+  assert.equal(barGroups.length, 30);
+  for (const g of barGroups) {
+    assert.ok(g.getAttribute('aria-label'));
+    assert.ok(g.getAttribute('title'));
+    const rects = g.querySelectorAll('rect');
+    for (const r of rects) {
+      const y = Number(r.getAttribute('y'));
+      const h = Number(r.getAttribute('height'));
+      assert.ok(y >= 13.9, `Rect top ${y} must be >= padTop (14)`);
+      assert.ok(y + h <= 154.1, `Rect bottom ${y + h} must be <= padTop + plotH (154)`);
+    }
+    if (rects.length === 2) {
+      const byokY = Number(rects[0].getAttribute('y'));
+      const museY = Number(rects[1].getAttribute('y'));
+      const museH = Number(rects[1].getAttribute('height'));
+      assert.ok(museY + museH <= byokY + 0.11, `Stacked rects must not overlap: ${museY + museH} <= ${byokY}`);
+    }
+  }
+
+  // 30d X-axis labels must not collide between penultimate and last tick
+  const xLabels = svg.querySelectorAll('g.connect-chart-bar-group text');
+  assert.ok(xLabels.length >= 2);
+  const lastX = Number(xLabels[xLabels.length - 1].getAttribute('x'));
+  const prevX = Number(xLabels[xLabels.length - 2].getAttribute('x'));
+  assert.ok(lastX - prevX >= 40, `Expected >=40px gap between last two 30d X labels, got ${lastX - prevX}`);
+
+  // BYOK breakdown table title discipline (>36 chars only)
+  const byokCells = doc.querySelectorAll('.connect-table td.connect-cell-truncate');
+  assert.equal(byokCells.length, 2);
+  assert.equal(byokCells[0].getAttribute('title'), null);
+  assert.ok(byokCells[1].getAttribute('title')?.includes('OpenRouter Enterprise'));
+
+  // Sidecar diagnostics rendered in #connectDiagnosticsCard
+  assert.equal(doc.getElementById('connectDiagWireproxy').textContent, 'bundled');
+  assert.equal(doc.getElementById('connectDiagXray').textContent, 'missing');
+  assert.ok(doc.getElementById('connectDiagCloudflared').textContent.length > 0);
+
+  // P3U-08: .badge--neutral defined in components.css
+  const componentsCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  assert.ok(componentsCss.includes('.badge--neutral'), 'Expected .badge--neutral rule in components.css');
+  assert.ok(componentsCss.includes('--status-neutral-soft'));
+
+  // P3U-08: connectApiRequests slice-seq guard prevents stale response overwrite
+  let resolveSlow;
+  let resolveFast;
+  let reqCallIdx = 0;
+  globalThis.rjMusmul.api.recentRequests = () => {
+    reqCallIdx += 1;
+    if (reqCallIdx === 1) {
+      return new Promise((r) => {
+        resolveSlow = () => r([{ seq: 1, route: '/stale', method: 'GET', status: 200, durationMs: 1, ts: 1 }]);
+      });
+    }
+    return new Promise((r) => {
+      resolveFast = () => r([{ seq: 2, route: '/fresh', method: 'GET', status: 200, durationMs: 1, ts: 2 }]);
+    });
+  };
+  const slowP = refreshConnectState({ api: false, museCode: false, usage: false, requests: true });
+  const fastP = refreshConnectState({ api: false, museCode: false, usage: false, requests: true });
+  resolveFast();
+  await fastP;
+  assert.equal(getState().connectApiRequests[0]?.route, '/fresh');
+  resolveSlow();
+  await slowP;
+  assert.equal(getState().connectApiRequests[0]?.route, '/fresh', 'Stale recentRequests must be rejected by slice seq');
+});

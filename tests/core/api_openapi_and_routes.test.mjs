@@ -23,14 +23,15 @@ const {
 const { openApiDocument } = require('../../electron/dist/api/openapi.js');
 const { API_ROUTES, ApiServer } = require('../../electron/dist/api/server.js');
 const { ApiStore } = require('../../electron/dist/api/store.js');
-const { ApiService } = require('../../electron/dist/api/service.js');
+const { ApiService, StaffApi } = require('../../electron/dist/api/service.js');
 const { McpHandler } = require('../../electron/dist/api/mcp.js');
 const {
   API_BUCKETS,
   RateLimiter,
   SELFCHECK_HEADER,
   generateApiKey,
-  sha256Hex
+  sha256Hex,
+  signDownloadToken
 } = require('../../electron/dist/api/types.js');
 
 const PNG_1PX = Buffer.from(
@@ -92,7 +93,13 @@ function rawRequest(port, { method = 'GET', path: reqPath = '/', headers = {}, b
   });
 }
 
-async function createApiHarness({ buckets = API_BUCKETS, now = () => Date.now() } = {}) {
+async function createApiHarness({
+  buckets = API_BUCKETS,
+  now = () => Date.now(),
+  failDelayMs = 0,
+  staff = null,
+  policyOverride = null
+} = {}) {
   FakeHttpChannel.sessions.clear();
   FakeHttpChannel.workspace.clear();
   FakeHttpChannel.museFs.clear();
@@ -167,7 +174,7 @@ async function createApiHarness({ buckets = API_BUCKETS, now = () => Date.now() 
   let server;
   server = new ApiServer({
     service,
-    staff: null,
+    staff,
     mcp,
     store: apiStore,
     limiter,
@@ -181,7 +188,8 @@ async function createApiHarness({ buckets = API_BUCKETS, now = () => Date.now() 
       port: server.address()?.port ?? 0,
       localNames: ['127.0.0.1', 'localhost', '::1', '[::1]'],
       machineName: null,
-      publicHosts: []
+      publicHosts: [],
+      ...(policyOverride ? policyOverride(server.address()?.port ?? 0) : {})
     }),
     instanceId: 'inst-routes-test',
     version: '0.1.0-dev.0',
@@ -189,7 +197,7 @@ async function createApiHarness({ buckets = API_BUCKETS, now = () => Date.now() 
     dataDir: dir,
     now,
     openapi: () => openApiDocument('0.1.0-dev.0', true),
-    failDelayMs: 0
+    failDelayMs
   });
 
   await server.listen('127.0.0.1', 0);
@@ -223,6 +231,8 @@ async function createApiHarness({ buckets = API_BUCKETS, now = () => Date.now() 
     studioStore,
     media,
     apiStore,
+    limiter,
+    signingSecret,
     service,
     selfCheckToken,
     trashedPaths,
@@ -768,5 +778,240 @@ test('F-02: StudioCoordinator.saveBatchDraft validates payload shape with Studio
   } finally {
     dbRes.db.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P3B-04: invalid ?sig= incurs failDelayMs and IP rate limit; export ?sig= rate-limits verified subject BEFORE building ZIP', async () => {
+  const fixedNow = 1_750_000_000_000;
+  let zipBuildCount = 0;
+  const fakeEmployees = {
+    resolve: (ref) => (ref === 'em_test1' ? { id: 'em_test1', handle: 'test', name: 'Test' } : null),
+    exportZip: async () => {
+      zipBuildCount += 1;
+      return { fileName: 'test.zip', bytes: Buffer.from('PK\x03\x04fakezip'), files: 1, ageMs: 0 };
+    }
+  };
+
+  let staffRef = null;
+  const h = await createApiHarness({
+    buckets: {
+      create: { capacity: 5, perMinute: 60 },
+      read: { capacity: 2, perMinute: 60 },
+      upload: { capacity: 5, perMinute: 60 }
+    },
+    now: () => fixedNow,
+    failDelayMs: 50,
+    staff: {
+      exportZip: (...args) => staffRef.exportZip(...args)
+    }
+  });
+  try {
+    staffRef = new StaffApi({
+      employees: fakeEmployees,
+      tasks: {},
+      studio: h.studio,
+      accounts: () => [],
+      signingSecret: () => h.signingSecret,
+      isKeyActive: (keyId) => {
+        const k = h.apiStore.getKey(keyId);
+        return Boolean(k && k.revokedAt === null);
+      },
+      now: () => fixedNow,
+      subject: (keyId) => {
+        const k = h.apiStore.getKey(keyId);
+        return k && k.revokedAt === null ? { scope: k.scope } : null;
+      }
+    });
+
+    // 1. Invalid ?sig= on /v1/assets/{id}/content incurs failDelayMs (50ms) and IP rate limit
+    const t0 = Date.now();
+    const badAsset1 = await rawRequest(h.port, {
+      method: 'GET',
+      path: '/v1/assets/as_nonexistent/content?sig=invalid.signature'
+    });
+    const elapsed1 = Date.now() - t0;
+    assert.equal(badAsset1.status, 403);
+    assert.equal(badAsset1.json.code, 'download_expired');
+    assert.ok(elapsed1 >= 35, `expected failDelayMs >= 35ms, got ${elapsed1}ms`);
+
+    // Second invalid ?sig= on export route consumes the 2nd IP sig token and incurs failDelayMs
+    const t1 = Date.now();
+    const badExport = await rawRequest(h.port, {
+      method: 'GET',
+      path: '/v1/employees/em_test1/export?sig=invalid.signature'
+    });
+    const elapsed2 = Date.now() - t1;
+    assert.equal(badExport.status, 403);
+    assert.equal(badExport.json.code, 'download_expired');
+    assert.ok(elapsed2 >= 35, `expected failDelayMs >= 35ms, got ${elapsed2}ms`);
+    assert.equal(zipBuildCount, 0);
+
+    // Third ?sig= from same IP hits IP rate limit (429) immediately
+    const limitedIp = await rawRequest(h.port, {
+      method: 'GET',
+      path: '/v1/employees/em_test1/export?sig=invalid.signature'
+    });
+    assert.equal(limitedIp.status, 429);
+    assert.equal(limitedIp.json.code, 'rate_limited');
+    assert.equal(zipBuildCount, 0);
+
+    // 2. Valid ?sig= on export: exhaust verified key's read bucket first, then reset IP bucket;
+    //    subject rate limit MUST reject with 429 BEFORE building ZIP bytes (zipBuildCount stays 0)
+    const { row: staffKey } = h.issueKey('Staff Export Key', 'staff');
+    const validSig = signDownloadToken(h.signingSecret, {
+      kind: 'export',
+      targetId: 'em_test1',
+      keyId: staffKey.id,
+      snapshotId: null,
+      exp: Math.floor(fixedNow / 1000) + 600
+    });
+
+    // Clear IP bucket so IP check passes, but exhaust staffKey's read bucket (capacity=2)
+    h.limiter.forget('sig:127.0.0.1');
+    h.limiter.forget('sig:::ffff:127.0.0.1');
+    h.limiter.take(staffKey.id, 'read', fixedNow);
+    h.limiter.take(staffKey.id, 'read', fixedNow);
+
+    const limitedSubject = await rawRequest(h.port, {
+      method: 'GET',
+      path: `/v1/employees/em_test1/export?sig=${encodeURIComponent(validSig)}`
+    });
+    assert.equal(limitedSubject.status, 429);
+    assert.equal(limitedSubject.json.code, 'rate_limited');
+    assert.equal(zipBuildCount, 0, 'ZIP must NOT be built when verified subject is rate-limited');
+
+    // Once subject bucket is cleared, valid signed export succeeds and builds ZIP once
+    h.limiter.forget(staffKey.id);
+    const okExport = await rawRequest(h.port, {
+      method: 'GET',
+      path: `/v1/employees/em_test1/export?sig=${encodeURIComponent(validSig)}`
+    });
+    assert.equal(okExport.status, 200);
+    assert.equal(zipBuildCount, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('P3B-08: non-loopback peer spoofing public/domain Host + CF-Connecting-IP/X-Forwarded-For gets 421', async () => {
+  const { EventEmitter } = await import('node:events');
+  const h = await createApiHarness({
+    policyOverride: () => ({
+      access: 'lan',
+      publicHosts: ['tunnel.example.test'],
+      domainHosts: ['domain.example.test']
+    })
+  });
+  try {
+    const invokeSynthetic = ({ remoteAddress, method = 'GET', url = '/v1/health', headers = {} }) =>
+      new Promise((resolve) => {
+        const req = new EventEmitter();
+        req.method = method;
+        req.url = url;
+        req.headers = headers;
+        req.socket = { remoteAddress, destroyed: false };
+        req.resume = () => undefined;
+        req.pause = () => undefined;
+
+        const res = new EventEmitter();
+        const resHeaders = {};
+        const chunks = [];
+        res.statusCode = 200;
+        res.headersSent = false;
+        res.writableEnded = false;
+        res.writableFinished = false;
+        res.destroyed = false;
+        res.socket = req.socket;
+        res.setHeader = (k, v) => {
+          resHeaders[String(k).toLowerCase()] = v;
+        };
+        res.writeHead = (status, hdrs = {}) => {
+          res.statusCode = status;
+          for (const [k, v] of Object.entries(hdrs)) {
+            resHeaders[String(k).toLowerCase()] = v;
+          }
+          res.headersSent = true;
+        };
+        res.end = (data) => {
+          if (data) chunks.push(Buffer.isBuffer(data) ? data : Buffer.from(String(data)));
+          res.writableEnded = true;
+          res.writableFinished = true;
+          res.emit('finish');
+          const raw = Buffer.concat(chunks);
+          let json = null;
+          try {
+            json = raw.length ? JSON.parse(raw.toString('utf8')) : null;
+          } catch {
+            json = null;
+          }
+          resolve({ status: res.statusCode, headers: resHeaders, json });
+        };
+        res.destroy = () => {
+          res.destroyed = true;
+          res.emit('close');
+        };
+
+        h.server.server.emit('request', req, res);
+      });
+
+    // Non-loopback LAN peer sending public tunnel Host + CF-Connecting-IP -> 421
+    const spoofPublic = await invokeSynthetic({
+      remoteAddress: '192.168.1.50',
+      headers: {
+        host: 'tunnel.example.test',
+        'cf-connecting-ip': '203.0.113.9'
+      }
+    });
+    assert.equal(spoofPublic.status, 421);
+    assert.equal(spoofPublic.json.code, 'misdirected_request');
+
+    // Non-loopback LAN peer sending domain Host + X-Forwarded-For -> 421
+    const spoofDomain = await invokeSynthetic({
+      remoteAddress: '192.168.1.50',
+      headers: {
+        host: 'domain.example.test',
+        'x-forwarded-for': '203.0.113.10'
+      }
+    });
+    assert.equal(spoofDomain.status, 421);
+    assert.equal(spoofDomain.json.code, 'misdirected_request');
+
+    // Loopback peer sending public tunnel Host + CF-Connecting-IP -> 200 and via='tunnel'
+    const okTunnel = await invokeSynthetic({
+      remoteAddress: '127.0.0.1',
+      headers: {
+        host: 'tunnel.example.test',
+        'cf-connecting-ip': '203.0.113.9'
+      }
+    });
+    assert.equal(okTunnel.status, 200);
+    assert.equal(okTunnel.json.ok, true);
+    const logged = h.apiStore.recentRequests(10);
+    assert.equal(logged[0].via, 'tunnel');
+  } finally {
+    await h.close();
+  }
+});
+
+test('P3B-09: readBody sets Connection: close on 413 when body exceeds max but stays under drainCap', async () => {
+  const h = await createApiHarness();
+  try {
+    const { token } = h.issueKey('Oversize Key', 'generate');
+    // API_JSON_MAX_BYTES is 64 KiB, drainCap is 128 KiB; send 70 KiB to /v1/assets/a1/extend
+    const payload = JSON.stringify({ directive: 'x'.repeat(70 * 1024), mode: 'directive' });
+    const res = await rawRequest(h.port, {
+      method: 'POST',
+      path: '/v1/assets/a1/extend',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: payload
+    });
+    assert.equal(res.status, 413);
+    assert.equal(res.json.code, 'body_too_large');
+    assert.equal(String(res.headers.connection ?? '').toLowerCase(), 'close');
+  } finally {
+    await h.close();
   }
 });

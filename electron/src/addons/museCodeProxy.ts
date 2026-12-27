@@ -34,6 +34,7 @@ export const MUSE_CODE_PROXY_MIN_PORT = 1024;
 export const MUSE_CODE_PROXY_MAX_PORT = 65535;
 export const MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024;
 export const MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const MAX_PROXY_ERROR_BODY_BYTES = 256 * 1024;
 export const MAX_SSE_ESTIMATE_BYTES = 256 * 1024;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 300_000;
 
@@ -127,32 +128,61 @@ interface ProviderDbRow {
   updated_at: number;
 }
 
-function isAllowedLoopbackHost(hostHeader: string | undefined): boolean {
-  if (hostHeader === undefined) {
-    return true;
+export function isAllowedLoopbackHost(
+  hostHeader: string | undefined,
+  expectedPort?: number
+): boolean {
+  if (!hostHeader || !hostHeader.trim()) {
+    return false;
   }
   const raw = hostHeader.trim().toLowerCase();
-  if (!raw) {
-    return true;
-  }
+  let hostOnly = '';
+  let portStr = '';
+
   if (raw.startsWith('[')) {
     const closeIdx = raw.indexOf(']');
     if (closeIdx === -1) return false;
-    const hostOnly = raw.slice(1, closeIdx);
+    hostOnly = raw.slice(1, closeIdx);
     const rest = raw.slice(closeIdx + 1);
-    if (rest && !/^:\d{1,5}$/.test(rest)) {
+    if (rest) {
+      if (!/^:\d{1,5}$/.test(rest)) {
+        return false;
+      }
+      portStr = rest.slice(1);
+    }
+    if (hostOnly !== '::1') {
       return false;
     }
-    return hostOnly === '::1';
+  } else {
+    const parts = raw.split(':');
+    if (parts.length > 2) {
+      return false;
+    }
+    hostOnly = parts[0];
+    if (parts.length === 2) {
+      if (!/^\d{1,5}$/.test(parts[1])) {
+        return false;
+      }
+      portStr = parts[1];
+    }
+    if (hostOnly !== '127.0.0.1' && hostOnly !== 'localhost') {
+      return false;
+    }
   }
-  const parts = raw.split(':');
-  if (parts.length > 2) {
+
+  if (portStr) {
+    const parsedPort = Number(portStr);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      return false;
+    }
+    if (expectedPort !== undefined && expectedPort > 0 && parsedPort !== expectedPort) {
+      return false;
+    }
+  } else if (expectedPort !== undefined && expectedPort > 0) {
     return false;
   }
-  if (parts.length === 2 && !/^\d{1,5}$/.test(parts[1])) {
-    return false;
-  }
-  return parts[0] === '127.0.0.1' || parts[0] === 'localhost';
+
+  return true;
 }
 
 function verifyBearerToken(authHeader: string | undefined, expectedToken: string): boolean {
@@ -171,28 +201,84 @@ function verifyBearerToken(authHeader: string | undefined, expectedToken: string
   return timingSafeEqual(a, b);
 }
 
-function resolveUpstreamUrl(baseUrl: string, reqPath: string): string | null {
+export function resolveUpstreamUrl(baseUrl: string, reqPath: string): string | null {
   const cleanBase = normalizeBaseUrl(baseUrl);
   if (!cleanBase) {
     return null;
   }
-  let sub: string;
-  if (reqPath.startsWith('/v1/')) {
-    sub = `/${reqPath.slice(4)}`;
-  } else if (reqPath === '/v1') {
-    sub = '';
-  } else if (reqPath.startsWith('/v1?')) {
-    sub = reqPath.slice(3);
+  let base: URL;
+  try {
+    base = new URL(cleanBase);
+  } catch {
+    return null;
+  }
+  if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+    return null;
+  }
+  if (!reqPath || !reqPath.startsWith('/') || reqPath.includes('\\')) {
+    return null;
+  }
+
+  const qIdx = reqPath.indexOf('?');
+  const rawPath = qIdx === -1 ? reqPath : reqPath.slice(0, qIdx);
+  const rawQuery = qIdx === -1 ? '' : reqPath.slice(qIdx);
+
+  if (rawPath.includes('\\') || rawPath.split('/').some((seg) => seg === '..')) {
+    return null;
+  }
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (
+    decodedPath.includes('\\') ||
+    decodedPath.includes('\0') ||
+    decodedPath.split('/').some((seg) => seg === '..')
+  ) {
+    return null;
+  }
+
+  let subPath: string;
+  if (rawPath.startsWith('/v1/')) {
+    subPath = rawPath.slice(4);
+  } else if (rawPath === '/v1') {
+    subPath = '';
   } else {
-    sub = reqPath;
+    subPath = rawPath.slice(1);
   }
-  if (!sub) {
-    return cleanBase;
+
+  const basePath = base.pathname.replace(/\/+$/, '') || '/';
+  const baseWithSlash = basePath === '/' ? `${base.origin}/` : `${base.origin}${basePath}/`;
+
+  let resolved: URL;
+  try {
+    if (!subPath) {
+      resolved = new URL(`${basePath}${rawQuery}`, base.origin);
+    } else {
+      if (subPath.startsWith('/')) {
+        return null;
+      }
+      resolved = new URL(`${subPath}${rawQuery}`, baseWithSlash);
+    }
+  } catch {
+    return null;
   }
-  if (sub.startsWith('/') || sub.startsWith('?')) {
-    return `${cleanBase}${sub}`;
+
+  if (resolved.origin !== base.origin) {
+    return null;
   }
-  return `${cleanBase}/${sub}`;
+  if (basePath === '/') {
+    if (!resolved.pathname.startsWith('/')) {
+      return null;
+    }
+  } else if (resolved.pathname !== basePath && !resolved.pathname.startsWith(`${basePath}/`)) {
+    return null;
+  }
+
+  return resolved.toString();
 }
 
 function extractTextFromContent(content: unknown): string {
@@ -386,6 +472,73 @@ async function readBoundedRequestBody(req: http.IncomingMessage, maxBytes: numbe
   });
 }
 
+async function readBoundedResponseBuffer(
+  resp: Response,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<{ buffer: Buffer; truncated: boolean }> {
+  if (!resp.body) {
+    return { buffer: Buffer.alloc(0), truncated: false };
+  }
+  const reader = resp.body.getReader();
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal?.aborted) {
+    onAbort();
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors.
+    }
+    throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+      }
+      const { done, value } = await reader.read();
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+      }
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        if (remaining > 0) {
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, remaining));
+          total += remaining;
+        }
+        truncated = true;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      total += value.byteLength;
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors.
+    }
+  }
+
+  return {
+    buffer: chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total),
+    truncated
+  };
+}
+
 // ------------------------------------------------------------------ MuseCodeProxyServer
 
 export class MuseCodeProxyServer {
@@ -551,7 +704,7 @@ export class MuseCodeProxyServer {
 
       // 2. Reject non-loopback Host headers (DNS rebinding guard).
       const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
-      if (!isAllowedLoopbackHost(hostHeader)) {
+      if (!isAllowedLoopbackHost(hostHeader, this.port)) {
         sendJsonError(res, 403, 'Forbidden: loopback host required.');
         return;
       }
@@ -591,7 +744,7 @@ export class MuseCodeProxyServer {
 
       const targetUrl = resolveUpstreamUrl(provider.baseUrl, reqPath);
       if (!targetUrl) {
-        sendJsonError(res, 500, 'Active provider has an invalid base URL.');
+        sendJsonError(res, 400, 'Bad request: invalid request path or upstream URL.');
         return;
       }
 
@@ -617,6 +770,7 @@ export class MuseCodeProxyServer {
       let requestedModel = provider.model.trim();
       let isStream = false;
       let injectedStreamOptions = false;
+      let bodyWithoutStreamOptions = originalBody;
       let bodyToSend = originalBody;
       let estInputText = '';
 
@@ -633,6 +787,10 @@ export class MuseCodeProxyServer {
               requestedModel = provider.model.trim();
               modified = true;
             }
+            if (modified) {
+              bodyWithoutStreamOptions = Buffer.from(JSON.stringify(json), 'utf8');
+              bodyToSend = bodyWithoutStreamOptions;
+            }
             isStream = json.stream === true;
             estInputText = extractEstimatedInputText(json);
             if (
@@ -642,9 +800,6 @@ export class MuseCodeProxyServer {
             ) {
               json.stream_options = { include_usage: true };
               injectedStreamOptions = true;
-              modified = true;
-            }
-            if (modified) {
               bodyToSend = Buffer.from(JSON.stringify(json), 'utf8');
             }
           }
@@ -681,17 +836,34 @@ export class MuseCodeProxyServer {
         return out;
       };
 
-      const sendUpstream = async (bodyBuf: Buffer): Promise<Response> => {
-        const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(), this.upstreamTimeoutMs);
-        timer.unref?.();
-        const onClientClose = () => {
-          if (!res.writableEnded) {
-            ac.abort();
-          }
-        };
-        res.once('close', onClientClose);
-        try {
+      const ac = new AbortController();
+      let upstreamTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearUpstreamTimer = (): void => {
+        if (upstreamTimer !== null) {
+          clearTimeout(upstreamTimer);
+          upstreamTimer = null;
+        }
+      };
+      const armUpstreamTimer = (): void => {
+        clearUpstreamTimer();
+        upstreamTimer = setTimeout(() => {
+          ac.abort(new Error(`Upstream timed out after ${this.upstreamTimeoutMs}ms.`));
+        }, this.upstreamTimeoutMs);
+        upstreamTimer.unref?.();
+      };
+      const onClientClose = (): void => {
+        if (!res.writableEnded) {
+          ac.abort(new Error('Client disconnected.'));
+        }
+      };
+      res.once('close', onClientClose);
+      if (res.destroyed || (res.closed && !res.writableEnded)) {
+        ac.abort(new Error('Client disconnected.'));
+      }
+
+      try {
+        const sendUpstream = async (bodyBuf: Buffer): Promise<Response> => {
+          armUpstreamTimer();
           const init: RequestInit = {
             method,
             headers: buildHeaders(),
@@ -701,77 +873,111 @@ export class MuseCodeProxyServer {
             init.body = new Uint8Array(bodyBuf);
           }
           return await this.fetchImpl(targetUrl, init);
-        } finally {
-          clearTimeout(timer);
-          res.off('close', onClientClose);
+        };
+
+        let upstreamResp: Response;
+        try {
+          upstreamResp = await sendUpstream(bodyToSend);
+        } catch (err) {
+          if (ac.signal.aborted && (res.destroyed || res.closed)) {
+            return;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          this.lastError = `Upstream request failed: ${msg}`;
+          this.onChange?.();
+          sendJsonError(res, 502, this.lastError);
+          return;
         }
-      };
 
-      let upstreamResp: Response;
-      try {
-        upstreamResp = await sendUpstream(bodyToSend);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.lastError = `Upstream request failed: ${msg}`;
-        this.onChange?.();
-        sendJsonError(res, 502, this.lastError);
-        return;
-      }
-
-      // 8. Automatic single retry if upstream rejects injected stream_options with 400.
-      if (upstreamResp.status === 400 && injectedStreamOptions) {
-        const errText = await upstreamResp.text().catch(() => '');
-        if (errText.toLowerCase().includes('stream_options')) {
+        // 8. Automatic single retry if upstream rejects injected stream_options with 400.
+        if (upstreamResp.status === 400 && injectedStreamOptions) {
+          let errBuf: Buffer;
           try {
-            upstreamResp = await sendUpstream(originalBody);
+            armUpstreamTimer();
+            const readRes = await readBoundedResponseBuffer(
+              upstreamResp,
+              MAX_PROXY_ERROR_BODY_BYTES,
+              ac.signal
+            );
+            errBuf = readRes.buffer;
           } catch (err) {
+            if (ac.signal.aborted && (res.destroyed || res.closed)) {
+              return;
+            }
             const msg = err instanceof Error ? err.message : String(err);
-            this.lastError = `Upstream retry failed: ${msg}`;
+            this.lastError = `Failed to read upstream error response: ${msg}`;
             this.onChange?.();
             sendJsonError(res, 502, this.lastError);
             return;
           }
-        } else {
-          const ct400 = upstreamResp.headers.get('content-type') || 'application/json';
-          const raw400 = Buffer.from(errText, 'utf8');
-          res.writeHead(400, {
-            'Content-Type': ct400,
-            'Content-Length': String(raw400.length),
-            Connection: 'close'
-          });
-          res.end(raw400);
-          return;
+
+          const errText = errBuf.toString('utf8');
+          if (errText.toLowerCase().includes('stream_options')) {
+            if (ac.signal.aborted) {
+              return;
+            }
+            try {
+              upstreamResp = await sendUpstream(bodyWithoutStreamOptions);
+            } catch (err) {
+              if (ac.signal.aborted && (res.destroyed || res.closed)) {
+                return;
+              }
+              const msg = err instanceof Error ? err.message : String(err);
+              this.lastError = `Upstream retry failed: ${msg}`;
+              this.onChange?.();
+              sendJsonError(res, 502, this.lastError);
+              return;
+            }
+          } else {
+            const ct400 = upstreamResp.headers.get('content-type') || 'application/json';
+            if (!res.destroyed && !res.writableEnded) {
+              res.writeHead(400, {
+                'Content-Type': ct400,
+                'Content-Length': String(errBuf.length),
+                Connection: 'close'
+              });
+              res.end(errBuf);
+            }
+            return;
+          }
         }
-      }
 
-      const statusCode = upstreamResp.status;
-      const contentType =
-        upstreamResp.headers.get('content-type') ||
-        (isStream ? 'text/event-stream' : 'application/json');
-      const isSse = contentType.toLowerCase().includes('event-stream');
+        const statusCode = upstreamResp.status;
+        const contentType =
+          upstreamResp.headers.get('content-type') ||
+          (isStream ? 'text/event-stream' : 'application/json');
+        const isSse = contentType.toLowerCase().includes('event-stream');
 
-      if (isSse) {
-        await this.forwardSseResponse(
-          res,
-          upstreamResp,
-          statusCode,
-          contentType,
-          provider,
-          requestedModel,
-          estInputText,
-          isChatOrComp
-        );
-      } else {
-        await this.forwardBufferedResponse(
-          res,
-          upstreamResp,
-          statusCode,
-          contentType,
-          provider,
-          requestedModel,
-          estInputText,
-          isChatOrComp
-        );
+        if (isSse) {
+          await this.forwardSseResponse(
+            res,
+            upstreamResp,
+            statusCode,
+            contentType,
+            provider,
+            requestedModel,
+            estInputText,
+            isChatOrComp,
+            ac,
+            armUpstreamTimer
+          );
+        } else {
+          await this.forwardBufferedResponse(
+            res,
+            upstreamResp,
+            statusCode,
+            contentType,
+            provider,
+            requestedModel,
+            estInputText,
+            isChatOrComp,
+            ac,
+            armUpstreamTimer
+          );
+        }
+      } finally {
+        clearUpstreamTimer();
+        res.off('close', onClientClose);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -792,13 +998,21 @@ export class MuseCodeProxyServer {
     provider: MuseCodeProviderSecret,
     requestedModel: string,
     estInputText: string,
-    isChatOrComp: boolean
+    isChatOrComp: boolean,
+    ac: AbortController,
+    armUpstreamTimer: () => void
   ): Promise<void> {
+    if (ac.signal.aborted || res.destroyed || (res.closed && !res.writableEnded)) {
+      await upstreamResp.body?.cancel().catch(() => undefined);
+      return;
+    }
+
     res.writeHead(statusCode, {
       'Content-Type': contentType,
       'Cache-Control': 'no-cache',
       Connection: 'close'
     });
+    res.flushHeaders?.();
 
     let exactIn = 0;
     let exactOut = 0;
@@ -869,10 +1083,47 @@ export class MuseCodeProxyServer {
     const bodyStream = upstreamResp.body;
     if (bodyStream) {
       const reader = bodyStream.getReader();
+      const cancelReader = (): void => {
+        void reader.cancel().catch(() => undefined);
+      };
+      const onSseAbort = (): void => {
+        cancelReader();
+      };
+      const onSseResClose = (): void => {
+        if (!res.writableEnded) {
+          ac.abort(new Error('Client disconnected.'));
+          cancelReader();
+        }
+      };
+
+      ac.signal.addEventListener('abort', onSseAbort, { once: true });
+      res.once('close', onSseResClose);
+
       try {
+        if (ac.signal.aborted || res.destroyed || (res.closed && !res.writableEnded)) {
+          if (!ac.signal.aborted) {
+            ac.abort(new Error('Client disconnected.'));
+          }
+          cancelReader();
+          throw ac.signal.reason instanceof Error
+            ? ac.signal.reason
+            : new Error('Upstream stream aborted.');
+        }
+
+        armUpstreamTimer();
         for (;;) {
           const { done, value } = await reader.read();
+          if (ac.signal.aborted || res.destroyed || (res.closed && !res.writableEnded)) {
+            if (!ac.signal.aborted) {
+              ac.abort(new Error('Client disconnected.'));
+            }
+            cancelReader();
+            throw ac.signal.reason instanceof Error
+              ? ac.signal.reason
+              : new Error('Upstream stream aborted.');
+          }
           if (done) break;
+          armUpstreamTimer();
           if (!value || value.byteLength === 0) continue;
           if (!res.destroyed && !res.writableEnded) {
             res.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
@@ -892,6 +1143,8 @@ export class MuseCodeProxyServer {
         }
         return;
       } finally {
+        ac.signal.removeEventListener('abort', onSseAbort);
+        res.off('close', onSseResClose);
         try {
           reader.releaseLock();
         } catch {
@@ -944,17 +1197,37 @@ export class MuseCodeProxyServer {
     provider: MuseCodeProviderSecret,
     requestedModel: string,
     estInputText: string,
-    isChatOrComp: boolean
+    isChatOrComp: boolean,
+    ac: AbortController,
+    armUpstreamTimer: () => void
   ): Promise<void> {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
 
     if (upstreamResp.body) {
       const reader = upstreamResp.body.getReader();
+      const onBufAbort = (): void => {
+        void reader.cancel().catch(() => undefined);
+      };
+      ac.signal.addEventListener('abort', onBufAbort, { once: true });
       try {
+        if (ac.signal.aborted || res.destroyed || (res.closed && !res.writableEnded)) {
+          onBufAbort();
+          throw ac.signal.reason instanceof Error
+            ? ac.signal.reason
+            : new Error('Upstream response aborted.');
+        }
+        armUpstreamTimer();
         for (;;) {
           const { done, value } = await reader.read();
+          if (ac.signal.aborted || res.destroyed || (res.closed && !res.writableEnded)) {
+            onBufAbort();
+            throw ac.signal.reason instanceof Error
+              ? ac.signal.reason
+              : new Error('Upstream response aborted.');
+          }
           if (done) break;
+          armUpstreamTimer();
           if (!value || value.byteLength === 0) continue;
           totalBytes += value.byteLength;
           if (totalBytes > MAX_PROXY_RESPONSE_BYTES) {
@@ -967,12 +1240,16 @@ export class MuseCodeProxyServer {
           chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
         }
       } catch (err) {
+        if (ac.signal.aborted && (res.destroyed || res.closed)) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         this.lastError = `Failed to read upstream response: ${msg}`;
         this.onChange?.();
         sendJsonError(res, 502, this.lastError);
         return;
       } finally {
+        ac.signal.removeEventListener('abort', onBufAbort);
         try {
           reader.releaseLock();
         } catch {
@@ -1403,7 +1680,8 @@ export class MuseCodeController {
   }
 
   async testProvider(input: MuseCodeTestInput): Promise<MuseCodeTestResult> {
-    let baseUrl = input.baseUrl ?? '';
+    const rawInputBaseUrl = (input.baseUrl ?? '').trim();
+    let baseUrl = rawInputBaseUrl;
     let authMode: MuseCodeAuthMode = isMuseCodeAuthMode(input.authMode) ? input.authMode : 'bearer';
     let apiKey = input.apiKey ?? '';
 
@@ -1411,9 +1689,14 @@ export class MuseCodeController {
     if (providerId) {
       const secret = await this.loadProviderSecret(providerId);
       if (secret) {
-        if (!baseUrl.trim()) baseUrl = secret.baseUrl;
+        const baseUrlOverridden =
+          rawInputBaseUrl.length > 0 &&
+          normalizeBaseUrl(rawInputBaseUrl) !== normalizeBaseUrl(secret.baseUrl);
+        if (!baseUrl) baseUrl = secret.baseUrl;
         if (!input.authMode) authMode = secret.authMode;
-        if (!apiKey.trim()) apiKey = secret.apiKey;
+        if (!apiKey.trim() && !baseUrlOverridden) {
+          apiKey = secret.apiKey;
+        }
       }
     }
 
@@ -1473,9 +1756,11 @@ export class MuseCodeController {
       this.setSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, requireLocalAuth ? '1' : '0');
     }
 
+    let localBearerToken: string | null = null;
     if (requireLocalAuth) {
       const token = await this.ensureLocalBearerToken(patch.rotateToken === true);
       this.proxy.setLocalBearerToken(token);
+      localBearerToken = token;
     } else {
       if (patch.rotateToken === true) {
         await this.ensureLocalBearerToken(true);
@@ -1491,6 +1776,24 @@ export class MuseCodeController {
         const boundPort = await this.proxy.start(port);
         if (port !== 0 && boundPort !== port) {
           this.setSetting(MUSE_CODE_SETTING_KEYS.proxyPort, String(boundPort));
+        }
+      }
+    }
+
+    const activeProviderId = this.getSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '').trim();
+    if (activeProviderId && activeProviderId !== 'official') {
+      const secret = await this.loadProviderSecret(activeProviderId);
+      if (secret) {
+        this.proxy.setActiveProvider(secret);
+        if (enabled) {
+          const proxyStatus = this.proxy.status();
+          const effectivePort = proxyStatus.running ? proxyStatus.port : this.readProxyPortSetting();
+          applyProviderAt(this.settingsPath, secret, {
+            baseUrl: `http://127.0.0.1:${effectivePort}/v1`,
+            localBearerToken
+          });
+        } else {
+          applyProviderAt(this.settingsPath, secret, null);
         }
       }
     }

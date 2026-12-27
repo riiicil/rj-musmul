@@ -532,10 +532,24 @@ export class ApiServer {
     }
 
     if (verdict.via === 'public') {
+      if (!isLoopback(c.ip)) {
+        throw new ApiError(
+          421,
+          'misdirected_request',
+          'Public/domain Host headers are only accepted from loopback proxy/tunnel peers.'
+        );
+      }
       c.via = 'tunnel';
       const cf = req.headers['cf-connecting-ip'];
       if (typeof cf === 'string' && cf) c.ip = cf;
     } else if (verdict.via === 'domain') {
+      if (!isLoopback(c.ip)) {
+        throw new ApiError(
+          421,
+          'misdirected_request',
+          'Public/domain Host headers are only accepted from loopback proxy/tunnel peers.'
+        );
+      }
       c.via = 'domain';
       const xff = req.headers['x-forwarded-for'];
       const last = typeof xff === 'string' ? xff.split(',').pop()?.trim() : undefined;
@@ -572,9 +586,18 @@ export class ApiServer {
       }
     }
 
-    // Dispatch OAuth 2.1 endpoints before API key auth.
+    // Dispatch OAuth 2.1 endpoints before API key auth (rate-limited by client IP).
     if (oauth && isOAuthPath(url.pathname)) {
       c.route = `oauth ${url.pathname}`;
+      const oauthBucket: ApiBucket =
+        method === 'POST' &&
+        (url.pathname === '/oauth/register' ||
+          url.pathname === '/oauth/authorize' ||
+          url.pathname === '/oauth/token' ||
+          url.pathname === '/oauth/revoke')
+          ? 'create'
+          : 'read';
+      this.takeSubject(`oauth:${c.ip}`, oauthBucket);
       const handled = await oauth.handle(req, res, url, base, (r, s, max) =>
         this.readBody(r, s, max, 'body_too_large', 'Request body too large.')
       );
@@ -690,6 +713,7 @@ export class ApiServer {
           const waitS = parseOptionalWait(url.searchParams.get('wait'), API_WAIT_MAX_S);
           const { value, bytes } = await this.readJsonSized(
             req,
+            res,
             API_CHAT_JSON_MAX_BYTES,
             'JSON body exceeds 256 KiB.'
           );
@@ -754,7 +778,7 @@ export class ApiServer {
       case '/v1/jobs/{id}/cancel':
         this.d.service.requireScope(key!, 'generate');
         this.take(key!, 'read');
-        await this.drain(req, API_JSON_MAX_BYTES);
+        await this.drain(req, res, API_JSON_MAX_BYTES);
         return this.sendJson(res, 200, this.d.service.cancelJob(key!, id));
 
       case '/v1/references': {
@@ -799,7 +823,7 @@ export class ApiServer {
       case '/v1/assets/{id}':
         this.d.service.requireScope(key!, 'generate');
         this.take(key!, 'read');
-        await this.drain(req, API_JSON_MAX_BYTES);
+        await this.drain(req, res, API_JSON_MAX_BYTES);
         return this.sendJson(res, 200, await this.d.service.trashOutput(key!, id));
 
       case '/v1/assets/{id}/content': {
@@ -808,9 +832,17 @@ export class ApiServer {
           this.take(key, 'read');
           asset = this.d.service.resolveAssetDownload(id, { ctx: key });
         } else {
-          asset = this.d.service.resolveAssetDownload(id, {
-            sig: url.searchParams.get('sig') ?? ''
-          });
+          this.takeSubject(`sig:${c.ip}`, 'read');
+          try {
+            asset = this.d.service.resolveAssetDownload(id, {
+              sig: url.searchParams.get('sig') ?? ''
+            });
+          } catch (err) {
+            if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+              await this.sleepAuthFailDelay();
+            }
+            throw err;
+          }
           c.keyId = asset.keyId;
           this.takeSubject(asset.keyId, 'read');
         }
@@ -837,7 +869,7 @@ export class ApiServer {
         this.take(key!, 'create');
         const idem = checkIdempotencyKey(req.headers['idempotency-key']);
         const waitS = parseOptionalWait(url.searchParams.get('wait'), API_WAIT_MAX_S);
-        const raw = await this.readJson(req);
+        const raw = await this.readJson(req, res);
         const { body, idem: idemKey } = bodyRequestId(raw, idem);
         const gone = disconnectSignal(res);
         try {
@@ -867,7 +899,7 @@ export class ApiServer {
         this.take(key!, 'create');
         const idem = checkIdempotencyKey(req.headers['idempotency-key']);
         const waitS = parseOptionalWait(url.searchParams.get('wait'), API_WAIT_MAX_S);
-        const raw = await this.readJson(req);
+        const raw = await this.readJson(req, res);
         const { body, idem: idemKey } = bodyRequestId(raw, idem);
         const gone = disconnectSignal(res);
         try {
@@ -904,7 +936,7 @@ export class ApiServer {
       case '/v1/extend-chains/{id}/cancel':
         this.d.service.requireScope(key!, 'generate');
         this.take(key!, 'read');
-        await this.drain(req, API_JSON_MAX_BYTES);
+        await this.drain(req, res, API_JSON_MAX_BYTES);
         return this.sendJson(res, 200, this.d.service.cancelExtendChain(key!, id));
 
       case '/mcp': {
@@ -981,9 +1013,23 @@ export class ApiServer {
         this.take(r.key, 'read');
         zip = await staff.exportZip(id, { ctx: r.key }, snapshot);
       } else {
-        zip = await staff.exportZip(id, { sig: q.get('sig') ?? '' }, snapshot);
-        c.keyId = zip.keyId;
-        this.takeSubject(zip.keyId, 'read');
+        this.takeSubject(`sig:${c.ip}`, 'read');
+        try {
+          zip = await staff.exportZip(
+            id,
+            { sig: q.get('sig') ?? '' },
+            snapshot,
+            (verifiedKeyId) => {
+              c.keyId = verifiedKeyId;
+              this.takeSubject(verifiedKeyId, 'read');
+            }
+          );
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            await this.sleepAuthFailDelay();
+          }
+          throw err;
+        }
       }
       if (res.destroyed) return;
       const safeName = zip.fileName.replace(/[^A-Za-z0-9._-]/g, '_');
@@ -997,7 +1043,7 @@ export class ApiServer {
       this.d.service.requireScope(key, scope);
       this.take(key, bucket);
     };
-    const noBody = (): Promise<void> => this.drain(req, API_JSON_MAX_BYTES);
+    const noBody = (): Promise<void> => this.drain(req, res, API_JSON_MAX_BYTES);
 
     switch (template) {
       case '/v1/employees': {
@@ -1006,7 +1052,7 @@ export class ApiServer {
           return this.sendJson(res, 200, staff.listEmployees(key));
         }
         need('staff', 'create');
-        const body = assertObject(await this.readJson(req));
+        const body = assertObject(await this.readJson(req, res));
         const out = await staff.createEmployee(key, body);
         res.setHeader('Location', `/v1/employees/${out.employee.id}`);
         return this.sendJson(res, 201, out);
@@ -1036,7 +1082,7 @@ export class ApiServer {
         }
         need('staff', 'create');
         if (method === 'PATCH') {
-          const body = assertObject(await this.readJson(req));
+          const body = assertObject(await this.readJson(req, res));
           return this.sendJson(res, 200, staff.updateEmployee(key, id, body));
         }
         // DELETE: confirm_name via query param or JSON body.
@@ -1045,7 +1091,7 @@ export class ApiServer {
           Number(req.headers['content-length'] ?? 0) > 0 ||
           req.headers['transfer-encoding'] !== undefined;
         if (confirm === null && hasBody) {
-          const obj = assertObject(await this.readJson(req));
+          const obj = assertObject(await this.readJson(req, res));
           assertOnlyKeys(obj, new Set(['confirm_name']));
           if (typeof obj.confirm_name !== 'string') {
             throw new ApiError(400, 'invalid_request', '`confirm_name` must be a string.', {
@@ -1117,7 +1163,7 @@ export class ApiServer {
           if (res.destroyed) return;
           return this.sendJson(res, 200, out);
         }
-        const obj = assertObject(await this.readJson(req));
+        const obj = assertObject(await this.readJson(req, res));
         assertOnlyKeys(obj, new Set(['account', 'mode']));
         if (typeof obj.account !== 'string' || !obj.account.trim()) {
           throw new ApiError(400, 'invalid_request', '`account` must be a non-empty string.', {
@@ -1183,6 +1229,7 @@ export class ApiServer {
         const waitS = parseOptionalWait(q.get('wait'), TASK_WAIT_MAX_S);
         const { value } = await this.readJsonSized(
           req,
+          res,
           API_CHAT_JSON_MAX_BYTES,
           'JSON body exceeds 256 KiB.'
         );
@@ -1230,6 +1277,7 @@ export class ApiServer {
         need('generate', 'create');
         const { value } = await this.readJsonSized(
           req,
+          res,
           API_CHAT_JSON_MAX_BYTES,
           'JSON body exceeds 256 KiB.'
         );
@@ -1261,6 +1309,13 @@ export class ApiServer {
 
   // ------------------------------------------------------------------ auth, rate limits & I/O
 
+  private async sleepAuthFailDelay(): Promise<void> {
+    const delayMs = this.d.failDelayMs ?? API_AUTH_FAIL_DELAY_MS;
+    if (delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+
   private async authenticateRequest(
     req: IncomingMessage,
     c: RequestCtx,
@@ -1271,10 +1326,7 @@ export class ApiServer {
     const key = token ? this.d.authenticate(token, base) : null;
     if (key) return key;
 
-    const delayMs = this.d.failDelayMs ?? API_AUTH_FAIL_DELAY_MS;
-    if (delayMs > 0) {
-      await new Promise((r) => setTimeout(r, delayMs));
-    }
+    await this.sleepAuthFailDelay();
     c.code = 'invalid_api_key';
     if (oauth) {
       c.challenge = oauth.challenge(base, token ? 'invalid_token' : 'missing_token');
@@ -1298,6 +1350,7 @@ export class ApiServer {
 
   private async readJsonSized(
     req: IncomingMessage,
+    res: ServerResponse,
     max: number,
     detail: string
   ): Promise<{ value: unknown; bytes: number }> {
@@ -1305,7 +1358,7 @@ export class ApiServer {
     if (!ct.startsWith('application/json')) {
       throw new ApiError(415, 'unsupported_media_type', 'Content-Type must be application/json.');
     }
-    const buf = await this.readBody(req, null, max, 'body_too_large', detail);
+    const buf = await this.readBody(req, res, max, 'body_too_large', detail);
     if (!buf.length) {
       throw new ApiError(400, 'invalid_request', 'Request body must not be empty.');
     }
@@ -1316,8 +1369,13 @@ export class ApiServer {
     }
   }
 
-  private async readJson(req: IncomingMessage): Promise<unknown> {
-    const { value } = await this.readJsonSized(req, API_JSON_MAX_BYTES, 'JSON body exceeds 64 KiB.');
+  private async readJson(req: IncomingMessage, res: ServerResponse): Promise<unknown> {
+    const { value } = await this.readJsonSized(
+      req,
+      res,
+      API_JSON_MAX_BYTES,
+      'JSON body exceeds 64 KiB.'
+    );
     return value;
   }
 
@@ -1364,6 +1422,7 @@ export class ApiServer {
       req.on('end', () => {
         if (settled) return;
         if (size > max) {
+          res?.setHeader('Connection', 'close');
           fail(tooBig());
           return;
         }
@@ -1374,8 +1433,8 @@ export class ApiServer {
     });
   }
 
-  private async drain(req: IncomingMessage, max: number): Promise<void> {
-    await this.readBody(req, null, max, 'body_too_large', 'Request body too large.');
+  private async drain(req: IncomingMessage, res: ServerResponse, max: number): Promise<void> {
+    await this.readBody(req, res, max, 'body_too_large', 'Request body too large.');
   }
 
   private applySecurityHeaders(res: ServerResponse): void {

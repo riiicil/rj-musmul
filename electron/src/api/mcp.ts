@@ -573,12 +573,12 @@ const CORE_TOOLS: ToolDef[] = [
 
 interface StaffToolMeta {
   def: ToolDef;
-  heavy: boolean;
+  bucket: ApiBucket;
 }
 
 const STAFF_TOOL_SPECS: StaffToolMeta[] = [
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'employee_list',
       title: 'List AI employees',
@@ -592,7 +592,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'employee_get',
       title: 'Get an AI employee',
@@ -606,7 +606,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'task_create',
       title: 'Create an employee task',
@@ -639,7 +639,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'task_reply',
       title: 'Reply to a completed task',
@@ -660,7 +660,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'task_cancel',
       title: 'Cancel an employee task',
@@ -673,7 +673,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'task_rerun',
       title: 'Rerun a failed or cancelled task',
@@ -687,7 +687,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'task_get',
       title: 'Get an employee task',
@@ -701,7 +701,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'task_wait',
       title: 'Wait for an employee task',
@@ -725,7 +725,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'task_list',
       title: 'List employee tasks',
@@ -744,7 +744,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'employee_create',
       title: 'Create an AI employee',
@@ -774,7 +774,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'employee_update',
       title: 'Update an AI employee',
@@ -798,7 +798,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'employee_delete',
       title: 'Delete an AI employee',
@@ -818,7 +818,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'employee_sync',
       title: 'Sync an AI employee profile',
@@ -831,7 +831,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'employee_files',
       title: 'List employee profile files',
@@ -844,7 +844,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'employee_file_read',
       title: 'Read an employee profile file',
@@ -863,7 +863,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'upload',
     def: {
       name: 'employee_file_write',
       title: 'Write an employee profile file',
@@ -885,7 +885,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'employee_snapshots',
       title: 'List employee snapshots',
@@ -898,7 +898,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'employee_restore',
       title: 'Restore an employee snapshot',
@@ -918,7 +918,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'employee_set_account',
       title: 'Attach, swap, or detach employee account',
@@ -942,7 +942,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'employee_swaps',
       title: 'List employee account swaps',
@@ -955,7 +955,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'employee_swap_retry',
       title: 'Retry a failed account swap',
@@ -974,7 +974,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: true,
+    bucket: 'create',
     def: {
       name: 'employee_swap_undo',
       title: 'Undo a failed account swap',
@@ -994,7 +994,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'account_list',
       title: 'List Muse accounts',
@@ -1007,7 +1007,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    heavy: false,
+    bucket: 'read',
     def: {
       name: 'employee_export',
       title: 'Export an AI employee ZIP',
@@ -1030,6 +1030,39 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
 export const STAFF_TOOLS: ToolDef[] = STAFF_TOOL_SPECS.map((s) => s.def);
 export const STAFF_TOOL_NAMES: ReadonlySet<string> = new Set(STAFF_TOOLS.map((t) => t.name));
 const STAFF_TOOL_META = new Map<string, StaffToolMeta>(STAFF_TOOL_SPECS.map((s) => [s.def.name, s]));
+
+const UPLOAD_TOOLS = new Set<string>(['employee_import', 'employee_file_write']);
+const CREATE_TOOLS = new Set<string>([
+  'muse_generate',
+  'muse_extend_video',
+  'muse_chat',
+  'employee_create',
+  'employee_swap',
+  'employee_set_account',
+  'employee_swap_retry',
+  'employee_swap_undo',
+  'employee_delete',
+  'employee_sync',
+  'employee_restore',
+  'task_create',
+  'task_reply',
+  'task_rerun'
+]);
+
+/** Maps an MCP tool name to its REST-aligned rate-limit bucket (upload / create / read). */
+export function toolBucket(name: string): ApiBucket {
+  if (UPLOAD_TOOLS.has(name)) {
+    return 'upload';
+  }
+  const staffMeta = STAFF_TOOL_META.get(name);
+  if (staffMeta) {
+    return staffMeta.bucket;
+  }
+  if (CREATE_TOOLS.has(name)) {
+    return 'create';
+  }
+  return 'read';
+}
 
 // Exactly 33 tools: 9 core + 24 staff.
 export const TOOLS: ToolDef[] = [...CORE_TOOLS, ...STAFF_TOOLS];
@@ -1686,12 +1719,7 @@ export class McpHandler {
 
       const args = validateToolArgs(tool, p.arguments);
 
-      const heavy = staffMeta
-        ? staffMeta.heavy
-        : tool.name === 'muse_generate' ||
-          tool.name === 'muse_extend_video' ||
-          tool.name === 'muse_chat';
-      this.d.take(req.ctx, heavy ? 'create' : 'read');
+      this.d.take(req.ctx, toolBucket(tool.name));
 
       const data = staffMeta
         ? await this.runStaffTool(this.d.staff as StaffApi, tool.name, args, req)

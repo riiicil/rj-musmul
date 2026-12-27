@@ -236,6 +236,7 @@ let usageTracker: UsageTracker | null = null;
 let museCodeController: MuseCodeController | null = null;
 let workforceTimer: ReturnType<typeof setInterval> | null = null;
 const jobChangedListeners = new Set<(jobId: string) => void>();
+const recordedMuseTurnJobIds = new Set<string>();
 let overlayOpen = false;
 let lastOverlaySeq = 0;
 let dataDirPath = '';
@@ -543,6 +544,7 @@ async function stopWorkforceServices(opts?: { fast?: boolean }): Promise<void> {
     workforceTimer = null;
   }
   jobChangedListeners.clear();
+  recordedMuseTurnJobIds.clear();
   const api = apiController;
   const museCode = museCodeController;
   const sc = studioCoordinator;
@@ -585,7 +587,12 @@ async function initWorkforceServices(): Promise<void> {
   const leases = accountLeases;
   const empStore = employeeStore;
 
-  studioStore = new StudioStore(database);
+  usageTracker = new UsageTracker(database, {
+    onChange: () => emitToRenderer('rjmm:usageChanged', usageTracker?.getSummary('7d') ?? null)
+  });
+
+  const stStore = new StudioStore(database);
+  studioStore = stStore;
   studioMedia = new StudioMediaStore({
     libraryDir: () => libraryDir,
     thumbsDir,
@@ -623,6 +630,28 @@ async function initWorkforceServices(): Promise<void> {
     notify: (n) => emitStudioChanged('notify', n),
     jobChanged: (job) => {
       taskService?.onJob(job);
+      if (job.kind === 'chat' && !recordedMuseTurnJobIds.has(job.id)) {
+        const fullJob = stStore.getJob(job.id);
+        if (
+          fullJob &&
+          fullJob.state === 'completed' &&
+          fullJob.accountId &&
+          (fullJob.prompt || fullJob.resultText)
+        ) {
+          if (recordedMuseTurnJobIds.size >= 10_000) {
+            const oldest = recordedMuseTurnJobIds.values().next().value;
+            if (oldest !== undefined) recordedMuseTurnJobIds.delete(oldest);
+          }
+          recordedMuseTurnJobIds.add(job.id);
+          const accountAlias = getWorkforceAccount(fullJob.accountId)?.alias ?? fullJob.accountId;
+          usageTracker?.recordMuseTurn(
+            fullJob.accountId,
+            accountAlias,
+            fullJob.prompt,
+            fullJob.resultText || ''
+          );
+        }
+      }
       for (const fn of jobChangedListeners) {
         fn(job.id);
       }
@@ -712,9 +741,6 @@ async function initWorkforceServices(): Promise<void> {
   });
   employeeService.recover();
   taskService.recover();
-  usageTracker = new UsageTracker(database, {
-    onChange: () => emitToRenderer('rjmm:usageChanged', usageTracker?.getSummary('7d') ?? null)
-  });
   if (vault) {
     apiController = new ApiController({
       db: database,

@@ -31,6 +31,7 @@ const {
   McpHandler,
   STAFF_TOOLS,
   TOOLS,
+  toolBucket,
   toolScope
 } = require('../../electron/dist/api/mcp.js');
 const { API_BUCKETS, RateLimiter, generateApiKey } = require('../../electron/dist/api/types.js');
@@ -544,4 +545,100 @@ test('MCP dual-era 2026-07-28 + legacy 2025-11-25 protocol and HTTP 405/415 guar
   } finally {
     await h.close();
   }
+});
+
+test('P3B-09: MCP rate buckets align with REST /v1 (upload / create / read)', async () => {
+  // Upload tools
+  assert.equal(toolBucket('employee_import'), 'upload');
+  assert.equal(toolBucket('employee_file_write'), 'upload');
+
+  // Create / heavy / swap / delete / reply tools
+  for (const name of [
+    'muse_generate',
+    'muse_extend_video',
+    'muse_chat',
+    'employee_create',
+    'employee_swap',
+    'employee_set_account',
+    'employee_swap_retry',
+    'employee_swap_undo',
+    'employee_delete',
+    'employee_sync',
+    'employee_restore',
+    'task_create',
+    'task_reply',
+    'task_rerun'
+  ]) {
+    assert.equal(toolBucket(name), 'create', `expected create bucket for ${name}`);
+  }
+
+  // Read / list / get / cancel / small-update tools
+  for (const name of [
+    'muse_status',
+    'muse_get_job',
+    'muse_list_jobs',
+    'muse_cancel_job',
+    'muse_get_extend',
+    'muse_delete_output',
+    'employee_list',
+    'employee_get',
+    'employee_update',
+    'employee_files',
+    'employee_file_read',
+    'employee_snapshots',
+    'employee_swaps',
+    'account_list',
+    'employee_export',
+    'task_cancel',
+    'task_get',
+    'task_wait',
+    'task_list'
+  ]) {
+    assert.equal(toolBucket(name), 'read', `expected read bucket for ${name}`);
+  }
+
+  // Verify live McpHandler calls take() with the aligned bucket
+  const taken = [];
+  const mcp = new McpHandler({
+    service: {
+      status: () => ({ ok: true })
+    },
+    staff: {
+      listEmployees: () => ({ employees: [] }),
+      updateEmployee: () => ({ employee: { id: 'e1' } }),
+      writeFile: async () => ({ file: { path: 'MEMORY.md' }, snapshot_id: 's1' }),
+      createEmployee: async () => ({ employee: { id: 'e2' } })
+    },
+    version: '0.1.0-dev.0',
+    take: (_ctx, bucket) => taken.push(bucket)
+  });
+
+  const staffCtx = { id: 'k1', name: 'Staff', scope: 'staff', via: 'key', base: 'http://127.0.0.1:1' };
+  const call = (name, args) =>
+    mcp.handle({
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'mcp-protocol-version': '2025-11-25'
+      },
+      body: Buffer.from(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name, arguments: args }
+        })
+      ),
+      ctx: staffCtx,
+      base: staffCtx.base,
+      signal: new AbortController().signal
+    });
+
+  await call('employee_file_write', { employee: 'analyst', path: 'MEMORY.md', text: 'hi' });
+  await call('employee_create', { name: 'New Hire' });
+  await call('employee_update', { employee: 'analyst', description: 'updated' });
+  await call('muse_status', {});
+
+  assert.deepEqual(taken, ['upload', 'create', 'read', 'read']);
 });

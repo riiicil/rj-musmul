@@ -356,17 +356,19 @@ export async function extractTarGzEntryStrict(buf: Buffer, want: StrictTarEntry)
   return found;
 }
 
-async function downloadVerified(opts: {
+export async function downloadVerified(opts: {
   url: string;
   dest: string;
   sha256: string;
   expectedBytes: number;
+  maxBytes?: number;
   timeoutMs: number;
   fetchFn: typeof fetch;
   cancelled: () => boolean;
   onProgress: (progress: number) => void;
 }): Promise<number> {
   const part = `${opts.dest}.part`;
+  const maxBytes = opts.maxBytes ?? Math.max(opts.expectedBytes * 2, 128 * 1024 * 1024);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), opts.timeoutMs);
   try {
@@ -374,7 +376,15 @@ async function downloadVerified(opts: {
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
-    const total = Number(res.headers.get('content-length')) || opts.expectedBytes;
+    const rawContentLength = res.headers.get('content-length');
+    const contentLength = rawContentLength !== null ? Number(rawContentLength) : Number.NaN;
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      ac.abort();
+      await res.body?.cancel?.().catch(() => undefined);
+      throw new Error(`Download exceeds maximum allowed size (${maxBytes} bytes).`);
+    }
+    const total =
+      Number.isFinite(contentLength) && contentLength > 0 ? contentLength : opts.expectedBytes;
     const hash = createHash('sha256');
     const out = fs.createWriteStream(part);
     let got = 0;
@@ -385,14 +395,21 @@ async function downloadVerified(opts: {
         const reader = res.body.getReader();
         for (;;) {
           if (opts.cancelled()) {
+            ac.abort();
+            await reader.cancel().catch(() => undefined);
             throw new Error('cancelled');
           }
           const { done, value } = await reader.read();
           if (done) {
             break;
           }
-          hash.update(value);
           got += value.length;
+          if (got > maxBytes) {
+            ac.abort();
+            await reader.cancel().catch(() => undefined);
+            throw new Error(`Download exceeds maximum allowed size (${maxBytes} bytes).`);
+          }
+          hash.update(value);
           if (!out.write(value)) {
             await new Promise<void>((r) => out.once('drain', r));
           }
@@ -407,17 +424,27 @@ async function downloadVerified(opts: {
         if (opts.cancelled()) {
           throw new Error('cancelled');
         }
-        hash.update(buf);
         got = buf.length;
+        if (got > maxBytes) {
+          ac.abort();
+          throw new Error(`Download exceeds maximum allowed size (${maxBytes} bytes).`);
+        }
+        hash.update(buf);
         if (!out.write(buf)) {
           await new Promise<void>((r) => out.once('drain', r));
         }
         opts.onProgress(1);
       }
     } finally {
-      await new Promise<void>((resolve, reject) =>
-        out.end((err?: Error | null) => (err ? reject(err) : resolve()))
-      );
+      await new Promise<void>((resolve) => {
+        if (out.closed) {
+          resolve();
+          return;
+        }
+        out.once('close', () => resolve());
+        out.once('error', () => resolve());
+        out.end();
+      });
     }
 
     const digest = hash.digest('hex').toLowerCase();
@@ -862,6 +889,7 @@ export class TunnelManager {
       return;
     }
     if (run.mode === 'named' && (!run.token || !run.hostname)) {
+      this.hostname = null;
       this.set('error', { error: TUNNEL_MSG.missingNamed, url: null, progress: null });
       return;
     }
@@ -877,6 +905,7 @@ export class TunnelManager {
         err instanceof TunnelHashMismatchError
           ? TUNNEL_MSG.hashMismatch
           : (err as Error)?.message || TUNNEL_MSG.download;
+      this.hostname = null;
       this.set('error', { error: message, progress: null, url: null });
       return;
     }
@@ -1079,6 +1108,7 @@ export class TunnelManager {
     const attempt = this.status.attempt + 1;
     const delays = this.d.delaysS ?? TUNNEL_RESTART_DELAYS_S;
     if (attempt > delays.length) {
+      this.hostname = null;
       this.set('error', { error: `${TUNNEL_MSG.gaveUp} (${reason})`, url: null, attempt });
       return;
     }

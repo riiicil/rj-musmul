@@ -30,12 +30,18 @@ const {
   OAuthHttp,
   OAuthService,
   OAuthStore,
+  b64url,
   createEphemeralKeyPair,
   pkceChallenge,
+  signAccessToken,
   splitJwt,
   verifyWithJwk
 } = require('../../electron/dist/api/oauth.js');
-const { TunnelHashMismatchError, TunnelManager } = require('../../electron/dist/api/tunnel.js');
+const {
+  TunnelHashMismatchError,
+  TunnelManager,
+  downloadVerified
+} = require('../../electron/dist/api/tunnel.js');
 const {
   API_BUCKETS,
   RateLimiter,
@@ -106,7 +112,7 @@ function extractHiddenInput(html, name) {
   return m[1];
 }
 
-async function createOAuthServerHarness() {
+async function createOAuthServerHarness({ buckets = API_BUCKETS, now = () => Date.now() } = {}) {
   const dir = makeTempDir('rjmm-api-oauth-');
   const dbRes = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'backups'));
   const studioStore = new StudioStore(dbRes.db);
@@ -143,10 +149,11 @@ async function createOAuthServerHarness() {
   const oauthStore = new OAuthStore(dbRes.db);
   const oauthService = new OAuthService({
     store: oauthStore,
-    keys: createEphemeralKeyPair()
+    keys: createEphemeralKeyPair(),
+    now
   });
   const oauthHttp = new OAuthHttp({ svc: oauthService });
-  const limiter = new RateLimiter(API_BUCKETS);
+  const limiter = new RateLimiter(buckets);
   const signingSecret = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 
   const subjectOf = (id) => {
@@ -169,7 +176,7 @@ async function createOAuthServerHarness() {
     service,
     staff: null,
     version: '0.1.0-dev.0',
-    take: (ctx, bucket) => limiter.consumeOrThrow(ctx.id, bucket, Date.now())
+    take: (ctx, bucket) => limiter.consumeOrThrow(ctx.id, bucket, now())
   });
 
   let server;
@@ -195,6 +202,7 @@ async function createOAuthServerHarness() {
     instanceId: 'inst-oauth-test',
     version: '0.1.0-dev.0',
     dataDir: dir,
+    now,
     openapi: () => openApiDocument('0.1.0-dev.0', true),
     failDelayMs: 0
   });
@@ -752,4 +760,475 @@ test('cli/rjmusmul.mjs supports --help, --json health, and --token status agains
   } finally {
     await h.close();
   }
+});
+
+test('P3B-03: /oauth/register is IP rate-limited (429) and revoke() rejects forged/unsigned JWTs and raw jti strings', async () => {
+  const fixedNow = 1_750_000_000_000;
+  const h = await createOAuthServerHarness({
+    buckets: {
+      create: { capacity: 2, perMinute: 60 },
+      read: { capacity: 2, perMinute: 60 },
+      upload: { capacity: 2, perMinute: 60 }
+    },
+    now: () => fixedNow
+  });
+  try {
+    // 1. /oauth/register hits 429 on 3rd POST from same IP (create bucket capacity=2)
+    const regBody = {
+      client_name: 'Rate Limit Client',
+      redirect_uris: ['http://127.0.0.1:53200/cb'],
+      scope: 'read'
+    };
+    const r1 = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/register',
+      headers: { 'Content-Type': 'application/json' },
+      body: regBody
+    });
+    const r2 = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/register',
+      headers: { 'Content-Type': 'application/json' },
+      body: regBody
+    });
+    const r3 = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/register',
+      headers: { 'Content-Type': 'application/json' },
+      body: regBody
+    });
+    assert.equal(r1.status, 201);
+    assert.equal(r2.status, 201);
+    assert.equal(r3.status, 429);
+    assert.equal(r3.json.code, 'rate_limited');
+    assert.ok(Number(r3.headers['retry-after']) >= 1);
+
+    // GET /oauth/jwks uses read bucket independently (2 ok, 3rd -> 429)
+    const j1 = await httpReq(h.port, { path: '/oauth/jwks' });
+    const j2 = await httpReq(h.port, { path: '/oauth/jwks' });
+    const j3 = await httpReq(h.port, { path: '/oauth/jwks' });
+    assert.equal(j1.status, 200);
+    assert.equal(j2.status, 200);
+    assert.equal(j3.status, 429);
+
+    // 2. OAuthService.revoke() must NOT accept forged JWTs, bad-sig JWTs, alg:none JWTs, or raw jti strings
+    const clientId = r1.json.client_id;
+    const redirectUri = 'http://127.0.0.1:53200/cb';
+    const verifier = 'revoke_verifier_abcdefghijklmnopqrstuvwxyz_0123456789_ABCD';
+    const challenge = pkceChallenge(verifier, 'S256');
+    const { consent } = h.oauthService.authorize(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'read'
+      })
+    );
+    const approved = h.oauthService.decideConsent(consent.id, 'approve', consent.pairing, false);
+    const tokens = h.oauthService.exchangeCode(
+      {
+        code: approved.code,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: verifier
+      },
+      h.baseUrl
+    );
+    const parsed = splitJwt(tokens.access_token);
+    assert.ok(parsed);
+    const realJti = parsed.payload.jti;
+
+    // 2a. Raw unverified jti string does NOT revoke the token
+    h.oauthService.revoke(realJti);
+    assert.ok(h.oauthService.verifyAccessToken(tokens.access_token, h.baseUrl, fixedNow));
+
+    // 2b. Forged JWT signed by a different ES256 keypair with victim's jti does NOT revoke
+    const attackerKeys = createEphemeralKeyPair();
+    const forgedJwt = signAccessToken(attackerKeys, parsed.payload);
+    h.oauthService.revoke(forgedJwt);
+    assert.ok(h.oauthService.verifyAccessToken(tokens.access_token, h.baseUrl, fixedNow));
+
+    // 2c. Tampered signature JWT does NOT revoke
+    const parts = tokens.access_token.split('.');
+    const badSigJwt = `${parts[0]}.${parts[1]}.${'A'.repeat(parts[2].length)}`;
+    h.oauthService.revoke(badSigJwt);
+    assert.ok(h.oauthService.verifyAccessToken(tokens.access_token, h.baseUrl, fixedNow));
+
+    // 2d. alg:none JWT does NOT revoke
+    const algNoneJwt = `${b64url(JSON.stringify({ alg: 'none', typ: 'JWT' }))}.${parts[1]}.sig`;
+    h.oauthService.revoke(algNoneJwt);
+    assert.ok(h.oauthService.verifyAccessToken(tokens.access_token, h.baseUrl, fixedNow));
+
+    // 2e. Genuine ES256-signed access JWT DOES revoke the token (even after access exp)
+    h.oauthService.revoke(tokens.access_token);
+    assert.equal(h.oauthService.verifyAccessToken(tokens.access_token, h.baseUrl, fixedNow), null);
+  } finally {
+    await h.close();
+  }
+});
+
+test('P3B-03: POST /oauth/authorize uses direct consent ID lookup so >5 pending consents cannot evict an active consent', async () => {
+  const h = await createOAuthServerHarness();
+  try {
+    const redirectUri = 'http://127.0.0.1:53205/cb';
+    const reg = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/register',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        client_name: 'Sixth Consent Client',
+        redirect_uris: [redirectUri],
+        scope: 'read'
+      }
+    });
+    assert.equal(reg.status, 201);
+    const clientId = reg.json.client_id;
+    const verifier = 'six_consent_verifier_abcdefghijklmnopqrstuvwxyz_0123456789';
+    const challenge = pkceChallenge(verifier, 'S256');
+    const authQs = new URLSearchParams({
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      scope: 'read',
+      state: 'st-oldest'
+    });
+
+    // Open 6 pending consents so the 1st falls outside pendingConsents()'s LIMIT 5
+    const ids = [];
+    for (let i = 0; i < 6; i += 1) {
+      const res = await httpReq(h.port, { path: `/oauth/authorize?${authQs.toString()}` });
+      assert.equal(res.status, 200);
+      ids.push(extractHiddenInput(res.text, 'authorization_id'));
+    }
+    const oldestId = ids[0];
+    assert.equal(
+      h.oauthService.pendingConsents().some((c) => c.id === oldestId),
+      false,
+      'oldest consent should be outside the UI LIMIT 5 list'
+    );
+    const oldest = h.oauthService.getPendingConsent(oldestId);
+    assert.ok(oldest);
+    assert.equal(oldest.clientName, 'Sixth Consent Client');
+
+    // Wrong pairing code on the 1st consent must re-render the retry consent form, not "Authorization unavailable"
+    const wrongPairing = oldest.pairing === '000000' ? '999999' : '000000';
+    const retryRes = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/authorize',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: h.baseUrl
+      },
+      body: formEncode({
+        authorization_id: oldestId,
+        decision: 'approve',
+        pairing: wrongPairing
+      })
+    });
+    assert.equal(retryRes.status, 400);
+    assert.match(retryRes.text, /Incorrect pairing code/);
+    assert.equal(retryRes.text.includes('Authorization unavailable'), false);
+
+    // Approving the 1st consent must preserve its real clientName and issue a valid redirect code
+    const approveRes = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/authorize',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: h.baseUrl
+      },
+      body: formEncode({
+        authorization_id: oldestId,
+        decision: 'approve',
+        pairing: oldest.pairing
+      })
+    });
+    assert.equal(approveRes.status, 200);
+    assert.match(approveRes.text, /Connected Sixth Consent Client/);
+    const cbUrl = new URL(extractContinueRedirect(approveRes.text));
+    assert.ok(cbUrl.searchParams.get('code'));
+  } finally {
+    await h.close();
+  }
+});
+
+test('P3B-09: exchangeCode requires client_id and redirect_uri', async () => {
+  const h = await createOAuthServerHarness();
+  try {
+    const redirectUri = 'http://127.0.0.1:53201/cb';
+    const reg = h.oauthService.register({
+      client_name: 'Strict Exchange Client',
+      redirect_uris: [redirectUri],
+      scope: 'read'
+    });
+    const verifier = 'strict_verifier_abcdefghijklmnopqrstuvwxyz_0123456789_ABCD';
+    const challenge = pkceChallenge(verifier, 'S256');
+    const { consent } = h.oauthService.authorize(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: reg.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'read'
+      })
+    );
+    const approved = h.oauthService.decideConsent(consent.id, 'approve', consent.pairing, false);
+
+    // Missing client_id
+    assert.throws(
+      () =>
+        h.oauthService.exchangeCode(
+          { code: approved.code, redirect_uri: redirectUri, code_verifier: verifier },
+          h.baseUrl
+        ),
+      (err) => err.code === 'invalid_request'
+    );
+
+    // Missing redirect_uri
+    assert.throws(
+      () =>
+        h.oauthService.exchangeCode(
+          { code: approved.code, client_id: reg.client_id, code_verifier: verifier },
+          h.baseUrl
+        ),
+      (err) => err.code === 'invalid_request'
+    );
+
+    // Blank client_id / redirect_uri
+    assert.throws(
+      () =>
+        h.oauthService.exchangeCode(
+          { code: approved.code, client_id: '   ', redirect_uri: redirectUri, code_verifier: verifier },
+          h.baseUrl
+        ),
+      (err) => err.code === 'invalid_request'
+    );
+
+    // Valid call with both client_id and redirect_uri succeeds
+    const tok = h.oauthService.exchangeCode(
+      {
+        code: approved.code,
+        client_id: reg.client_id,
+        redirect_uri: redirectUri,
+        code_verifier: verifier
+      },
+      h.baseUrl
+    );
+    assert.ok(tok.access_token);
+  } finally {
+    await h.close();
+  }
+});
+
+test('P3B-09: Tunnel downloadVerified enforces max-bytes cap and failed() clears hostname on error', async () => {
+  const binDir = makeTempDir('rjmm-tunnel-p3b09-');
+  try {
+    const dest1 = path.join(binDir, 'cap-header.bin');
+    // 1. Content-Length exceeding maxBytes aborts and leaves no .part file
+    let headerAborted = false;
+    await assert.rejects(
+      () =>
+        downloadVerified({
+          url: 'https://example.invalid/huge',
+          dest: dest1,
+          sha256: '0'.repeat(64),
+          expectedBytes: 1024,
+          timeoutMs: 5_000,
+          fetchFn: async (_url, init) => {
+            init?.signal?.addEventListener('abort', () => {
+              headerAborted = true;
+            });
+            return new Response('tiny', {
+              status: 200,
+              headers: { 'content-length': String(200 * 1024 * 1024) }
+            });
+          },
+          cancelled: () => false,
+          onProgress: () => undefined
+        }),
+      /maximum allowed size/i
+    );
+    assert.equal(headerAborted, true);
+    assert.equal(fs.existsSync(`${dest1}.part`), false);
+    assert.equal(fs.existsSync(dest1), false);
+
+    // 2. Streamed bytes exceeding maxBytes aborts, cancels stream, and deletes .part
+    const dest2 = path.join(binDir, 'cap-stream.bin');
+    let streamAborted = false;
+    await assert.rejects(
+      () =>
+        downloadVerified({
+          url: 'https://example.invalid/stream-huge',
+          dest: dest2,
+          sha256: '0'.repeat(64),
+          expectedBytes: 1024,
+          maxBytes: 4096,
+          timeoutMs: 5_000,
+          fetchFn: async (_url, init) => {
+            init?.signal?.addEventListener('abort', () => {
+              streamAborted = true;
+            });
+            let sent = 0;
+            const stream = new ReadableStream({
+              pull(controller) {
+                sent += 1;
+                if (sent > 10) {
+                  controller.close();
+                  return;
+                }
+                controller.enqueue(new Uint8Array(1024));
+              }
+            });
+            return new Response(stream, { status: 200 });
+          },
+          cancelled: () => false,
+          onProgress: () => undefined
+        }),
+      /maximum allowed size/i
+    );
+    assert.equal(streamAborted, true);
+    assert.equal(fs.existsSync(`${dest2}.part`), false);
+    assert.equal(fs.existsSync(dest2), false);
+
+    // 3. TunnelManager.failed() transitioning to 'error' clears stale hostname from publicHosts()
+    const validBytes = Buffer.from('fake-cloudflared-p3b09', 'utf8');
+    const validSha = createHash('sha256').update(validBytes).digest('hex');
+    const binary = {
+      url: 'https://example.invalid/cloudflared.exe',
+      sha256: validSha,
+      bytes: validBytes.length,
+      file: 'cloudflared-p3b09.exe'
+    };
+    fs.writeFileSync(path.join(binDir, binary.file), validBytes);
+
+    const mgr = new TunnelManager({
+      binDir,
+      binary,
+      instanceId: 'inst-err-clear',
+      delaysS: [],
+      probeIntervalMs: 10,
+      onlineTimeoutMs: 500,
+      spawn: () => {
+        const child = createFakeChild(71717);
+        setTimeout(() => {
+          child.emit('exit', 1, null);
+        }, 15);
+        return child;
+      },
+      kill: () => undefined,
+      fetch: async () => new Response('{}', { status: 503 })
+    });
+
+    mgr.start({
+      mode: 'named',
+      originPort: 47821,
+      hostname: 'stale.example.test',
+      token: 'tok-abc'
+    });
+    const st = await waitForState(mgr, 'error');
+    assert.equal(st.state, 'error');
+    assert.deepEqual(mgr.publicHosts(), [], 'stale hostname must be cleared on error state');
+    await mgr.stop();
+  } finally {
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('P3B-09: CLI --wait 120 chunks every HTTP ?wait= request to <= 50s in generate, chat, and job commands', async () => {
+  const { runCli } = await import('../../cli/rjmusmul.mjs');
+
+  const runWithMock = async (argv, responses) => {
+    let clockMs = 1_000_000;
+    const calls = [];
+    let idx = 0;
+    let outText = '';
+    let errText = '';
+    const code = await runCli(argv, {
+      stdout: { write: (s) => { outText += s; } },
+      stderr: { write: (s) => { errText += s; } },
+      env: {},
+      now: () => clockMs,
+      fetch: async (url, init) => {
+        const u = new URL(url);
+        const waitParam = u.searchParams.get('wait');
+        const waitNum = waitParam === null ? null : Number(waitParam);
+        calls.push({ method: init?.method ?? 'GET', path: u.pathname, wait: waitNum });
+        if (waitNum !== null) {
+          assert.ok(waitNum <= 50, `HTTP ?wait=${waitNum} exceeded 50s cap on ${u.pathname}`);
+          clockMs += waitNum * 1000;
+        }
+        const payload = responses[Math.min(idx, responses.length - 1)];
+        idx += 1;
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+    });
+    return { code, calls, outText, errText };
+  };
+
+  // 1. generate --wait 120 -> 50, 50, 20
+  const gen = await runWithMock(
+    ['--url', 'http://127.0.0.1:47821', '--token', 'k', '--json', 'generate', '--kind', 'image', '--prompt', 'sunset', '--wait', '120'],
+    [
+      { jobs: [{ id: 'job_1', status: 'running', kind: 'image' }] },
+      { id: 'job_1', status: 'running', kind: 'image' },
+      { id: 'job_1', status: 'succeeded', kind: 'image' }
+    ]
+  );
+  assert.equal(gen.code, 0, gen.errText);
+  assert.deepEqual(
+    gen.calls.map((c) => [c.method, c.path, c.wait]),
+    [
+      ['POST', '/v1/jobs', 50],
+      ['GET', '/v1/jobs/job_1', 50],
+      ['GET', '/v1/jobs/job_1', 20]
+    ]
+  );
+  assert.equal(JSON.parse(gen.outText).jobs[0].status, 'succeeded');
+
+  // 2. chat --wait 120 -> 50, 50, 20
+  const chat = await runWithMock(
+    ['--url', 'http://127.0.0.1:47821', '--token', 'k', '--json', 'chat', '--prompt', 'hello', '--wait', '120'],
+    [
+      { jobs: [{ id: 'chat_1', status: 'queued', kind: 'chat' }] },
+      { id: 'chat_1', status: 'running', kind: 'chat' },
+      { id: 'chat_1', status: 'succeeded', kind: 'chat', result: { text: 'world' } }
+    ]
+  );
+  assert.equal(chat.code, 0, chat.errText);
+  assert.deepEqual(
+    chat.calls.map((c) => [c.method, c.path, c.wait]),
+    [
+      ['POST', '/v1/jobs', 50],
+      ['GET', '/v1/jobs/chat_1', 50],
+      ['GET', '/v1/jobs/chat_1', 20]
+    ]
+  );
+
+  // 3. job --wait 120 -> 50, 50, 20
+  const job = await runWithMock(
+    ['--url', 'http://127.0.0.1:47821', '--token', 'k', '--json', 'job', 'job_2', '--wait', '120'],
+    [
+      { id: 'job_2', status: 'running', kind: 'video' },
+      { id: 'job_2', status: 'running', kind: 'video' },
+      { id: 'job_2', status: 'succeeded', kind: 'video' }
+    ]
+  );
+  assert.equal(job.code, 0, job.errText);
+  assert.deepEqual(
+    job.calls.map((c) => [c.method, c.path, c.wait]),
+    [
+      ['GET', '/v1/jobs/job_2', 50],
+      ['GET', '/v1/jobs/job_2', 50],
+      ['GET', '/v1/jobs/job_2', 20]
+    ]
+  );
+  assert.equal(JSON.parse(job.outText).status, 'succeeded');
 });

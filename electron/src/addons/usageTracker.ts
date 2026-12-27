@@ -518,7 +518,10 @@ export function aggregateUsageLedger(
 }
 
 function escapeCsvCell(value: string | number): string {
-  const s = String(value);
+  let s = String(value);
+  if (typeof value !== 'number' && /^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
