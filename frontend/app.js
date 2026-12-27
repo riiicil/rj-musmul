@@ -4,6 +4,11 @@ import { formatHudRoute } from './components/route_status.js';
 import { showToast } from './components/toast.js';
 import { initTooltips } from './components/tooltip.js';
 import {
+  patchConnectLive,
+  refreshConnectState,
+  renderConnectPage
+} from './pages/connect.js';
+import {
   openNetworkDrawerModal,
   patchDeckLive,
   patchDeckRouteCard,
@@ -58,9 +63,13 @@ let pushRefreshNeeds = {
   deckSnapshot: false,
   settingsData: false,
   workforce: false,
-  studio: false
+  studio: false,
+  connectApi: false,
+  connectMuseCode: false,
+  connectUsage: false
 };
 let refreshEpoch = 0;
+const seenOAuthConsentIds = new Set();
 
 function hydrateStaticIcons() {
   if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
@@ -269,6 +278,9 @@ function bindNavigation() {
           navigateTo('studio');
         } else if (event.key === '4') {
           event.preventDefault();
+          navigateTo('connect');
+        } else if (event.key === '5') {
+          event.preventDefault();
           navigateTo('settings');
         }
         return;
@@ -316,6 +328,9 @@ function bindNavigation() {
           navigateTo('studio');
         } else if (event.key === '4') {
           event.preventDefault();
+          navigateTo('connect');
+        } else if (event.key === '5') {
+          event.preventDefault();
           navigateTo('settings');
         }
       }
@@ -348,6 +363,10 @@ export function applyLiveRoutePatch() {
     patchStudioLive(st);
     return;
   }
+  if (st.route === 'connect') {
+    patchConnectLive(st);
+    return;
+  }
   if (st.route === 'settings') {
     if (!patchSettingsLiveStatus(st.status, st.deckSnapshot, st.settingsData)) {
       rerenderCurrentRoute();
@@ -360,13 +379,19 @@ function schedulePushRefresh({
   deckSnapshot = false,
   settingsData = false,
   workforce = false,
-  studio = false
+  studio = false,
+  connectApi = false,
+  connectMuseCode = false,
+  connectUsage = false
 }) {
   pushRefreshNeeds.status = pushRefreshNeeds.status || status;
   pushRefreshNeeds.deckSnapshot = pushRefreshNeeds.deckSnapshot || deckSnapshot;
   pushRefreshNeeds.settingsData = pushRefreshNeeds.settingsData || settingsData;
   pushRefreshNeeds.workforce = pushRefreshNeeds.workforce || workforce;
   pushRefreshNeeds.studio = pushRefreshNeeds.studio || studio;
+  pushRefreshNeeds.connectApi = pushRefreshNeeds.connectApi || connectApi;
+  pushRefreshNeeds.connectMuseCode = pushRefreshNeeds.connectMuseCode || connectMuseCode;
+  pushRefreshNeeds.connectUsage = pushRefreshNeeds.connectUsage || connectUsage;
   if (pushRefreshScheduled) {
     return;
   }
@@ -383,7 +408,10 @@ function schedulePushRefresh({
       deckSnapshot: false,
       settingsData: false,
       workforce: false,
-      studio: false
+      studio: false,
+      connectApi: false,
+      connectMuseCode: false,
+      connectUsage: false
     };
 
     const tasks = [];
@@ -443,6 +471,16 @@ function schedulePushRefresh({
           .catch(() => undefined)
       );
     }
+    if (needs.connectApi || needs.connectMuseCode || needs.connectUsage) {
+      tasks.push(
+        refreshConnectState({
+          api: needs.connectApi,
+          museCode: needs.connectMuseCode,
+          usage: needs.connectUsage,
+          requests: needs.connectApi && getState().route === 'connect' && getState().connectTab === 'api'
+        }).catch(() => undefined)
+      );
+    }
     void Promise.all(tasks).then(() => {
       if (epoch === refreshEpoch) {
         applyLiveRoutePatch();
@@ -459,9 +497,13 @@ export async function bootstrapApp() {
     deckSnapshot: false,
     settingsData: false,
     workforce: false,
-    studio: false
+    studio: false,
+    connectApi: false,
+    connectMuseCode: false,
+    connectUsage: false
   };
   pendingLivePatch = false;
+  seenOAuthConsentIds.clear();
 
   CustomSelect.setDefaultOverlayGuard((open) => {
     void setModalOverlayDelta(open ? 1 : -1);
@@ -481,6 +523,9 @@ export async function bootstrapApp() {
   let prevSettingsSnap = getState().settingsData;
   let prevWfEmps = getState().workforceEmployees;
   let prevStudioSnap = getState().studioSnapshot;
+  let prevApiStatus = getState().connectApiStatus;
+  let prevMcStatus = getState().connectMuseCodeStatus;
+  let prevUsageSummary = getState().connectUsageSummary;
   unsubscribeOverlay = subscribe((st) => {
     const nextOverlay = st.overlayCount;
     if (
@@ -489,7 +534,10 @@ export async function bootstrapApp() {
         st.status !== prevStatusSnap ||
         st.settingsData !== prevSettingsSnap ||
         st.workforceEmployees !== prevWfEmps ||
-        st.studioSnapshot !== prevStudioSnap)
+        st.studioSnapshot !== prevStudioSnap ||
+        st.connectApiStatus !== prevApiStatus ||
+        st.connectMuseCodeStatus !== prevMcStatus ||
+        st.connectUsageSummary !== prevUsageSummary)
     ) {
       pendingLivePatch = true;
     }
@@ -498,6 +546,9 @@ export async function bootstrapApp() {
     prevSettingsSnap = st.settingsData;
     prevWfEmps = st.workforceEmployees;
     prevStudioSnap = st.studioSnapshot;
+    prevApiStatus = st.connectApiStatus;
+    prevMcStatus = st.connectMuseCodeStatus;
+    prevUsageSummary = st.connectUsageSummary;
     if (prevOverlayCount > 0 && nextOverlay === 0 && pendingLivePatch) {
       pendingLivePatch = false;
       prevOverlayCount = nextOverlay;
@@ -512,6 +563,7 @@ export async function bootstrapApp() {
   registerRoute('deck', renderDeckPage);
   registerRoute('workforce', renderWorkforcePage);
   registerRoute('studio', renderStudioPage);
+  registerRoute('connect', renderConnectPage);
   registerRoute('settings', renderSettingsPage);
   bindWindowControls();
   bindNavigation();
@@ -591,6 +643,41 @@ export async function bootstrapApp() {
         }
       }
       schedulePushRefresh({ studio: true });
+    },
+    onApiChanged: (payload) => {
+      if (payload && typeof payload === 'object') {
+        const pending = Array.isArray(payload.oauth?.pending) ? payload.oauth.pending : [];
+        for (const consent of pending) {
+          if (consent?.id && !seenOAuthConsentIds.has(consent.id)) {
+            seenOAuthConsentIds.add(consent.id);
+            showToast(
+              `OAuth pairing request from ${consent.clientName || 'Client'} (Code: ${consent.pairing || '------'})`,
+              'info'
+            );
+          }
+        }
+        const seq = bumpSliceSeq('connectApiStatus');
+        commitSliceIfCurrent('connectApiStatus', seq, payload);
+        if (getState().route === 'connect') {
+          schedulePushRefresh({ connectApi: true });
+        }
+      } else {
+        schedulePushRefresh({ connectApi: true });
+      }
+    },
+    onMuseCodeChanged: (payload) => {
+      if (payload && typeof payload === 'object') {
+        const seq = bumpSliceSeq('connectMuseCodeStatus');
+        commitSliceIfCurrent('connectMuseCodeStatus', seq, payload);
+      }
+      if (getState().route === 'connect') {
+        schedulePushRefresh({ connectMuseCode: true });
+      }
+    },
+    onUsageChanged: () => {
+      if (getState().route === 'connect') {
+        schedulePushRefresh({ connectUsage: true });
+      }
     }
   });
 }

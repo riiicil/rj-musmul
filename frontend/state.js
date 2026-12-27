@@ -34,7 +34,17 @@ const state = {
   studioAssets: { items: [], total: 0 },
   studioComposerRefs: [],
   studioComposerKind: 'image',
-  studioComposerMode: 'text'
+  studioComposerMode: 'text',
+  connectTab: 'api',
+  connectApiStatus: null,
+  connectApiRequests: [],
+  connectApiRequestsPage: 1,
+  connectApiRequestsPageSize: 25,
+  connectMuseCodeStatus: null,
+  connectMuseCodePresets: [],
+  connectMuseCodeProviders: [],
+  connectUsageRange: '7d',
+  connectUsageSummary: null
 };
 
 const listeners = new Set();
@@ -46,7 +56,10 @@ const sliceIssuedSeq = {
   workforceDetail: 0,
   workforceTasks: 0,
   studioSnapshot: 0,
-  studioAssets: 0
+  studioAssets: 0,
+  connectApiStatus: 0,
+  connectMuseCodeStatus: 0,
+  connectUsageSummary: 0
 };
 const sliceCommittedSeq = {
   status: 0,
@@ -56,7 +69,10 @@ const sliceCommittedSeq = {
   workforceDetail: 0,
   workforceTasks: 0,
   studioSnapshot: 0,
-  studioAssets: 0
+  studioAssets: 0,
+  connectApiStatus: 0,
+  connectMuseCodeStatus: 0,
+  connectUsageSummary: 0
 };
 
 export function mergeSettingsOverlay(base, patch) {

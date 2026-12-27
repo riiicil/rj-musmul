@@ -433,11 +433,58 @@ export const studioApi = {
   readChatText: (assetId) => requireBridgeFn(getBridge()?.studio?.readChatText)(assetId)
 };
 
+export const connectApi = {
+  getStatus: async () => (getBridge()?.api?.getStatus ? getBridge().api.getStatus() : null),
+  updateConfig: (patch) => requireBridgeFn(getBridge()?.api?.updateConfig)(patch),
+  listKeys: async () => (getBridge()?.api?.listKeys ? getBridge().api.listKeys() : []),
+  createKey: (name, scope) => requireBridgeFn(getBridge()?.api?.createKey)(name, scope),
+  revokeKey: (id) => requireBridgeFn(getBridge()?.api?.revokeKey)(id),
+  recentRequests: async (limit) =>
+    getBridge()?.api?.recentRequests ? getBridge().api.recentRequests(limit) : [],
+  listOAuthClients: async () =>
+    getBridge()?.api?.listOAuthClients ? getBridge().api.listOAuthClients() : [],
+  revokeOAuthClient: (id) => requireBridgeFn(getBridge()?.api?.revokeOAuthClient)(id),
+  pendingConsents: async () =>
+    getBridge()?.api?.pendingConsents ? getBridge().api.pendingConsents() : [],
+  getTunnelStatus: async () =>
+    getBridge()?.api?.getTunnelStatus ? getBridge().api.getTunnelStatus() : null,
+  setTunnelToken: (token) => requireBridgeFn(getBridge()?.api?.setTunnelToken)(token),
+  clearTunnelToken: () => requireBridgeFn(getBridge()?.api?.clearTunnelToken)(),
+  retryTunnel: () => requireBridgeFn(getBridge()?.api?.retryTunnel)()
+};
+
+export const museCodeApi = {
+  getStatus: async () =>
+    getBridge()?.museCode?.getStatus ? getBridge().museCode.getStatus() : null,
+  listPresets: async () =>
+    getBridge()?.museCode?.listPresets ? getBridge().museCode.listPresets() : [],
+  listProviders: async () =>
+    getBridge()?.museCode?.listProviders ? getBridge().museCode.listProviders() : [],
+  saveProvider: (input) => requireBridgeFn(getBridge()?.museCode?.saveProvider)(input),
+  deleteProvider: (id) => requireBridgeFn(getBridge()?.museCode?.deleteProvider)(id),
+  applyProvider: (providerId) => requireBridgeFn(getBridge()?.museCode?.applyProvider)(providerId),
+  restoreBackup: () => requireBridgeFn(getBridge()?.museCode?.restoreBackup)(),
+  testProvider: (input) => requireBridgeFn(getBridge()?.museCode?.testProvider)(input),
+  updateProxyConfig: (patch) => requireBridgeFn(getBridge()?.museCode?.updateProxyConfig)(patch)
+};
+
+export const usageApi = {
+  getSummary: async (range) =>
+    getBridge()?.usage?.getSummary ? getBridge().usage.getSummary(range) : null,
+  getLedger: async () => (getBridge()?.usage?.getLedger ? getBridge().usage.getLedger() : null),
+  exportCsv: (range) => requireBridgeFn(getBridge()?.usage?.exportCsv)(range),
+  exportJson: (range) => requireBridgeFn(getBridge()?.usage?.exportJson)(range),
+  reset: (scope) => requireBridgeFn(getBridge()?.usage?.reset)(scope)
+};
+
 export function subscribeEvents({
   onRouteStatus,
   onDeckChanged,
   onWorkforceChanged,
-  onStudioChanged
+  onStudioChanged,
+  onApiChanged,
+  onMuseCodeChanged,
+  onUsageChanged
 } = {}) {
   const bridge = getBridge();
   if (!bridge || typeof bridge.on !== 'function') {
@@ -455,6 +502,15 @@ export function subscribeEvents({
   }
   if (typeof onStudioChanged === 'function') {
     unsubs.push(bridge.on('rjmm:studioChanged', onStudioChanged));
+  }
+  if (typeof onApiChanged === 'function') {
+    unsubs.push(bridge.on('rjmm:apiChanged', onApiChanged));
+  }
+  if (typeof onMuseCodeChanged === 'function') {
+    unsubs.push(bridge.on('rjmm:museCodeChanged', onMuseCodeChanged));
+  }
+  if (typeof onUsageChanged === 'function') {
+    unsubs.push(bridge.on('rjmm:usageChanged', onUsageChanged));
   }
   return () => {
     for (const unsub of unsubs) {
