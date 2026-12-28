@@ -926,8 +926,8 @@ export function renderSettingsPage(container, stateInput) {
 
         <div class="rc-settings-panel rc-settings-shortcuts-pad">
           <div class="shortcut-row">
-            <span>Switch pages (Deck, Workforce, Studio, Connect, Settings)</span>
-            <span class="keycap">Alt+1..5</span>
+            <span>Switch pages (Deck, Workforce, Studio, Connect, Settings, Group Chat)</span>
+            <span class="keycap">Alt+1..6</span>
           </div>
           <div class="shortcut-row">
             <span>Switch Deck account (or Deck/Settings when empty)</span>

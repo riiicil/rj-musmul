@@ -1582,6 +1582,87 @@ function createAccountRowElement(account, globalPhase, folders, profiles) {
   return row;
 }
 
+function openRenameFolderModal(folder) {
+  if (!folder?.id) {
+    return;
+  }
+  openFormModal({
+    title: 'Rename Folder',
+    size: 'sm',
+    submitLabel: 'Rename',
+    submittingLabel: 'Renaming…',
+    onOpenChange: overlayHook,
+    renderContent: (body) => {
+      body.innerHTML = `
+        <div class="field-group">
+          <label class="field-label" for="renameFolderInput">Folder Name</label>
+          <input class="field-input" id="renameFolderInput" type="text" autocomplete="off" maxlength="80" placeholder="e.g. Production" />
+        </div>
+      `;
+      const input = body.querySelector('#renameFolderInput');
+      if (input) {
+        input.value = folder.name || '';
+      }
+    },
+    onSubmit: async (body) => {
+      const name = body.querySelector('#renameFolderInput').value.trim();
+      if (!name) {
+        const err = new Error('Write a name first.');
+        showToast(formatIpcError(err), 'err');
+        throw err;
+      }
+      try {
+        await organizeApi.renameFolder(folder.id, name);
+        await refreshDeck();
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+        throw err;
+      }
+    }
+  });
+  closeRowMenu({ restoreFocus: false });
+}
+
+function openRenameProjectModal(project) {
+  if (!project?.id) {
+    return;
+  }
+  openFormModal({
+    title: 'Rename Project',
+    size: 'sm',
+    submitLabel: 'Rename',
+    submittingLabel: 'Renaming…',
+    onOpenChange: overlayHook,
+    renderContent: (body) => {
+      body.innerHTML = `
+        <div class="field-group">
+          <label class="field-label" for="renameProjectInput">Project Name</label>
+          <input class="field-input" id="renameProjectInput" type="text" autocomplete="off" maxlength="80" placeholder="e.g. Launch Campaign" />
+        </div>
+      `;
+      const input = body.querySelector('#renameProjectInput');
+      if (input) {
+        input.value = project.name || '';
+      }
+    },
+    onSubmit: async (body) => {
+      const name = body.querySelector('#renameProjectInput').value.trim();
+      if (!name) {
+        const err = new Error('Write a name first.');
+        showToast(formatIpcError(err), 'err');
+        throw err;
+      }
+      try {
+        await organizeApi.renameProject(project.id, name);
+        await refreshDeck();
+      } catch (err) {
+        showToast(formatIpcError(err), 'err');
+        throw err;
+      }
+    }
+  });
+}
+
 function reconcileAccountsTab(listEl, snap, state) {
   const query = String(state.deckSearch || '').trim().toLowerCase();
   const filter = state.deckFilter || 'all';
@@ -1680,6 +1761,21 @@ function reconcileAccountsTab(listEl, snap, state) {
         await refreshDeck();
       });
 
+      const rightBtns = document.createElement('div');
+      rightBtns.className = 'deck-account-actions';
+
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'btn btn--ghost btn--icon';
+      renameBtn.setAttribute('data-action', 'rename-folder');
+      renameBtn.title = 'Rename folder';
+      renameBtn.setAttribute('aria-label', 'Rename folder');
+      renameBtn.innerHTML = ICONS.edit;
+      renameBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openRenameFolderModal(block._folderCtx);
+      });
+
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn btn--ghost btn--icon';
@@ -1701,8 +1797,10 @@ function reconcileAccountsTab(listEl, snap, state) {
         });
       });
 
+      rightBtns.appendChild(renameBtn);
+      rightBtns.appendChild(delBtn);
       header.appendChild(toggle);
-      header.appendChild(delBtn);
+      header.appendChild(rightBtns);
       block.appendChild(header);
 
       const itemsWrap = document.createElement('div');
@@ -1927,6 +2025,18 @@ function reconcileProjectsTab(listEl, snap) {
         });
       });
 
+      const renameProjBtn = document.createElement('button');
+      renameProjBtn.type = 'button';
+      renameProjBtn.className = 'btn btn--ghost btn--icon';
+      renameProjBtn.setAttribute('data-action', 'rename-project');
+      renameProjBtn.title = 'Rename project';
+      renameProjBtn.setAttribute('aria-label', 'Rename project');
+      renameProjBtn.innerHTML = ICONS.edit;
+      renameProjBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openRenameProjectModal(block._projectCtx);
+      });
+
       const delProjBtn = document.createElement('button');
       delProjBtn.type = 'button';
       delProjBtn.className = 'btn btn--ghost btn--icon';
@@ -1950,6 +2060,7 @@ function reconcileProjectsTab(listEl, snap) {
 
       rightBtns.appendChild(addChatBtn);
       rightBtns.appendChild(addNoteBtn);
+      rightBtns.appendChild(renameProjBtn);
       rightBtns.appendChild(delProjBtn);
       header.appendChild(toggle);
       header.appendChild(rightBtns);

@@ -9,11 +9,16 @@ import {
   renderConnectPage
 } from './pages/connect.js';
 import {
-  openNetworkDrawerModal,
   patchDeckLive,
   patchDeckRouteCard,
+  openNetworkDrawerModal,
   renderDeckPage
 } from './pages/deck.js';
+import {
+  patchGroupChatLive,
+  refreshGroupChatState,
+  renderGroupChatPage
+} from './pages/groupchat.js';
 import { patchSettingsLiveStatus, renderSettingsPage } from './pages/settings.js';
 import {
   patchStudioLive,
@@ -69,7 +74,8 @@ let pushRefreshNeeds = {
   connectApiRequests: false,
   connectMuseCode: false,
   connectMuseCodeProviders: false,
-  connectUsage: false
+  connectUsage: false,
+  groupChat: false
 };
 let refreshEpoch = 0;
 const seenOAuthConsentIds = new Set();
@@ -312,6 +318,9 @@ function bindNavigation() {
         } else if (event.key === '5') {
           event.preventDefault();
           navigateTo('settings');
+        } else if (event.key === '6') {
+          event.preventDefault();
+          navigateTo('groupchat');
         }
         return;
       }
@@ -362,6 +371,9 @@ function bindNavigation() {
         } else if (event.key === '5') {
           event.preventDefault();
           navigateTo('settings');
+        } else if (event.key === '6') {
+          event.preventDefault();
+          navigateTo('groupchat');
         }
       }
     });
@@ -398,6 +410,10 @@ export function applyLiveRoutePatch() {
     patchConnectLive(st);
     return;
   }
+  if (st.route === 'groupchat') {
+    patchGroupChatLive(st);
+    return;
+  }
   if (st.route === 'settings') {
     if (!patchSettingsLiveStatus(st.status, st.deckSnapshot, st.settingsData)) {
       rerenderCurrentRoute();
@@ -415,7 +431,8 @@ function schedulePushRefresh({
   connectApiRequests = false,
   connectMuseCode = false,
   connectMuseCodeProviders = false,
-  connectUsage = false
+  connectUsage = false,
+  groupChat = false
 }) {
   pushRefreshNeeds.status = pushRefreshNeeds.status || status;
   pushRefreshNeeds.deckSnapshot = pushRefreshNeeds.deckSnapshot || deckSnapshot;
@@ -428,6 +445,7 @@ function schedulePushRefresh({
   pushRefreshNeeds.connectMuseCodeProviders =
     pushRefreshNeeds.connectMuseCodeProviders || connectMuseCodeProviders;
   pushRefreshNeeds.connectUsage = pushRefreshNeeds.connectUsage || connectUsage;
+  pushRefreshNeeds.groupChat = pushRefreshNeeds.groupChat || groupChat;
   if (pushRefreshScheduled) {
     return;
   }
@@ -449,7 +467,8 @@ function schedulePushRefresh({
       connectApiRequests: false,
       connectMuseCode: false,
       connectMuseCodeProviders: false,
-      connectUsage: false
+      connectUsage: false,
+      groupChat: false
     };
 
     const tasks = [];
@@ -535,6 +554,13 @@ function schedulePushRefresh({
           .catch(() => undefined)
       );
     }
+    if (needs.groupChat) {
+      tasks.push(
+        refreshGroupChatState({
+          includeCandidates: getState().route === 'groupchat'
+        }).catch(() => undefined)
+      );
+    }
     void Promise.all(tasks).then(() => {
       if (epoch === refreshEpoch) {
         applyLiveRoutePatch();
@@ -556,7 +582,8 @@ export async function bootstrapApp() {
     connectApiRequests: false,
     connectMuseCode: false,
     connectMuseCodeProviders: false,
-    connectUsage: false
+    connectUsage: false,
+    groupChat: false
   };
   pendingLivePatch = false;
   seenOAuthConsentIds.clear();
@@ -584,6 +611,9 @@ export async function bootstrapApp() {
   let prevMcStatus = getState().connectMuseCodeStatus;
   let prevMcProviders = getState().connectMuseCodeProviders;
   let prevUsageSummary = getState().connectUsageSummary;
+  let prevGcGroups = getState().groupChatGroups;
+  let prevGcDetail = getState().groupChatDetail;
+  let prevDirectConv = getState().directChatConversation;
   unsubscribeOverlay = subscribe((st) => {
     const nextOverlay = st.overlayCount;
     if (st.connectApiStatus !== prevApiStatus) {
@@ -600,7 +630,10 @@ export async function bootstrapApp() {
         st.connectApiRequests !== prevApiReqs ||
         st.connectMuseCodeStatus !== prevMcStatus ||
         st.connectMuseCodeProviders !== prevMcProviders ||
-        st.connectUsageSummary !== prevUsageSummary)
+        st.connectUsageSummary !== prevUsageSummary ||
+        st.groupChatGroups !== prevGcGroups ||
+        st.groupChatDetail !== prevGcDetail ||
+        st.directChatConversation !== prevDirectConv)
     ) {
       pendingLivePatch = true;
     }
@@ -614,6 +647,9 @@ export async function bootstrapApp() {
     prevMcStatus = st.connectMuseCodeStatus;
     prevMcProviders = st.connectMuseCodeProviders;
     prevUsageSummary = st.connectUsageSummary;
+    prevGcGroups = st.groupChatGroups;
+    prevGcDetail = st.groupChatDetail;
+    prevDirectConv = st.directChatConversation;
     if (prevOverlayCount > 0 && nextOverlay === 0 && pendingLivePatch) {
       pendingLivePatch = false;
       prevOverlayCount = nextOverlay;
@@ -629,6 +665,7 @@ export async function bootstrapApp() {
   registerRoute('workforce', renderWorkforcePage);
   registerRoute('studio', renderStudioPage);
   registerRoute('connect', renderConnectPage);
+  registerRoute('groupchat', renderGroupChatPage);
   registerRoute('settings', renderSettingsPage);
   bindWindowControls();
   bindNavigation();
@@ -773,6 +810,9 @@ export async function bootstrapApp() {
       if (getState().route === 'connect') {
         schedulePushRefresh({ connectUsage: true });
       }
+    },
+    onGroupChatChanged: () => {
+      schedulePushRefresh({ groupChat: true });
     }
   });
 }

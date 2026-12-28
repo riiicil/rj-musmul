@@ -15,11 +15,32 @@ import { ApiController, type ApiConfigPatch } from './api/controller';
 import type { ApiAccountSummary } from './api/service';
 import type { ApiScope } from './api/types';
 import {
+  MUSE_CODE_VAULT_KEYS,
   MuseCodeController,
   type MuseCodeProviderInput,
   type MuseCodeProxyConfigPatch,
   type MuseCodeTestInput
 } from './addons/museCodeProxy';
+import type { MuseCodeProviderSecret } from './addons/museCodeConfig';
+import {
+  ALLOWED_CLI_IDS,
+  GROUP_MEMBER_KINDS,
+  GROUP_SCENARIO_TEMPLATES,
+  GROUP_WORKFLOW_MODES,
+  GroupChatEngine,
+  GroupChatError,
+  createCliMemberDispatcher,
+  createCompositeMemberDispatcher,
+  createMuseMemberDispatcher,
+  createOpenAiMemberDispatcher,
+  detectAvailableClis,
+  parseAndValidatePngDataUrl,
+  type GroupCandidates,
+  type GroupChatCreateInput,
+  type GroupChatSendInput,
+  type GroupChatUpdatePatch,
+  type GroupMemberInput
+} from './addons/groupChat';
 import { UsageTracker, type UsageRange } from './addons/usageTracker';
 import { runBoundedTeardown } from './lifecycle/teardown';
 import {
@@ -243,6 +264,7 @@ let studioCoordinator: StudioCoordinator | null = null;
 let apiController: ApiController | null = null;
 let usageTracker: UsageTracker | null = null;
 let museCodeController: MuseCodeController | null = null;
+let groupChatEngine: GroupChatEngine | null = null;
 let workforceTimer: ReturnType<typeof setInterval> | null = null;
 const jobChangedListeners = new Set<(jobId: string) => void>();
 const recordedMuseTurnJobIds = new Set<string>();
@@ -473,7 +495,8 @@ function emitToRenderer(
     | 'rjmm:studioChanged'
     | 'rjmm:apiChanged'
     | 'rjmm:museCodeChanged'
-    | 'rjmm:usageChanged',
+    | 'rjmm:usageChanged'
+    | 'rjmm:groupChatChanged',
   payload: unknown
 ): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -556,11 +579,13 @@ async function stopWorkforceServices(opts?: { fast?: boolean }): Promise<void> {
   recordedMuseTurnJobIds.clear();
   const api = apiController;
   const museCode = museCodeController;
+  const gc = groupChatEngine;
   const sc = studioCoordinator;
   const empSvc = employeeService;
   const taskSvc = taskService;
   apiController = null;
   museCodeController = null;
+  groupChatEngine = null;
   usageTracker = null;
   studioCoordinator = null;
   studioStore = null;
@@ -574,6 +599,7 @@ async function stopWorkforceServices(opts?: { fast?: boolean }): Promise<void> {
     api?.killNow();
   }
   await Promise.allSettled([
+    gc ? gc.cancelAll() : Promise.resolve(),
     api ? (opts?.fast ? api.server.close() : api.stop()) : Promise.resolve(),
     museCode ? museCode.stop() : Promise.resolve(),
     sc ? sc.stop() : Promise.resolve(),
@@ -808,6 +834,82 @@ async function initWorkforceServices(): Promise<void> {
     });
     await museCodeController.init();
   }
+
+  const resolveGroupChatProvider = async (
+    providerId: string
+  ): Promise<MuseCodeProviderSecret | null> => {
+    if (!museCodeController || !vault) return null;
+    const providers = await museCodeController.listProviders();
+    const record = providers.find((p) => p.id === providerId);
+    if (!record) return null;
+    let apiKey = '';
+    try {
+      apiKey = (await vault.get(`${MUSE_CODE_VAULT_KEYS.keyPrefix}${providerId}`))?.trim() ?? '';
+    } catch {
+      apiKey = '';
+    }
+    return { ...record, apiKey };
+  };
+
+  const listGroupChatCandidates = async (): Promise<GroupCandidates> => {
+    const muse: GroupCandidates['muse'] = [];
+    if (database) {
+      const rows = database
+        .prepare(
+          'SELECT id, name, route_mode, weekly_used_pct FROM accounts ORDER BY created_at ASC, rowid ASC'
+        )
+        .all() as Array<{
+        id: string;
+        name: string;
+        route_mode: string;
+        weekly_used_pct: number | null;
+      }>;
+      for (const row of rows) {
+        const open = isRowRouteOpen(row);
+        if (!open) {
+          muse.push({ accountId: row.id, name: row.name, ready: false, reason: 'Route blocked' });
+        } else if (row.weekly_used_pct !== null && row.weekly_used_pct >= 100) {
+          muse.push({ accountId: row.id, name: row.name, ready: false, reason: 'Quota reached' });
+        } else {
+          muse.push({ accountId: row.id, name: row.name, ready: true, reason: null });
+        }
+      }
+    }
+    const providerList = museCodeController ? await museCodeController.listProviders() : [];
+    const providers: GroupCandidates['providers'] = providerList.map((p) => ({
+      providerId: p.id,
+      name: p.name,
+      model: p.model
+    }));
+    const clis = detectAvailableClis();
+    return { muse, providers, clis };
+  };
+
+  const gcDispatcher = createCompositeMemberDispatcher({
+    muse: createMuseMemberDispatcher({
+      getStudio: () => studioCoordinator,
+      subscribeJobChanged: (listener) => {
+        jobChangedListeners.add(listener);
+        return () => {
+          jobChangedListeners.delete(listener);
+        };
+      }
+    }),
+    openai: createOpenAiMemberDispatcher({
+      resolveProvider: resolveGroupChatProvider,
+      usage: usageTracker
+    }),
+    cli: createCliMemberDispatcher()
+  });
+
+  groupChatEngine = new GroupChatEngine({
+    db: database,
+    dispatcher: gcDispatcher,
+    listCandidates: listGroupChatCandidates,
+    onChanged: (event) => emitToRenderer('rjmm:groupChatChanged', event)
+  });
+  groupChatEngine.init();
+
   workforceTimer = setInterval(() => {
     employeeService?.tick();
     taskService?.tick();
@@ -1697,7 +1799,9 @@ function registerIpcHandlers(): void {
     if (!organizeStore) {
       throw new Error('Storage is not ready.');
     }
-    const folder = organizeStore.renameFolder(id, name);
+    const cleanId = requireNonEmptyString(id, 'Folder ID');
+    const cleanFolderName = requireNonEmptyString(name, 'Folder name');
+    const folder = organizeStore.renameFolder(cleanId, cleanFolderName);
     emitDeckChanged('folder-renamed');
     return folder;
   });
@@ -1719,7 +1823,12 @@ function registerIpcHandlers(): void {
     return project;
   });
   ipcMain.handle('organize:renameProject', (_event, id: string, name: string) => {
-    organizeStore?.renameProject(id, name);
+    if (!organizeStore) {
+      throw new Error('Storage is not ready.');
+    }
+    const cleanId = requireNonEmptyString(id, 'Project ID');
+    const cleanProjectName = requireNonEmptyString(name, 'Project name');
+    organizeStore.renameProject(cleanId, cleanProjectName);
     emitDeckChanged('project-renamed');
   });
   ipcMain.handle('organize:setProjectCollapsed', (_event, id: string, collapsed: boolean) => {
@@ -2910,6 +3019,184 @@ function registerIpcHandlers(): void {
     const validScope = scope && VALID_USAGE_SCOPES.has(scope) ? scope : 'all';
     usageTracker.reset(validScope);
     return { ok: true };
+  });
+
+  // Gateway-backed multi-account Group Chat
+  const validateGroupMemberInput = (raw: unknown, idx: number): GroupMemberInput => {
+    const obj = requirePlainObject(raw, `Member #${idx + 1}`);
+    const id = optionalString(obj.id, `Member #${idx + 1} ID`);
+    const kind = requireOneOf(obj.kind, GROUP_MEMBER_KINDS, `Member #${idx + 1} kind`);
+    const alias = requireNonEmptyString(obj.alias, `Member #${idx + 1} alias`);
+    const role = optionalString(obj.role, `Member #${idx + 1} role`);
+    const accountId = optionalNullableString(obj.accountId, `Member #${idx + 1} accountId`);
+    const providerId = optionalNullableString(obj.providerId, `Member #${idx + 1} providerId`);
+    const modelOverride = optionalNullableString(
+      obj.modelOverride,
+      `Member #${idx + 1} modelOverride`
+    );
+    const cliIdRaw = optionalNullableString(obj.cliId, `Member #${idx + 1} cliId`);
+    const cliId =
+      kind === 'cli'
+        ? requireOneOf(cliIdRaw, ALLOWED_CLI_IDS, `Member #${idx + 1} cliId`)
+        : null;
+    return {
+      ...(id ? { id } : {}),
+      kind,
+      alias,
+      ...(role !== undefined ? { role } : {}),
+      accountId: kind === 'muse' ? requireNonEmptyString(accountId, `Member #${idx + 1} accountId`) : null,
+      providerId:
+        kind === 'openai' ? requireNonEmptyString(providerId, `Member #${idx + 1} providerId`) : null,
+      modelOverride: kind === 'openai' ? (modelOverride ?? null) : null,
+      cliId
+    };
+  };
+
+  ipcMain.handle('groupChat:templates', () =>
+    groupChatEngine
+      ? groupChatEngine.templates()
+      : GROUP_SCENARIO_TEMPLATES.map((t) => ({ ...t, roles: [...t.roles] }))
+  );
+  ipcMain.handle('groupChat:listCandidates', () => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    return groupChatEngine.listCandidates();
+  });
+  ipcMain.handle('groupChat:list', () => groupChatEngine?.list() ?? []);
+  ipcMain.handle('groupChat:get', (_event, id: string) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const cleanId = requireNonEmptyString(id, 'Group ID');
+    return groupChatEngine.get(cleanId);
+  });
+  ipcMain.handle('groupChat:create', (_event, rawInput: unknown) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Group input');
+    const name = requireNonEmptyString(obj.name, 'Group name');
+    const mode = requireOneOf(obj.mode, GROUP_WORKFLOW_MODES, 'Workflow mode');
+    if (!Array.isArray(obj.members)) {
+      throw new GroupChatError('Group members must be an array.', 'validation');
+    }
+    const members = obj.members.map((m, i) => validateGroupMemberInput(m, i));
+    const templateId = optionalNullableString(obj.templateId, 'Template ID');
+    const sharedContext = optionalString(obj.sharedContext, 'Shared context');
+    let maxRelayHops: number | undefined;
+    if (obj.maxRelayHops !== undefined) {
+      if (typeof obj.maxRelayHops !== 'number' || !Number.isFinite(obj.maxRelayHops)) {
+        throw new GroupChatError('maxRelayHops must be a finite number.', 'validation');
+      }
+      maxRelayHops = obj.maxRelayHops;
+    }
+    const input: GroupChatCreateInput = {
+      name,
+      mode,
+      members,
+      ...(templateId !== undefined ? { templateId } : {}),
+      ...(sharedContext !== undefined ? { sharedContext } : {}),
+      ...(maxRelayHops !== undefined ? { maxRelayHops } : {})
+    };
+    return groupChatEngine.create(input);
+  });
+  ipcMain.handle('groupChat:update', (_event, id: string, rawPatch: unknown) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const cleanId = requireNonEmptyString(id, 'Group ID');
+    const obj = requirePlainObject(rawPatch, 'Group update patch');
+    const patch: GroupChatUpdatePatch = {};
+    if (obj.name !== undefined) {
+      patch.name = requireNonEmptyString(obj.name, 'Group name');
+    }
+    if (obj.mode !== undefined) {
+      patch.mode = requireOneOf(obj.mode, GROUP_WORKFLOW_MODES, 'Workflow mode');
+    }
+    if (obj.members !== undefined) {
+      if (!Array.isArray(obj.members)) {
+        throw new GroupChatError('Group members must be an array.', 'validation');
+      }
+      patch.members = obj.members.map((m, i) => validateGroupMemberInput(m, i));
+    }
+    if (obj.templateId !== undefined) {
+      patch.templateId = optionalNullableString(obj.templateId, 'Template ID') ?? null;
+    }
+    if (obj.sharedContext !== undefined) {
+      patch.sharedContext = requireString(obj.sharedContext, 'Shared context');
+    }
+    if (obj.maxRelayHops !== undefined) {
+      if (typeof obj.maxRelayHops !== 'number' || !Number.isFinite(obj.maxRelayHops)) {
+        throw new GroupChatError('maxRelayHops must be a finite number.', 'validation');
+      }
+      patch.maxRelayHops = obj.maxRelayHops;
+    }
+    return groupChatEngine.update(cleanId, patch);
+  });
+  ipcMain.handle('groupChat:delete', (_event, id: string) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const cleanId = requireNonEmptyString(id, 'Group ID');
+    return groupChatEngine.delete(cleanId);
+  });
+  ipcMain.handle('groupChat:send', (_event, rawInput: unknown) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Group send input');
+    const groupId = requireNonEmptyString(obj.groupId, 'Group ID');
+    const text = requireNonEmptyString(obj.text, 'Message text');
+    let mentions: string[] | undefined;
+    if (obj.mentions !== undefined) {
+      if (!Array.isArray(obj.mentions)) {
+        throw new GroupChatError('mentions must be an array.', 'validation');
+      }
+      mentions = obj.mentions.map((m, i) => requireNonEmptyString(m, `Mention #${i + 1}`));
+    }
+    const quoteMessageId = optionalNullableString(obj.quoteMessageId, 'Quote message ID');
+    const clientRequestId = optionalString(obj.clientRequestId, 'Client request ID');
+    const input: GroupChatSendInput = {
+      groupId,
+      text,
+      ...(mentions !== undefined ? { mentions } : {}),
+      ...(quoteMessageId !== undefined ? { quoteMessageId } : {}),
+      ...(clientRequestId !== undefined ? { clientRequestId } : {})
+    };
+    return groupChatEngine.send(input);
+  });
+  ipcMain.handle('groupChat:cancel', (_event, groupId: string) => {
+    if (!groupChatEngine) {
+      return false;
+    }
+    const cleanId = requireNonEmptyString(groupId, 'Group ID');
+    return groupChatEngine.cancel(cleanId);
+  });
+  ipcMain.handle('groupChat:savePng', async (_event, rawInput: unknown) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Save PNG input');
+    const groupId = requireNonEmptyString(obj.groupId, 'Group ID');
+    const dataUrl = requireNonEmptyString(obj.dataUrl, 'PNG data URL');
+    const pngBytes = parseAndValidatePngDataUrl(dataUrl);
+    const group = groupChatEngine.get(groupId);
+    const safeSlug = (group?.name || groupId)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'group-chat';
+    const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+      title: 'Export Group Chat Card',
+      defaultPath: `${safeSlug}-${new Date().toISOString().slice(0, 10)}.png`,
+      filters: [{ name: 'PNG Image', extensions: ['png'] }]
+    });
+    if (res.canceled || !res.filePath) {
+      return { canceled: true };
+    }
+    fs.writeFileSync(res.filePath, pngBytes);
+    return { canceled: false, filePath: res.filePath, bytes: pngBytes.length };
   });
 
   // Encrypted backup export / import

@@ -1,0 +1,655 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { ShimDocument } from './_dom_shim.mjs';
+
+const INDEX_HTML = fs.readFileSync(path.resolve('frontend/index.html'), 'utf8');
+const BODY_MATCH = INDEX_HTML.match(/<body>([\s\S]*)<\/body>/i);
+const BODY_HTML = BODY_MATCH ? BODY_MATCH[1] : '';
+
+function installMockCanvas(doc, drawnTexts = []) {
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tagName) => {
+    const el = origCreate(tagName);
+    if (String(tagName).toLowerCase() === 'canvas') {
+      el.width = 760;
+      el.height = 400;
+      el.getContext = (kind) => {
+        if (kind !== '2d') return null;
+        return {
+          font: '',
+          fillStyle: '',
+          strokeStyle: '',
+          lineWidth: 1,
+          scale() {},
+          fillRect() {},
+          beginPath() {},
+          moveTo() {},
+          arcTo() {},
+          closePath() {},
+          fill() {},
+          stroke() {},
+          measureText(str) {
+            return { width: String(str || '').length * 7 };
+          },
+          fillText(text) {
+            drawnTexts.push(String(text || ''));
+          }
+        };
+      };
+      el.toDataURL = (mime) =>
+        mime === 'image/png' ? 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' : '';
+    }
+    return el;
+  };
+}
+
+function setupGroupChatEnv(overrides = {}) {
+  const doc = new ShimDocument();
+  doc.body.innerHTML = BODY_HTML;
+  const drawnTexts = [];
+  installMockCanvas(doc, drawnTexts);
+
+  const calls = {
+    overlay: [],
+    create: [],
+    update: [],
+    delete: [],
+    send: [],
+    cancel: [],
+    savePng: [],
+    pickChatAttachment: 0,
+    createChatJob: [],
+    conversationView: []
+  };
+
+  const templates = overrides.templates || [
+    {
+      id: 'code_review',
+      name: 'Code Review Squad',
+      badge: 'Commander',
+      description: 'Lead architect dispatches security and performance reviewers.',
+      mode: 'commander',
+      roles: ['Lead architect', 'Security auditor', 'Performance reviewer'],
+      sharedContext: 'Focus on reproducible evidence.'
+    },
+    {
+      id: 'product_debate',
+      name: 'Product Debate Room',
+      badge: 'Debate',
+      description: 'PM frames goals while engineering challenges scope.',
+      mode: 'parallel',
+      roles: ['PM', 'Engineering lead'],
+      sharedContext: 'Quantify trade-offs.'
+    },
+    {
+      id: 'paper_reading',
+      name: 'Paper Deep-Dive',
+      badge: 'Research',
+      description: 'Lead summarizes while critic checks baselines.',
+      mode: 'review',
+      roles: ['Lead', 'Critic'],
+      sharedContext: 'Separate claims from evidence.'
+    },
+    {
+      id: 'content_studio',
+      name: 'Global Content Studio',
+      badge: 'Relay',
+      description: 'Draft and refine copy across relay hops.',
+      mode: 'a2a_relay',
+      roles: ['Editor', 'Writer'],
+      sharedContext: 'Keep copy concise.'
+    }
+  ];
+
+  const candidates = overrides.candidates || {
+    muse: [
+      { accountId: 'acc-1', name: 'Noah', ready: true, reason: null },
+      { accountId: 'acc-2', name: 'Noctis', ready: false, reason: 'Route blocked' }
+    ],
+    providers: [{ providerId: 'prov-1', name: 'OpenRouter', model: 'anthropic/claude-sonnet-5.6' }],
+    clis: [
+      { id: 'claude', label: 'Claude CLI', available: true },
+      { id: 'codex', label: 'Codex CLI', available: false }
+    ]
+  };
+
+  const groupsStore = new Map();
+  for (const g of overrides.groups || []) {
+    groupsStore.set(g.id, structuredClone(g));
+  }
+
+  let studioSnapshot = overrides.studioSnapshot || {
+    jobs: [],
+    batches: [],
+    chains: [],
+    counts: { unfinished: 0, review: 0, failedUnseen: 0, running: 0, assets: 0 },
+    diskState: 'ok',
+    rev: 1
+  };
+
+  const conversationsStore = new Map(Object.entries(overrides.conversations || {}));
+  const changeListeners = new Set();
+
+  const bridge = {
+    getAppStatus: async () => ({
+      version: '0.1.0-dev.0',
+      platform: 'win32',
+      dataDir: 'C:\\temp\\.rjmusmul',
+      dbSchemaVersion: 4,
+      dbMode: 'WAL',
+      vault: { level: 'os', backend: 'dpapi', unreadable: 0, entryCount: 0 },
+      routeLabel: 'VPN: SG',
+      routePhase: 'connected',
+      activeViews: 0,
+      maxViews: 8
+    }),
+    setOverlayOpen: async (open) => {
+      calls.overlay.push(Boolean(open));
+      return Boolean(open);
+    },
+    setRoute: async (route) => route,
+    windowControls: {
+      minimize: async () => {},
+      maximizeOrRestore: async () => false,
+      close: async () => {}
+    },
+    openExternal: async () => true,
+    on: () => () => {},
+    deck: {
+      getSnapshot: async () => ({
+        accounts: [
+          { id: 'acc-1', alias: 'Noah', routeOpen: true, sleeping: false },
+          { id: 'acc-2', alias: 'Noctis', routeOpen: false, sleeping: false }
+        ],
+        activeAccountId: null,
+        folders: [],
+        projects: [],
+        profiles: [],
+        routeGlobal: { phase: 'connected', label: 'VPN: SG' }
+      })
+    },
+    workforce: {
+      listEmployees: async () => []
+    },
+    api: {
+      getStatus: async () => null
+    },
+    studio: {
+      getSnapshot: async () => studioSnapshot,
+      pickChatAttachment: async () => {
+        calls.pickChatAttachment += 1;
+        return {
+          id: `ref-${calls.pickChatAttachment}`,
+          filename: 'spec.md',
+          mime: 'text/markdown',
+          bytes: 2048,
+          kind: 'document'
+        };
+      },
+      createChatJob: async (input) => {
+        calls.createChatJob.push(input);
+        const jobId = `job-chat-${calls.createChatJob.length}`;
+        const convId = input.conversationId || 'conv-direct-1';
+        const job = {
+          id: jobId,
+          kind: 'chat',
+          prompt: input.prompt,
+          accountId: input.accountPref === 'auto' ? 'acc-1' : input.accountPref,
+          conversationId: convId,
+          state: 'completed',
+          resultText: 'Direct reply with **markdown**.',
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        };
+        studioSnapshot = {
+          ...studioSnapshot,
+          jobs: [job, ...studioSnapshot.jobs],
+          rev: studioSnapshot.rev + 1
+        };
+        const prevConv = conversationsStore.get(convId) || {
+          conversationId: convId,
+          accountId: job.accountId,
+          accountAlias: 'Noah',
+          busy: false,
+          turns: []
+        };
+        conversationsStore.set(convId, {
+          ...prevConv,
+          turns: [...prevConv.turns, { job, assets: [] }]
+        });
+        return jobId;
+      },
+      conversationView: async (convId) => {
+        calls.conversationView.push(convId);
+        return conversationsStore.get(convId) || null;
+      },
+      cancelJob: async () => ({}),
+      retryJob: async () => ({})
+    },
+    groupChat: {
+      templates: async () => templates,
+      listCandidates: async () => candidates,
+      list: async () =>
+        Array.from(groupsStore.values()).map(({ messages, ...summary }) => ({
+          ...summary,
+          messageCount: Array.isArray(messages) ? messages.length : summary.messageCount || 0
+        })),
+      get: async (id) => (groupsStore.has(id) ? structuredClone(groupsStore.get(id)) : null),
+      create: async (input) => {
+        calls.create.push(input);
+        const id = `grp-${groupsStore.size + 1}`;
+        const now = Date.now();
+        const detail = {
+          id,
+          name: input.name,
+          mode: input.mode,
+          templateId: input.templateId || null,
+          sharedContext: input.sharedContext || '',
+          maxRelayHops: input.maxRelayHops || 3,
+          members: input.members.map((m, idx) => ({
+            id: m.id || `mem-${idx + 1}`,
+            groupId: id,
+            sortOrder: idx,
+            kind: m.kind,
+            alias: m.alias,
+            role: m.role || '',
+            accountId: m.accountId || null,
+            providerId: m.providerId || null,
+            modelOverride: m.modelOverride || null,
+            cliId: m.cliId || null,
+            conversationId: null,
+            createdAt: now,
+            updatedAt: now
+          })),
+          messageCount: 0,
+          lastMessageAt: null,
+          activeRunId: null,
+          running: false,
+          createdAt: now,
+          updatedAt: now,
+          messages: []
+        };
+        groupsStore.set(id, detail);
+        return structuredClone(detail);
+      },
+      update: async (id, patch) => {
+        calls.update.push({ id, patch });
+        const cur = groupsStore.get(id);
+        const next = { ...cur, ...patch, updatedAt: Date.now() };
+        groupsStore.set(id, next);
+        return structuredClone(next);
+      },
+      delete: async (id) => {
+        calls.delete.push(id);
+        return groupsStore.delete(id);
+      },
+      send: async (input) => {
+        calls.send.push(input);
+        const g = groupsStore.get(input.groupId);
+        if (g) {
+          g.running = true;
+          g.activeRunId = 'run-1';
+          g.messages.push({
+            id: `msg-u-${g.messages.length + 1}`,
+            groupId: g.id,
+            seq: g.messages.length + 1,
+            runId: 'run-1',
+            role: 'user',
+            memberId: null,
+            senderKind: null,
+            senderAlias: 'User',
+            content: input.text,
+            status: 'done',
+            errorMessage: null,
+            quoteMessageId: input.quoteMessageId || null,
+            stage: null,
+            hop: 0,
+            createdAt: Date.now(),
+            updatedAt: Date.now()
+          });
+          g.messageCount = g.messages.length;
+        }
+        return { runId: 'run-1' };
+      },
+      cancel: async (groupId) => {
+        calls.cancel.push(groupId);
+        const g = groupsStore.get(groupId);
+        if (g) {
+          g.running = false;
+          g.activeRunId = null;
+        }
+        return true;
+      },
+      savePng: async (input) => {
+        calls.savePng.push(input);
+        return { canceled: false, filePath: 'C:\\temp\\group.png', bytes: 1234 };
+      },
+      onChanged: (cb) => {
+        changeListeners.add(cb);
+        return () => changeListeners.delete(cb);
+      }
+    }
+  };
+
+  globalThis.document = doc;
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    rjMusmul: bridge
+  };
+  globalThis.rjMusmul = bridge;
+  return { doc, calls, drawnTexts, groupsStore, changeListeners };
+}
+
+test('mermaid_lite renders flowchart, sequence, state, pie SVGs and escapes XSS safely', async () => {
+  const { renderMermaidToSvg } = await import('../../frontend/services/mermaid_lite.js');
+
+  const xssFlow = renderMermaidToSvg(
+    'flowchart TD\nA["<script>alert(1)</script>"] -->|"<img onerror=alert(2)>"| B[javascript:alert(3)]',
+    true
+  );
+  assert.equal(xssFlow.ok, true);
+  assert.equal(xssFlow.kind, 'flowchart');
+  assert.ok(xssFlow.svg.startsWith('<svg '));
+  assert.equal(/<script\b/i.test(xssFlow.svg), false);
+  assert.equal(/<foreignObject\b/i.test(xssFlow.svg), false);
+  assert.equal(/<[^>]*\bon[a-z]+\s*=/i.test(xssFlow.svg), false);
+  assert.equal(/<[^>]*\b(?:href|xlink:href)\s*=\s*["']?\s*javascript:/i.test(xssFlow.svg), false);
+  assert.ok(xssFlow.svg.includes('&lt;script&gt;alert(1)'));
+  assert.ok(xssFlow.svg.includes('&lt;img onerror=alert(2)&gt;'));
+
+  const seq = renderMermaidToSvg('sequenceDiagram\nAlice->>Bob: Hello <world>', true);
+  assert.equal(seq.ok, true);
+  assert.equal(seq.kind, 'sequenceDiagram');
+  assert.ok(seq.svg.includes('Hello &lt;world&gt;'));
+
+  const state = renderMermaidToSvg('stateDiagram-v2\n[*] --> Active : boot\nActive --> [*]', true);
+  assert.equal(state.ok, true);
+  assert.equal(state.kind, 'stateDiagram');
+
+  const pie = renderMermaidToSvg('pie title Traffic\n"Muse" : 70\n"BYOK" : 30', true);
+  assert.equal(pie.ok, true);
+  assert.equal(pie.kind, 'pie');
+  assert.ok(pie.svg.includes('Muse (70%)'));
+
+  const unsupported = renderMermaidToSvg('gantt\ntitle Unsupported', true);
+  assert.equal(unsupported.ok, false);
+  assert.ok(unsupported.error.includes('Unsupported Mermaid diagram type'));
+});
+
+test('markdown_lite renders safe DOM, rejects javascript: links and raw HTML XSS, and redacts secrets', async () => {
+  const { doc } = setupGroupChatEnv();
+  const { redactSensitiveText, renderMarkdownInto } = await import(
+    '../../frontend/services/markdown_lite.js'
+  );
+
+  const host = doc.createElement('div');
+  doc.body.appendChild(host);
+
+  const md = [
+    '# Plan Overview',
+    'Hello **team** with `inline_code` and [Safe Docs](https://example.com/docs) plus [Bad](javascript:alert(1)).',
+    '<script>window.pwned=1</script><img src=x onerror="alert(2)">',
+    '> Quoted insight',
+    '- First item',
+    '1. Step one',
+    '```mermaid',
+    'flowchart LR',
+    'A[Start] --> B[Finish]',
+    '```'
+  ].join('\n');
+
+  renderMarkdownInto(host, md, { dark: true });
+
+  assert.equal(host.querySelectorAll('script').length, 0);
+  assert.equal(host.querySelectorAll('img').length, 0);
+  assert.equal(host.querySelectorAll('a').length, 1);
+  assert.equal(host.querySelector('a').getAttribute('href'), 'https://example.com/docs');
+  assert.ok(host.textContent.includes('<script>window.pwned=1</script>'));
+  assert.ok(host.textContent.includes('Bad (javascript:alert(1))'));
+  assert.ok(host.querySelector('strong')?.textContent === 'team');
+  assert.ok(host.querySelector('code')?.textContent === 'inline_code');
+  assert.ok(host.querySelector('blockquote')?.textContent.includes('Quoted insight'));
+  assert.ok(host.querySelector('.gc-md-mermaid-svg svg'));
+
+  const rawSecrets =
+    'Contact alice.smith@gmail.com with Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig123456789, key sk-proj-1234567890abcdef1234 and rjmm_secretkey1234567890, PrivateKey = ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890=';
+  const redacted = redactSensitiveText(rawSecrets);
+  assert.equal(redacted.includes('alice.smith@gmail.com'), false);
+  assert.ok(redacted.includes('a***@gmail.com'));
+  assert.equal(redacted.includes('1234567890abcdef1234'), false);
+  assert.equal(redacted.includes('rjmm_secretkey1234567890'), false);
+  assert.equal(redacted.includes('ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890='), false);
+});
+
+test('groupchat.js creates a group via modal, promotes Commander, quote-replies, sends, cancels, and exports redacted PNG', async () => {
+  const { doc, calls, drawnTexts } = setupGroupChatEnv({
+    groups: [
+      {
+        id: 'grp-existing',
+        name: 'Audit Room alice@corp.com',
+        mode: 'commander',
+        templateId: 'code_review',
+        sharedContext: '',
+        maxRelayHops: 4,
+        members: [
+          { id: 'm1', groupId: 'grp-existing', sortOrder: 0, kind: 'muse', alias: 'Noah', role: 'Lead', accountId: 'acc-1' },
+          { id: 'm2', groupId: 'grp-existing', sortOrder: 1, kind: 'openai', alias: 'OpenRouter', role: 'Audit', providerId: 'prov-1' }
+        ],
+        messageCount: 1,
+        running: false,
+        messages: [
+          {
+            id: 'msg-1',
+            groupId: 'grp-existing',
+            seq: 1,
+            runId: 'run-0',
+            role: 'assistant',
+            memberId: 'm1',
+            senderKind: 'muse',
+            senderAlias: 'Noah',
+            content: 'Found key sk-proj-999999999999999999 and email bob@example.com.',
+            status: 'done',
+            errorMessage: null,
+            quoteMessageId: null,
+            stage: 'Synthesis',
+            hop: 1,
+            createdAt: Date.now(),
+            updatedAt: Date.now()
+          }
+        ]
+      }
+    ]
+  });
+
+  const { setState } = await import('../../frontend/state.js');
+  setState({
+    groupChatTab: 'groups',
+    groupChatGroups: [],
+    groupChatSelectedId: null,
+    groupChatDetail: null,
+    overlayCount: 0
+  });
+
+  const { renderGroupChatPage } = await import('../../frontend/pages/groupchat.js');
+  const stage = doc.getElementById('pageStage');
+  const cleanup = renderGroupChatPage(stage);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Existing group loaded with stage/hop pills and readiness pill
+  assert.equal(doc.getElementById('gcStageTitle').textContent, 'Audit Room alice@corp.com');
+  assert.equal(doc.getElementById('gcStageReadyText').textContent, 'Auto (2/2 ready)');
+  assert.ok(doc.getElementById('gcMessagesList').textContent.includes('Synthesis'));
+  assert.ok(doc.getElementById('gcMessagesList').textContent.includes('Hop 1'));
+
+  // Quote-reply + @mention + send + cancel
+  doc.querySelector('[data-quote-id="msg-1"]').click();
+  assert.equal(doc.getElementById('gcQuoteChip').hidden, false);
+  doc.querySelector('[data-mention-alias="OpenRouter"]').click();
+  const composer = doc.getElementById('gcComposerInput');
+  composer.value = `${composer.value}check race condition`;
+  doc.getElementById('gcSendBtn').click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].groupId, 'grp-existing');
+  assert.equal(calls.send[0].quoteMessageId, 'msg-1');
+  assert.deepEqual(calls.send[0].mentions, ['m2']);
+
+  // Verify hop=0 user messages never emit a spurious Hop 0 badge
+  assert.equal(doc.getElementById('gcMessagesList').textContent.includes('Hop 0'), false);
+
+  // Cancel button appears while running and invokes groupChat.cancel
+  assert.equal(doc.getElementById('gcCancelBtn').hidden, false);
+  doc.getElementById('gcCancelBtn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(calls.cancel, ['grp-existing']);
+
+  // Export PNG applies redactSensitiveText and calls groupChat.savePng
+  doc.getElementById('gcExportPngBtn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.savePng.length, 1);
+  assert.equal(calls.savePng[0].groupId, 'grp-existing');
+  assert.ok(calls.savePng[0].dataUrl.startsWith('data:image/png;base64,'));
+  const allDrawn = drawnTexts.join('\n');
+  assert.equal(allDrawn.includes('sk-proj-999999999999999999'), false);
+  assert.equal(allDrawn.includes('bob@example.com'), false);
+  assert.ok(allDrawn.includes('b***@example.com'));
+
+  // Open Create Group modal (triggers overlay guard), choose template, add 2 members, promote #2 to Commander, switch to A2A Relay (shows Max Hops), submit
+  doc.getElementById('gcNewGroupBtn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calls.overlay.includes(true), 'Create Group modal must notify setOverlayOpen(true)');
+
+  const tplBtn = doc.querySelector('[data-template-id="content_studio"]');
+  assert.ok(tplBtn);
+  tplBtn.click();
+  assert.equal(doc.getElementById('gcModalHopsGroup').hidden, false, 'Max Hops visible in A2A Relay mode');
+
+  const candSel = doc.getElementById('gcModalCandidateSelect');
+  candSel.value = 'muse:acc-1';
+  doc.getElementById('gcModalAddMemberBtn').click();
+  candSel.value = 'cli:claude';
+  doc.getElementById('gcModalAddMemberBtn').click();
+
+  // Promote second member (Claude CLI) to Commander (index 0)
+  const memberRows = doc.querySelectorAll('.gc-modal-member-row');
+  assert.equal(memberRows.length, 2);
+  memberRows[1].querySelector('[data-member-action="promote"]').click();
+
+  doc.querySelector('[data-action="submit"]').click();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.create[0].mode, 'a2a_relay');
+  assert.equal(calls.create[0].members[0].kind, 'cli');
+  assert.equal(calls.create[0].members[0].cliId, 'claude');
+  assert.equal(calls.create[0].members[1].kind, 'muse');
+  assert.equal(calls.create[0].members[1].accountId, 'acc-1');
+
+  cleanup();
+});
+
+test('groupchat.js Direct Chat tab supports pickChatAttachment, createChatJob, conversationView, and 0-ready alert', async () => {
+  const { doc, calls } = setupGroupChatEnv({
+    candidates: {
+      muse: [{ accountId: 'acc-2', name: 'Noctis', ready: false, reason: 'Route blocked' }],
+      providers: [],
+      clis: []
+    },
+    conversations: {
+      'conv-existing': {
+        conversationId: 'conv-existing',
+        accountId: 'acc-1',
+        accountAlias: 'Noah',
+        busy: false,
+        turns: [
+          {
+            job: {
+              id: 'job-0',
+              kind: 'chat',
+              prompt: 'Summarize changelog',
+              accountId: 'acc-1',
+              conversationId: 'conv-existing',
+              state: 'completed',
+              resultText: 'All **checks** passed.',
+              createdAt: Date.now()
+            },
+            assets: []
+          }
+        ]
+      }
+    },
+    studioSnapshot: {
+      jobs: [
+        {
+          id: 'job-0',
+          kind: 'chat',
+          prompt: 'Summarize changelog',
+          accountId: 'acc-1',
+          conversationId: 'conv-existing',
+          state: 'completed',
+          resultText: 'All **checks** passed.',
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        }
+      ],
+      batches: [],
+      chains: [],
+      counts: { unfinished: 0, review: 0, failedUnseen: 0, running: 0, assets: 0 },
+      diskState: 'ok',
+      rev: 1
+    }
+  });
+
+  const { setState } = await import('../../frontend/state.js');
+  setState({
+    groupChatTab: 'groups',
+    directChatAccountPref: 'auto',
+    directChatConversationId: null,
+    directChatConversation: null,
+    directChatAttachments: []
+  });
+
+  const { renderGroupChatPage } = await import('../../frontend/pages/groupchat.js');
+  const stage = doc.getElementById('pageStage');
+  const cleanup = renderGroupChatPage(stage);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Switch to Direct Chat tab
+  doc.querySelector('[data-gc-tab="direct"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 0-ready Muse accounts shows .studio-inline-alert and Auto (0 ready)
+  assert.equal(doc.getElementById('dcReadinessAlert').hidden, false);
+  assert.ok(doc.getElementById('dcAccountSelect').options[0].textContent.includes('Auto (0 ready)'));
+
+  // Select existing conversation -> calls studio.conversationView
+  doc.querySelector('[data-conversation-id="conv-existing"]').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(calls.conversationView, ['conv-existing']);
+  assert.ok(doc.getElementById('dcMessagesList').textContent.includes('All checks passed.'));
+
+  // Pick attachment -> adds chip -> send via Ctrl+Enter -> calls studio.createChatJob with referenceIds & conversationId
+  doc.getElementById('dcAttachBtn').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls.pickChatAttachment, 1);
+  assert.equal(doc.getElementById('dcAttachList').hidden, false);
+  assert.ok(doc.getElementById('dcAttachList').textContent.includes('spec.md'));
+
+  const dcInput = doc.getElementById('dcComposerInput');
+  dcInput.value = 'Review the attached spec';
+  dcInput.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(calls.createChatJob.length, 1);
+  assert.equal(calls.createChatJob[0].prompt, 'Review the attached spec');
+  assert.deepEqual(calls.createChatJob[0].referenceIds, ['ref-1']);
+  assert.equal(calls.createChatJob[0].conversationId, 'conv-existing');
+
+  cleanup();
+});

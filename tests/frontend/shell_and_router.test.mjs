@@ -46,7 +46,7 @@ function setupDom() {
   return { doc, overlayEvents };
 }
 
-test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+connect+settings), and HUD stays minimal', () => {
+test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+connect+groupchat+settings), and HUD stays minimal', () => {
   const { doc } = setupDom();
   const brand = doc.getElementById('appTitleBrand');
   assert.ok(brand);
@@ -54,10 +54,17 @@ test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+connec
 
   const navBtns = doc.querySelectorAll('.nav-btn[data-route]');
   const navRoutes = navBtns.map((el) => el.getAttribute('data-route'));
-  assert.deepEqual(navRoutes, ['deck', 'workforce', 'studio', 'connect', 'settings']);
+  assert.deepEqual(navRoutes, ['deck', 'workforce', 'studio', 'connect', 'groupchat', 'settings']);
   assert.deepEqual(
     navBtns.map((el) => el.getAttribute('data-tooltip')),
-    ['Deck (Alt+1)', 'Workforce (Alt+2)', 'Studio (Alt+3)', 'Connect (Alt+4)', 'Settings (Ctrl+,)']
+    [
+      'Deck (Alt+1)',
+      'Workforce (Alt+2)',
+      'Studio (Alt+3)',
+      'Connect (Alt+4)',
+      'Group Chat (Alt+6)',
+      'Settings (Ctrl+,)'
+    ]
   );
   for (const btn of navBtns) {
     assert.equal(btn.hasAttribute('title'), false, 'Rail nav buttons must use data-tooltip instead of native title');
@@ -234,6 +241,21 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
   navigateTo('connect');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Connect');
   assert.equal(overlayEvents[overlayEvents.length - 1], true);
+
+  navigateTo('groupchat');
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Group Chat');
+  assert.equal(overlayEvents[overlayEvents.length - 1], true);
+
+  // Alt+6 switches directly to Group Chat while Alt+5 stays Settings
+  navigateTo('deck');
+  doc.dispatchEvent({ type: 'keydown', key: '6', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, preventDefault() {} });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Group Chat');
+  assert.equal(getState().route, 'groupchat');
+  assert.equal(overlayEvents[overlayEvents.length - 1], true);
+
+  doc.dispatchEvent({ type: 'keydown', key: '5', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, preventDefault() {} });
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');
+  assert.equal(getState().route, 'settings');
 
   navigateTo('settings');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');

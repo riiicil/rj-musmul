@@ -29,7 +29,8 @@ const ALLOWED_PUSH_CHANNELS = new Set([
   'rjmm:studioChanged',
   'rjmm:apiChanged',
   'rjmm:museCodeChanged',
-  'rjmm:usageChanged'
+  'rjmm:usageChanged',
+  'rjmm:groupChatChanged'
 ]);
 
 contextBridge.exposeInMainWorld('rjMusmul', {
@@ -249,6 +250,30 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     exportCsv: (range?: string) => ipcRenderer.invoke('usage:exportCsv', range),
     exportJson: (range?: string) => ipcRenderer.invoke('usage:exportJson', range),
     reset: (scope?: string) => ipcRenderer.invoke('usage:reset', scope)
+  },
+  groupChat: {
+    templates: () => ipcRenderer.invoke('groupChat:templates'),
+    listCandidates: () => ipcRenderer.invoke('groupChat:listCandidates'),
+    list: () => ipcRenderer.invoke('groupChat:list'),
+    get: (id: string) => ipcRenderer.invoke('groupChat:get', id),
+    create: (input: unknown) => ipcRenderer.invoke('groupChat:create', input),
+    update: (id: string, patch: unknown) => ipcRenderer.invoke('groupChat:update', id, patch),
+    delete: (id: string) => ipcRenderer.invoke('groupChat:delete', id),
+    send: (input: unknown) => ipcRenderer.invoke('groupChat:send', input),
+    cancel: (groupId: string) => ipcRenderer.invoke('groupChat:cancel', groupId),
+    savePng: (input: unknown) => ipcRenderer.invoke('groupChat:savePng', input),
+    onChanged: (listener: (payload: unknown) => void) => {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
+      const wrapped = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on('rjmm:groupChatChanged', wrapped);
+      return () => {
+        ipcRenderer.removeListener('rjmm:groupChatChanged', wrapped);
+      };
+    }
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),

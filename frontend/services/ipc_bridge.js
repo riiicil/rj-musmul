@@ -479,6 +479,41 @@ export const usageApi = {
   reset: (scope) => requireBridgeFn(getBridge()?.usage?.reset)(scope)
 };
 
+export const groupChatApi = {
+  templates: async () =>
+    getBridge()?.groupChat?.templates ? getBridge().groupChat.templates() : [],
+  listCandidates: async () =>
+    getBridge()?.groupChat?.listCandidates
+      ? getBridge().groupChat.listCandidates()
+      : { muse: [], providers: [], clis: [] },
+  list: async () => (getBridge()?.groupChat?.list ? getBridge().groupChat.list() : []),
+  get: async (id) => (getBridge()?.groupChat?.get ? getBridge().groupChat.get(id) : null),
+  create: (input) => requireBridgeFn(getBridge()?.groupChat?.create)(input),
+  update: (id, patch) => requireBridgeFn(getBridge()?.groupChat?.update)(id, patch),
+  delete: (id) => requireBridgeFn(getBridge()?.groupChat?.delete)(id),
+  send: (input) => requireBridgeFn(getBridge()?.groupChat?.send)(input),
+  cancel: (groupId) => requireBridgeFn(getBridge()?.groupChat?.cancel)(groupId),
+  savePng: (input) => requireBridgeFn(getBridge()?.groupChat?.savePng)(input),
+  onChanged: (cb) => {
+    const bridge = getBridge();
+    if (bridge?.groupChat && typeof bridge.groupChat.onChanged === 'function') {
+      return bridge.groupChat.onChanged(cb);
+    }
+    if (bridge && typeof bridge.on === 'function') {
+      return bridge.on('rjmm:groupChatChanged', cb);
+    }
+    return () => {};
+  }
+};
+
+export async function openExternalUrl(url) {
+  const bridge = getBridge();
+  if (bridge && typeof bridge.openExternal === 'function') {
+    return bridge.openExternal(String(url || ''));
+  }
+  return false;
+}
+
 export function subscribeEvents({
   onRouteStatus,
   onDeckChanged,
@@ -486,33 +521,43 @@ export function subscribeEvents({
   onStudioChanged,
   onApiChanged,
   onMuseCodeChanged,
-  onUsageChanged
+  onUsageChanged,
+  onGroupChatChanged
 } = {}) {
   const bridge = getBridge();
-  if (!bridge || typeof bridge.on !== 'function') {
+  if (!bridge) {
     return () => {};
   }
   const unsubs = [];
-  if (typeof onRouteStatus === 'function') {
-    unsubs.push(bridge.on('rjmm:routeStatus', onRouteStatus));
+  if (typeof bridge.on === 'function') {
+    if (typeof onRouteStatus === 'function') {
+      unsubs.push(bridge.on('rjmm:routeStatus', onRouteStatus));
+    }
+    if (typeof onDeckChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:deckChanged', onDeckChanged));
+    }
+    if (typeof onWorkforceChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:workforceChanged', onWorkforceChanged));
+    }
+    if (typeof onStudioChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:studioChanged', onStudioChanged));
+    }
+    if (typeof onApiChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:apiChanged', onApiChanged));
+    }
+    if (typeof onMuseCodeChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:museCodeChanged', onMuseCodeChanged));
+    }
+    if (typeof onUsageChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:usageChanged', onUsageChanged));
+    }
   }
-  if (typeof onDeckChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:deckChanged', onDeckChanged));
-  }
-  if (typeof onWorkforceChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:workforceChanged', onWorkforceChanged));
-  }
-  if (typeof onStudioChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:studioChanged', onStudioChanged));
-  }
-  if (typeof onApiChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:apiChanged', onApiChanged));
-  }
-  if (typeof onMuseCodeChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:museCodeChanged', onMuseCodeChanged));
-  }
-  if (typeof onUsageChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:usageChanged', onUsageChanged));
+  if (typeof onGroupChatChanged === 'function') {
+    if (bridge?.groupChat && typeof bridge.groupChat.onChanged === 'function') {
+      unsubs.push(bridge.groupChat.onChanged(onGroupChatChanged));
+    } else if (typeof bridge.on === 'function') {
+      unsubs.push(bridge.on('rjmm:groupChatChanged', onGroupChatChanged));
+    }
   }
   return () => {
     for (const unsub of unsubs) {

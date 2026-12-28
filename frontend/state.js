@@ -44,7 +44,20 @@ const state = {
   connectMuseCodePresets: [],
   connectMuseCodeProviders: [],
   connectUsageRange: '7d',
-  connectUsageSummary: null
+  connectUsageSummary: null,
+  groupChatTab: 'groups',
+  groupChatGroups: [],
+  groupChatSelectedId: null,
+  groupChatDetail: null,
+  groupChatTemplates: [],
+  groupChatCandidates: { muse: [], providers: [], clis: [] },
+  groupChatSearch: '',
+  groupChatPage: 1,
+  groupChatPageSize: 25,
+  directChatAccountPref: 'auto',
+  directChatConversationId: null,
+  directChatConversation: null,
+  directChatAttachments: []
 };
 
 const listeners = new Set();
@@ -60,7 +73,11 @@ const sliceIssuedSeq = {
   connectApiStatus: 0,
   connectApiRequests: 0,
   connectMuseCodeStatus: 0,
-  connectUsageSummary: 0
+  connectUsageSummary: 0,
+  groupChatGroups: 0,
+  groupChatDetail: 0,
+  groupChatCandidates: 0,
+  directChatConversation: 0
 };
 const sliceCommittedSeq = {
   status: 0,
@@ -74,7 +91,11 @@ const sliceCommittedSeq = {
   connectApiStatus: 0,
   connectApiRequests: 0,
   connectMuseCodeStatus: 0,
-  connectUsageSummary: 0
+  connectUsageSummary: 0,
+  groupChatGroups: 0,
+  groupChatDetail: 0,
+  groupChatCandidates: 0,
+  directChatConversation: 0
 };
 
 export function mergeSettingsOverlay(base, patch) {

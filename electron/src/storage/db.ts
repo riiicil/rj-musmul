@@ -17,7 +17,7 @@ export interface SqliteModule {
   DatabaseSync: new (filePath: string, opts?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export const CONNECTION_PRAGMAS =
   'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;';
@@ -553,6 +553,54 @@ CREATE TABLE IF NOT EXISTS usage_hourly(
   PRIMARY KEY(hour_start_ms, kind, entity_key)
 );
 CREATE INDEX IF NOT EXISTS idx_usage_hourly_ts ON usage_hourly(hour_start_ms);
+`,
+  7: `
+CREATE TABLE IF NOT EXISTS group_chats(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'commander' CHECK(mode IN ('parallel', 'commander', 'review', 'a2a_relay')),
+  template_id TEXT,
+  shared_context TEXT NOT NULL DEFAULT '',
+  max_relay_hops INTEGER NOT NULL DEFAULT 3,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_chat_members(
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL REFERENCES group_chats(id) ON DELETE CASCADE,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL CHECK(kind IN ('muse', 'openai', 'cli')),
+  alias TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT '',
+  account_id TEXT,
+  provider_id TEXT,
+  model_override TEXT,
+  cli_id TEXT,
+  conversation_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_chat_members_group ON group_chat_members(group_id, sort_order);
+CREATE TABLE IF NOT EXISTS group_chat_messages(
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL REFERENCES group_chats(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  run_id TEXT,
+  role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
+  member_id TEXT,
+  sender_kind TEXT,
+  sender_alias TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'done' CHECK(status IN ('pending', 'running', 'done', 'error', 'cancelled', 'interrupted')),
+  error_message TEXT,
+  quote_message_id TEXT,
+  stage TEXT,
+  hop INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_chat_messages_group_seq ON group_chat_messages(group_id, seq);
+CREATE INDEX IF NOT EXISTS idx_group_chat_messages_status ON group_chat_messages(status);
 `
 };
 

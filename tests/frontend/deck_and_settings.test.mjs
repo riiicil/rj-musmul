@@ -206,9 +206,24 @@ function makeFullMockBridge() {
       createFolder: async (name) => {
         folders.push({ id: `f${folders.length + 1}`, name, collapsed: false });
       },
+      renameFolder: async (id, name) => {
+        const target = folders.find((f) => f.id === id);
+        if (!target) {
+          throw new Error('Folder not found.');
+        }
+        target.name = name;
+        return target;
+      },
       setFolderCollapsed: async () => {},
       deleteFolder: async () => {},
       createProject: async () => {},
+      renameProject: async (id, name) => {
+        const target = projects.find((p) => p.id === id);
+        if (!target) {
+          throw new Error('Project not found.');
+        }
+        target.name = name;
+      },
       setProjectCollapsed: async () => {},
       deleteProject: async () => {},
       saveChat: async () => {},
@@ -2125,19 +2140,20 @@ test('K37-03 & K37-09: Deck saved-chat failure shows error toast, Settings lists
     assert.ok(errToast, 'expected error toast when opening saved chat for deleted/unavailable account');
     assert.ok(errToast.textContent.includes('Account no longer exists.'));
 
-    // K37-09 (Settings): Keyboard Shortcuts lists Alt+1..5 and Title Case hotkey badge.
+    // K37-09 / 4.1 (Settings): Keyboard Shortcuts lists Alt+1..6 (incl. Group Chat) and Title Case hotkey badge.
     setState({ settingsTab: 'workspace' });
     navigateTo('settings');
     await new Promise((r) => setTimeout(r, 20));
     const shortcutText = doc.querySelector('.rc-settings-shortcuts-pad')?.textContent || '';
-    assert.ok(shortcutText.includes('Alt+1..5'), 'Keyboard Shortcuts must list Alt+1..5');
+    assert.ok(shortcutText.includes('Alt+1..6'), 'Keyboard Shortcuts must list Alt+1..6');
     assert.ok(
       shortcutText.includes('Deck') &&
         shortcutText.includes('Workforce') &&
         shortcutText.includes('Studio') &&
         shortcutText.includes('Connect') &&
+        shortcutText.includes('Group Chat') &&
         shortcutText.includes('Settings'),
-      'Alt+1..5 row must name all 5 pages'
+      'Alt+1..6 row must name all 6 pages'
     );
     const hkBadge = doc.getElementById('hkActiveBadge');
     assert.equal(hkBadge.textContent, 'Ctrl+Alt+V', 'hotkey badge must use Title Case instead of all-caps');
@@ -2193,5 +2209,126 @@ test('K37-03 & K37-09: Deck saved-chat failure shows error toast, Settings lists
     assert.ok(menuBlock && /z-index:\s*310\s*;/.test(menuBlock[0]), '.studio-row-menu must have z-index: 310');
   } finally {
     globalThis.rjMusmul.accounts.activate = origActivate;
+  }
+});
+
+test('R1:F-14: Deck folder and project rename controls wire organizeApi, guard overlays, refresh view, and show formatIpcError toast on error', async () => {
+  const { doc, overlayEvents } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { setState } = await import('../../frontend/state.js');
+
+  const renameFolderCalls = [];
+  const renameProjectCalls = [];
+  const origRenameFolder = globalThis.rjMusmul.organize.renameFolder;
+  const origRenameProject = globalThis.rjMusmul.organize.renameProject;
+  globalThis.rjMusmul.organize.renameFolder = async (id, name) => {
+    renameFolderCalls.push({ id, name });
+    return origRenameFolder(id, name);
+  };
+  globalThis.rjMusmul.organize.renameProject = async (id, name) => {
+    renameProjectCalls.push({ id, name });
+    return origRenameProject(id, name);
+  };
+
+  try {
+    setState({ deckSidebarTab: 'accounts', deckFilter: 'all', deckSearch: '' });
+    await bootstrapApp();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Folder rename happy path
+    const folderBlock = doc.querySelector('[data-folder-id="f1"]');
+    assert.ok(folderBlock, 'expected folder f1');
+    const renameFolderBtn = folderBlock.querySelector('[data-action="rename-folder"]');
+    assert.ok(renameFolderBtn, 'expected rename-folder icon button');
+    assert.equal(renameFolderBtn.getAttribute('aria-label'), 'Rename folder');
+    assert.equal(renameFolderBtn.getAttribute('title'), 'Rename folder');
+
+    const beforeFolderOv = overlayEvents.length;
+    renameFolderBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.equal(overlayEvents[beforeFolderOv], true, 'opening folder rename modal must set overlay open');
+    const folderInput = doc.getElementById('renameFolderInput');
+    assert.ok(folderInput, 'expected #renameFolderInput');
+    assert.equal(folderInput.value, 'Production');
+
+    folderInput.value = 'Studio Ops';
+    doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(renameFolderCalls, [{ id: 'f1', name: 'Studio Ops' }]);
+    assert.equal(doc.querySelector('.rc-modal-backdrop'), null, 'folder rename modal must close on success');
+    assert.equal(overlayEvents[overlayEvents.length - 1], false, 'closing folder rename modal must release overlay');
+    assert.equal(
+      doc.querySelector('[data-folder-id="f1"] .deck-folder-name').textContent,
+      'Studio Ops (2)'
+    );
+
+    // Folder rename error toast via formatIpcError
+    globalThis.rjMusmul.organize.renameFolder = async () => {
+      throw new Error("Error invoking remote method 'organize:renameFolder': Error: Folder rename rejected.");
+    };
+    doc.querySelector('[data-folder-id="f1"] [data-action="rename-folder"]').dispatchEvent({
+      type: 'click',
+      stopPropagation() {}
+    });
+    doc.getElementById('renameFolderInput').value = 'Broken Name';
+    doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    const folderErrToasts = doc.querySelectorAll('#toastRegion .toast--err');
+    const lastFolderToast = folderErrToasts[folderErrToasts.length - 1];
+    assert.ok(lastFolderToast, 'expected error toast on folder rename failure');
+    assert.ok(lastFolderToast.textContent.includes('Folder rename rejected.'));
+    assert.equal(lastFolderToast.textContent.includes('Error invoking remote method'), false);
+    assert.ok(doc.querySelector('.rc-modal-backdrop'), 'modal stays open on error');
+    doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+    assert.equal(overlayEvents[overlayEvents.length - 1], false);
+
+    // Project rename happy path
+    doc.getElementById('deckTabProjects').dispatchEvent({ type: 'click' });
+    const projBlock = doc.querySelector('[data-project-id="pr1"]');
+    assert.ok(projBlock, 'expected project pr1');
+    const renameProjBtn = projBlock.querySelector('[data-action="rename-project"]');
+    assert.ok(renameProjBtn, 'expected rename-project icon button');
+    assert.equal(renameProjBtn.getAttribute('aria-label'), 'Rename project');
+    assert.equal(renameProjBtn.getAttribute('title'), 'Rename project');
+
+    const beforeProjOv = overlayEvents.length;
+    renameProjBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.equal(overlayEvents[beforeProjOv], true, 'opening project rename modal must set overlay open');
+    const projInput = doc.getElementById('renameProjectInput');
+    assert.ok(projInput, 'expected #renameProjectInput');
+    assert.equal(projInput.value, 'Launch');
+
+    projInput.value = 'Q1 Release';
+    doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(renameProjectCalls, [{ id: 'pr1', name: 'Q1 Release' }]);
+    assert.equal(doc.querySelector('.rc-modal-backdrop'), null, 'project rename modal must close on success');
+    assert.equal(overlayEvents[overlayEvents.length - 1], false, 'closing project rename modal must release overlay');
+    assert.equal(
+      doc.querySelector('[data-project-id="pr1"] .deck-folder-name').textContent,
+      'Q1 Release (1)'
+    );
+
+    // Project rename error toast via formatIpcError
+    globalThis.rjMusmul.organize.renameProject = async () => {
+      throw new Error("Error invoking remote method 'organize:renameProject': Error: Project rename rejected.");
+    };
+    doc.querySelector('[data-project-id="pr1"] [data-action="rename-project"]').dispatchEvent({
+      type: 'click',
+      stopPropagation() {}
+    });
+    doc.getElementById('renameProjectInput').value = 'Another Name';
+    doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    const projErrToasts = doc.querySelectorAll('#toastRegion .toast--err');
+    const lastProjToast = projErrToasts[projErrToasts.length - 1];
+    assert.ok(lastProjToast, 'expected error toast on project rename failure');
+    assert.ok(lastProjToast.textContent.includes('Project rename rejected.'));
+    assert.equal(lastProjToast.textContent.includes('Error invoking remote method'), false);
+    assert.ok(doc.querySelector('.rc-modal-backdrop'), 'modal stays open on error');
+    doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+    assert.equal(overlayEvents[overlayEvents.length - 1], false);
+  } finally {
+    globalThis.rjMusmul.organize.renameFolder = origRenameFolder;
+    globalThis.rjMusmul.organize.renameProject = origRenameProject;
   }
 });

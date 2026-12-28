@@ -80,13 +80,19 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(tables.includes('muse_code_providers'));
       assert.ok(tables.includes('usage_daily'));
       assert.ok(tables.includes('usage_hourly'));
+      assert.ok(tables.includes('group_chats'));
+      assert.ok(tables.includes('group_chat_members'));
+      assert.ok(tables.includes('group_chat_messages'));
       const indexes = res.db
         .prepare("SELECT name FROM sqlite_master WHERE type='index'")
         .all()
         .map((r) => r.name);
       assert.ok(indexes.includes('idx_usage_daily_date'));
       assert.ok(indexes.includes('idx_usage_hourly_ts'));
-      assert.equal(SCHEMA_VERSION, 6);
+      assert.ok(indexes.includes('idx_group_chat_members_group'));
+      assert.ok(indexes.includes('idx_group_chat_messages_group_seq'));
+      assert.ok(indexes.includes('idx_group_chat_messages_status'));
+      assert.equal(SCHEMA_VERSION, 7);
     } finally {
       res.db.close();
     }
@@ -133,7 +139,7 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
   }
 });
 
-test('openDatabase upgrades v1 and v3 databases to v6 with pre-upgrade backup', () => {
+test('openDatabase upgrades v1 and v3 databases to v7 with pre-upgrade backup', () => {
   const dir = makeTempDir('rjmm-v1v4-');
   try {
     const dbFile = path.join(dir, 'store.sqlite3');
@@ -191,7 +197,10 @@ test('openDatabase upgrades v1 and v3 databases to v6 with pre-upgrade backup', 
         'oauth_consents',
         'muse_code_providers',
         'usage_daily',
-        'usage_hourly'
+        'usage_hourly',
+        'group_chats',
+        'group_chat_members',
+        'group_chat_messages'
       ]) {
         assert.ok(tables.includes(name), `missing ${name}`);
       }
@@ -234,7 +243,10 @@ test('openDatabase upgrades v1 and v3 databases to v6 with pre-upgrade backup', 
         'oauth_consents',
         'muse_code_providers',
         'usage_daily',
-        'usage_hourly'
+        'usage_hourly',
+        'group_chats',
+        'group_chat_members',
+        'group_chat_messages'
       ]) {
         assert.ok(v3Tables.includes(name), `missing ${name}`);
       }
