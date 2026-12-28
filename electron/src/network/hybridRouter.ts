@@ -770,7 +770,7 @@ export class HybridNetworkRouter {
         state.error = null;
         state.health.reset();
         state.reverify.reset();
-        state.machine.apply('failed');
+        state.machine.apply('disconnect');
         await this.withScopeSessionLock(scopeId, async () => {
           await this.pinSessions(this.affectedBindings(scopeId), deadEndConfig());
         });

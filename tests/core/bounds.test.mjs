@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 
@@ -19,6 +22,7 @@ const {
   clampZoomFactor,
   isPersistableAccountUrl,
   partitionForAccount,
+  resolveDeckDownloadDir,
   sanitizeChromeUserAgent,
   shouldAutoSleep
 } = require('../../electron/dist/deck/deckManager.js');
@@ -185,6 +189,7 @@ function makeFakeElectron() {
       this.canForward = false;
       this.backCalls = 0;
       this.forwardCalls = 0;
+      this.zoomFactor = 1.0;
       const self = this;
       this.webContents = {
         navigationHistory: {
@@ -223,7 +228,10 @@ function makeFakeElectron() {
           self.invalidateCount += 1;
         },
         executeJavaScript: async () => undefined,
-        setZoomFactor() {},
+        getZoomFactor: () => self.zoomFactor,
+        setZoomFactor(z) {
+          self.zoomFactor = z;
+        },
         isDestroyed: () => false,
         close() {}
       };
@@ -758,6 +766,66 @@ test('3.4 RC-3 & RC-4: UA stripping, window.opener auth popup auto-close, will-r
   assert.deepEqual(goneEvents, ['a1']);
   assert.equal(view.visibleHistory.at(-1), false);
   assert.equal(mgr.hasView('a1'), false);
+
+  mgr.disposeAll();
+});
+
+test('3.7 K37-02/K37-04/K37-09: did-finish-load syncs persisted zoom, UA strips @rj-musmul/electron, and download dir falls back cleanly', () => {
+  // K37-09: dev package UA token stripped cleanly.
+  assert.equal(
+    sanitizeChromeUserAgent(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 @rj-musmul/electron/0.1.0-dev.0 Chrome/136.0.0.0 Electron/45.6.1 Safari/537.36'
+    ),
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36'
+  );
+
+  // K37-02: resolveDeckDownloadDir uses OS downloads when available and falls back to dataDir/downloads when missing.
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'rjmm-dl-fallback-'));
+  try {
+    const okPath = resolveDeckDownloadDir(() => 'C:\\Users\\demo\\Downloads', tmpData);
+    assert.equal(okPath, path.join('C:\\Users\\demo\\Downloads', 'RJ Musmul'));
+
+    const fallbackPath = resolveDeckDownloadDir(() => {
+      throw new Error('Failed to get downloads path');
+    }, tmpData);
+    assert.equal(fallbackPath, path.join(tmpData, 'downloads'));
+    assert.equal(fs.existsSync(fallbackPath), true);
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+
+  // K37-04: did-finish-load reads Chromium persisted per-origin zoom, clamps it, and emits onNavigationChange.
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+  const navChanges = [];
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: fake.loader,
+    onNavigationChange: (id) => navChanges.push({ id, zoom: mgr.getZoom(id) })
+  });
+
+  mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: true });
+  const view = fake.createdViews[0];
+  assert.equal(mgr.getZoom('a1'), 1.0);
+
+  // Simulate Chromium restoring a 125% per-origin zoom on page load.
+  view.currentUrl = 'https://muse.ai/';
+  view.zoomFactor = 1.25;
+  view.webContents.emit('did-finish-load');
+  assert.equal(mgr.getZoom('a1'), 1.25);
+  assert.deepEqual(navChanges.at(-1), { id: 'a1', zoom: 1.25 });
+
+  // Out-of-bounds persisted zoom clamps safely to MAX_ZOOM_FACTOR.
+  view.zoomFactor = 3.5;
+  view.webContents.emit('did-finish-load');
+  assert.equal(mgr.getZoom('a1'), MAX_ZOOM_FACTOR);
+  assert.deepEqual(navChanges.at(-1), { id: 'a1', zoom: MAX_ZOOM_FACTOR });
 
   mgr.disposeAll();
 });

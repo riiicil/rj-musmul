@@ -13,9 +13,17 @@ const {
   MigrationError,
   SCHEMA_VERSION,
   dailyBackup,
+  deleteAccountRecords,
   latestGoodBackup,
+  normalizeParseBatchDefaults,
   openDatabase,
+  optionalNullableString,
+  optionalString,
   readSchemaVersion,
+  requireNonEmptyString,
+  requireOneOf,
+  requirePlainObject,
+  requireString,
   restoreFromBackup
 } = require('../../electron/dist/storage/db.js');
 const { AsyncVault, SecretUnreadableError, Vault } = require('../../electron/dist/storage/vault.js');
@@ -439,4 +447,91 @@ test('2.0c: AsyncVault serializes concurrent set, delete, and protectPlain mutat
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('3.7 K37-03: deleteAccountRecords clears dangling project_chats.account_id atomically', () => {
+  const dir = makeTempDir('rjmm-k3703-');
+  try {
+    const res = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'b'));
+    try {
+      res.db
+        .prepare(
+          'INSERT INTO accounts(id, name, partition_key, created_at, updated_at) VALUES(?, ?, ?, 10, 10)'
+        )
+        .run('a1', '@one', 'acc-a1');
+      res.db
+        .prepare(
+          'INSERT INTO accounts(id, name, partition_key, created_at, updated_at) VALUES(?, ?, ?, 10, 10)'
+        )
+        .run('a2', '@two', 'acc-a2');
+      res.db
+        .prepare(
+          'INSERT INTO projects(id, name, sort_order, collapsed, created_at, updated_at) VALUES(?, ?, 0, 0, 10, 10)'
+        )
+        .run('p1', 'Launch');
+      res.db
+        .prepare(
+          'INSERT INTO project_chats(id, project_id, title, url, account_id, created_at) VALUES(?, ?, ?, ?, ?, 10)'
+        )
+        .run('c1', 'p1', 'Chat One', 'https://muse.ai/c/1', 'a1');
+      res.db
+        .prepare(
+          'INSERT INTO project_chats(id, project_id, title, url, account_id, created_at) VALUES(?, ?, ?, ?, ?, 10)'
+        )
+        .run('c2', 'p1', 'Chat Two', 'https://muse.ai/c/2', 'a2');
+
+      deleteAccountRecords(res.db, 'a1');
+
+      assert.equal(res.db.prepare('SELECT id FROM accounts WHERE id=?').get('a1'), undefined);
+      assert.ok(res.db.prepare('SELECT id FROM accounts WHERE id=?').get('a2'));
+      assert.equal(
+        res.db.prepare('SELECT account_id FROM project_chats WHERE id=?').get('c1').account_id,
+        ''
+      );
+      assert.equal(
+        res.db.prepare('SELECT account_id FROM project_chats WHERE id=?').get('c2').account_id,
+        'a2'
+      );
+    } finally {
+      res.db.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('3.7 K37-08: IPC input validators reject malformed types with readable errors', () => {
+  assert.deepEqual(requirePlainObject({ a: 1 }, 'Input'), { a: 1 });
+  assert.throws(() => requirePlainObject(null, 'Input'), /Input must be an object/);
+  assert.throws(() => requirePlainObject([], 'Input'), /Input must be an object/);
+
+  assert.equal(requireString('hello', 'Text'), 'hello');
+  assert.throws(() => requireString(42, 'Text'), /Text must be a string/);
+
+  assert.equal(requireNonEmptyString('  acc-1  ', 'Account ID'), 'acc-1');
+  assert.throws(() => requireNonEmptyString('   ', 'Account ID'), /Account ID is required/);
+  assert.throws(() => requireNonEmptyString({ id: 'a1' }, 'Account ID'), /Account ID is required/);
+
+  assert.equal(optionalString(undefined, 'Name'), undefined);
+  assert.equal(optionalString('ok', 'Name'), 'ok');
+  assert.throws(() => optionalString(123, 'Name'), /Name must be a string/);
+
+  assert.equal(optionalNullableString(undefined, 'Folder ID'), undefined);
+  assert.equal(optionalNullableString(null, 'Folder ID'), null);
+  assert.equal(optionalNullableString('f1', 'Folder ID'), 'f1');
+  assert.throws(() => optionalNullableString(99, 'Folder ID'), /Folder ID must be a string or null/);
+
+  assert.equal(requireOneOf('import', ['import', 'resend', 'dismiss'], 'Resolution'), 'import');
+  assert.throws(() => requireOneOf('invalid', ['import', 'resend', 'dismiss'], 'Resolution'), /Resolution must be one of/);
+
+  assert.deepEqual(normalizeParseBatchDefaults(undefined), { kind: 'image', mode: 'text', repeat: 1 });
+  assert.deepEqual(normalizeParseBatchDefaults({ kind: 'video', mode: 'reference', repeat: 99 }), {
+    kind: 'video',
+    mode: 'reference',
+    repeat: 20
+  });
+  assert.throws(() => normalizeParseBatchDefaults('bad'), /Batch defaults must be an object/);
+  assert.throws(() => normalizeParseBatchDefaults({ kind: 'audio' }), /Batch default kind/);
+  assert.throws(() => normalizeParseBatchDefaults({ mode: 'magic' }), /Batch default mode/);
+  assert.throws(() => normalizeParseBatchDefaults({ repeat: '2' }), /Batch default repeat/);
 });

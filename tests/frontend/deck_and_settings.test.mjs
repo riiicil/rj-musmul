@@ -2099,3 +2099,99 @@ test('3.4 RC-4 & RC-5: activateSelf rejects stale switch responses, overlaySeq i
     globalThis.rjMusmul.setOverlayOpen = origSetOverlay;
   }
 });
+
+test('K37-03 & K37-09: Deck saved-chat failure shows error toast, Settings lists Alt+1..5 & Title Case hotkey badge, CustomSelect overlay matches full-width trigger, and #studioRowMenu z-index > toast', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { setState } = await import('../../frontend/state.js');
+
+  const origActivate = globalThis.rjMusmul.accounts.activate;
+  try {
+    await bootstrapApp();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // K37-03: Clicking a saved project chat whose account activation fails shows an error toast instead of unhandled rejection.
+    globalThis.rjMusmul.accounts.activate = async () => {
+      throw new Error('Account no longer exists.');
+    };
+    doc.getElementById('deckTabProjects').dispatchEvent({ type: 'click' });
+    const chatRow = doc.querySelector('.deck-chat-row');
+    assert.ok(chatRow, 'expected saved project chat row');
+    chatRow.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    const errToast = doc.querySelector('#toastRegion .toast--err');
+    assert.ok(errToast, 'expected error toast when opening saved chat for deleted/unavailable account');
+    assert.ok(errToast.textContent.includes('Account no longer exists.'));
+
+    // K37-09 (Settings): Keyboard Shortcuts lists Alt+1..5 and Title Case hotkey badge.
+    setState({ settingsTab: 'workspace' });
+    navigateTo('settings');
+    await new Promise((r) => setTimeout(r, 20));
+    const shortcutText = doc.querySelector('.rc-settings-shortcuts-pad')?.textContent || '';
+    assert.ok(shortcutText.includes('Alt+1..5'), 'Keyboard Shortcuts must list Alt+1..5');
+    assert.ok(
+      shortcutText.includes('Deck') &&
+        shortcutText.includes('Workforce') &&
+        shortcutText.includes('Studio') &&
+        shortcutText.includes('Connect') &&
+        shortcutText.includes('Settings'),
+      'Alt+1..5 row must name all 5 pages'
+    );
+    const hkBadge = doc.getElementById('hkActiveBadge');
+    assert.equal(hkBadge.textContent, 'Ctrl+Alt+V', 'hotkey badge must use Title Case instead of all-caps');
+
+    // Switch hotkey to 'off' -> badge becomes Title Case 'Off' after save.
+    const hkSel = doc.getElementById('setHotkeySelect');
+    hkSel.value = 'off';
+    hkSel.dispatchEvent({ type: 'change' });
+    await new Promise((r) => setTimeout(r, 460));
+    assert.equal(hkBadge.textContent, 'Off');
+
+    // K37-09 (CustomSelect): overlay maxW expands to match full-width modal triggers (>= 480px) clamped to viewport.
+    const host = doc.createElement('div');
+    const sel = doc.createElement('select');
+    sel.className = 'rj-select';
+    const o1 = doc.createElement('option');
+    o1.value = 'one';
+    o1.textContent = 'Full-Width Option One';
+    sel.appendChild(o1);
+    host.appendChild(sel);
+    doc.body.appendChild(host);
+
+    const origInnerW = globalThis.window.innerWidth;
+    const origInnerH = globalThis.window.innerHeight;
+    globalThis.window.innerWidth = 1200;
+    globalThis.window.innerHeight = 800;
+    try {
+      CustomSelect.enhance(sel, { overlay: true });
+      const inst = CustomSelect.instances.get(sel);
+      inst.trigger.getBoundingClientRect = () => ({
+        left: 100,
+        top: 120,
+        right: 580,
+        bottom: 152,
+        width: 480,
+        height: 32
+      });
+      inst.dropdown.getBoundingClientRect = () => ({ width: 220, height: 80 });
+      CustomSelect.open(sel);
+      assert.equal(inst.dropdown.style.minWidth, '480px');
+      assert.equal(inst.dropdown.style.maxWidth, '480px');
+      CustomSelect.close(sel);
+      CustomSelect.destroy(sel);
+    } finally {
+      globalThis.window.innerWidth = origInnerW;
+      globalThis.window.innerHeight = origInnerH;
+      host.remove();
+    }
+
+    // K37-09 (CSS): .studio-row-menu z-index is 310 (above .toast-region 300).
+    const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+    const menuBlock = pagesCss.match(/\.studio-row-menu\s*\{[\s\S]*?\}/);
+    assert.ok(menuBlock && /z-index:\s*310\s*;/.test(menuBlock[0]), '.studio-row-menu must have z-index: 310');
+  } finally {
+    globalThis.rjMusmul.accounts.activate = origActivate;
+  }
+});

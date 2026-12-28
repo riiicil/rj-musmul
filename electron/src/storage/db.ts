@@ -650,6 +650,94 @@ export function readSchemaVersion(db: SqliteDatabase): number {
   }
 }
 
+/**
+ * Deletes an account and clears any dangling `project_chats.account_id`
+ * references inside a single transaction (compatible with existing DBs).
+ */
+export function deleteAccountRecords(db: SqliteDatabase, accountId: string): void {
+  runInTransaction(db, () => {
+    db.prepare("UPDATE project_chats SET account_id = '' WHERE account_id = ?").run(accountId);
+    db.prepare('DELETE FROM accounts WHERE id = ?').run(accountId);
+  });
+}
+
+export function requirePlainObject(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be an object.`);
+  }
+  return value as Record<string, unknown>;
+}
+
+export function requireString(value: unknown, label: string): string {
+  if (typeof value !== 'string') {
+    throw new Error(`${label} must be a string.`);
+  }
+  return value;
+}
+
+export function requireNonEmptyString(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`${label} is required.`);
+  }
+  return value.trim();
+}
+
+export function optionalString(value: unknown, label: string): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`${label} must be a string.`);
+  }
+  return value;
+}
+
+export function optionalNullableString(value: unknown, label: string): string | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`${label} must be a string or null.`);
+  }
+  return value;
+}
+
+export function requireOneOf<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  label: string
+): T {
+  if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
+    throw new Error(`${label} must be one of: ${allowed.join(', ')}.`);
+  }
+  return value as T;
+}
+
+export function normalizeParseBatchDefaults(
+  raw: unknown
+): { kind: 'image' | 'video'; mode: 'text' | 'reference'; repeat: number } {
+  const obj = raw === undefined || raw === null ? {} : requirePlainObject(raw, 'Batch defaults');
+  let kind: 'image' | 'video' = 'image';
+  if (obj.kind !== undefined) {
+    kind = requireOneOf(obj.kind, ['image', 'video'] as const, 'Batch default kind');
+  }
+  let mode: 'text' | 'reference' = 'text';
+  if (obj.mode !== undefined) {
+    mode = requireOneOf(obj.mode, ['text', 'reference'] as const, 'Batch default mode');
+  }
+  let repeat = 1;
+  if (obj.repeat !== undefined) {
+    if (typeof obj.repeat !== 'number' || !Number.isFinite(obj.repeat)) {
+      throw new Error('Batch default repeat must be a finite number.');
+    }
+    repeat = Math.max(1, Math.min(20, Math.trunc(obj.repeat)));
+  }
+  return { kind, mode, repeat };
+}
+
 export function openDatabase(
   sqlite: SqliteModule,
   file: string,

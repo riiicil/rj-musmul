@@ -10,8 +10,15 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if (Test-Path 'electron/tsconfig.json') {
   Write-Host '[CHECK] Building and typechecking Electron TypeScript...'
-  pnpm --filter @rj-musmul/electron run build
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    pnpm --filter @rj-musmul/electron run build
+    $buildExit = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  if ($buildExit -ne 0) { exit $buildExit }
 }
 
 $coreTests = Get-ChildItem -Path 'tests/core' -Filter '*.test.mjs' -ErrorAction SilentlyContinue

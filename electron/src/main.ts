@@ -40,6 +40,7 @@ import {
   DeckManager,
   isPersistableAccountUrl,
   partitionForAccount,
+  resolveDeckDownloadDir,
   type DeckAccountRecord
 } from './deck/deckManager';
 import { DownloadFinalizer } from './deck/downloadFinalizer';
@@ -118,9 +119,17 @@ import {
 } from './storage/backup';
 import {
   dailyBackup,
+  deleteAccountRecords,
   loadNodeSqlite,
+  normalizeParseBatchDefaults,
   openDatabase,
+  optionalNullableString,
+  optionalString,
   readSchemaVersion,
+  requireNonEmptyString,
+  requireOneOf,
+  requirePlainObject,
+  requireString,
   type SqliteDatabase
 } from './storage/db';
 import {
@@ -743,6 +752,13 @@ async function initWorkforceServices(): Promise<void> {
           throw new WorkforceCommandError(err.message, err.code);
         }
         throw err;
+      }
+    },
+    deleteJob: (jobId) => {
+      try {
+        sc.deleteJob(jobId);
+      } catch {
+        // Ignore cleanup failures for already-removed or still-active jobs.
       }
     },
     emit: (type, payload) => emitWorkforceChanged(type, payload),
@@ -1380,15 +1396,24 @@ function registerIpcHandlers(): void {
       if (!database) {
         throw new Error('Storage is not ready.');
       }
-      const name = cleanName(input?.name ?? '');
+      const obj = requirePlainObject(input, 'Account input');
+      const name = cleanName(requireNonEmptyString(obj.name, 'Account name'));
       const id = crypto.randomUUID();
       const partitionKey = partitionForAccount(id).replace(/^persist:/, '');
       const nowSecs = Math.floor(Date.now() / 1000);
+      const rawRouteMode = optionalString(obj.routeMode, 'Route mode');
+      if (rawRouteMode !== undefined && rawRouteMode !== '' && !VALID_ROUTE_MODES.has(rawRouteMode)) {
+        throw new Error('Route mode must be global_vpn, account_proxy, or direct.');
+      }
       const routeMode =
-        input?.routeMode && VALID_ROUTE_MODES.has(input.routeMode) ? input.routeMode : 'global_vpn';
-      const folderId = input?.folderId || null;
-      const routeProfileId = input?.routeProfileId || null;
-      const email = input?.email ? String(input.email).trim().slice(0, 160) : null;
+        rawRouteMode && VALID_ROUTE_MODES.has(rawRouteMode) ? rawRouteMode : 'global_vpn';
+      const rawFolderId = optionalNullableString(obj.folderId, 'Folder ID');
+      const folderId = rawFolderId && rawFolderId.trim() ? rawFolderId.trim() : null;
+      const rawRouteProfileId = optionalNullableString(obj.routeProfileId, 'Route profile ID');
+      const routeProfileId =
+        rawRouteProfileId && rawRouteProfileId.trim() ? rawRouteProfileId.trim() : null;
+      const rawEmail = optionalNullableString(obj.email, 'Email');
+      const email = rawEmail && rawEmail.trim() ? rawEmail.trim().slice(0, 160) : null;
       const isoJson = JSON.stringify(getDefaultIsolation());
 
       database
@@ -1423,38 +1448,62 @@ function registerIpcHandlers(): void {
       if (!database) {
         throw new Error('Storage is not ready.');
       }
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const patchObj = requirePlainObject(patch, 'Account update patch');
       const existing = database
         .prepare(
           'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
         )
-        .get(accountId) as AccountDbRow | undefined;
+        .get(id) as AccountDbRow | undefined;
       if (!existing) {
         throw new Error('Account not found.');
       }
-      const name = patch?.name !== undefined ? cleanName(patch.name) : existing.name;
-      const folderId = patch?.folderId !== undefined ? patch.folderId || null : existing.folder_id;
+      const name =
+        patchObj.name !== undefined
+          ? cleanName(requireNonEmptyString(patchObj.name, 'Account name'))
+          : existing.name;
+      const rawFolderId = optionalNullableString(patchObj.folderId, 'Folder ID');
+      const folderId =
+        rawFolderId !== undefined ? (rawFolderId && rawFolderId.trim() ? rawFolderId.trim() : null) : existing.folder_id;
+      const rawEmail = optionalNullableString(patchObj.email, 'Email');
       const email =
-        patch?.email !== undefined
-          ? patch.email
-            ? String(patch.email).trim().slice(0, 160)
+        rawEmail !== undefined
+          ? rawEmail && rawEmail.trim()
+            ? rawEmail.trim().slice(0, 160)
             : null
           : existing.email;
-      const pinned = patch?.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned;
-      const routeMode =
-        patch?.routeMode !== undefined && VALID_ROUTE_MODES.has(patch.routeMode)
-          ? patch.routeMode
-          : existing.route_mode;
+      if (patchObj.pinned !== undefined && typeof patchObj.pinned !== 'boolean') {
+        throw new Error('Pinned must be a boolean.');
+      }
+      const pinned = patchObj.pinned !== undefined ? (patchObj.pinned ? 1 : 0) : existing.pinned;
+      let routeMode = existing.route_mode;
+      if (patchObj.routeMode !== undefined) {
+        const rm = requireString(patchObj.routeMode, 'Route mode');
+        if (!VALID_ROUTE_MODES.has(rm)) {
+          throw new Error('Route mode must be global_vpn, account_proxy, or direct.');
+        }
+        routeMode = rm;
+      }
+      const rawRouteProfileId = optionalNullableString(patchObj.routeProfileId, 'Route profile ID');
       const routeProfileId =
-        patch?.routeProfileId !== undefined ? patch.routeProfileId || null : existing.route_profile_id;
+        rawRouteProfileId !== undefined
+          ? rawRouteProfileId && rawRouteProfileId.trim()
+            ? rawRouteProfileId.trim()
+            : null
+          : existing.route_profile_id;
       const routeProfileChanged =
-        patch?.routeProfileId !== undefined && routeProfileId !== existing.route_profile_id;
+        patchObj.routeProfileId !== undefined && routeProfileId !== existing.route_profile_id;
       let resolvedSpec: NetworkProfileSpec | null = null;
       if (routeMode === 'account_proxy' && routeProfileChanged && routeProfileId && hybridRouter) {
         resolvedSpec = await resolveProfileSpec(routeProfileId);
       }
       const isoJson =
-        patch?.isolation !== undefined
-          ? JSON.stringify(sanitizeIsolationSettings(patch.isolation))
+        patchObj.isolation !== undefined
+          ? JSON.stringify(
+              sanitizeIsolationSettings(
+                requirePlainObject(patchObj.isolation, 'Isolation settings') as Partial<IsolationSettings>
+              )
+            )
           : existing.isolation_json;
       const nowSecs = Math.floor(Date.now() / 1000);
 
@@ -1462,36 +1511,36 @@ function registerIpcHandlers(): void {
         .prepare(
           'UPDATE accounts SET name=?, folder_id=?, email=?, pinned=?, route_mode=?, route_profile_id=?, isolation_json=?, updated_at=? WHERE id=?'
         )
-        .run(name, folderId, email, pinned, routeMode, routeProfileId, isoJson, nowSecs, accountId);
+        .run(name, folderId, email, pinned, routeMode, routeProfileId, isoJson, nowSecs, id);
 
-      if (hybridRouter && (patch?.routeMode !== undefined || routeProfileChanged)) {
-        gatewayManager?.closeAccount(accountId);
-        if (patch?.routeMode !== undefined) {
-          await hybridRouter.setAccountMode(accountId, routeMode as AccountRouteMode);
+      if (hybridRouter && (patchObj.routeMode !== undefined || routeProfileChanged)) {
+        gatewayManager?.closeAccount(id);
+        if (patchObj.routeMode !== undefined) {
+          await hybridRouter.setAccountMode(id, routeMode as AccountRouteMode);
         }
         if (routeMode === 'account_proxy' && routeProfileChanged) {
           if (resolvedSpec) {
             if (deckManager) {
               await hybridRouter.registerAccountSessionLocked(
-                accountId,
-                deckManager.getSessionForAccount(accountId),
-                () => readAccountRouteMode(accountId)
+                id,
+                deckManager.getSessionForAccount(id),
+                () => readAccountRouteMode(id)
               );
             }
-            await hybridRouter.connectAccount(accountId, resolvedSpec);
+            await hybridRouter.connectAccount(id, resolvedSpec);
           } else {
-            await hybridRouter.disconnectScope(accountId);
+            await hybridRouter.disconnectScope(id);
           }
         }
         syncActiveAccountViewport();
       }
-      if (patch?.isolation !== undefined && deckManager?.hasView(accountId)) {
+      if (patchObj.isolation !== undefined && deckManager?.hasView(id)) {
         const updatedRow = database
           .prepare(
             'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
           )
-          .get(accountId) as AccountDbRow;
-        deckManager.updateIsolation(accountId, buildDeckRecord(updatedRow));
+          .get(id) as AccountDbRow;
+        deckManager.updateIsolation(id, buildDeckRecord(updatedRow));
       }
 
       emitDeckChanged('account-updated');
@@ -1503,19 +1552,20 @@ function registerIpcHandlers(): void {
     if (!database) {
       throw new Error('Storage is not ready.');
     }
+    const id = requireNonEmptyString(accountId, 'Account ID');
     const existing = database
       .prepare('SELECT name FROM accounts WHERE id=?')
-      .get(accountId) as { name?: string } | undefined;
-    accountLeases?.abortAccount(accountId, 'account-deleted');
-    gatewayManager?.dropAccount(accountId);
-    deckManager?.sleepAccount(accountId);
-    await hybridRouter?.disconnectScope(accountId);
-    studioCoordinator?.accountRemoved(accountId);
-    employeeService?.accountRemoved(accountId, existing?.name ?? null);
-    database.prepare('DELETE FROM accounts WHERE id=?').run(accountId);
-    lastReportedUrls.delete(accountId);
-    radarTracker?.forget(accountId);
-    decisionInbox?.forgetAccount(accountId);
+      .get(id) as { name?: string } | undefined;
+    accountLeases?.abortAccount(id, 'account-deleted');
+    gatewayManager?.dropAccount(id);
+    deckManager?.sleepAccount(id);
+    await hybridRouter?.disconnectScope(id);
+    studioCoordinator?.accountRemoved(id);
+    employeeService?.accountRemoved(id, existing?.name ?? null);
+    deleteAccountRecords(database, id);
+    lastReportedUrls.delete(id);
+    radarTracker?.forget(id);
+    decisionInbox?.forgetAccount(id);
     emitDeckChanged('account-deleted');
     return buildDeckSnapshot();
   });
@@ -1526,15 +1576,17 @@ function registerIpcHandlers(): void {
       if (!database || !deckManager) {
         throw new Error('Deck is not ready.');
       }
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const optObj = opts !== undefined && opts !== null ? requirePlainObject(opts, 'Activate options') : {};
       const row = database
         .prepare(
           'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
         )
-        .get(accountId) as AccountDbRow | undefined;
+        .get(id) as AccountDbRow | undefined;
       if (!row) {
         throw new Error('Account not found.');
       }
-      const shouldWake = opts?.wake !== false;
+      const shouldWake = optObj.wake !== false;
       if (row.sleeping && !shouldWake) {
         deckManager.activateAccount(buildDeckRecord(row), {
           routeOpen: isRowRouteOpen(row),
@@ -1546,13 +1598,13 @@ function registerIpcHandlers(): void {
       const nowSecs = Math.floor(Date.now() / 1000);
       database
         .prepare('UPDATE accounts SET sleeping=0, last_active_at=?, updated_at=? WHERE id=?')
-        .run(nowSecs, nowSecs, accountId);
+        .run(nowSecs, nowSecs, id);
       const updatedRow = { ...row, sleeping: 0, last_active_at: nowSecs };
       deckManager.activateAccount(buildDeckRecord(updatedRow), {
         routeOpen: isRowRouteOpen(updatedRow),
         wake: true
       });
-      radarTracker?.markViewed(accountId, nowSecs);
+      radarTracker?.markViewed(id, nowSecs);
       emitDeckChanged('account-activated');
       return buildDeckSnapshot();
     }
@@ -1562,10 +1614,11 @@ function registerIpcHandlers(): void {
     if (!database || !deckManager) {
       throw new Error('Deck is not ready.');
     }
-    deckManager.sleepAccount(accountId);
+    const id = requireNonEmptyString(accountId, 'Account ID');
+    deckManager.sleepAccount(id);
     database
       .prepare('UPDATE accounts SET sleeping=1, updated_at=? WHERE id=?')
-      .run(Math.floor(Date.now() / 1000), accountId);
+      .run(Math.floor(Date.now() / 1000), id);
     emitDeckChanged('account-slept');
     return buildDeckSnapshot();
   });
@@ -1576,40 +1629,40 @@ function registerIpcHandlers(): void {
       if (!deckManager) {
         return false;
       }
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const act = requireOneOf(action, ['back', 'forward', 'reload', 'url'] as const, 'Navigation action');
       const row = database
         ?.prepare('SELECT id, route_mode FROM accounts WHERE id=?')
-        .get(accountId) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
+        .get(id) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
       const routeOpen = row ? isRowRouteOpen(row) : false;
-      if (action === 'back') {
-        const ok = deckManager.navigateBack(accountId);
+      if (act === 'back') {
+        const ok = deckManager.navigateBack(id);
         if (ok) {
           emitDeckChanged('navigate');
         }
         return ok;
       }
-      if (action === 'forward') {
-        const ok = deckManager.navigateForward(accountId);
+      if (act === 'forward') {
+        const ok = deckManager.navigateForward(id);
         if (ok) {
           emitDeckChanged('navigate');
         }
         return ok;
       }
-      if (action === 'reload') {
-        const ok = deckManager.reloadAccount(accountId, { routeOpen });
+      if (act === 'reload') {
+        const ok = deckManager.reloadAccount(id, { routeOpen });
         emitDeckChanged('reload');
         return ok;
       }
-      if (action === 'url' && url) {
-        if (!routeOpen) {
-          return false;
-        }
-        const ok = deckManager.loadAccountUrl(accountId, url);
-        if (ok) {
-          emitDeckChanged('navigate');
-        }
-        return ok;
+      const targetUrl = requireNonEmptyString(url, 'URL');
+      if (!routeOpen) {
+        return false;
       }
-      return false;
+      const ok = deckManager.loadAccountUrl(id, targetUrl);
+      if (ok) {
+        emitDeckChanged('navigate');
+      }
+      return ok;
     }
   );
 
@@ -1619,13 +1672,15 @@ function registerIpcHandlers(): void {
       if (!deckManager) {
         return 1.0;
       }
-      if (action === 'in') {
-        return deckManager.zoomIn(accountId) ?? 1.0;
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const act = requireOneOf(action, ['in', 'out', 'reset'] as const, 'Zoom action');
+      if (act === 'in') {
+        return deckManager.zoomIn(id) ?? 1.0;
       }
-      if (action === 'out') {
-        return deckManager.zoomOut(accountId) ?? 1.0;
+      if (act === 'out') {
+        return deckManager.zoomOut(id) ?? 1.0;
       }
-      return deckManager.resetZoom(accountId) ?? 1.0;
+      return deckManager.resetZoom(id) ?? 1.0;
     }
   );
 
@@ -1742,27 +1797,55 @@ function registerIpcHandlers(): void {
       if (!sideChatTracker || !database || !deckManager) {
         throw new Error('Deck is not ready.');
       }
+      const obj = requirePlainObject(input, 'Side chat input');
+      const projectId = requireNonEmptyString(obj.projectId, 'Project ID');
+      const accountId = requireNonEmptyString(obj.accountId, 'Account ID');
+      const title = requireNonEmptyString(obj.title, 'Chat title');
       const exists = database
         .prepare('SELECT id FROM projects WHERE id=?')
-        .get(input.projectId);
+        .get(projectId);
       if (!exists) {
         throw new Error('Project not found.');
       }
       const acc = database
-        .prepare('SELECT id FROM accounts WHERE id=?')
-        .get(input.accountId);
+        .prepare(
+          'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
+        )
+        .get(accountId) as AccountDbRow | undefined;
       if (!acc) {
         throw new Error('Account not found.');
       }
-      const currentUrl = deckManager.getAccountUrl(input.accountId);
+      if (!isRowRouteOpen(acc)) {
+        throw new Error('Account route is blocked. Connect the route before starting a new chat.');
+      }
+      if (!deckManager.hasView(accountId)) {
+        const nowSecs = Math.floor(Date.now() / 1000);
+        database
+          .prepare('UPDATE accounts SET sleeping=0, last_active_at=?, updated_at=? WHERE id=?')
+          .run(nowSecs, nowSecs, accountId);
+        const awakeRow = { ...acc, sleeping: 0, last_active_at: nowSecs };
+        const opened = deckManager.activateAccount(buildDeckRecord(awakeRow), {
+          routeOpen: true,
+          wake: true
+        });
+        if (!opened || !deckManager.hasView(accountId)) {
+          throw new Error('Could not open the account view to start a new chat.');
+        }
+      }
+      const targetUrl = validateMuseUrl(NEW_CHAT_URL);
+      const currentUrl = deckManager.getAccountUrl(accountId);
       const started = sideChatTracker.start({
-        projectId: input.projectId,
-        accountId: input.accountId,
-        title: input.title,
+        projectId,
+        accountId,
+        title,
         now: Date.now(),
         baselineUrls: currentUrl ? [currentUrl] : []
       });
-      deckManager.loadAccountUrl(input.accountId, validateMuseUrl(NEW_CHAT_URL));
+      const loaded = deckManager.loadAccountUrl(accountId, targetUrl);
+      if (!loaded) {
+        sideChatTracker.cancel();
+        throw new Error('Could not load a new chat in the account view.');
+      }
       emitDeckChanged('side-chat-started');
       return started;
     }
@@ -2252,27 +2335,31 @@ function registerIpcHandlers(): void {
     if (!database || !gatewayManager) {
       return { ok: false, reason: 'connect_failed', message: 'Gateway manager is not ready.' };
     }
+    const id = requireNonEmptyString(accountId, 'Account ID');
     const row = database
       .prepare('SELECT id, route_mode FROM accounts WHERE id=?')
-      .get(accountId) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
+      .get(id) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
     if (!row) {
       return { ok: false, reason: 'connect_failed', message: 'Account not found.' };
     }
     if (!isRowRouteOpen(row)) {
       return { ok: false, reason: 'proxy', message: 'Account route is blocked.' };
     }
-    return gatewayManager.probeAccount(accountId);
+    return gatewayManager.probeAccount(id);
   });
 
-  ipcMain.handle('gateway:getState', (_event, accountId: string) => ({
-    channel: gatewayManager?.getChannelState(accountId) ?? {
-      hasChannel: false,
-      hasPage: false,
-      open: false,
-      memoryBytes: null
-    },
-    lease: accountLeases?.getSummary(accountId) ?? null
-  }));
+  ipcMain.handle('gateway:getState', (_event, accountId: string) => {
+    const id = requireNonEmptyString(accountId, 'Account ID');
+    return {
+      channel: gatewayManager?.getChannelState(id) ?? {
+        hasChannel: false,
+        hasPage: false,
+        open: false,
+        memoryBytes: null
+      },
+      lease: accountLeases?.getSummary(id) ?? null
+    };
+  });
 
   // AI Workforce (employees, snapshots, account swap, tasks)
   ipcMain.handle('workforce:listEmployees', () => employeeService?.list() ?? []);
@@ -2489,40 +2576,54 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('studio:getJobDetail', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.getJobDetail(jobId);
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    return studioCoordinator.getJobDetail(id);
   });
   ipcMain.handle('studio:jobStateCounts', (_event, batchId?: string | null, search?: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.jobStateCounts(batchId ?? null, search);
+    const safeBatchId = optionalNullableString(batchId, 'Batch ID') ?? null;
+    const safeSearch = optionalString(search, 'Search');
+    return studioCoordinator.jobStateCounts(safeBatchId, safeSearch);
   });
   ipcMain.handle(
     'studio:cancelJob',
     (_event, jobId: string, opts?: { stopRemote?: boolean }) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-      return studioCoordinator.cancelJob(jobId, opts ?? {});
+      const id = requireNonEmptyString(jobId, 'Job ID');
+      const optObj = opts !== undefined && opts !== null ? requirePlainObject(opts, 'Cancel options') : {};
+      return studioCoordinator.cancelJob(id, {
+        ...(optObj.stopRemote !== undefined ? { stopRemote: Boolean(optObj.stopRemote) } : {})
+      });
     }
   );
   ipcMain.handle('studio:retryJob', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.retryJob(jobId);
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    return studioCoordinator.retryJob(id);
   });
   ipcMain.handle('studio:retryNow', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.retryNow(jobId);
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    return studioCoordinator.retryNow(id);
   });
   ipcMain.handle('studio:prioritizeJob', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.prioritizeJob(jobId);
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    return studioCoordinator.prioritizeJob(id);
   });
   ipcMain.handle('studio:changeJobAccount', (_event, jobId: string, accountPref: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.changeJobAccount(jobId, String(accountPref ?? 'auto'));
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    const pref = requireNonEmptyString(accountPref, 'Account preference');
+    return studioCoordinator.changeJobAccount(id, pref);
   });
   ipcMain.handle(
     'studio:resolveReview',
     (_event, jobId: string, resolution: 'import' | 'resend' | 'dismiss') => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-      return studioCoordinator.resolveReview(jobId, resolution);
+      const id = requireNonEmptyString(jobId, 'Job ID');
+      const res = requireOneOf(resolution, ['import', 'resend', 'dismiss'] as const, 'Review resolution');
+      return studioCoordinator.resolveReview(id, res);
     }
   );
   ipcMain.handle('studio:markFailedSeen', () => {
@@ -2531,8 +2632,7 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('studio:deleteJob', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    const id = typeof jobId === 'string' ? jobId.trim() : '';
-    if (!id) throw new StudioCommandError('Job ID is required.', 'validation');
+    const id = requireNonEmptyString(jobId, 'Job ID');
     return studioCoordinator.deleteJob(id);
   });
   ipcMain.handle('studio:clearFinishedJobs', () => {
@@ -2578,7 +2678,8 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('studio:referenceFromAsset', async (_event, assetId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.referenceFromAsset(assetId);
+    const id = requireNonEmptyString(assetId, 'Asset ID');
+    return studioCoordinator.referenceFromAsset(id);
   });
   ipcMain.handle(
     'studio:parseBatch',
@@ -2589,45 +2690,54 @@ function registerIpcHandlers(): void {
       fileName?: string
     ) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-      return studioCoordinator.parseBatch(String(text ?? ''), defaults, fileName);
+      const rawText = requireString(text, 'Batch text');
+      const normalizedDefaults = normalizeParseBatchDefaults(defaults);
+      const safeFileName = optionalString(fileName, 'File name');
+      return studioCoordinator.parseBatch(rawText, normalizedDefaults, safeFileName);
     }
   );
   ipcMain.handle(
     'studio:saveBatchDraft',
     (_event, input: { id?: string | null; name: string; settings: BatchSettings; rows: BatchRow[] }) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      requirePlainObject(input, 'Batch draft input');
       return studioCoordinator.saveBatchDraft(input);
     }
   );
   ipcMain.handle('studio:startBatch', async (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.startBatch(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.startBatch(id);
   });
   ipcMain.handle('studio:pauseBatch', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.pauseBatch(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.pauseBatch(id);
   });
   ipcMain.handle('studio:resumeBatch', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.resumeBatch(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.resumeBatch(id);
   });
   ipcMain.handle('studio:cancelBatchRemaining', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.cancelBatchRemaining(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.cancelBatchRemaining(id);
   });
   ipcMain.handle('studio:retryBatchFailed', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.retryBatchFailed(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.retryBatchFailed(id);
   });
   ipcMain.handle('studio:deleteBatchDraft', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    studioCoordinator.deleteBatchDraft(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    studioCoordinator.deleteBatchDraft(id);
     return { ok: true };
   });
   ipcMain.handle('studio:deleteBatch', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    const id = typeof batchId === 'string' ? batchId.trim() : '';
-    if (!id) throw new StudioCommandError('Batch ID is required.', 'validation');
+    const id = requireNonEmptyString(batchId, 'Batch ID');
     return studioCoordinator.deleteBatch(id);
   });
   ipcMain.handle('studio:listBatches', () => studioCoordinator?.listBatches() ?? []);
@@ -2637,7 +2747,8 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('studio:exportBatchCsv', async (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    const { name, csv } = studioCoordinator.exportBatchCsv(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    const { name, csv } = studioCoordinator.exportBatchCsv(id);
     const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
       title: 'Export Batch CSV',
       defaultPath: `${name.replace(/[^a-zA-Z0-9._-]+/g, '_')}.csv`,
@@ -3085,7 +3196,7 @@ app.whenReady().then(async () => {
   deckManager = new DeckManager({
     bounds: boundsController,
     downloads: downloadFinalizer,
-    downloadDir: path.join(app.getPath('downloads'), 'RJ Musmul'),
+    downloadDir: resolveDeckDownloadDir(() => app.getPath('downloads'), dataDirPath),
     leases: accountLeases,
     maxActiveViews: MAX_ACTIVE_VIEWS,
     getMediaPermissions: readMediaPermissionsFromDb,

@@ -2740,7 +2740,7 @@
   /* Studio Viewport-Fixed Row & Batch Action Popover */
   .studio-row-menu {
     position: fixed;
-    z-index: 260;
+    z-index: 310;
     min-width: 172px;
     max-width: 240px;
     padding: 4px;

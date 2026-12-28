@@ -2032,3 +2032,143 @@ test('Studio UX: compact Queue rows + popover menu actions, Clear Finished confi
     globalThis.rjMusmul.studio.deleteBatchDraft = origDeleteBatchDraft;
   }
 });
+
+test('K37-05: Workforce Backups renders Undo Swap only on failed non-undone swaps with destSnapshotId', async () => {
+  const { doc, calls } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+
+  const origGetDetail = globalThis.rjMusmul.workforce.getEmployeeDetail;
+  globalThis.rjMusmul.workforce.getEmployeeDetail = async (id) => {
+    const base = await origGetDetail(id);
+    return {
+      ...base,
+      swaps: [
+        {
+          id: 'sw-done',
+          employeeId: id,
+          fromAccountId: 'acc-1',
+          fromAlias: '@alpha',
+          toAccountId: 'acc-2',
+          toAlias: '@beta',
+          mode: 'merge',
+          reason: 'manual',
+          state: 'done',
+          step: 7,
+          written: 2,
+          deleted: 0,
+          matched: 2,
+          kept: 0,
+          error: null,
+          errorPath: null,
+          destSnapshotId: 'sn-done',
+          startedAt: Date.now() - 90_000,
+          endedAt: Date.now() - 80_000,
+          undoneAt: null,
+          rev: 1
+        },
+        {
+          id: 'sw-failed-no-snap',
+          employeeId: id,
+          fromAccountId: 'acc-1',
+          fromAlias: '@alpha',
+          toAccountId: 'acc-2',
+          toAlias: '@beta',
+          mode: 'merge',
+          reason: 'manual',
+          state: 'failed',
+          step: 2,
+          written: 0,
+          deleted: 0,
+          matched: 0,
+          kept: 0,
+          error: 'Failed before snapshot',
+          errorPath: null,
+          destSnapshotId: null,
+          startedAt: Date.now() - 70_000,
+          endedAt: Date.now() - 60_000,
+          undoneAt: null,
+          rev: 2
+        },
+        {
+          id: 'sw-failed-undone',
+          employeeId: id,
+          fromAccountId: 'acc-1',
+          fromAlias: '@alpha',
+          toAccountId: 'acc-2',
+          toAlias: '@beta',
+          mode: 'merge',
+          reason: 'manual',
+          state: 'failed',
+          step: 4,
+          written: 1,
+          deleted: 0,
+          matched: 1,
+          kept: 0,
+          error: 'Already undone',
+          errorPath: 'SOUL.md',
+          destSnapshotId: 'sn-already-undone',
+          startedAt: Date.now() - 50_000,
+          endedAt: Date.now() - 40_000,
+          undoneAt: Date.now() - 30_000,
+          rev: 3
+        },
+        {
+          id: 'sw-failed-undoable',
+          employeeId: id,
+          fromAccountId: 'acc-1',
+          fromAlias: '@alpha',
+          toAccountId: 'acc-2',
+          toAlias: '@beta',
+          mode: 'merge',
+          reason: 'manual',
+          state: 'failed',
+          step: 4,
+          written: 1,
+          deleted: 0,
+          matched: 1,
+          kept: 0,
+          error: 'Mid-swap failure',
+          errorPath: 'SOUL.md',
+          destSnapshotId: 'sn-fail-dest',
+          startedAt: Date.now() - 20_000,
+          endedAt: Date.now() - 10_000,
+          undoneAt: null,
+          rev: 4
+        }
+      ]
+    };
+  };
+
+  try {
+    await bootstrapApp();
+    await flush();
+    navigateTo('workforce');
+    await flush();
+
+    doc.querySelector('[data-wf-tab="backups"]').dispatchEvent({ type: 'click' });
+    await flush();
+
+    const undoBtns = doc
+      .querySelectorAll('#wfTabBody button')
+      .filter((b) => b.textContent === 'Undo Swap');
+    assert.equal(
+      undoBtns.length,
+      1,
+      'Undo Swap must render only for failed non-undone swaps with destSnapshotId'
+    );
+
+    undoBtns[0].dispatchEvent({ type: 'click' });
+    await flush();
+    const confirmBtn = doc.querySelector('.rc-modal [data-action="confirm"]');
+    assert.ok(confirmBtn, 'Undo Swap should open confirm modal');
+    confirmBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    assert.deepEqual(calls.undoSwap, ['sw-failed-undoable']);
+
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.rjMusmul.workforce.getEmployeeDetail = origGetDetail;
+  }
+});

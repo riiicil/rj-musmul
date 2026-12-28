@@ -1506,3 +1506,157 @@ test('3.4 F-01-LIVE: relocated library assets prefer in-dataDir reroot even when
     await h.cleanup();
   }
 });
+
+test('K37-07: exportBatchCsv neutralizes CSV formula triggers and resolves relocated asset paths', async () => {
+  const h = makeHarness({
+    accounts: [
+      { id: 'acc-1', alias: '@creator', state: 'ready', quotaBlocked: false, lastActiveAt: 0, maxConcurrent: 10 }
+    ]
+  });
+  const externalRoot = makeTempDir('rjmm-csv-ext-');
+  try {
+    const batch = h.coord.saveBatchDraft({
+      name: 'Formula Safety Batch',
+      settings: { kind: 'image', mode: 'text', accountPref: 'acc-1', repeat: 1 },
+      rows: [
+        { line: 1, prompt: '=HYPERLINK("http://evil.test","click")', reference: null },
+        { line: 2, prompt: '+cmd|calc', reference: null },
+        { line: 3, prompt: '-1+1', reference: null },
+        { line: 4, prompt: '@SUM(A1:A2)', reference: null },
+        { line: 5, prompt: '\tTabbedPrompt', reference: null },
+        { line: 6, prompt: '\rCRPrompt', reference: null }
+      ]
+    });
+    const now = Date.now();
+    const jobs = [];
+    for (let i = 0; i < batch.rows.length; i += 1) {
+      const row = batch.rows[i];
+      const inserted = h.studioStore.insertJob({
+        batchId: batch.id,
+        kind: 'image',
+        mode: 'text',
+        operation: 'generate',
+        prompt: row.prompt,
+        referenceIds: [],
+        accountPref: 'acc-1',
+        state: i === 0 ? 'failed' : 'completed',
+        priority: 0,
+        clientRequestId: null,
+        now: now + i
+      });
+      const job = h.studioStore.updateJob(
+        inserted.id,
+        {
+          accountId: 'acc-1',
+          errorMessage: i === 0 ? '=ERR("boom")' : null
+        },
+        now + i
+      );
+      jobs.push(job);
+    }
+
+    // Relocated asset whose raw DB path points to an old external folder while file exists in local libraryDir.
+    const localLibDir = path.join(h.media.libraryDir(), '2026-04');
+    fs.mkdirSync(localLibDir, { recursive: true });
+    const localImgPath = path.join(localLibDir, 'relocated.png');
+    fs.writeFileSync(localImgPath, makePng(7));
+
+    const oldExternalPath = path.join(externalRoot, 'library', '2026-04', 'relocated.png');
+    fs.mkdirSync(path.dirname(oldExternalPath), { recursive: true });
+    fs.writeFileSync(oldExternalPath, makePng(7));
+
+    h.studioStore.insertAsset({
+      jobId: jobs[1].id,
+      batchId: batch.id,
+      path: oldExternalPath,
+      sha256: 'd'.repeat(64),
+      kind: 'image',
+      mime: 'image/png',
+      filename: 'relocated.png',
+      width: 1,
+      height: 1,
+      durationMs: null,
+      bytes: 16,
+      accountAlias: '@creator',
+      prompt: '+cmd|calc',
+      createdAt: now
+    });
+
+    // Unresolvable asset falls back to raw path (and gets neutralized if starting with a formula char).
+    h.studioStore.insertAsset({
+      jobId: jobs[2].id,
+      batchId: batch.id,
+      path: '=missing/file.png',
+      sha256: 'e'.repeat(64),
+      kind: 'image',
+      mime: 'image/png',
+      filename: 'file.png',
+      width: 1,
+      height: 1,
+      durationMs: null,
+      bytes: 16,
+      accountAlias: '@creator',
+      prompt: '-1+1',
+      createdAt: now
+    });
+
+    const { csv } = h.coord.exportBatchCsv(batch.id);
+    assert.ok(csv.startsWith('\uFEFFprompt,kind,mode,state,account,error,files\r\n'));
+    assert.ok(csv.includes(`"'=HYPERLINK(""http://evil.test"",""click"")"`), 'leading = must be neutralized');
+    assert.ok(csv.includes(`"'+cmd|calc"`), 'leading + must be neutralized');
+    assert.ok(csv.includes(`"'-1+1"`), 'leading - must be neutralized');
+    assert.ok(csv.includes(`"'@SUM(A1:A2)"`), 'leading @ must be neutralized');
+    assert.ok(csv.includes(`"'\tTabbedPrompt"`), 'leading tab must be neutralized');
+    assert.ok(csv.includes(`"'\rCRPrompt"`), 'leading CR must be neutralized');
+    assert.ok(csv.includes(`"'@creator"`), 'account alias starting with @ must be neutralized');
+    assert.ok(csv.includes(`"'=ERR(""boom"")"`), 'error cell starting with = must be neutralized');
+    assert.ok(csv.includes(`"${localImgPath}"`), 'exportBatchCsv must resolve relocated asset paths via resolveAssetPath');
+    assert.equal(csv.includes(oldExternalPath), false, 'raw external path must not be emitted when rerooted');
+    assert.ok(csv.includes(`"'=missing/file.png"`), 'unresolvable fallback asset path must be formula-neutralized');
+  } finally {
+    fs.rmSync(externalRoot, { recursive: true, force: true });
+    await h.cleanup();
+  }
+});
+
+test('K37-08: resolveReview rejects invalid or non-string resolution values with validation error', async () => {
+  const h = makeHarness();
+  try {
+    const now = Date.now();
+    const inserted = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Needs review prompt',
+      referenceIds: [],
+      accountPref: 'acc-1',
+      state: 'needs_review',
+      priority: 0,
+      clientRequestId: null,
+      now
+    });
+    const job = h.studioStore.updateJob(
+      inserted.id,
+      { accountId: 'acc-1', remoteRef: 'rem-1' },
+      now
+    );
+
+    for (const bad of ['bogus', '', 'IMPORT', null, undefined, 123, {}]) {
+      assert.throws(
+        () => h.coord.resolveReview(job.id, bad),
+        (err) => err instanceof StudioCommandError && err.code === 'validation',
+        `expected validation StudioCommandError for resolution=${String(bad)}`
+      );
+    }
+
+    // Job must remain untouched in needs_review after rejected resolutions.
+    assert.equal(h.studioStore.getJob(job.id).state, 'needs_review');
+
+    // Valid resolution still works cleanly.
+    const dismissed = h.coord.resolveReview(job.id, 'dismiss');
+    assert.equal(dismissed.state, 'cancelled');
+  } finally {
+    await h.cleanup();
+  }
+});

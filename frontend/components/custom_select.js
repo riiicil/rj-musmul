@@ -633,10 +633,14 @@ export class CustomSelect {
         dropdown.classList.toggle('align-right', shouldAlignRight);
 
         if (isOverlay) {
-          const maxW = Math.max(120, Math.min(340, viewportWidth - VIEWPORT_MARGIN * 2));
+          const triggerWidth = Number(rect.width) || 0;
+          const maxW = Math.max(
+            120,
+            Math.min(viewportWidth - VIEWPORT_MARGIN * 2, Math.max(triggerWidth, 340))
+          );
           const desiredWidth = Math.min(
             maxW,
-            Math.max(Number(rect.width) || 0, Math.min(ddWidth, 320))
+            Math.max(triggerWidth, Math.min(ddWidth, 320))
           );
           const rawLeft = shouldAlignRight
             ? Number(rect.right) - desiredWidth

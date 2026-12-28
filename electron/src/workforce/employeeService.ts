@@ -830,20 +830,53 @@ export class EmployeeService {
       working: this.working(id)
     });
     if (busy) throw new WorkforceCommandError(busy, 'busy');
+    let liveBackupFailed = false;
+    let backupErrorMsg: string | null = null;
     try {
       await this.runSync(e, SNAPSHOT_REASON.detached, { snapshot: 'always' });
     } catch (err) {
-      if (asCommand(err).code === 'cancelled') throw asCommand(err);
-      this.host.log('info', 'employee', 'final backup before detach failed', {
+      const cmdErr = asCommand(err);
+      if (cmdErr.code === 'cancelled') throw cmdErr;
+      liveBackupFailed = true;
+      backupErrorMsg = cmdErr.message;
+      const localFiles = this.store.listFiles(id);
+      let coldSnapshotId: string | null = null;
+      if (localFiles.length > 0) {
+        const snapNow = this.now();
+        const acc = this.host.account(e.accountId);
+        coldSnapshotId = this.store.insertSnapshot(
+          {
+            employeeId: id,
+            reason: SNAPSHOT_REASON.detached,
+            accountId: e.accountId,
+            accountAlias: acc?.alias ?? null,
+            files: localFiles
+          },
+          snapNow
+        ).id;
+        this.prune(id);
+      }
+      this.host.log('warn', 'employee', 'final backup before detach failed', {
         id,
-        error: asCommand(err).message
+        error: cmdErr.message,
+        coldSnapshotId,
+        localFileCount: localFiles.length
       });
     }
     if (this.swapping.has(id)) {
       throw new WorkforceCommandError('Employee is currently swapping accounts.', 'busy');
     }
     const alias = this.host.account(e.accountId)?.alias ?? null;
-    this.store.updateEmployee(id, { accountId: null, syncError: null, syncErrorAt: null }, this.now());
+    const now = this.now();
+    const cur = this.store.getEmployee(id);
+    const patch: { accountId: null; syncError?: string; syncErrorAt?: number } = {
+      accountId: null
+    };
+    if (liveBackupFailed && !cur?.syncError && backupErrorMsg) {
+      patch.syncError = backupErrorMsg;
+      patch.syncErrorAt = now;
+    }
+    this.store.updateEmployee(id, patch, now);
     this.afterTurn.delete(id);
     this.changed(id);
     for (const fn of this.lostListeners) fn(id, alias);

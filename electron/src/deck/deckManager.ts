@@ -6,6 +6,7 @@
 // Electron APIs are loaded lazily inside runtime methods so pure helpers remain
 // directly importable under Node's test runner without an Electron runtime.
 
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildIsolationReassertScript,
@@ -126,10 +127,28 @@ const EPHEMERAL_AUTH_PARAMS = new Set([
   'error'
 ]);
 
+export function resolveDeckDownloadDir(
+  getOsDownloadsPath: () => string,
+  dataDir: string,
+  subdir = 'RJ Musmul'
+): string {
+  try {
+    const osDownloads = String(getOsDownloadsPath() ?? '').trim();
+    if (osDownloads) {
+      return path.join(osDownloads, subdir);
+    }
+  } catch {
+    // Windows FOLDERID_Downloads can be missing or redirected to an offline drive.
+  }
+  const fallback = path.join(dataDir, 'downloads');
+  fs.mkdirSync(fallback, { recursive: true });
+  return fallback;
+}
+
 export function sanitizeChromeUserAgent(rawUa: string): string {
   return String(rawUa ?? '')
-    .replace(/\s+Electron\/\S+/gi, '')
-    .replace(/\s+(?:rj-musmul|RJ\s*Musmul)\/\S+/gi, '')
+    .replace(/(?:^|\s+)Electron\/\S+/gi, ' ')
+    .replace(/(?:^|\s+)(?:@rj-musmul\/electron|rj-musmul|RJ\s*Musmul)\/\S+/gi, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
@@ -803,6 +822,13 @@ export class DeckManager {
       }
       if (entry.failedLoadGen !== null && entry.failedLoadGen === entry.activeLoadGen) {
         return;
+      }
+      if (typeof wc.getZoomFactor === 'function') {
+        try {
+          entry.zoomFactor = clampZoomFactor(wc.getZoomFactor());
+        } catch {
+          // Ignore zoom read failure on closing webContents.
+        }
       }
       if (entry.loadFailed || entry.lastLoadError || entry.failedLoadGen !== null) {
         entry.loadFailed = false;

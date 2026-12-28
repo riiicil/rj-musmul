@@ -229,3 +229,49 @@ test('full DB + AsyncVault export -> encrypt -> decrypt -> import round-trip', a
     fs.rmSync(dir2, { recursive: true, force: true });
   }
 });
+
+test('3.7 K37-01: importBackupToDb preserves BYOK, proxy token, and API vault secrets while replacing old profile refs', async () => {
+  const dir = makeTempDir('rjmm-bak-k3701-');
+  try {
+    const dbRes = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'b'));
+    const vault = new AsyncVault(path.join(dir, 'vault.json'), makeAsyncCipher(), 'dpapi');
+    await vault.init();
+
+    // Seed an existing network profile and unrelated non-profile secrets in vault.
+    dbRes.db
+      .prepare(
+        'INSERT INTO network_profiles(id, kind, label, host, port, secret_ref, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, 10, 10)'
+      )
+      .run('old-p', 'wireguard', 'Old WG', '9.9.9.9', 51820, 'net:old-p');
+    await vault.set('net:old-p', '[Interface]\nPrivateKey = stale-old-profile-key');
+    await vault.set('muse_code_key:openrouter', 'sk-or-v1-keep-me');
+    await vault.set('muse_code_proxy_token', 'local-bearer-keep-me');
+    await vault.set('api_signing_secret', 'hmac-signing-secret-keep-me');
+    await vault.set('api_oauth_jwk', '{"kty":"EC","d":"keep-me"}');
+
+    const payload = basePayload();
+    const counts = await importBackupToDb(dbRes.db, vault, payload);
+    assert.equal(counts.networkProfiles, 1);
+
+    // Old profile secret removed, new imported profile secret added.
+    assert.equal(await vault.get('net:old-p'), null);
+    assert.equal(await vault.get('net:p1'), '[Interface]\nPrivateKey = fake-secret');
+
+    // Unrelated non-profile secrets must remain intact.
+    assert.equal(await vault.get('muse_code_key:openrouter'), 'sk-or-v1-keep-me');
+    assert.equal(await vault.get('muse_code_proxy_token'), 'local-bearer-keep-me');
+    assert.equal(await vault.get('api_signing_secret'), 'hmac-signing-secret-keep-me');
+    assert.equal(await vault.get('api_oauth_jwk'), '{"kty":"EC","d":"keep-me"}');
+
+    // Re-importing with overlapping ref updates its value without dropping unrelated keys.
+    const updatedPayload = basePayload();
+    updatedPayload.vaultEntries['net:p1'] = '[Interface]\nPrivateKey = rotated-secret';
+    await importBackupToDb(dbRes.db, vault, updatedPayload);
+    assert.equal(await vault.get('net:p1'), '[Interface]\nPrivateKey = rotated-secret');
+    assert.equal(await vault.get('muse_code_key:openrouter'), 'sk-or-v1-keep-me');
+
+    dbRes.db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

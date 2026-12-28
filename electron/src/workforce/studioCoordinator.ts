@@ -2977,6 +2977,12 @@ export class StudioCoordinator {
   }
 
   resolveReview(jobId: string, resolution: 'import' | 'resend' | 'dismiss'): JobRow {
+    if (resolution !== 'import' && resolution !== 'resend' && resolution !== 'dismiss') {
+      throw new StudioCommandError(
+        'Invalid review resolution. Expected import, resend, or dismiss.',
+        'validation'
+      );
+    }
     const j = this.mustJob(jobId);
     if (j.state !== 'needs_review') {
       throw new StudioCommandError('Job does not need review.', 'state');
@@ -3522,13 +3528,19 @@ export class StudioCoordinator {
 
   exportBatchCsv(id: string): { name: string; csv: string } {
     const b = this.mustBatch(id);
-    const q = (s: unknown): string => `"${String(s ?? '').replace(/"/g, '""')}"`;
+    const q = (s: unknown): string => {
+      let text = String(s ?? '');
+      if (/^[=+\-@\t\r]/.test(text)) {
+        text = `'${text}`;
+      }
+      return `"${text.replace(/"/g, '""')}"`;
+    };
     const lines = [['prompt', 'kind', 'mode', 'state', 'account', 'error', 'files'].join(',')];
     const accounts = new Map(this.d.accounts().map((a) => [a.id, a.alias]));
     for (const j of this.store.jobsForBatch(id)) {
       const files = this.store
         .assetsForJob(j.id)
-        .map((a) => a.path)
+        .map((a) => this.resolveAssetPath(a) ?? a.path)
         .join(' | ');
       lines.push(
         [

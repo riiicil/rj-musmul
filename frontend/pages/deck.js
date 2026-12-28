@@ -2000,11 +2000,16 @@ function reconcileProjectsTab(listEl, snap) {
         const openChat = async () => {
           const targetId = chat.accountId || snap.activeAccountId || accounts[0]?.id;
           if (!targetId) {
+            showToast('No account available to open saved chat.', 'err');
             return;
           }
-          await activateAccount(targetId);
-          await navigateAccount(targetId, 'url', chat.url);
-          await refreshDeck();
+          try {
+            await activateAccount(targetId);
+            await navigateAccount(targetId, 'url', chat.url);
+            await refreshDeck();
+          } catch (err) {
+            showToast(formatIpcError(err, 'Failed to open saved chat.'), 'err');
+          }
         };
         chatRow.addEventListener('click', openChat);
         chatRow.addEventListener('keydown', (event) => {

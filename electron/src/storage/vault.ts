@@ -301,6 +301,31 @@ export class AsyncVault {
     });
   }
 
+  mergeScoped(removeRefs: Iterable<string>, entries: Record<string, string>): Promise<void> {
+    return this.enqueue(async () => {
+      const encodedEntries: Array<[string, string]> = [];
+      for (const [ref, value] of Object.entries(entries)) {
+        const encoded = this.isAvailable
+          ? ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64')
+          : PLAIN_PREFIX + Buffer.from(value, 'utf8').toString('base64');
+        encodedEntries.push([ref, encoded]);
+      }
+      const nextKeys = new Set(encodedEntries.map(([ref]) => ref));
+      for (const oldRef of removeRefs) {
+        if (!oldRef || nextKeys.has(oldRef)) {
+          continue;
+        }
+        delete this.data[oldRef];
+        this.unreadable.delete(oldRef);
+      }
+      for (const [ref, encoded] of encodedEntries) {
+        this.data[ref] = encoded;
+        this.unreadable.delete(ref);
+      }
+      this.flush();
+    });
+  }
+
   private flush(): void {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;

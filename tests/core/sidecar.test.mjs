@@ -716,7 +716,9 @@ test('2.0c: HybridNetworkRouter guards stale checkHealth, runs parallel direct p
     resolveSlowStart?.();
     const preempted = await preemptedPromise;
     assert.equal(preempted.superseded, true);
-    assert.equal(router.getStatus('global').phase, 'failed');
+    assert.equal(router.getStatus('global').phase, 'off');
+    assert.equal(router.getStatus('global').kind, 'blocked');
+    assert.equal(router.isAccountRouteOpen('acc-1', 'global_vpn'), false);
   } finally {
     await router.shutdown();
   }
