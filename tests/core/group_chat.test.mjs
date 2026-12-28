@@ -61,10 +61,10 @@ test('schema migration upgrades v6 database cleanly to v7 with group_chat tables
 
     const upgraded = openDatabase(sqlite, dbFile, backupDir);
     try {
-      assert.equal(SCHEMA_VERSION, 7);
+      assert.ok(SCHEMA_VERSION >= 7);
       assert.equal(upgraded.migratedFrom, 6);
       assert.ok(upgraded.backupPath && fs.existsSync(upgraded.backupPath));
-      assert.equal(readSchemaVersion(upgraded.db), 7);
+      assert.equal(readSchemaVersion(upgraded.db), SCHEMA_VERSION);
       assert.equal(
         upgraded.db.prepare("SELECT value FROM settings WHERE key='probe'").get().value,
         'v6-ok'
@@ -102,7 +102,7 @@ test('4 English scenario templates are exported cleanly with zero Chinese or nat
   }
 });
 
-test('redactSensitiveText masks emails, API keys, AWS keys, Bearer tokens, and WireGuard keys', () => {
+test('redactSensitiveText masks emails, API keys, AWS keys, Bearer tokens, JWTs, PEM blocks, and WireGuard keys', () => {
   const sample = [
     'Contact alice.smith@example.com or bob@sub.domain.org.',
     'OpenRouter sk-or-v1-abcdefghijklmnopqrstuvwxyz1234',
@@ -111,12 +111,16 @@ test('redactSensitiveText masks emails, API keys, AWS keys, Bearer tokens, and W
     'GitHub ghp_1234567890abcdef1234567890abcd',
     'AWS AKIAIOSFODNN7EXAMPLE',
     'Header Authorization: Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.payload',
+    'Standalone token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+    '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretkeymaterialhere\n-----END RSA PRIVATE KEY-----',
     'PrivateKey = c2VjcmV0X3dpcmVndWFyZF9wcml2YXRlX2tleQ=='
   ].join('\n');
 
   const out = redactSensitiveText(sample);
   assert.ok(out.includes('a***@example.com'));
   assert.ok(out.includes('b***@sub.domain.org'));
+  assert.ok(out.includes('[REDACTED PRIVATE KEY]'));
+  assert.ok(out.includes('eyJ********'));
   assert.equal(out.includes('alice.smith@example.com'), false);
   assert.equal(out.includes('abcdefghijklmnopqrstuvwxyz1234'), false);
   assert.equal(out.includes('0123456789abcdef0123456789'), false);
@@ -124,6 +128,8 @@ test('redactSensitiveText masks emails, API keys, AWS keys, Bearer tokens, and W
   assert.equal(out.includes('1234567890abcdef1234567890abcd'), false);
   assert.equal(out.includes('IOSFODNN7EXAMPLE'), false);
   assert.equal(out.includes('eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9'), false);
+  assert.equal(out.includes('SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'), false);
+  assert.equal(out.includes('secretkeymaterialhere'), false);
   assert.equal(out.includes('c2VjcmV0X3dpcmVndWFyZF9wcml2YXRlX2tleQ=='), false);
 });
 

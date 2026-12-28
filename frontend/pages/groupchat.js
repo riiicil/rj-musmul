@@ -218,19 +218,64 @@ function getDirectMuseAccounts(st) {
   }));
 }
 
+function isAsciiAlnum(ch) {
+  return Boolean(ch && /^[a-z0-9]$/i.test(ch));
+}
+
+function startsWithIgnoreCase(haystack, needle) {
+  if (!needle || haystack.length < needle.length) return null;
+  if (haystack.slice(0, needle.length).toLowerCase() === needle.toLowerCase()) {
+    return needle.length;
+  }
+  return null;
+}
+
 function extractExplicitMentions(text, members) {
   const src = String(text || '');
+  const sorted = (Array.isArray(members) ? members : [])
+    .map((m) => ({
+      id: String(m?.id || '').trim(),
+      alias: String(m?.alias || '').trim()
+    }))
+    .filter((m) => m.id && m.alias)
+    .sort((a, b) => b.alias.length - a.alias.length);
+
   const out = [];
-  const seen = new Set();
-  for (const m of Array.isArray(members) ? members : []) {
-    const alias = String(m.alias || '').trim();
-    const memberId = String(m.id || '').trim();
-    if (!alias || !memberId) continue;
-    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`@${escaped}(?=$|[\\s,.:;!?])`, 'i');
-    if (re.test(src) && !seen.has(memberId)) {
-      seen.add(memberId);
-      out.push(memberId);
+  let idx = 0;
+  while (idx < src.length) {
+    const ch = src[idx];
+    if (ch !== '@' && ch !== '\uff20') {
+      idx += 1;
+      continue;
+    }
+    const prev = idx > 0 ? src[idx - 1] : undefined;
+    if (isAsciiAlnum(prev)) {
+      idx += 1;
+      continue;
+    }
+    const after = src.slice(idx + 1);
+    if (startsWithIgnoreCase(after, 'all') !== null && !isAsciiAlnum(after[3])) {
+      return [];
+    }
+    let matched = false;
+    for (const item of sorted) {
+      const mLen = startsWithIgnoreCase(after, item.alias);
+      if (mLen !== null) {
+        const lastChar = item.alias[item.alias.length - 1];
+        const nextChar = after[mLen];
+        if (isAsciiAlnum(lastChar) && isAsciiAlnum(nextChar)) {
+          continue;
+        }
+        if (!out.includes(item.id)) {
+          out.push(item.id);
+        }
+        idx += 1 + mLen;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      idx += 1;
     }
   }
   return out;
@@ -1689,6 +1734,7 @@ function buildDirectConversations(st) {
       map.set(key, {
         key,
         conversationId: job.conversationId || null,
+        jobIds: new Set(job.id ? [job.id] : []),
         latestJob: job,
         title: String(job.prompt || 'Direct Chat').replace(/\s+/g, ' ').trim().slice(0, 64),
         accountId: job.accountId || job.boundAccountId || null,
@@ -1696,6 +1742,9 @@ function buildDirectConversations(st) {
         updatedAt: ts
       });
     } else {
+      if (job.id) {
+        existing.jobIds.add(job.id);
+      }
       existing.turnCount += 1;
       if (ts >= existing.updatedAt) {
         existing.latestJob = job;
@@ -1823,7 +1872,25 @@ function renderDirectPane(root, st) {
   if (!convListEl || !messagesEl) return;
 
   const conversations = buildDirectConversations(st);
-  const selectedConvId = st.directChatConversationId;
+  let selectedConvId = st.directChatConversationId;
+  let promotedConvId = null;
+  if (selectedConvId && String(selectedConvId).startsWith('job:')) {
+    const pendingJobId = String(selectedConvId).slice(4);
+    const matched = conversations.find((c) => c.jobIds && c.jobIds.has(pendingJobId));
+    if (matched?.conversationId) {
+      selectedConvId = matched.conversationId;
+      promotedConvId = matched.conversationId;
+    }
+  }
+  if (promotedConvId) {
+    setState({ directChatConversationId: promotedConvId });
+    void refreshDirectConversation(promotedConvId).then(() => {
+      if (activeRoot === root && root.isConnected) {
+        lastDirectConvFingerprint = '';
+        renderDirectPane(root, getState());
+      }
+    });
+  }
   const activeConvView =
     selectedConvId && st.directChatConversation?.conversationId === selectedConvId
       ? st.directChatConversation
@@ -2528,28 +2595,63 @@ export function renderGroupChatPage(container, initialState = getState()) {
     try {
       const cur = getState();
       const atts = Array.isArray(cur.directChatAttachments) ? cur.directChatAttachments : [];
-      const convId =
+      let convId =
         cur.directChatConversationId && !String(cur.directChatConversationId).startsWith('job:')
           ? cur.directChatConversationId
           : null;
-      const jobId = await studioApi.createChatJob({
+      const conversations = buildDirectConversations(cur);
+      if (!convId && cur.directChatConversationId && String(cur.directChatConversationId).startsWith('job:')) {
+        const pendingJobId = String(cur.directChatConversationId).slice(4);
+        const matched = conversations.find((c) => c.jobIds && c.jobIds.has(pendingJobId));
+        if (matched?.conversationId) {
+          convId = matched.conversationId;
+        }
+      }
+      const existingConvEntry = convId
+        ? conversations.find((c) => c.conversationId === convId)
+        : null;
+      const existingAccountId =
+        (cur.directChatConversation?.conversationId === convId
+          ? cur.directChatConversation.accountId
+          : null) ||
+        existingConvEntry?.accountId ||
+        null;
+      const accountPref = convId
+        ? existingAccountId || 'auto'
+        : cur.directChatAccountPref || 'auto';
+
+      const created = await studioApi.createChatJob({
         prompt,
         referenceIds: atts.map((a) => a.id),
-        accountPref: cur.directChatAccountPref || 'auto',
+        accountPref,
         conversationId: convId
       });
+      const createdJob =
+        created && typeof created === 'object' ? created.job || created : null;
+      const jobId =
+        typeof created === 'string'
+          ? created
+          : typeof createdJob?.id === 'string'
+            ? createdJob.id
+            : null;
+      const createdConvId =
+        typeof createdJob?.conversationId === 'string' && createdJob.conversationId
+          ? createdJob.conversationId
+          : null;
+      const nextConvId = convId || createdConvId || (jobId ? `job:${jobId}` : null);
       if (dcComposer) dcComposer.value = '';
       setState({
         directChatAttachments: [],
-        directChatConversationId: convId || (jobId ? `job:${jobId}` : null)
+        directChatConversationId: nextConvId
       });
       const snap = await studioApi.getSnapshot().catch(() => null);
       if (snap) {
         const seq = nextSliceSeq('studioSnapshot');
         commitSliceIfCurrent('studioSnapshot', seq, snap);
       }
-      if (convId) {
-        await refreshDirectConversation(convId);
+      const refreshId = convId || createdConvId;
+      if (refreshId) {
+        await refreshDirectConversation(refreshId);
       }
       lastDirectConvFingerprint = '';
       renderDirectPane(shell, getState());

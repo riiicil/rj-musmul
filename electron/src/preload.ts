@@ -30,7 +30,8 @@ const ALLOWED_PUSH_CHANNELS = new Set([
   'rjmm:apiChanged',
   'rjmm:museCodeChanged',
   'rjmm:usageChanged',
-  'rjmm:groupChatChanged'
+  'rjmm:groupChatChanged',
+  'rjmm:mobileRelayChanged'
 ]);
 
 contextBridge.exposeInMainWorld('rjMusmul', {
@@ -272,6 +273,29 @@ contextBridge.exposeInMainWorld('rjMusmul', {
       ipcRenderer.on('rjmm:groupChatChanged', wrapped);
       return () => {
         ipcRenderer.removeListener('rjmm:groupChatChanged', wrapped);
+      };
+    }
+  },
+  mobileRelay: {
+    status: () => ipcRenderer.invoke('mobileRelay:status'),
+    interfaces: () => ipcRenderer.invoke('mobileRelay:interfaces'),
+    configure: (patch: unknown) => ipcRenderer.invoke('mobileRelay:configure', patch),
+    start: () => ipcRenderer.invoke('mobileRelay:start'),
+    stop: () => ipcRenderer.invoke('mobileRelay:stop'),
+    pair: (input: unknown) => ipcRenderer.invoke('mobileRelay:pair', input),
+    listPairings: () => ipcRenderer.invoke('mobileRelay:listPairings'),
+    revoke: (input: unknown) => ipcRenderer.invoke('mobileRelay:revoke', input),
+    testWorker: (input: unknown) => ipcRenderer.invoke('mobileRelay:testWorker', input),
+    onChanged: (listener: (payload: unknown) => void) => {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
+      const wrapped = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on('rjmm:mobileRelayChanged', wrapped);
+      return () => {
+        ipcRenderer.removeListener('rjmm:mobileRelayChanged', wrapped);
       };
     }
   },

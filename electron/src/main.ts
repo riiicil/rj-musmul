@@ -42,6 +42,12 @@ import {
   type GroupMemberInput
 } from './addons/groupChat';
 import { UsageTracker, type UsageRange } from './addons/usageTracker';
+import {
+  MobileRelayError,
+  MobileRelayService,
+  type MobileRelayConfigPatch,
+  type RelayPairingMode
+} from './addons/mobileRelay';
 import { runBoundedTeardown } from './lifecycle/teardown';
 import {
   AutoApproveStore,
@@ -265,6 +271,7 @@ let apiController: ApiController | null = null;
 let usageTracker: UsageTracker | null = null;
 let museCodeController: MuseCodeController | null = null;
 let groupChatEngine: GroupChatEngine | null = null;
+let mobileRelayService: MobileRelayService | null = null;
 let workforceTimer: ReturnType<typeof setInterval> | null = null;
 const jobChangedListeners = new Set<(jobId: string) => void>();
 const recordedMuseTurnJobIds = new Set<string>();
@@ -496,7 +503,8 @@ function emitToRenderer(
     | 'rjmm:apiChanged'
     | 'rjmm:museCodeChanged'
     | 'rjmm:usageChanged'
-    | 'rjmm:groupChatChanged',
+    | 'rjmm:groupChatChanged'
+    | 'rjmm:mobileRelayChanged',
   payload: unknown
 ): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -580,12 +588,14 @@ async function stopWorkforceServices(opts?: { fast?: boolean }): Promise<void> {
   const api = apiController;
   const museCode = museCodeController;
   const gc = groupChatEngine;
+  const mr = mobileRelayService;
   const sc = studioCoordinator;
   const empSvc = employeeService;
   const taskSvc = taskService;
   apiController = null;
   museCodeController = null;
   groupChatEngine = null;
+  mobileRelayService = null;
   usageTracker = null;
   studioCoordinator = null;
   studioStore = null;
@@ -599,6 +609,7 @@ async function stopWorkforceServices(opts?: { fast?: boolean }): Promise<void> {
     api?.killNow();
   }
   await Promise.allSettled([
+    mr ? mr.shutdown() : Promise.resolve(),
     gc ? gc.cancelAll() : Promise.resolve(),
     api ? (opts?.fast ? api.server.close() : api.stop()) : Promise.resolve(),
     museCode ? museCode.stop() : Promise.resolve(),
@@ -909,6 +920,142 @@ async function initWorkforceServices(): Promise<void> {
     onChanged: (event) => emitToRenderer('rjmm:groupChatChanged', event)
   });
   groupChatEngine.init();
+
+  if (vault) {
+    const mobileDir = path.join(
+      resolveFrontendDir({
+        baseDir: __dirname,
+        isPackaged: app.isPackaged,
+        appPath: app.getAppPath()
+      }),
+      'mobile'
+    );
+    mobileRelayService = new MobileRelayService({
+      db: database,
+      vault,
+      mobileDir,
+      rpc: {
+        ping: () => ({
+          pong: true as const,
+          ts: Date.now(),
+          version: resolveAppVersion()
+        }),
+        status: () => {
+          const hud = hybridRouter ? hybridRouter.getHudSummary() : null;
+          const cntRow = database
+            ? (database.prepare('SELECT COUNT(*) AS cnt FROM accounts').get() as
+                | { cnt?: number }
+                | undefined)
+            : undefined;
+          return {
+            version: resolveAppVersion(),
+            accountCount: Number(cntRow?.cnt ?? 0),
+            route: {
+              phase: hud?.globalPhase ?? 'off',
+              label: formatRouteLabel(hud),
+              exitIp: hud?.exitIp ?? null,
+              countryHint: hud?.countryHint ?? null
+            }
+          };
+        },
+        listAccounts: () => {
+          if (!database) {
+            return { accounts: [] };
+          }
+          const rows = database
+            .prepare(
+              'SELECT id, name, sleeping, route_mode FROM accounts ORDER BY pinned DESC, created_at ASC'
+            )
+            .all() as Array<{
+            id: string;
+            name: string;
+            sleeping: number;
+            route_mode: string;
+          }>;
+          return {
+            accounts: rows.map((row) => {
+              const mode = (VALID_ROUTE_MODES.has(row.route_mode)
+                ? row.route_mode
+                : 'global_vpn') as AccountRouteMode;
+              return {
+                id: row.id,
+                name: row.name,
+                routeMode: mode,
+                routeOpen: hybridRouter ? hybridRouter.isAccountRouteOpen(row.id, mode) : false,
+                sleeping: Boolean(row.sleeping)
+              };
+            })
+          };
+        },
+        listGroupChats: () => {
+          const list = groupChatEngine ? groupChatEngine.list() : [];
+          return {
+            chats: list.map((g) => ({
+              id: g.id,
+              name: g.name,
+              mode: g.mode,
+              memberCount: g.members.length,
+              messageCount: g.messageCount,
+              running: g.running,
+              lastMessageAt: g.lastMessageAt
+            }))
+          };
+        },
+        getGroupChatMessages: (chatId, limit) => {
+          if (!groupChatEngine) {
+            throw new Error('Group Chat is not ready.');
+          }
+          const detail = groupChatEngine.get(chatId);
+          if (!detail) {
+            throw new Error('Group chat not found.');
+          }
+          const sliced = detail.messages.slice(-limit);
+          return {
+            chatId: detail.id,
+            name: detail.name,
+            mode: detail.mode,
+            running: detail.running,
+            messages: sliced.map((m) => ({
+              id: m.id,
+              seq: m.seq,
+              role: m.role,
+              senderAlias: m.senderAlias,
+              senderKind: m.senderKind,
+              content: m.content,
+              status: m.status,
+              errorMessage: m.errorMessage,
+              createdAt: m.createdAt
+            }))
+          };
+        },
+        sendGroupChatMessage: (chatId, text) => {
+          if (!groupChatEngine) {
+            throw new Error('Group Chat is not ready.');
+          }
+          const res = groupChatEngine.send({ groupId: chatId, text });
+          const msgRow = database
+            ? (database
+                .prepare(
+                  "SELECT id FROM group_chat_messages WHERE group_id=? AND run_id=? AND role='user' LIMIT 1"
+                )
+                .get(chatId, res.runId) as { id?: string } | undefined)
+            : undefined;
+          return {
+            chatId,
+            runId: res.runId,
+            userMessageId: msgRow?.id ?? ''
+          };
+        }
+      },
+      onChange: (status) => emitToRenderer('rjmm:mobileRelayChanged', status),
+      log: (level, msg) => {
+        if (level === 'error') {
+          console.error(`[mobileRelay] ${msg}`);
+        }
+      }
+    });
+    await mobileRelayService.init();
+  }
 
   workforceTimer = setInterval(() => {
     employeeService?.tick();
@@ -3197,6 +3344,89 @@ function registerIpcHandlers(): void {
     }
     fs.writeFileSync(res.filePath, pngBytes);
     return { canceled: false, filePath: res.filePath, bytes: pngBytes.length };
+  });
+
+  // Mobile Companion PWA Relay (LAN/Tailscale + Self-Hosted Worker)
+  ipcMain.handle('mobileRelay:status', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.getStatus();
+  });
+  ipcMain.handle('mobileRelay:interfaces', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.listInterfaces();
+  });
+  ipcMain.handle('mobileRelay:configure', (_event, rawPatch: unknown) => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawPatch, 'Mobile relay configuration');
+    const patch: MobileRelayConfigPatch = {};
+    if (obj.enabled !== undefined) {
+      if (typeof obj.enabled !== 'boolean') {
+        throw new MobileRelayError('enabled must be a boolean.');
+      }
+      patch.enabled = obj.enabled;
+    }
+    if (obj.bindHost !== undefined) {
+      patch.bindHost = requireString(obj.bindHost, 'Bind host');
+    }
+    if (obj.port !== undefined) {
+      if (typeof obj.port !== 'number' || !Number.isFinite(obj.port)) {
+        throw new MobileRelayError('Port must be a finite number.');
+      }
+      patch.port = Math.trunc(obj.port);
+    }
+    if (obj.workerBaseUrl !== undefined) {
+      patch.workerBaseUrl = requireString(obj.workerBaseUrl, 'Worker URL');
+    }
+    return mobileRelayService.configure(patch);
+  });
+  ipcMain.handle('mobileRelay:start', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.start();
+  });
+  ipcMain.handle('mobileRelay:stop', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.stop();
+  });
+  ipcMain.handle('mobileRelay:pair', (_event, rawInput: unknown) => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Pair input');
+    const label = requireNonEmptyString(obj.label, 'Device label');
+    const mode = requireOneOf(obj.mode, ['lan', 'worker'] as const, 'Pairing mode') as RelayPairingMode;
+    return mobileRelayService.pair({ label, mode });
+  });
+  ipcMain.handle('mobileRelay:listPairings', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.listPairings();
+  });
+  ipcMain.handle('mobileRelay:revoke', (_event, rawInput: unknown) => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Revoke input');
+    const pairingId = requireNonEmptyString(obj.pairingId, 'Pairing ID');
+    return mobileRelayService.revoke(pairingId);
+  });
+  ipcMain.handle('mobileRelay:testWorker', (_event, rawInput: unknown) => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Worker test input');
+    const url = requireNonEmptyString(obj.url, 'Worker URL');
+    return mobileRelayService.testWorker(url);
   });
 
   // Encrypted backup export / import

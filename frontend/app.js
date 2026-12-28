@@ -730,13 +730,21 @@ export async function bootstrapApp() {
       if (getState().route === 'deck') {
         patchDeckRouteCard(payload?.global || deriveRouteGlobalFromStatus(nextStatus));
       }
-      schedulePushRefresh({ deckSnapshot: true });
+      schedulePushRefresh({
+        deckSnapshot: true,
+        groupChat: getState().route === 'groupchat'
+      });
     },
     onDeckChanged: (payload) => {
       const reason = typeof payload === 'string' ? payload : payload?.reason || '';
       const needsStatus = reason !== 'url-change' && reason !== 'radar';
       const needsSettings = shouldRefreshSettingsForReason(reason);
-      schedulePushRefresh({ status: needsStatus, deckSnapshot: true, settingsData: needsSettings });
+      schedulePushRefresh({
+        status: needsStatus,
+        deckSnapshot: true,
+        settingsData: needsSettings,
+        groupChat: getState().route === 'groupchat'
+      });
     },
     onWorkforceChanged: (payload) => {
       if (payload?.type === 'notify' && payload?.payload?.title) {
@@ -801,9 +809,13 @@ export async function bootstrapApp() {
         if (getState().route === 'connect') {
           applyLiveRoutePatch();
           schedulePushRefresh({ connectMuseCodeProviders: true });
+        } else if (getState().route === 'groupchat') {
+          schedulePushRefresh({ groupChat: true });
         }
       } else if (getState().route === 'connect') {
         schedulePushRefresh({ connectMuseCode: true });
+      } else if (getState().route === 'groupchat') {
+        schedulePushRefresh({ groupChat: true });
       }
     },
     onUsageChanged: () => {

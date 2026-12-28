@@ -219,7 +219,7 @@ function setupGroupChatEnv(overrides = {}) {
           ...prevConv,
           turns: [...prevConv.turns, { job, assets: [] }]
         });
-        return jobId;
+        return { job, attempts: [], assets: [] };
       },
       conversationView: async (convId) => {
         calls.conversationView.push(convId);
@@ -652,4 +652,297 @@ test('groupchat.js Direct Chat tab supports pickChatAttachment, createChatJob, c
   assert.equal(calls.createChatJob[0].conversationId, 'conv-existing');
 
   cleanup();
+});
+
+test('Auditor findings 1-4 regressions: createChatJob object ID extraction, job->conversationId promotion, existing conv accountPref override, and @mention boundary/longest-alias', async () => {
+  const { doc, calls } = setupGroupChatEnv({
+    groups: [
+      {
+        id: 'grp-mention',
+        name: 'Mention Boundary Check',
+        mode: 'parallel',
+        members: [
+          { id: 'm-short', alias: 'Arch', kind: 'muse', accountId: 'acc-1', role: 'Short' },
+          { id: 'm-long', alias: 'Arch Lead', kind: 'cli', cliId: 'claude', role: 'Lead' }
+        ],
+        messages: []
+      }
+    ],
+    candidates: {
+      muse: [
+        { accountId: 'acc-1', name: 'Noah', ready: true, reason: null },
+        { accountId: 'acc-2', name: 'Noctis', ready: true, reason: null }
+      ],
+      providers: [],
+      clis: [{ id: 'claude', label: 'Claude Code', available: true }]
+    },
+    conversations: {
+      'conv-bound-1': {
+        conversationId: 'conv-bound-1',
+        accountId: 'acc-1',
+        accountAlias: 'Noah',
+        busy: false,
+        turns: [
+          {
+            job: {
+              id: 'job-bound-0',
+              kind: 'chat',
+              prompt: 'First turn',
+              accountId: 'acc-1',
+              conversationId: 'conv-bound-1',
+              state: 'completed',
+              resultText: 'Initial response',
+              createdAt: Date.now()
+            },
+            assets: []
+          }
+        ]
+      }
+    },
+    studioSnapshot: {
+      jobs: [
+        {
+          id: 'job-bound-0',
+          kind: 'chat',
+          prompt: 'First turn',
+          accountId: 'acc-1',
+          conversationId: 'conv-bound-1',
+          state: 'completed',
+          resultText: 'Initial response',
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        }
+      ],
+      batches: [],
+      chains: [],
+      counts: { unfinished: 0, review: 0, failedUnseen: 0, running: 0, assets: 0 },
+      diskState: 'ok',
+      rev: 1
+    }
+  });
+
+  // Override createChatJob to simulate initial null conversationId on a brand-new job returning getJobDetail object
+  let pendingNewJob = null;
+  const origCreateChatJob = globalThis.rjMusmul.studio.createChatJob;
+  globalThis.rjMusmul.studio.createChatJob = async (input) => {
+    if (!input.conversationId) {
+      calls.createChatJob.push(input);
+      pendingNewJob = {
+        id: 'job-fresh-99',
+        kind: 'chat',
+        prompt: input.prompt,
+        accountId: 'acc-1',
+        conversationId: null,
+        state: 'queued',
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      return { job: pendingNewJob, attempts: [], assets: [] };
+    }
+    return origCreateChatJob(input);
+  };
+  const origGetSnapshot = globalThis.rjMusmul.studio.getSnapshot;
+  globalThis.rjMusmul.studio.getSnapshot = async () => {
+    const base = await origGetSnapshot();
+    if (pendingNewJob) {
+      return { ...base, jobs: [pendingNewJob, ...base.jobs], rev: base.rev + 1 };
+    }
+    return base;
+  };
+  const origConvView = globalThis.rjMusmul.studio.conversationView;
+  globalThis.rjMusmul.studio.conversationView = async (convId) => {
+    if (convId === 'conv-promoted-99') {
+      calls.conversationView.push(convId);
+      return {
+        conversationId: 'conv-promoted-99',
+        accountId: 'acc-1',
+        accountAlias: 'Noah',
+        busy: false,
+        turns: [{ job: pendingNewJob, assets: [] }]
+      };
+    }
+    return origConvView(convId);
+  };
+
+  const { getState, setState } = await import('../../frontend/state.js');
+  const { patchGroupChatLive, renderGroupChatPage } = await import('../../frontend/pages/groupchat.js');
+
+  setState({
+    groupChatTab: 'groups',
+    groupChatSelectedId: 'grp-mention',
+    directChatAccountPref: 'acc-2',
+    directChatConversationId: null,
+    directChatConversation: null,
+    directChatAttachments: []
+  });
+
+  const stage = doc.getElementById('pageStage');
+  const cleanup = renderGroupChatPage(stage);
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Finding 4: Email address user@arch.dev must NOT match @Arch; @Arch Lead must match ONLY m-long
+  const gcInput = doc.getElementById('gcComposerInput');
+  gcInput.value = 'Contact user@arch.dev and ask @Arch Lead to review';
+  doc.getElementById('gcSendBtn').click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(calls.send.length, 1);
+  assert.deepEqual(calls.send[0].mentions, ['m-long']);
+
+  // Switch to Direct Chat tab
+  doc.querySelector('[data-gc-tab="direct"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Finding 1 & 2: Start new Direct Chat when createChatJob returns { job } with null conversationId
+  const dcInput = doc.getElementById('dcComposerInput');
+  dcInput.value = 'Brand new gateway question';
+  doc.getElementById('dcSendBtn').click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(getState().directChatConversationId, 'job:job-fresh-99');
+  assert.notEqual(getState().directChatConversationId, 'job:[object Object]');
+  assert.ok(doc.getElementById('dcStageTitle').textContent.includes('Brand new gateway question'));
+
+  // Simulate Muse gateway populating conversationId on studioSnapshot -> promotes job:job-fresh-99 -> conv-promoted-99
+  pendingNewJob = {
+    ...pendingNewJob,
+    conversationId: 'conv-promoted-99',
+    state: 'completed',
+    resultText: 'Promoted reply text'
+  };
+  const updatedSnap = await globalThis.rjMusmul.studio.getSnapshot();
+  setState({ studioSnapshot: updatedSnap });
+  patchGroupChatLive(getState());
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(getState().directChatConversationId, 'conv-promoted-99');
+  assert.ok(calls.conversationView.includes('conv-promoted-99'));
+  assert.ok(doc.getElementById('dcStageTitle').textContent.includes('Brand new gateway question'));
+
+  // Finding 3: Replying to existing conv-bound-1 (accountId acc-1) while #dcAccountSelect is pinned to acc-2
+  setState({ directChatAccountPref: 'acc-2' });
+  doc.querySelector('[data-conversation-id="conv-bound-1"]').click();
+  await new Promise((r) => setTimeout(r, 20));
+  dcInput.value = 'Follow-up turn on bound account';
+  doc.getElementById('dcSendBtn').click();
+  await new Promise((r) => setTimeout(r, 25));
+  const followUpCall = calls.createChatJob[calls.createChatJob.length - 1];
+  assert.equal(followUpCall.conversationId, 'conv-bound-1');
+  assert.equal(followUpCall.accountPref, 'acc-1');
+
+  cleanup();
+});
+
+test('Auditor finding 5 regression: app.js refreshes groupChatCandidates on route/deck/museCode pushes when on groupchat route', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevBridge = globalThis.rjMusmul;
+
+  const INDEX_HTML = fs.readFileSync(path.resolve('frontend/index.html'), 'utf8');
+  const BODY_MATCH = INDEX_HTML.match(/<body>([\s\S]*)<\/body>/i);
+  const doc = new ShimDocument();
+  doc.body.innerHTML = BODY_MATCH ? BODY_MATCH[1] : '';
+
+  const pushListeners = new Map();
+  let candidateFetches = 0;
+
+  const bridge = {
+    getAppStatus: async () => ({
+      version: '0.1.0-dev.0',
+      platform: 'win32',
+      dataDir: 'C:\\tmp',
+      dbSchemaVersion: 8,
+      dbMode: 'WAL',
+      vault: { level: 'os', backend: 'dpapi', unreadable: 0, entryCount: 1 },
+      routeLabel: 'Blocked',
+      routePhase: 'off',
+      activeViews: 0,
+      maxViews: 8
+    }),
+    setOverlayOpen: async () => false,
+    setRoute: async (r) => r,
+    setInsets: async (i) => i,
+    deck: {
+      getSnapshot: async () => ({
+        accounts: [],
+        activeAccountId: null,
+        folders: [],
+        projects: [],
+        profiles: [],
+        pendingDecisions: [],
+        autoApproveLogs: [],
+        routeGlobal: { phase: 'off', label: 'Blocked' },
+        routeAccounts: {},
+        routeHud: { globalPhase: 'off', globalLabel: 'Blocked' }
+      })
+    },
+    settings: {
+      get: async () => ({
+        globalHotkey: 'ctrl+alt+v',
+        autoSleepMinutes: 0,
+        defaultIsolation: {},
+        places: [],
+        sidecars: {}
+      })
+    },
+    workforce: { listEmployees: async () => [] },
+    studio: { getSnapshot: async () => ({ jobs: [], batches: [], chains: [], counts: {}, rev: 1 }) },
+    api: { getStatus: async () => null },
+    groupChat: {
+      templates: async () => [],
+      listCandidates: async () => {
+        candidateFetches += 1;
+        return { muse: [], providers: [], clis: [] };
+      },
+      list: async () => [],
+      get: async () => null
+    },
+    windowControls: {
+      minimize: async () => {},
+      maximizeOrRestore: async () => false,
+      close: async () => {}
+    },
+    on: (ch, cb) => {
+      pushListeners.set(ch, cb);
+      return () => pushListeners.delete(ch);
+    }
+  };
+
+  globalThis.document = doc;
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    rjMusmul: bridge
+  };
+  globalThis.rjMusmul = bridge;
+
+  try {
+    const { bootstrapApp } = await import('../../frontend/app.js');
+    const { navigateTo } = await import('../../frontend/router.js');
+    await bootstrapApp();
+    await new Promise((r) => setTimeout(r, 20));
+    navigateTo('groupchat');
+    await new Promise((r) => setTimeout(r, 25));
+
+    const beforeRoute = candidateFetches;
+    pushListeners.get('rjmm:routeStatus')({
+      hud: { globalPhase: 'connected', globalLabel: 'VPN', countryHint: 'SG' }
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(candidateFetches > beforeRoute, 'onRouteStatus must refresh groupChatCandidates on groupchat route');
+
+    const beforeDeck = candidateFetches;
+    pushListeners.get('rjmm:deckChanged')({ reason: 'account-woke' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(candidateFetches > beforeDeck, 'onDeckChanged must refresh groupChatCandidates on groupchat route');
+
+    const beforeMuseCode = candidateFetches;
+    pushListeners.get('rjmm:museCodeChanged')({ activeProviderId: 'prov-1' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(candidateFetches > beforeMuseCode, 'onMuseCodeChanged must refresh groupChatCandidates on groupchat route');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.rjMusmul = prevBridge;
+  }
 });

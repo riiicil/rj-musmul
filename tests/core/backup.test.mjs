@@ -248,6 +248,8 @@ test('3.7 K37-01: importBackupToDb preserves BYOK, proxy token, and API vault se
     await vault.set('muse_code_proxy_token', 'local-bearer-keep-me');
     await vault.set('api_signing_secret', 'hmac-signing-secret-keep-me');
     await vault.set('api_oauth_jwk', '{"kty":"EC","d":"keep-me"}');
+    await vault.set('mobileRelay:key:pair-1', 'mobile-aes-key-keep-me');
+    await vault.set('mobileRelay:hostToken', 'mobile-host-token-keep-me');
 
     const payload = basePayload();
     const counts = await importBackupToDb(dbRes.db, vault, payload);
@@ -262,6 +264,8 @@ test('3.7 K37-01: importBackupToDb preserves BYOK, proxy token, and API vault se
     assert.equal(await vault.get('muse_code_proxy_token'), 'local-bearer-keep-me');
     assert.equal(await vault.get('api_signing_secret'), 'hmac-signing-secret-keep-me');
     assert.equal(await vault.get('api_oauth_jwk'), '{"kty":"EC","d":"keep-me"}');
+    assert.equal(await vault.get('mobileRelay:key:pair-1'), 'mobile-aes-key-keep-me');
+    assert.equal(await vault.get('mobileRelay:hostToken'), 'mobile-host-token-keep-me');
 
     // Re-importing with overlapping ref updates its value without dropping unrelated keys.
     const updatedPayload = basePayload();
@@ -269,6 +273,8 @@ test('3.7 K37-01: importBackupToDb preserves BYOK, proxy token, and API vault se
     await importBackupToDb(dbRes.db, vault, updatedPayload);
     assert.equal(await vault.get('net:p1'), '[Interface]\nPrivateKey = rotated-secret');
     assert.equal(await vault.get('muse_code_key:openrouter'), 'sk-or-v1-keep-me');
+    assert.equal(await vault.get('mobileRelay:key:pair-1'), 'mobile-aes-key-keep-me');
+    assert.equal(await vault.get('mobileRelay:hostToken'), 'mobile-host-token-keep-me');
 
     dbRes.db.close();
   } finally {

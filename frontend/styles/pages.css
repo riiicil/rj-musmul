@@ -4909,4 +4909,66 @@
       grid-template-columns: minmax(0, 1fr);
     }
   }
+
+  /* Mobile Companion (Settings -> Network & Routing) */
+  .mobile-relay-worker-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+  }
+
+  .mobile-relay-worker-row .field-input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .mobile-relay-pairings-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .mobile-relay-pairing-revoked {
+    opacity: 0.62;
+  }
+
+  .mobile-relay-qr-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    text-align: center;
+  }
+
+  .mobile-relay-qr-frame {
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: #ffffff;
+    border: 1px solid var(--rc-control-border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mobile-relay-qr-img {
+    display: block;
+    width: 220px;
+    height: 220px;
+    image-rendering: pixelated;
+  }
+
+  .mobile-relay-qr-meta {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-ink);
+  }
+
+  .mobile-relay-qr-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
 }

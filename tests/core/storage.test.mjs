@@ -83,6 +83,7 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(tables.includes('group_chats'));
       assert.ok(tables.includes('group_chat_members'));
       assert.ok(tables.includes('group_chat_messages'));
+      assert.ok(tables.includes('relay_pairings'));
       const indexes = res.db
         .prepare("SELECT name FROM sqlite_master WHERE type='index'")
         .all()
@@ -92,7 +93,8 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(indexes.includes('idx_group_chat_members_group'));
       assert.ok(indexes.includes('idx_group_chat_messages_group_seq'));
       assert.ok(indexes.includes('idx_group_chat_messages_status'));
-      assert.equal(SCHEMA_VERSION, 7);
+      assert.ok(indexes.includes('idx_relay_pairings_mode_active'));
+      assert.equal(SCHEMA_VERSION, 8);
     } finally {
       res.db.close();
     }
@@ -139,7 +141,7 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
   }
 });
 
-test('openDatabase upgrades v1 and v3 databases to v7 with pre-upgrade backup', () => {
+test('openDatabase upgrades v1 and v3 databases to v8 with pre-upgrade backup', () => {
   const dir = makeTempDir('rjmm-v1v4-');
   try {
     const dbFile = path.join(dir, 'store.sqlite3');
@@ -200,7 +202,8 @@ test('openDatabase upgrades v1 and v3 databases to v7 with pre-upgrade backup', 
         'usage_hourly',
         'group_chats',
         'group_chat_members',
-        'group_chat_messages'
+        'group_chat_messages',
+        'relay_pairings'
       ]) {
         assert.ok(tables.includes(name), `missing ${name}`);
       }
@@ -246,7 +249,8 @@ test('openDatabase upgrades v1 and v3 databases to v7 with pre-upgrade backup', 
         'usage_hourly',
         'group_chats',
         'group_chat_members',
-        'group_chat_messages'
+        'group_chat_messages',
+        'relay_pairings'
       ]) {
         assert.ok(v3Tables.includes(name), `missing ${name}`);
       }

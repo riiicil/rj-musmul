@@ -17,7 +17,7 @@ export interface SqliteModule {
   DatabaseSync: new (filePath: string, opts?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 export const CONNECTION_PRAGMAS =
   'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;';
@@ -601,6 +601,18 @@ CREATE TABLE IF NOT EXISTS group_chat_messages(
 );
 CREATE INDEX IF NOT EXISTS idx_group_chat_messages_group_seq ON group_chat_messages(group_id, seq);
 CREATE INDEX IF NOT EXISTS idx_group_chat_messages_status ON group_chat_messages(status);
+`,
+  8: `
+CREATE TABLE IF NOT EXISTS relay_pairings(
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK(mode IN ('lan','worker')),
+  token_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_relay_pairings_mode_active ON relay_pairings(mode, revoked_at);
 `
 };
 

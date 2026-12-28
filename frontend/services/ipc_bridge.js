@@ -506,6 +506,57 @@ export const groupChatApi = {
   }
 };
 
+export function defaultMobileRelayStatus() {
+  return {
+    enabled: false,
+    bindHost: '127.0.0.1',
+    port: 18422,
+    workerBaseUrl: '',
+    roomId: null,
+    lanRunning: false,
+    lanUrl: null,
+    lanError: null,
+    workerConfigured: false,
+    workerConnected: false,
+    workerPeers: 0,
+    workerError: null,
+    activePairingCount: 0
+  };
+}
+
+export const mobileRelayApi = {
+  status: async () =>
+    getBridge()?.mobileRelay?.status
+      ? getBridge().mobileRelay.status()
+      : defaultMobileRelayStatus(),
+  interfaces: async () =>
+    getBridge()?.mobileRelay?.interfaces ? getBridge().mobileRelay.interfaces() : [],
+  configure: (patch) => requireBridgeFn(getBridge()?.mobileRelay?.configure)(patch),
+  start: () => requireBridgeFn(getBridge()?.mobileRelay?.start)(),
+  stop: () => requireBridgeFn(getBridge()?.mobileRelay?.stop)(),
+  pair: (input) => requireBridgeFn(getBridge()?.mobileRelay?.pair)(input),
+  listPairings: async () =>
+    getBridge()?.mobileRelay?.listPairings ? getBridge().mobileRelay.listPairings() : [],
+  revoke: (input) =>
+    requireBridgeFn(getBridge()?.mobileRelay?.revoke)(
+      typeof input === 'string' ? { pairingId: input } : input
+    ),
+  testWorker: (input) =>
+    requireBridgeFn(getBridge()?.mobileRelay?.testWorker)(
+      typeof input === 'string' ? { url: input } : input
+    ),
+  onChanged: (cb) => {
+    const bridge = getBridge();
+    if (bridge?.mobileRelay && typeof bridge.mobileRelay.onChanged === 'function') {
+      return bridge.mobileRelay.onChanged(cb);
+    }
+    if (bridge && typeof bridge.on === 'function') {
+      return bridge.on('rjmm:mobileRelayChanged', cb);
+    }
+    return () => {};
+  }
+};
+
 export async function openExternalUrl(url) {
   const bridge = getBridge();
   if (bridge && typeof bridge.openExternal === 'function') {
@@ -522,7 +573,8 @@ export function subscribeEvents({
   onApiChanged,
   onMuseCodeChanged,
   onUsageChanged,
-  onGroupChatChanged
+  onGroupChatChanged,
+  onMobileRelayChanged
 } = {}) {
   const bridge = getBridge();
   if (!bridge) {
@@ -557,6 +609,13 @@ export function subscribeEvents({
       unsubs.push(bridge.groupChat.onChanged(onGroupChatChanged));
     } else if (typeof bridge.on === 'function') {
       unsubs.push(bridge.on('rjmm:groupChatChanged', onGroupChatChanged));
+    }
+  }
+  if (typeof onMobileRelayChanged === 'function') {
+    if (bridge?.mobileRelay && typeof bridge.mobileRelay.onChanged === 'function') {
+      unsubs.push(bridge.mobileRelay.onChanged(onMobileRelayChanged));
+    } else if (typeof bridge.on === 'function') {
+      unsubs.push(bridge.on('rjmm:mobileRelayChanged', onMobileRelayChanged));
     }
   }
   return () => {
