@@ -6,6 +6,7 @@
 // Electron APIs are loaded lazily inside runtime methods so pure helpers remain
 // directly importable under Node's test runner without an Electron runtime.
 
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildIsolationReassertScript,
@@ -16,6 +17,7 @@ import {
   hostMayPromptMedia,
   isAuthPopupHost,
   isExternalSignal,
+  isMuseHost,
   lookupMediaPermission,
   mediaScriptState,
   navigationOutcome,
@@ -88,8 +90,10 @@ export interface DeckManagerOptions {
   onDownloadEvent?: (accountId: string, event: DownloadEvent) => void;
   onActiveCountChange?: (count: number) => void;
   onUrlChange?: (accountId: string, url: string) => void;
+  onNavigationChange?: (accountId: string) => void;
   onLoadFailed?: (accountId: string, error: DeckLoadError) => void;
   onLoadRecovered?: (accountId: string) => void;
+  onRenderProcessGone?: (accountId: string) => void;
   onViewClosed?: (accountId: string) => void;
 }
 
@@ -102,10 +106,82 @@ interface ManagedAccountView {
   lastActiveAt: number;
   loadFailed: boolean;
   lastLoadError: DeckLoadError | null;
+  failedLoadGen: number | null;
   needsReloadOnResume: boolean;
   routeOpen: boolean;
   navGen: number;
   activeLoadGen: number;
+  sessionPrepared: boolean;
+  preparePromise: Promise<void> | null;
+}
+
+const EPHEMERAL_AUTH_PATH_RE =
+  /^\/(?:auth|oauth|login|signin|sign-in|logout|callback|sso|aymh)(?:\/|$)/i;
+const EPHEMERAL_AUTH_PARAMS = new Set([
+  'code',
+  'state',
+  'id_token',
+  'access_token',
+  'nonce',
+  'token',
+  'error'
+]);
+
+export function resolveDeckDownloadDir(
+  getOsDownloadsPath: () => string,
+  dataDir: string,
+  subdir = 'RJ Musmul'
+): string {
+  try {
+    const osDownloads = String(getOsDownloadsPath() ?? '').trim();
+    if (osDownloads) {
+      return path.join(osDownloads, subdir);
+    }
+  } catch {
+    // Windows FOLDERID_Downloads can be missing or redirected to an offline drive.
+  }
+  const fallback = path.join(dataDir, 'downloads');
+  fs.mkdirSync(fallback, { recursive: true });
+  return fallback;
+}
+
+export function sanitizeChromeUserAgent(rawUa: string): string {
+  return String(rawUa ?? '')
+    .replace(/(?:^|\s+)Electron\/\S+/gi, ' ')
+    .replace(/(?:^|\s+)(?:@rj-musmul\/electron|rj-musmul|RJ\s*Musmul)\/\S+/gi, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+export function isPersistableAccountUrl(rawUrl: string, testHomeActive = false): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (
+    testHomeActive &&
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+  ) {
+    return true;
+  }
+  if (parsed.protocol !== 'https:' || !isMuseHost(parsed.hostname)) {
+    return false;
+  }
+  if (EPHEMERAL_AUTH_PATH_RE.test(parsed.pathname)) {
+    return false;
+  }
+  for (const key of parsed.searchParams.keys()) {
+    if (EPHEMERAL_AUTH_PARAMS.has(key.toLowerCase())) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function clampZoomFactor(factor: number): number {
@@ -179,8 +255,10 @@ export class DeckManager {
   private readonly onDownloadEvent?: (accountId: string, event: DownloadEvent) => void;
   private readonly onActiveCountChange?: (count: number) => void;
   private readonly onUrlChange?: (accountId: string, url: string) => void;
+  private readonly onNavigationChange?: (accountId: string) => void;
   private readonly onLoadFailed?: (accountId: string, error: DeckLoadError) => void;
   private readonly onLoadRecovered?: (accountId: string) => void;
+  private readonly onRenderProcessGone?: (accountId: string) => void;
   private readonly onViewClosed?: (accountId: string) => void;
 
   private readonly views = new Map<string, ManagedAccountView>();
@@ -205,8 +283,10 @@ export class DeckManager {
     this.onDownloadEvent = opts.onDownloadEvent;
     this.onActiveCountChange = opts.onActiveCountChange;
     this.onUrlChange = opts.onUrlChange;
+    this.onNavigationChange = opts.onNavigationChange;
     this.onLoadFailed = opts.onLoadFailed;
     this.onLoadRecovered = opts.onLoadRecovered;
+    this.onRenderProcessGone = opts.onRenderProcessGone;
     this.onViewClosed = opts.onViewClosed;
   }
 
@@ -271,6 +351,13 @@ export class DeckManager {
       return sess;
     }
     this.configuredSessions.add(sess);
+
+    if (typeof sess.getUserAgent === 'function' && typeof sess.setUserAgent === 'function') {
+      const cleanedUa = sanitizeChromeUserAgent(sess.getUserAgent());
+      if (cleanedUa) {
+        sess.setUserAgent(cleanedUa);
+      }
+    }
 
     sess.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
       if (permission !== 'media') {
@@ -396,33 +483,18 @@ export class DeckManager {
     }
   }
 
-  private createAuthPopup(
-    entry: ManagedAccountView,
-    sess: Electron.Session,
-    popupUrl: string
-  ): void {
-    const { BrowserWindow } = this.electronLoader();
-    const popup = new BrowserWindow({
-      width: 520,
-      height: 700,
-      autoHideMenuBar: true,
-      backgroundColor: '#07080a',
-      webPreferences: {
-        session: sess,
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        spellcheck: false,
-        preload: this.preloadPath,
-        additionalArguments: [`--rj-isolation=${encodeIsolationArg(this.resolveEffectiveIsolation(entry.record))}`]
-      }
-    });
-
+  private attachAuthPopup(entry: ManagedAccountView, popup: Electron.BrowserWindow): void {
     popup.setMenu(null);
     popup.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-    popup.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    popup.webContents.on('will-navigate', (event, targetUrl) => {
+    popup.webContents.setWindowOpenHandler(({ url }) => {
+      const ext = externalTarget(url);
+      if (ext) {
+        this.onOpenExternal?.(ext);
+      }
+      return { action: 'deny' };
+    });
+
+    const guardPopupNav = (event: Electron.Event, targetUrl: string): void => {
       const currentUrl = popup.webContents.getURL();
       if (isExternalSignal(targetUrl)) {
         event.preventDefault();
@@ -441,37 +513,180 @@ export class DeckManager {
       if (navigationOutcome(targetUrl, this.testHomeActive) !== 'allow_in_app') {
         event.preventDefault();
       }
+    };
+
+    popup.webContents.on('will-navigate', (event, targetUrl) => {
+      guardPopupNav(event, targetUrl);
+    });
+    popup.webContents.on('will-redirect', (event, targetUrl, _isInPlace, isMainFrame) => {
+      if (isMainFrame !== false) {
+        guardPopupNav(event, targetUrl);
+      }
+    });
+
+    let sawAuthHost = false;
+    let autoCloseTimer: NodeJS.Timeout | null = null;
+    const inspectPopupUrl = (popupUrl: string): void => {
+      const host = safeHostOf(popupUrl);
+      if (host && isAuthPopupHost(host) && !isMuseHost(host)) {
+        sawAuthHost = true;
+      }
+      if (sawAuthHost && isPersistableAccountUrl(popupUrl, this.testHomeActive)) {
+        if (autoCloseTimer === null) {
+          autoCloseTimer = setTimeout(() => {
+            autoCloseTimer = null;
+            if (!popup.isDestroyed()) {
+              popup.close();
+            }
+          }, 500);
+          autoCloseTimer.unref?.();
+        }
+      }
+    };
+
+    popup.webContents.on('did-navigate', (_event, url) => {
+      inspectPopupUrl(url);
+    });
+    popup.webContents.on('did-finish-load', () => {
+      if (!popup.webContents.isDestroyed()) {
+        inspectPopupUrl(popup.webContents.getURL());
+      }
     });
 
     entry.popups.add(popup);
     popup.on('closed', () => {
+      if (autoCloseTimer !== null) {
+        clearTimeout(autoCloseTimer);
+        autoCloseTimer = null;
+      }
       entry.popups.delete(popup);
     });
-    void popup.loadURL(popupUrl);
   }
 
   private emitUrlChange(entry: ManagedAccountView, url: string): void {
-    if (!url || entry.record.lastUrl === url) {
+    if (!url) {
+      return;
+    }
+    this.onNavigationChange?.(entry.accountId);
+    if (!isPersistableAccountUrl(url, this.testHomeActive)) {
+      return;
+    }
+    if (entry.record.lastUrl === url) {
       return;
     }
     entry.record.lastUrl = url;
     this.onUrlChange?.(entry.accountId, url);
   }
 
-  private reloadEntryToTarget(entry: ManagedAccountView): void {
+  private resolveStartUrl(record: DeckAccountRecord): string {
+    if (
+      record.lastUrl &&
+      isPersistableAccountUrl(record.lastUrl, this.testHomeActive) &&
+      navigationOutcome(record.lastUrl, this.testHomeActive) === 'allow_in_app'
+    ) {
+      return record.lastUrl;
+    }
+    return MUSE_HOME_URL;
+  }
+
+  private ensureSessionPrepared(entry: ManagedAccountView): Promise<void> {
+    if (entry.sessionPrepared || !this.onPrepareSession) {
+      entry.sessionPrepared = true;
+      return Promise.resolve();
+    }
+    if (entry.preparePromise) {
+      return entry.preparePromise;
+    }
+    const sess = this.ensureSessionConfigured(entry.accountId);
+    const p = Promise.resolve(this.onPrepareSession(entry.accountId, sess))
+      .then(() => {
+        entry.sessionPrepared = true;
+        entry.preparePromise = null;
+      })
+      .catch((err) => {
+        entry.preparePromise = null;
+        throw err;
+      });
+    entry.preparePromise = p;
+    return p;
+  }
+
+  private reloadEntryToTarget(
+    entry: ManagedAccountView,
+    opts?: { forceLoadUrl?: boolean }
+  ): void {
     const wc = entry.view.webContents;
     if (wc.isDestroyed()) {
       return;
     }
-    const startUrl =
-      entry.record.lastUrl &&
-      navigationOutcome(entry.record.lastUrl, this.testHomeActive) === 'allow_in_app'
-        ? entry.record.lastUrl
-        : MUSE_HOME_URL;
+    const startUrl = this.resolveStartUrl(entry.record);
     const currentUrl = wc.getURL();
     entry.navGen += 1;
-    entry.activeLoadGen = entry.navGen;
-    if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('chrome-error://')) {
+    const targetGen = entry.navGen;
+    entry.activeLoadGen = targetGen;
+    entry.failedLoadGen = null;
+
+    const executeLoad = (): void => {
+      if (
+        this.views.get(entry.accountId) !== entry ||
+        wc.isDestroyed() ||
+        !entry.routeOpen ||
+        entry.needsReloadOnResume ||
+        entry.navGen !== targetGen
+      ) {
+        return;
+      }
+      entry.activeLoadGen = targetGen;
+      const liveUrl = wc.getURL();
+      if (
+        opts?.forceLoadUrl ||
+        entry.loadFailed ||
+        !liveUrl ||
+        liveUrl === 'about:blank' ||
+        liveUrl.startsWith('chrome-error://')
+      ) {
+        void wc.loadURL(startUrl);
+      } else {
+        wc.reload();
+      }
+    };
+
+    if (!entry.sessionPrepared && this.onPrepareSession) {
+      void this.ensureSessionPrepared(entry)
+        .then(() => {
+          executeLoad();
+        })
+        .catch((err) => {
+          if (
+            this.views.get(entry.accountId) === entry &&
+            !wc.isDestroyed() &&
+            entry.navGen === targetGen &&
+            entry.routeOpen
+          ) {
+            const errObj: DeckLoadError = {
+              errorCode: -1,
+              errorDescription: err instanceof Error ? err.message : String(err),
+              url: startUrl
+            };
+            entry.loadFailed = true;
+            entry.lastLoadError = errObj;
+            entry.failedLoadGen = targetGen;
+            if (this.activeAccountId === entry.accountId) {
+              this.bounds.setActiveView(null);
+            }
+            this.onLoadFailed?.(entry.accountId, errObj);
+          }
+        });
+      return;
+    }
+
+    if (
+      opts?.forceLoadUrl ||
+      entry.loadFailed ||
+      !currentUrl ||
+      currentUrl === 'about:blank' ||
+      currentUrl.startsWith('chrome-error://')
+    ) {
       void wc.loadURL(startUrl);
     } else {
       wc.reload();
@@ -508,10 +723,13 @@ export class DeckManager {
       lastActiveAt: Date.now(),
       loadFailed: false,
       lastLoadError: null,
+      failedLoadGen: null,
       needsReloadOnResume: false,
       routeOpen: true,
       navGen: 1,
-      activeLoadGen: 1
+      activeLoadGen: 1,
+      sessionPrepared: !this.onPrepareSession,
+      preparePromise: null
     };
 
     const wc = view.webContents;
@@ -521,17 +739,51 @@ export class DeckManager {
       this.handleWillNavigate(entry, event, targetUrl);
     });
 
+    wc.on('will-redirect', (event, targetUrl, _isInPlace, isMainFrame) => {
+      if (isMainFrame !== false) {
+        this.handleWillNavigate(entry, event, targetUrl);
+      }
+    });
+
     wc.setWindowOpenHandler(({ url }) => {
       const host = safeHostOf(url);
-      if (host && url.startsWith('https://') && isAuthPopupHost(host)) {
-        this.createAuthPopup(entry, sess, url);
-        return { action: 'deny' };
+      const allowPopup =
+        url === 'about:blank' ||
+        (Boolean(host) &&
+          url.startsWith('https://') &&
+          (isAuthPopupHost(host as string) || isMuseHost(host as string)));
+      if (allowPopup) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 520,
+            height: 700,
+            autoHideMenuBar: true,
+            backgroundColor: '#07080a',
+            webPreferences: {
+              session: sess,
+              sandbox: true,
+              contextIsolation: true,
+              nodeIntegration: false,
+              webSecurity: true,
+              spellcheck: false,
+              preload: this.preloadPath,
+              additionalArguments: [
+                `--rj-isolation=${encodeIsolationArg(this.resolveEffectiveIsolation(entry.record))}`
+              ]
+            }
+          }
+        };
       }
       const ext = externalTarget(url);
       if (ext) {
         this.onOpenExternal?.(ext);
       }
       return { action: 'deny' };
+    });
+
+    wc.on('did-create-window', (popup) => {
+      this.attachAuthPopup(entry, popup);
     });
 
     wc.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
@@ -556,6 +808,7 @@ export class DeckManager {
       };
       entry.loadFailed = true;
       entry.lastLoadError = err;
+      entry.failedLoadGen = entry.activeLoadGen;
       if (this.activeAccountId === entry.accountId) {
         this.bounds.setActiveView(null);
       }
@@ -564,17 +817,29 @@ export class DeckManager {
 
     wc.on('did-finish-load', () => {
       const currentUrl = wc.getURL();
-      if (currentUrl.startsWith('chrome-error://')) {
+      if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('chrome-error://')) {
         return;
       }
-      if (entry.loadFailed || entry.lastLoadError) {
+      if (entry.failedLoadGen !== null && entry.failedLoadGen === entry.activeLoadGen) {
+        return;
+      }
+      if (typeof wc.getZoomFactor === 'function') {
+        try {
+          entry.zoomFactor = clampZoomFactor(wc.getZoomFactor());
+        } catch {
+          // Ignore zoom read failure on closing webContents.
+        }
+      }
+      if (entry.loadFailed || entry.lastLoadError || entry.failedLoadGen !== null) {
         entry.loadFailed = false;
         entry.lastLoadError = null;
+        entry.failedLoadGen = null;
         if (this.activeAccountId === entry.accountId && entry.routeOpen && !entry.needsReloadOnResume) {
           this.bounds.setActiveView(entry.view);
         }
         this.onLoadRecovered?.(entry.accountId);
       }
+      this.onNavigationChange?.(entry.accountId);
     });
 
     wc.on('dom-ready', () => {
@@ -599,26 +864,24 @@ export class DeckManager {
       }
     });
 
-    wc.on('did-redirect-navigation', (_event, url, _isInPlace, isMainFrame) => {
+    wc.on('did-redirect-navigation', (_event, _url, _isInPlace, isMainFrame) => {
       if (isMainFrame) {
-        this.emitUrlChange(entry, url);
+        this.onNavigationChange?.(entry.accountId);
       }
     });
 
     wc.on('render-process-gone', () => {
+      this.onRenderProcessGone?.(entry.accountId);
       this.sleepAccount(entry.accountId);
     });
 
     this.views.set(record.id, entry);
     this.onActiveCountChange?.(this.views.size);
 
-    const startUrl =
-      record.lastUrl && navigationOutcome(record.lastUrl, this.testHomeActive) === 'allow_in_app'
-        ? record.lastUrl
-        : MUSE_HOME_URL;
+    const startUrl = this.resolveStartUrl(record);
     const initGen = entry.navGen;
     if (this.onPrepareSession) {
-      Promise.resolve(this.onPrepareSession(record.id, sess))
+      this.ensureSessionPrepared(entry)
         .then(() => {
           if (
             this.views.get(record.id) === entry &&
@@ -645,6 +908,7 @@ export class DeckManager {
             };
             entry.loadFailed = true;
             entry.lastLoadError = errObj;
+            entry.failedLoadGen = initGen;
             if (this.activeAccountId === entry.accountId) {
               this.bounds.setActiveView(null);
             }
@@ -670,6 +934,7 @@ export class DeckManager {
     const nav = entry.view.webContents.navigationHistory;
     if (nav && typeof nav.canGoBack === 'function' && nav.canGoBack()) {
       nav.goBack();
+      this.onNavigationChange?.(accountId);
       return true;
     }
     return false;
@@ -683,6 +948,7 @@ export class DeckManager {
     const nav = entry.view.webContents.navigationHistory;
     if (nav && typeof nav.canGoForward === 'function' && nav.canGoForward()) {
       nav.goForward();
+      this.onNavigationChange?.(accountId);
       return true;
     }
     return false;
@@ -704,14 +970,16 @@ export class DeckManager {
     if (!entry || entry.view.webContents.isDestroyed()) {
       return false;
     }
+    const wasFailed = entry.loadFailed || entry.failedLoadGen !== null;
     entry.routeOpen = true;
     entry.loadFailed = false;
     entry.lastLoadError = null;
+    entry.failedLoadGen = null;
     entry.needsReloadOnResume = false;
     if (this.activeAccountId === accountId) {
       this.bounds.setActiveView(entry.view);
     }
-    this.reloadEntryToTarget(entry);
+    this.reloadEntryToTarget(entry, { forceLoadUrl: wasFailed });
     return true;
   }
 
@@ -730,6 +998,7 @@ export class DeckManager {
     }
     entry.navGen += 1;
     entry.activeLoadGen = entry.navGen;
+    entry.failedLoadGen = null;
     void entry.view.webContents.loadURL(url);
     return true;
   }
@@ -786,11 +1055,13 @@ export class DeckManager {
     } else {
       entry.record = { ...entry.record, ...record };
       entry.routeOpen = true;
-      if (entry.loadFailed || entry.needsReloadOnResume) {
+      if (entry.loadFailed || entry.failedLoadGen !== null || entry.needsReloadOnResume) {
+        const wasFailed = entry.loadFailed || entry.failedLoadGen !== null;
         entry.loadFailed = false;
         entry.lastLoadError = null;
+        entry.failedLoadGen = null;
         entry.needsReloadOnResume = false;
-        this.reloadEntryToTarget(entry);
+        this.reloadEntryToTarget(entry, { forceLoadUrl: wasFailed });
       }
     }
     entry.lastActiveAt = Date.now();

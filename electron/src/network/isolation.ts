@@ -71,21 +71,36 @@ export const SWITCH_SIGNAL_PREFIX = '/__rj-musmul-switch/';
 
 export const IN_APP_HOSTS: readonly string[] = [
   'muse.ai',
+  'metaaivm.com',
+  'meta.ai',
   'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
   'facebook.com',
   'appleid.apple.com',
+  'idmsa.apple.com',
   'login.microsoftonline.com',
+  'login.live.com',
+  'account.live.com',
   'meta.com',
-  'instagram.com'
+  'instagram.com',
+  'challenges.cloudflare.com'
 ];
 
 export const AUTH_POPUP_HOSTS: readonly string[] = [
+  'meta.ai',
   'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
   'facebook.com',
   'appleid.apple.com',
+  'idmsa.apple.com',
   'login.microsoftonline.com',
+  'login.live.com',
+  'account.live.com',
   'meta.com',
-  'instagram.com'
+  'instagram.com',
+  'challenges.cloudflare.com'
 ];
 
 export const PLACES: readonly Place[] = [
@@ -909,6 +924,11 @@ export function mediaScriptState(
 function matchesDomainList(host: string, domains: readonly string[]): boolean {
   const clean = host.toLowerCase().replace(/\.$/, '');
   return domains.some((domain) => clean === domain || clean.endsWith(`.${domain}`));
+}
+
+export function isMuseHost(host: string): boolean {
+  const clean = host.toLowerCase().replace(/\.$/, '');
+  return clean === 'muse.ai' || clean.endsWith('.muse.ai');
 }
 
 export function isInAppHost(host: string): boolean {

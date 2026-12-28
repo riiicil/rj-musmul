@@ -11,6 +11,17 @@ import {
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ApiController, type ApiConfigPatch } from './api/controller';
+import type { ApiAccountSummary } from './api/service';
+import type { ApiScope } from './api/types';
+import {
+  MuseCodeController,
+  type MuseCodeProviderInput,
+  type MuseCodeProxyConfigPatch,
+  type MuseCodeTestInput
+} from './addons/museCodeProxy';
+import { UsageTracker, type UsageRange } from './addons/usageTracker';
+import { runBoundedTeardown } from './lifecycle/teardown';
 import {
   AutoApproveStore,
   DecisionInbox,
@@ -25,7 +36,13 @@ import {
   type ManagedView,
   type StageInsets
 } from './deck/bounds';
-import { DeckManager, partitionForAccount, type DeckAccountRecord } from './deck/deckManager';
+import {
+  DeckManager,
+  isPersistableAccountUrl,
+  partitionForAccount,
+  resolveDeckDownloadDir,
+  type DeckAccountRecord
+} from './deck/deckManager';
 import { DownloadFinalizer } from './deck/downloadFinalizer';
 import {
   NEW_CHAT_URL,
@@ -47,7 +64,7 @@ import { EmployeeService } from './workforce/employeeService';
 import { EmployeeStore } from './workforce/employeeStore';
 import { MuseFiles } from './workforce/museFiles';
 import { TaskService, type TaskListQuery } from './workforce/taskService';
-import { StudioCoordinator } from './workforce/studioCoordinator';
+import { StudioCoordinator, isPathInsideDir } from './workforce/studioCoordinator';
 import { StudioMediaStore } from './workforce/studioMedia';
 import { StudioStore, type AssetQuery, type JobQuery } from './workforce/studioStore';
 import {
@@ -102,9 +119,17 @@ import {
 } from './storage/backup';
 import {
   dailyBackup,
+  deleteAccountRecords,
   loadNodeSqlite,
+  normalizeParseBatchDefaults,
   openDatabase,
+  optionalNullableString,
+  optionalString,
   readSchemaVersion,
+  requireNonEmptyString,
+  requireOneOf,
+  requirePlainObject,
+  requireString,
   type SqliteDatabase
 } from './storage/db';
 import {
@@ -128,6 +153,8 @@ const ALLOWED_HOTKEYS: Record<string, string | null> = {
 };
 
 const VALID_ROUTE_MODES = new Set<string>(['global_vpn', 'account_proxy', 'direct']);
+const VALID_USAGE_RANGES = new Set<UsageRange>(['24h', 'today', '7d', '30d', 'all']);
+const VALID_USAGE_SCOPES = new Set<'all' | 'muse' | 'byok'>(['all', 'muse', 'byok']);
 const STUDIO_SOUND_ENABLED_KEY = 'studio_sound_enabled';
 
 protocol.registerSchemesAsPrivileged([
@@ -213,8 +240,14 @@ let taskService: TaskService | null = null;
 let studioStore: StudioStore | null = null;
 let studioMedia: StudioMediaStore | null = null;
 let studioCoordinator: StudioCoordinator | null = null;
+let apiController: ApiController | null = null;
+let usageTracker: UsageTracker | null = null;
+let museCodeController: MuseCodeController | null = null;
 let workforceTimer: ReturnType<typeof setInterval> | null = null;
+const jobChangedListeners = new Set<(jobId: string) => void>();
+const recordedMuseTurnJobIds = new Set<string>();
 let overlayOpen = false;
+let lastOverlaySeq = 0;
 let dataDirPath = '';
 let runtimeDirPath = '';
 let localToolsDirPath = '';
@@ -433,7 +466,14 @@ function formatRouteLabel(hud: HudRouteSummary | null): string {
 }
 
 function emitToRenderer(
-  channel: 'rjmm:routeStatus' | 'rjmm:deckChanged' | 'rjmm:workforceChanged' | 'rjmm:studioChanged',
+  channel:
+    | 'rjmm:routeStatus'
+    | 'rjmm:deckChanged'
+    | 'rjmm:workforceChanged'
+    | 'rjmm:studioChanged'
+    | 'rjmm:apiChanged'
+    | 'rjmm:museCodeChanged'
+    | 'rjmm:usageChanged',
   payload: unknown
 ): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -477,6 +517,23 @@ function listWorkforceAccounts(): WorkforceAccount[] {
   return rows.map(readWorkforceAccount);
 }
 
+function listApiAccounts(): ApiAccountSummary[] {
+  if (!database) {
+    return [];
+  }
+  const rows = database
+    .prepare(
+      'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts ORDER BY created_at, rowid'
+    )
+    .all() as AccountDbRow[];
+  return rows.map((row) => ({
+    ...readWorkforceAccount(row),
+    mediaWhenStaffed: true,
+    weeklyUsedPct: row.weekly_used_pct,
+    additionalMillions: row.additional_millions
+  }));
+}
+
 function getWorkforceAccount(id: string): WorkforceAccount | null {
   if (!database) {
     return null;
@@ -489,15 +546,22 @@ function getWorkforceAccount(id: string): WorkforceAccount | null {
   return row ? readWorkforceAccount(row) : null;
 }
 
-async function stopWorkforceServices(): Promise<void> {
+async function stopWorkforceServices(opts?: { fast?: boolean }): Promise<void> {
   workforceReady = false;
   if (workforceTimer) {
     clearInterval(workforceTimer);
     workforceTimer = null;
   }
+  jobChangedListeners.clear();
+  recordedMuseTurnJobIds.clear();
+  const api = apiController;
+  const museCode = museCodeController;
   const sc = studioCoordinator;
   const empSvc = employeeService;
   const taskSvc = taskService;
+  apiController = null;
+  museCodeController = null;
+  usageTracker = null;
   studioCoordinator = null;
   studioStore = null;
   studioMedia = null;
@@ -506,7 +570,12 @@ async function stopWorkforceServices(): Promise<void> {
   employeeStore = null;
   taskSvc?.stop();
   empSvc?.stop();
+  if (opts?.fast) {
+    api?.killNow();
+  }
   await Promise.allSettled([
+    api ? (opts?.fast ? api.server.close() : api.stop()) : Promise.resolve(),
+    museCode ? museCode.stop() : Promise.resolve(),
     sc ? sc.stop() : Promise.resolve(),
     empSvc ? empSvc.idle() : Promise.resolve()
   ]);
@@ -527,7 +596,12 @@ async function initWorkforceServices(): Promise<void> {
   const leases = accountLeases;
   const empStore = employeeStore;
 
-  studioStore = new StudioStore(database);
+  usageTracker = new UsageTracker(database, {
+    onChange: () => emitToRenderer('rjmm:usageChanged', usageTracker?.getSummary('7d') ?? null)
+  });
+
+  const stStore = new StudioStore(database);
+  studioStore = stStore;
   studioMedia = new StudioMediaStore({
     libraryDir: () => libraryDir,
     thumbsDir,
@@ -551,12 +625,29 @@ async function initWorkforceServices(): Promise<void> {
     },
     shrinkImage: shrinkImageElectron,
     diskFree: async (dir) => {
-      try {
-        const st = await fs.promises.statfs(dir);
-        return Number(st.bavail) * Number(st.bsize);
-      } catch {
-        return null;
+      const candidates: string[] = [];
+      let cur = path.resolve(dir);
+      for (let i = 0; i < 6; i += 1) {
+        candidates.push(cur);
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
       }
+      if (dataDirPath) {
+        const resolvedDataDir = path.resolve(dataDirPath);
+        if (!candidates.includes(resolvedDataDir)) {
+          candidates.push(resolvedDataDir);
+        }
+      }
+      for (const target of candidates) {
+        try {
+          const st = await fs.promises.statfs(target);
+          return Number(st.bavail) * Number(st.bsize);
+        } catch {
+          // Fall back to nearest existing parent directory before lazy library dir creation.
+        }
+      }
+      return null;
     },
     trashItem: (filePath) => shell.trashItem(filePath),
     showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
@@ -565,6 +656,31 @@ async function initWorkforceServices(): Promise<void> {
     notify: (n) => emitStudioChanged('notify', n),
     jobChanged: (job) => {
       taskService?.onJob(job);
+      if (job.kind === 'chat' && !recordedMuseTurnJobIds.has(job.id)) {
+        const fullJob = stStore.getJob(job.id);
+        if (
+          fullJob &&
+          fullJob.state === 'completed' &&
+          fullJob.accountId &&
+          (fullJob.prompt || fullJob.resultText)
+        ) {
+          if (recordedMuseTurnJobIds.size >= 10_000) {
+            const oldest = recordedMuseTurnJobIds.values().next().value;
+            if (oldest !== undefined) recordedMuseTurnJobIds.delete(oldest);
+          }
+          recordedMuseTurnJobIds.add(job.id);
+          const accountAlias = getWorkforceAccount(fullJob.accountId)?.alias ?? fullJob.accountId;
+          usageTracker?.recordMuseTurn(
+            fullJob.accountId,
+            accountAlias,
+            fullJob.prompt,
+            fullJob.resultText || ''
+          );
+        }
+      }
+      for (const fn of jobChangedListeners) {
+        fn(job.id);
+      }
     },
     log: (level, scope, msg, data) => {
       if (level === 'error') {
@@ -638,6 +754,13 @@ async function initWorkforceServices(): Promise<void> {
         throw err;
       }
     },
+    deleteJob: (jobId) => {
+      try {
+        sc.deleteJob(jobId);
+      } catch {
+        // Ignore cleanup failures for already-removed or still-active jobs.
+      }
+    },
     emit: (type, payload) => emitWorkforceChanged(type, payload),
     notify: (n) => emitWorkforceChanged('notify', n),
     log: (level, scope, msg, data) => {
@@ -651,6 +774,40 @@ async function initWorkforceServices(): Promise<void> {
   });
   employeeService.recover();
   taskService.recover();
+  if (vault) {
+    apiController = new ApiController({
+      db: database,
+      studio: sc,
+      employees: employeeService,
+      tasks: taskService,
+      vault,
+      accounts: listApiAccounts,
+      subscribeJobChanged: (fn) => {
+        jobChangedListeners.add(fn);
+        return () => {
+          jobChangedListeners.delete(fn);
+        };
+      },
+      version: resolveAppVersion(),
+      toolsDir: path.join(dataDirPath, 'tools'),
+      dataDir: dataDirPath,
+      onChange: (status) => emitToRenderer('rjmm:apiChanged', status),
+      log: (level, scope, msg, data) => {
+        if (level === 'error') {
+          console.error(`[api:${scope}] ${msg}`, data ?? '');
+        }
+      }
+    });
+    await apiController.init();
+
+    museCodeController = new MuseCodeController({
+      db: database,
+      vault,
+      usage: usageTracker,
+      onChange: (status) => emitToRenderer('rjmm:museCodeChanged', status)
+    });
+    await museCodeController.init();
+  }
   workforceTimer = setInterval(() => {
     employeeService?.tick();
     taskService?.tick();
@@ -1035,7 +1192,7 @@ function registerAppProtocol(frontendRoot: string): void {
         }
         const resolvedData = path.resolve(dataDirPath);
         const resolvedFile = path.resolve(targetFile);
-        if (!resolvedFile.startsWith(resolvedData + path.sep)) {
+        if (!isPathInsideDir(resolvedFile, resolvedData)) {
           return new Response('Forbidden', { status: 403 });
         }
         const ext = path.extname(resolvedFile).toLowerCase();
@@ -1059,7 +1216,7 @@ function registerAppProtocol(frontendRoot: string): void {
       const rawPath = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
       const safeRelative = rawPath.replace(/^\/+/, '');
       const targetPath = path.resolve(normalizedRoot, safeRelative);
-      if (!targetPath.startsWith(normalizedRoot + path.sep) && targetPath !== normalizedRoot) {
+      if (!isPathInsideDir(targetPath, normalizedRoot)) {
         return new Response('Forbidden', { status: 403 });
       }
       if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
@@ -1206,7 +1363,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle('app:getPlatform', () => process.platform);
   ipcMain.handle('app:getStatus', () => buildAppStatus());
 
-  ipcMain.handle('deck:setOverlayOpen', (_event, open: boolean) => {
+  ipcMain.handle('deck:setOverlayOpen', (_event, open: boolean, seq?: number) => {
+    if (typeof seq === 'number' && Number.isFinite(seq)) {
+      if (seq < lastOverlaySeq) {
+        return overlayOpen;
+      }
+      lastOverlaySeq = seq;
+    }
     overlayOpen = Boolean(open);
     boundsController?.setOverlayOpen(overlayOpen);
     return overlayOpen;
@@ -1233,15 +1396,24 @@ function registerIpcHandlers(): void {
       if (!database) {
         throw new Error('Storage is not ready.');
       }
-      const name = cleanName(input?.name ?? '');
+      const obj = requirePlainObject(input, 'Account input');
+      const name = cleanName(requireNonEmptyString(obj.name, 'Account name'));
       const id = crypto.randomUUID();
       const partitionKey = partitionForAccount(id).replace(/^persist:/, '');
       const nowSecs = Math.floor(Date.now() / 1000);
+      const rawRouteMode = optionalString(obj.routeMode, 'Route mode');
+      if (rawRouteMode !== undefined && rawRouteMode !== '' && !VALID_ROUTE_MODES.has(rawRouteMode)) {
+        throw new Error('Route mode must be global_vpn, account_proxy, or direct.');
+      }
       const routeMode =
-        input?.routeMode && VALID_ROUTE_MODES.has(input.routeMode) ? input.routeMode : 'global_vpn';
-      const folderId = input?.folderId || null;
-      const routeProfileId = input?.routeProfileId || null;
-      const email = input?.email ? String(input.email).trim().slice(0, 160) : null;
+        rawRouteMode && VALID_ROUTE_MODES.has(rawRouteMode) ? rawRouteMode : 'global_vpn';
+      const rawFolderId = optionalNullableString(obj.folderId, 'Folder ID');
+      const folderId = rawFolderId && rawFolderId.trim() ? rawFolderId.trim() : null;
+      const rawRouteProfileId = optionalNullableString(obj.routeProfileId, 'Route profile ID');
+      const routeProfileId =
+        rawRouteProfileId && rawRouteProfileId.trim() ? rawRouteProfileId.trim() : null;
+      const rawEmail = optionalNullableString(obj.email, 'Email');
+      const email = rawEmail && rawEmail.trim() ? rawEmail.trim().slice(0, 160) : null;
       const isoJson = JSON.stringify(getDefaultIsolation());
 
       database
@@ -1276,38 +1448,62 @@ function registerIpcHandlers(): void {
       if (!database) {
         throw new Error('Storage is not ready.');
       }
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const patchObj = requirePlainObject(patch, 'Account update patch');
       const existing = database
         .prepare(
           'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
         )
-        .get(accountId) as AccountDbRow | undefined;
+        .get(id) as AccountDbRow | undefined;
       if (!existing) {
         throw new Error('Account not found.');
       }
-      const name = patch?.name !== undefined ? cleanName(patch.name) : existing.name;
-      const folderId = patch?.folderId !== undefined ? patch.folderId || null : existing.folder_id;
+      const name =
+        patchObj.name !== undefined
+          ? cleanName(requireNonEmptyString(patchObj.name, 'Account name'))
+          : existing.name;
+      const rawFolderId = optionalNullableString(patchObj.folderId, 'Folder ID');
+      const folderId =
+        rawFolderId !== undefined ? (rawFolderId && rawFolderId.trim() ? rawFolderId.trim() : null) : existing.folder_id;
+      const rawEmail = optionalNullableString(patchObj.email, 'Email');
       const email =
-        patch?.email !== undefined
-          ? patch.email
-            ? String(patch.email).trim().slice(0, 160)
+        rawEmail !== undefined
+          ? rawEmail && rawEmail.trim()
+            ? rawEmail.trim().slice(0, 160)
             : null
           : existing.email;
-      const pinned = patch?.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned;
-      const routeMode =
-        patch?.routeMode !== undefined && VALID_ROUTE_MODES.has(patch.routeMode)
-          ? patch.routeMode
-          : existing.route_mode;
+      if (patchObj.pinned !== undefined && typeof patchObj.pinned !== 'boolean') {
+        throw new Error('Pinned must be a boolean.');
+      }
+      const pinned = patchObj.pinned !== undefined ? (patchObj.pinned ? 1 : 0) : existing.pinned;
+      let routeMode = existing.route_mode;
+      if (patchObj.routeMode !== undefined) {
+        const rm = requireString(patchObj.routeMode, 'Route mode');
+        if (!VALID_ROUTE_MODES.has(rm)) {
+          throw new Error('Route mode must be global_vpn, account_proxy, or direct.');
+        }
+        routeMode = rm;
+      }
+      const rawRouteProfileId = optionalNullableString(patchObj.routeProfileId, 'Route profile ID');
       const routeProfileId =
-        patch?.routeProfileId !== undefined ? patch.routeProfileId || null : existing.route_profile_id;
+        rawRouteProfileId !== undefined
+          ? rawRouteProfileId && rawRouteProfileId.trim()
+            ? rawRouteProfileId.trim()
+            : null
+          : existing.route_profile_id;
       const routeProfileChanged =
-        patch?.routeProfileId !== undefined && routeProfileId !== existing.route_profile_id;
+        patchObj.routeProfileId !== undefined && routeProfileId !== existing.route_profile_id;
       let resolvedSpec: NetworkProfileSpec | null = null;
       if (routeMode === 'account_proxy' && routeProfileChanged && routeProfileId && hybridRouter) {
         resolvedSpec = await resolveProfileSpec(routeProfileId);
       }
       const isoJson =
-        patch?.isolation !== undefined
-          ? JSON.stringify(sanitizeIsolationSettings(patch.isolation))
+        patchObj.isolation !== undefined
+          ? JSON.stringify(
+              sanitizeIsolationSettings(
+                requirePlainObject(patchObj.isolation, 'Isolation settings') as Partial<IsolationSettings>
+              )
+            )
           : existing.isolation_json;
       const nowSecs = Math.floor(Date.now() / 1000);
 
@@ -1315,36 +1511,36 @@ function registerIpcHandlers(): void {
         .prepare(
           'UPDATE accounts SET name=?, folder_id=?, email=?, pinned=?, route_mode=?, route_profile_id=?, isolation_json=?, updated_at=? WHERE id=?'
         )
-        .run(name, folderId, email, pinned, routeMode, routeProfileId, isoJson, nowSecs, accountId);
+        .run(name, folderId, email, pinned, routeMode, routeProfileId, isoJson, nowSecs, id);
 
-      if (hybridRouter && (patch?.routeMode !== undefined || routeProfileChanged)) {
-        gatewayManager?.closeAccount(accountId);
-        if (patch?.routeMode !== undefined) {
-          await hybridRouter.setAccountMode(accountId, routeMode as AccountRouteMode);
+      if (hybridRouter && (patchObj.routeMode !== undefined || routeProfileChanged)) {
+        gatewayManager?.closeAccount(id);
+        if (patchObj.routeMode !== undefined) {
+          await hybridRouter.setAccountMode(id, routeMode as AccountRouteMode);
         }
         if (routeMode === 'account_proxy' && routeProfileChanged) {
           if (resolvedSpec) {
             if (deckManager) {
               await hybridRouter.registerAccountSessionLocked(
-                accountId,
-                deckManager.getSessionForAccount(accountId),
-                () => readAccountRouteMode(accountId)
+                id,
+                deckManager.getSessionForAccount(id),
+                () => readAccountRouteMode(id)
               );
             }
-            await hybridRouter.connectAccount(accountId, resolvedSpec);
+            await hybridRouter.connectAccount(id, resolvedSpec);
           } else {
-            await hybridRouter.disconnectScope(accountId);
+            await hybridRouter.disconnectScope(id);
           }
         }
         syncActiveAccountViewport();
       }
-      if (patch?.isolation !== undefined && deckManager?.hasView(accountId)) {
+      if (patchObj.isolation !== undefined && deckManager?.hasView(id)) {
         const updatedRow = database
           .prepare(
             'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
           )
-          .get(accountId) as AccountDbRow;
-        deckManager.updateIsolation(accountId, buildDeckRecord(updatedRow));
+          .get(id) as AccountDbRow;
+        deckManager.updateIsolation(id, buildDeckRecord(updatedRow));
       }
 
       emitDeckChanged('account-updated');
@@ -1356,19 +1552,20 @@ function registerIpcHandlers(): void {
     if (!database) {
       throw new Error('Storage is not ready.');
     }
+    const id = requireNonEmptyString(accountId, 'Account ID');
     const existing = database
       .prepare('SELECT name FROM accounts WHERE id=?')
-      .get(accountId) as { name?: string } | undefined;
-    accountLeases?.abortAccount(accountId, 'account-deleted');
-    gatewayManager?.dropAccount(accountId);
-    deckManager?.sleepAccount(accountId);
-    await hybridRouter?.disconnectScope(accountId);
-    studioCoordinator?.accountRemoved(accountId);
-    employeeService?.accountRemoved(accountId, existing?.name ?? null);
-    database.prepare('DELETE FROM accounts WHERE id=?').run(accountId);
-    lastReportedUrls.delete(accountId);
-    radarTracker?.forget(accountId);
-    decisionInbox?.forgetAccount(accountId);
+      .get(id) as { name?: string } | undefined;
+    accountLeases?.abortAccount(id, 'account-deleted');
+    gatewayManager?.dropAccount(id);
+    deckManager?.sleepAccount(id);
+    await hybridRouter?.disconnectScope(id);
+    studioCoordinator?.accountRemoved(id);
+    employeeService?.accountRemoved(id, existing?.name ?? null);
+    deleteAccountRecords(database, id);
+    lastReportedUrls.delete(id);
+    radarTracker?.forget(id);
+    decisionInbox?.forgetAccount(id);
     emitDeckChanged('account-deleted');
     return buildDeckSnapshot();
   });
@@ -1379,15 +1576,17 @@ function registerIpcHandlers(): void {
       if (!database || !deckManager) {
         throw new Error('Deck is not ready.');
       }
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const optObj = opts !== undefined && opts !== null ? requirePlainObject(opts, 'Activate options') : {};
       const row = database
         .prepare(
           'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
         )
-        .get(accountId) as AccountDbRow | undefined;
+        .get(id) as AccountDbRow | undefined;
       if (!row) {
         throw new Error('Account not found.');
       }
-      const shouldWake = opts?.wake !== false;
+      const shouldWake = optObj.wake !== false;
       if (row.sleeping && !shouldWake) {
         deckManager.activateAccount(buildDeckRecord(row), {
           routeOpen: isRowRouteOpen(row),
@@ -1399,13 +1598,13 @@ function registerIpcHandlers(): void {
       const nowSecs = Math.floor(Date.now() / 1000);
       database
         .prepare('UPDATE accounts SET sleeping=0, last_active_at=?, updated_at=? WHERE id=?')
-        .run(nowSecs, nowSecs, accountId);
+        .run(nowSecs, nowSecs, id);
       const updatedRow = { ...row, sleeping: 0, last_active_at: nowSecs };
       deckManager.activateAccount(buildDeckRecord(updatedRow), {
         routeOpen: isRowRouteOpen(updatedRow),
         wake: true
       });
-      radarTracker?.markViewed(accountId, nowSecs);
+      radarTracker?.markViewed(id, nowSecs);
       emitDeckChanged('account-activated');
       return buildDeckSnapshot();
     }
@@ -1415,10 +1614,11 @@ function registerIpcHandlers(): void {
     if (!database || !deckManager) {
       throw new Error('Deck is not ready.');
     }
-    deckManager.sleepAccount(accountId);
+    const id = requireNonEmptyString(accountId, 'Account ID');
+    deckManager.sleepAccount(id);
     database
       .prepare('UPDATE accounts SET sleeping=1, updated_at=? WHERE id=?')
-      .run(Math.floor(Date.now() / 1000), accountId);
+      .run(Math.floor(Date.now() / 1000), id);
     emitDeckChanged('account-slept');
     return buildDeckSnapshot();
   });
@@ -1429,28 +1629,40 @@ function registerIpcHandlers(): void {
       if (!deckManager) {
         return false;
       }
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const act = requireOneOf(action, ['back', 'forward', 'reload', 'url'] as const, 'Navigation action');
       const row = database
         ?.prepare('SELECT id, route_mode FROM accounts WHERE id=?')
-        .get(accountId) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
+        .get(id) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
       const routeOpen = row ? isRowRouteOpen(row) : false;
-      if (action === 'back') {
-        return deckManager.navigateBack(accountId);
+      if (act === 'back') {
+        const ok = deckManager.navigateBack(id);
+        if (ok) {
+          emitDeckChanged('navigate');
+        }
+        return ok;
       }
-      if (action === 'forward') {
-        return deckManager.navigateForward(accountId);
+      if (act === 'forward') {
+        const ok = deckManager.navigateForward(id);
+        if (ok) {
+          emitDeckChanged('navigate');
+        }
+        return ok;
       }
-      if (action === 'reload') {
-        const ok = deckManager.reloadAccount(accountId, { routeOpen });
+      if (act === 'reload') {
+        const ok = deckManager.reloadAccount(id, { routeOpen });
         emitDeckChanged('reload');
         return ok;
       }
-      if (action === 'url' && url) {
-        if (!routeOpen) {
-          return false;
-        }
-        return deckManager.loadAccountUrl(accountId, url);
+      const targetUrl = requireNonEmptyString(url, 'URL');
+      if (!routeOpen) {
+        return false;
       }
-      return false;
+      const ok = deckManager.loadAccountUrl(id, targetUrl);
+      if (ok) {
+        emitDeckChanged('navigate');
+      }
+      return ok;
     }
   );
 
@@ -1460,13 +1672,15 @@ function registerIpcHandlers(): void {
       if (!deckManager) {
         return 1.0;
       }
-      if (action === 'in') {
-        return deckManager.zoomIn(accountId) ?? 1.0;
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const act = requireOneOf(action, ['in', 'out', 'reset'] as const, 'Zoom action');
+      if (act === 'in') {
+        return deckManager.zoomIn(id) ?? 1.0;
       }
-      if (action === 'out') {
-        return deckManager.zoomOut(accountId) ?? 1.0;
+      if (act === 'out') {
+        return deckManager.zoomOut(id) ?? 1.0;
       }
-      return deckManager.resetZoom(accountId) ?? 1.0;
+      return deckManager.resetZoom(id) ?? 1.0;
     }
   );
 
@@ -1583,27 +1797,55 @@ function registerIpcHandlers(): void {
       if (!sideChatTracker || !database || !deckManager) {
         throw new Error('Deck is not ready.');
       }
+      const obj = requirePlainObject(input, 'Side chat input');
+      const projectId = requireNonEmptyString(obj.projectId, 'Project ID');
+      const accountId = requireNonEmptyString(obj.accountId, 'Account ID');
+      const title = requireNonEmptyString(obj.title, 'Chat title');
       const exists = database
         .prepare('SELECT id FROM projects WHERE id=?')
-        .get(input.projectId);
+        .get(projectId);
       if (!exists) {
         throw new Error('Project not found.');
       }
       const acc = database
-        .prepare('SELECT id FROM accounts WHERE id=?')
-        .get(input.accountId);
+        .prepare(
+          'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts WHERE id=?'
+        )
+        .get(accountId) as AccountDbRow | undefined;
       if (!acc) {
         throw new Error('Account not found.');
       }
-      const currentUrl = deckManager.getAccountUrl(input.accountId);
+      if (!isRowRouteOpen(acc)) {
+        throw new Error('Account route is blocked. Connect the route before starting a new chat.');
+      }
+      if (!deckManager.hasView(accountId)) {
+        const nowSecs = Math.floor(Date.now() / 1000);
+        database
+          .prepare('UPDATE accounts SET sleeping=0, last_active_at=?, updated_at=? WHERE id=?')
+          .run(nowSecs, nowSecs, accountId);
+        const awakeRow = { ...acc, sleeping: 0, last_active_at: nowSecs };
+        const opened = deckManager.activateAccount(buildDeckRecord(awakeRow), {
+          routeOpen: true,
+          wake: true
+        });
+        if (!opened || !deckManager.hasView(accountId)) {
+          throw new Error('Could not open the account view to start a new chat.');
+        }
+      }
+      const targetUrl = validateMuseUrl(NEW_CHAT_URL);
+      const currentUrl = deckManager.getAccountUrl(accountId);
       const started = sideChatTracker.start({
-        projectId: input.projectId,
-        accountId: input.accountId,
-        title: input.title,
+        projectId,
+        accountId,
+        title,
         now: Date.now(),
         baselineUrls: currentUrl ? [currentUrl] : []
       });
-      deckManager.loadAccountUrl(input.accountId, validateMuseUrl(NEW_CHAT_URL));
+      const loaded = deckManager.loadAccountUrl(accountId, targetUrl);
+      if (!loaded) {
+        sideChatTracker.cancel();
+        throw new Error('Could not load a new chat in the account view.');
+      }
       emitDeckChanged('side-chat-started');
       return started;
     }
@@ -2093,27 +2335,31 @@ function registerIpcHandlers(): void {
     if (!database || !gatewayManager) {
       return { ok: false, reason: 'connect_failed', message: 'Gateway manager is not ready.' };
     }
+    const id = requireNonEmptyString(accountId, 'Account ID');
     const row = database
       .prepare('SELECT id, route_mode FROM accounts WHERE id=?')
-      .get(accountId) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
+      .get(id) as Pick<AccountDbRow, 'id' | 'route_mode'> | undefined;
     if (!row) {
       return { ok: false, reason: 'connect_failed', message: 'Account not found.' };
     }
     if (!isRowRouteOpen(row)) {
       return { ok: false, reason: 'proxy', message: 'Account route is blocked.' };
     }
-    return gatewayManager.probeAccount(accountId);
+    return gatewayManager.probeAccount(id);
   });
 
-  ipcMain.handle('gateway:getState', (_event, accountId: string) => ({
-    channel: gatewayManager?.getChannelState(accountId) ?? {
-      hasChannel: false,
-      hasPage: false,
-      open: false,
-      memoryBytes: null
-    },
-    lease: accountLeases?.getSummary(accountId) ?? null
-  }));
+  ipcMain.handle('gateway:getState', (_event, accountId: string) => {
+    const id = requireNonEmptyString(accountId, 'Account ID');
+    return {
+      channel: gatewayManager?.getChannelState(id) ?? {
+        hasChannel: false,
+        hasPage: false,
+        open: false,
+        memoryBytes: null
+      },
+      lease: accountLeases?.getSummary(id) ?? null
+    };
+  });
 
   // AI Workforce (employees, snapshots, account swap, tasks)
   ipcMain.handle('workforce:listEmployees', () => employeeService?.list() ?? []);
@@ -2330,40 +2576,54 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('studio:getJobDetail', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.getJobDetail(jobId);
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    return studioCoordinator.getJobDetail(id);
   });
   ipcMain.handle('studio:jobStateCounts', (_event, batchId?: string | null, search?: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.jobStateCounts(batchId ?? null, search);
+    const safeBatchId = optionalNullableString(batchId, 'Batch ID') ?? null;
+    const safeSearch = optionalString(search, 'Search');
+    return studioCoordinator.jobStateCounts(safeBatchId, safeSearch);
   });
   ipcMain.handle(
     'studio:cancelJob',
     (_event, jobId: string, opts?: { stopRemote?: boolean }) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-      return studioCoordinator.cancelJob(jobId, opts ?? {});
+      const id = requireNonEmptyString(jobId, 'Job ID');
+      const optObj = opts !== undefined && opts !== null ? requirePlainObject(opts, 'Cancel options') : {};
+      return studioCoordinator.cancelJob(id, {
+        ...(optObj.stopRemote !== undefined ? { stopRemote: Boolean(optObj.stopRemote) } : {})
+      });
     }
   );
   ipcMain.handle('studio:retryJob', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.retryJob(jobId);
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    return studioCoordinator.retryJob(id);
   });
   ipcMain.handle('studio:retryNow', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.retryNow(jobId);
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    return studioCoordinator.retryNow(id);
   });
   ipcMain.handle('studio:prioritizeJob', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.prioritizeJob(jobId);
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    return studioCoordinator.prioritizeJob(id);
   });
   ipcMain.handle('studio:changeJobAccount', (_event, jobId: string, accountPref: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.changeJobAccount(jobId, String(accountPref ?? 'auto'));
+    const id = requireNonEmptyString(jobId, 'Job ID');
+    const pref = requireNonEmptyString(accountPref, 'Account preference');
+    return studioCoordinator.changeJobAccount(id, pref);
   });
   ipcMain.handle(
     'studio:resolveReview',
     (_event, jobId: string, resolution: 'import' | 'resend' | 'dismiss') => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-      return studioCoordinator.resolveReview(jobId, resolution);
+      const id = requireNonEmptyString(jobId, 'Job ID');
+      const res = requireOneOf(resolution, ['import', 'resend', 'dismiss'] as const, 'Review resolution');
+      return studioCoordinator.resolveReview(id, res);
     }
   );
   ipcMain.handle('studio:markFailedSeen', () => {
@@ -2372,8 +2632,7 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('studio:deleteJob', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    const id = typeof jobId === 'string' ? jobId.trim() : '';
-    if (!id) throw new StudioCommandError('Job ID is required.', 'validation');
+    const id = requireNonEmptyString(jobId, 'Job ID');
     return studioCoordinator.deleteJob(id);
   });
   ipcMain.handle('studio:clearFinishedJobs', () => {
@@ -2419,7 +2678,8 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('studio:referenceFromAsset', async (_event, assetId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.referenceFromAsset(assetId);
+    const id = requireNonEmptyString(assetId, 'Asset ID');
+    return studioCoordinator.referenceFromAsset(id);
   });
   ipcMain.handle(
     'studio:parseBatch',
@@ -2430,45 +2690,54 @@ function registerIpcHandlers(): void {
       fileName?: string
     ) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-      return studioCoordinator.parseBatch(String(text ?? ''), defaults, fileName);
+      const rawText = requireString(text, 'Batch text');
+      const normalizedDefaults = normalizeParseBatchDefaults(defaults);
+      const safeFileName = optionalString(fileName, 'File name');
+      return studioCoordinator.parseBatch(rawText, normalizedDefaults, safeFileName);
     }
   );
   ipcMain.handle(
     'studio:saveBatchDraft',
     (_event, input: { id?: string | null; name: string; settings: BatchSettings; rows: BatchRow[] }) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      requirePlainObject(input, 'Batch draft input');
       return studioCoordinator.saveBatchDraft(input);
     }
   );
   ipcMain.handle('studio:startBatch', async (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.startBatch(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.startBatch(id);
   });
   ipcMain.handle('studio:pauseBatch', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.pauseBatch(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.pauseBatch(id);
   });
   ipcMain.handle('studio:resumeBatch', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.resumeBatch(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.resumeBatch(id);
   });
   ipcMain.handle('studio:cancelBatchRemaining', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.cancelBatchRemaining(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.cancelBatchRemaining(id);
   });
   ipcMain.handle('studio:retryBatchFailed', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.retryBatchFailed(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    return studioCoordinator.retryBatchFailed(id);
   });
   ipcMain.handle('studio:deleteBatchDraft', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    studioCoordinator.deleteBatchDraft(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    studioCoordinator.deleteBatchDraft(id);
     return { ok: true };
   });
   ipcMain.handle('studio:deleteBatch', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    const id = typeof batchId === 'string' ? batchId.trim() : '';
-    if (!id) throw new StudioCommandError('Batch ID is required.', 'validation');
+    const id = requireNonEmptyString(batchId, 'Batch ID');
     return studioCoordinator.deleteBatch(id);
   });
   ipcMain.handle('studio:listBatches', () => studioCoordinator?.listBatches() ?? []);
@@ -2478,7 +2747,8 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('studio:exportBatchCsv', async (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    const { name, csv } = studioCoordinator.exportBatchCsv(batchId);
+    const id = requireNonEmptyString(batchId, 'Batch ID');
+    const { name, csv } = studioCoordinator.exportBatchCsv(id);
     const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
       title: 'Export Batch CSV',
       defaultPath: `${name.replace(/[^a-zA-Z0-9._-]+/g, '_')}.csv`,
@@ -2547,6 +2817,99 @@ function registerIpcHandlers(): void {
   ipcMain.handle('studio:readChatText', (_event, assetId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     return studioCoordinator.readChatText(assetId);
+  });
+
+  // Local Agent API, OAuth 2.1, and Cloudflare tunnel
+  ipcMain.handle('api:getStatus', () => apiController?.getStatus() ?? null);
+  ipcMain.handle('api:updateConfig', (_event, patch: ApiConfigPatch) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.updateConfig(patch ?? {});
+  });
+  ipcMain.handle('api:listKeys', () => apiController?.listKeys() ?? []);
+  ipcMain.handle('api:createKey', (_event, name: string, scope: ApiScope) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.createKey(name, scope);
+  });
+  ipcMain.handle('api:revokeKey', (_event, id: string) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.revokeKey(id);
+  });
+  ipcMain.handle('api:recentRequests', (_event, limit?: number) =>
+    apiController?.recentRequests(limit) ?? []
+  );
+  ipcMain.handle('api:listOAuthClients', () => apiController?.listOAuthClients() ?? []);
+  ipcMain.handle('api:revokeOAuthClient', (_event, id: string) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.revokeOAuthClient(id);
+  });
+  ipcMain.handle('api:pendingConsents', () => apiController?.pendingConsents() ?? []);
+  ipcMain.handle('api:getTunnelStatus', () => apiController?.getTunnelStatus() ?? null);
+  ipcMain.handle('api:setTunnelToken', (_event, token: string) => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.setTunnelToken(token);
+  });
+  ipcMain.handle('api:clearTunnelToken', () => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.clearTunnelToken();
+  });
+  ipcMain.handle('api:retryTunnel', () => {
+    if (!apiController) throw new Error('Agent API is not ready.');
+    return apiController.retryTunnel();
+  });
+
+  // Muse Code hot-switch proxy and provider presets
+  ipcMain.handle('museCode:getStatus', () => museCodeController?.getStatus() ?? null);
+  ipcMain.handle('museCode:listPresets', () => museCodeController?.listPresets() ?? []);
+  ipcMain.handle('museCode:listProviders', () =>
+    museCodeController ? museCodeController.listProviders() : []
+  );
+  ipcMain.handle('museCode:saveProvider', (_event, input: MuseCodeProviderInput) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.saveProvider(input);
+  });
+  ipcMain.handle('museCode:deleteProvider', (_event, id: string) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.deleteProvider(id);
+  });
+  ipcMain.handle('museCode:applyProvider', (_event, providerId: string | null) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.applyProvider(providerId ?? null);
+  });
+  ipcMain.handle('museCode:restoreBackup', () => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.restoreBackup();
+  });
+  ipcMain.handle('museCode:testProvider', (_event, input: MuseCodeTestInput) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.testProvider(input ?? {});
+  });
+  ipcMain.handle('museCode:updateProxyConfig', (_event, patch: MuseCodeProxyConfigPatch) => {
+    if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
+    return museCodeController.updateProxyConfig(patch ?? {});
+  });
+
+  // Usage analytics ledger
+  ipcMain.handle('usage:getSummary', (_event, range?: UsageRange) => {
+    if (!usageTracker) return null;
+    const validRange = range && VALID_USAGE_RANGES.has(range) ? range : '7d';
+    return usageTracker.getSummary(validRange);
+  });
+  ipcMain.handle('usage:getLedger', () => usageTracker?.snapshot() ?? null);
+  ipcMain.handle('usage:exportCsv', (_event, range?: UsageRange) => {
+    if (!usageTracker) throw new Error('Usage tracker is not ready.');
+    const validRange = range && VALID_USAGE_RANGES.has(range) ? range : '30d';
+    return usageTracker.exportCsv(validRange);
+  });
+  ipcMain.handle('usage:exportJson', (_event, range?: UsageRange) => {
+    if (!usageTracker) throw new Error('Usage tracker is not ready.');
+    const validRange = range && VALID_USAGE_RANGES.has(range) ? range : '30d';
+    return usageTracker.exportJson(validRange);
+  });
+  ipcMain.handle('usage:reset', (_event, scope?: 'all' | 'muse' | 'byok') => {
+    if (!usageTracker) throw new Error('Usage tracker is not ready.');
+    const validScope = scope && VALID_USAGE_SCOPES.has(scope) ? scope : 'all';
+    usageTracker.reset(validScope);
+    return { ok: true };
   });
 
   // Encrypted backup export / import
@@ -2690,6 +3053,11 @@ function createMainWindow(): BrowserWindow {
       event.preventDefault();
     }
   });
+  win.webContents.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace && url.startsWith(`${APP_PROTOCOL_SCHEME}://${APP_PROTOCOL_HOST}/`)) {
+      lastOverlaySeq = 0;
+    }
+  });
 
   win.once('ready-to-show', () => {
     if (process.env.RJ_MUSMUL_HEADLESS_SMOKE !== '1') {
@@ -2706,6 +3074,11 @@ function createMainWindow(): BrowserWindow {
   win.on('closed', () => {
     boundsController?.setHost(null);
     mainWindow = null;
+    if (!isQuitting) {
+      gatewayManager?.disposeAll();
+      deckManager?.disposeAll();
+      app.quit();
+    }
   });
 
   void win.loadURL(`${APP_PROTOCOL_SCHEME}://${APP_PROTOCOL_HOST}/index.html`);
@@ -2823,7 +3196,7 @@ app.whenReady().then(async () => {
   deckManager = new DeckManager({
     bounds: boundsController,
     downloads: downloadFinalizer,
-    downloadDir: path.join(app.getPath('downloads'), 'RJ Musmul'),
+    downloadDir: resolveDeckDownloadDir(() => app.getPath('downloads'), dataDirPath),
     leases: accountLeases,
     maxActiveViews: MAX_ACTIVE_VIEWS,
     getMediaPermissions: readMediaPermissionsFromDb,
@@ -2840,10 +3213,60 @@ app.whenReady().then(async () => {
         void shell.openExternal(url);
       }
     },
+    onSwitchSignal: (target) => {
+      if (!database || !deckManager) {
+        return;
+      }
+      const rows = database
+        .prepare(
+          'SELECT id, name, partition_key, folder_id, email, email_autofill, sleeping, pinned, route_mode, route_profile_id, isolation_json, last_url, last_active_at, weekly_used_pct, additional_millions FROM accounts ORDER BY pinned DESC, created_at ASC'
+        )
+        .all() as AccountDbRow[];
+      if (rows.length === 0) {
+        return;
+      }
+      let nextRow: AccountDbRow | undefined;
+      if (target === 'next' || target === 'prev') {
+        const activeId = deckManager.getActiveAccountId();
+        const curIdx = activeId ? rows.findIndex((r) => r.id === activeId) : -1;
+        if (curIdx === -1) {
+          nextRow = target === 'next' ? rows[0] : rows[rows.length - 1];
+        } else {
+          const delta = target === 'next' ? 1 : -1;
+          nextRow = rows[(curIdx + delta + rows.length) % rows.length];
+        }
+      } else if (/^[1-9]$/.test(target)) {
+        nextRow = rows[Number(target) - 1];
+      }
+      if (!nextRow) {
+        return;
+      }
+      if (nextRow.sleeping) {
+        deckManager.activateAccount(buildDeckRecord(nextRow), {
+          routeOpen: isRowRouteOpen(nextRow),
+          wake: false
+        });
+      } else {
+        const nowSecs = Math.floor(Date.now() / 1000);
+        database
+          .prepare('UPDATE accounts SET last_active_at=?, updated_at=? WHERE id=?')
+          .run(nowSecs, nowSecs, nextRow.id);
+        const updatedRow = { ...nextRow, last_active_at: nowSecs };
+        deckManager.activateAccount(buildDeckRecord(updatedRow), {
+          routeOpen: isRowRouteOpen(updatedRow),
+          wake: true
+        });
+        radarTracker?.markViewed(nextRow.id, nowSecs);
+      }
+      emitDeckChanged('switch-signal');
+    },
     onActiveCountChange: () => {
       emitDeckChanged('active-count');
     },
     onUrlChange: (accountId, url) => {
+      if (!isPersistableAccountUrl(url)) {
+        return;
+      }
       if (lastReportedUrls.get(accountId) === url) {
         return;
       }
@@ -2855,11 +3278,22 @@ app.whenReady().then(async () => {
       }
       emitDeckChanged('url-change');
     },
+    onNavigationChange: () => {
+      emitDeckChanged('navigation');
+    },
     onLoadFailed: () => {
       emitDeckChanged('load-failed');
     },
     onLoadRecovered: () => {
       emitDeckChanged('load-recovered');
+    },
+    onRenderProcessGone: (accountId) => {
+      if (database) {
+        database
+          .prepare('UPDATE accounts SET sleeping=1, updated_at=? WHERE id=?')
+          .run(Math.floor(Date.now() / 1000), accountId);
+      }
+      emitDeckChanged('render-process-gone');
     },
     onRadarSignal: (accountId, signal) => {
       if (!radarTracker) {
@@ -2874,6 +3308,20 @@ app.whenReady().then(async () => {
             'UPDATE accounts SET weekly_used_pct=?, additional_millions=?, updated_at=? WHERE id=?'
           )
           .run(usage.weeklyUsedPct, usage.additionalMillions, nowSecs, accountId);
+        if (usageTracker && typeof usage.weeklyUsedPct === 'number') {
+          try {
+            const accRow = database
+              .prepare('SELECT name FROM accounts WHERE id=?')
+              .get(accountId) as { name?: string } | undefined;
+            usageTracker.recordMuseQuota(
+              accountId,
+              accRow?.name || accountId,
+              usage.weeklyUsedPct
+            );
+          } catch {
+            // Keep live radar telemetry resilient to transient usage DB errors.
+          }
+        }
       }
       emitDeckChanged('radar');
     },
@@ -2984,21 +3432,57 @@ app.on('before-quit', (event) => {
   const router = hybridRouter;
   hybridRouter = null;
   void (async () => {
-    await stopWorkforceServices();
-    accountLeases?.abortAll('app-quit');
-    gatewayManager?.disposeAll();
-    deckManager?.disposeAll();
-    boundsController?.detachAll();
-    if (router) {
-      await router.shutdown().catch(() => undefined);
-    }
-    if (database) {
-      try {
-        database.close();
-      } catch {
-        // Ignore close error on shutdown.
+    const results = await runBoundedTeardown(
+      [
+        {
+          name: 'stopWorkforceServices',
+          run: () => stopWorkforceServices({ fast: true })
+        },
+        {
+          name: 'disposeViewsAndGateways',
+          run: () => {
+            accountLeases?.abortAll('app-quit');
+            gatewayManager?.disposeAll();
+            deckManager?.disposeAll();
+            boundsController?.detachAll();
+          }
+        },
+        {
+          name: 'routerShutdown',
+          run: async () => {
+            if (router) {
+              await router.shutdown();
+            }
+          }
+        },
+        {
+          name: 'closeDatabase',
+          run: () => {
+            const dbToClose = database;
+            database = null;
+            if (dbToClose) {
+              dbToClose.close();
+            }
+          }
+        }
+      ],
+      2500
+    );
+    for (const res of results) {
+      if (!res.ok) {
+        console.error(
+          `[teardown:${res.name}] ${res.timedOut ? 'timed out' : 'failed'} (${res.durationMs}ms): ${res.error ?? 'unknown error'}`
+        );
       }
-      database = null;
+    }
+    for (const win of BrowserWindow.getAllWindows()) {
+      try {
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+      } catch {
+        // Ignore already-destroyed window errors during final exit.
+      }
     }
     app.quit();
   })();

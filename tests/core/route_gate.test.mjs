@@ -52,6 +52,15 @@ test('RouteMachine enforces fail-closed transitions and ignores stale verified/d
   assert.equal(m.apply('verified'), 'connected');
   assert.equal(m.apply('failed'), 'failed');
   assert.equal(m.trafficAllowed(), false);
+
+  // K37-09: explicit disconnect transitions cleanly to off from any active or failed phase.
+  assert.equal(m.apply('disconnect'), 'off');
+  assert.equal(m.phase, 'off');
+  m.apply('begin_connect');
+  assert.equal(m.apply('disconnect'), 'off');
+  m.apply('begin_connect');
+  m.apply('verified');
+  assert.equal(m.apply('disconnect'), 'off');
 });
 
 test('HealthTracker tolerates ICMP stale pong until threshold and drops on process exit', () => {

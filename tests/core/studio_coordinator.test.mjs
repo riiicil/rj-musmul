@@ -32,7 +32,11 @@ const {
 } = require('../../electron/dist/workforce/studioRules.js');
 const { StudioMediaStore } = require('../../electron/dist/workforce/studioMedia.js');
 const { StudioStore } = require('../../electron/dist/workforce/studioStore.js');
-const { StudioCoordinator } = require('../../electron/dist/workforce/studioCoordinator.js');
+const {
+  StudioCoordinator,
+  isPathInsideDir,
+  rerootLibraryAssetPath
+} = require('../../electron/dist/workforce/studioCoordinator.js');
 
 const PNG_1PX = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -1385,6 +1389,273 @@ test('deleteBatch removes draft and settled batches while preserving library ass
     assert.equal(h.studioStore.getBatch(runningBatch.id)?.state, 'cancelled');
     assert.deepEqual(h.coord.deleteBatch(runningBatch.id), { deleted: true });
     assert.equal(h.studioStore.getBatch(runningBatch.id), null);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('3.4 F-01-LIVE: relocated library assets prefer in-dataDir reroot even when original path exists, and readers use resolveAssetPath', async () => {
+  const h = makeHarness();
+  const externalRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rjmm-f01-orig-'));
+  try {
+    const extLibDir = path.join(externalRoot, 'library', '2026-12');
+    fs.mkdirSync(extLibDir, { recursive: true });
+    const extImgPath = path.join(extLibDir, 'orig.png');
+    const extTxtPath = path.join(extLibDir, 'note.txt');
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    fs.writeFileSync(extImgPath, pngBytes);
+    fs.writeFileSync(extTxtPath, 'original-external-content', 'utf8');
+
+    // Cloned copies inside the active harness libraryDir.
+    const localLibDir = path.join(h.media.libraryDir(), '2026-12');
+    fs.mkdirSync(localLibDir, { recursive: true });
+    const localImgPath = path.join(localLibDir, 'orig.png');
+    const localTxtPath = path.join(localLibDir, 'note.txt');
+    fs.writeFileSync(localImgPath, pngBytes);
+    fs.writeFileSync(localTxtPath, 'cloned-local-content', 'utf8');
+
+    const imgAsset = h.studioStore.insertAsset({
+      jobId: 'jb_f01_img',
+      batchId: null,
+      path: extImgPath,
+      sha256: 'a'.repeat(64),
+      kind: 'image',
+      mime: 'image/png',
+      filename: 'orig.png',
+      width: 1,
+      height: 1,
+      durationMs: null,
+      bytes: pngBytes.length,
+      accountAlias: 'acc-1',
+      prompt: 'Relocated portrait',
+      createdAt: Date.now()
+    });
+    const txtAsset = h.studioStore.insertAsset({
+      jobId: 'jb_f01_txt',
+      batchId: null,
+      path: extTxtPath,
+      sha256: 'b'.repeat(64),
+      kind: 'file',
+      mime: 'text/plain',
+      filename: 'note.txt',
+      width: 0,
+      height: 0,
+      durationMs: null,
+      bytes: 20,
+      accountAlias: 'acc-1',
+      prompt: 'Relocated note',
+      createdAt: Date.now()
+    });
+
+    // Even though extImgPath STILL exists on disk, resolveAssetPath must reroot into h.media.libraryDir().
+    assert.equal(h.coord.getAssetFilePath(imgAsset.id), localImgPath);
+    assert.equal(rerootLibraryAssetPath(extImgPath, h.media.libraryDir()), localImgPath);
+    assert.equal(isPathInsideDir(localImgPath, h.media.libraryDir()), true);
+    assert.equal(isPathInsideDir(extImgPath, h.media.libraryDir()), false);
+
+    // readChatText, referenceFromAsset, and batchFromAssets must all read from the rerooted local path.
+    const chatPreview = h.coord.readChatText(txtAsset.id);
+    assert.equal(chatPreview.text, 'cloned-local-content');
+
+    const refRow = await h.coord.referenceFromAsset(imgAsset.id);
+    assert.ok(refRow.id);
+
+    const batch = h.coord.batchFromAssets([imgAsset.id]);
+    assert.equal(batch.rows.length, 1);
+    assert.equal(batch.rows[0].reference, localImgPath);
+
+    // Unrerootable external file outside libraryDir must resolve to null (never leak external paths).
+    const outsideOnly = path.join(externalRoot, 'secret.txt');
+    fs.writeFileSync(outsideOnly, 'do-not-read', 'utf8');
+    const badAsset = h.studioStore.insertAsset({
+      jobId: 'jb_f01_bad',
+      batchId: null,
+      path: outsideOnly,
+      sha256: 'c'.repeat(64),
+      kind: 'file',
+      mime: 'text/plain',
+      filename: 'secret.txt',
+      width: 0,
+      height: 0,
+      durationMs: null,
+      bytes: 11,
+      accountAlias: 'acc-1',
+      prompt: 'Bad external path',
+      createdAt: Date.now()
+    });
+    assert.equal(h.coord.getAssetFilePath(badAsset.id), null);
+    assert.throws(() => h.coord.readChatText(badAsset.id), StudioCommandError);
+
+    // Realpath containment check rejects symlink/junction escaping baseDir when supported by OS.
+    const escapeLink = path.join(localLibDir, 'escape-link');
+    try {
+      fs.symlinkSync(externalRoot, escapeLink, process.platform === 'win32' ? 'junction' : 'dir');
+      assert.equal(
+        isPathInsideDir(path.join(escapeLink, 'secret.txt'), h.media.libraryDir()),
+        false,
+        'symlink/junction escaping libraryDir must be rejected by realpath check'
+      );
+    } catch {
+      // Skip symlink assertion only if filesystem disallows junctions/symlinks.
+    }
+  } finally {
+    fs.rmSync(externalRoot, { recursive: true, force: true });
+    await h.cleanup();
+  }
+});
+
+test('K37-07: exportBatchCsv neutralizes CSV formula triggers and resolves relocated asset paths', async () => {
+  const h = makeHarness({
+    accounts: [
+      { id: 'acc-1', alias: '@creator', state: 'ready', quotaBlocked: false, lastActiveAt: 0, maxConcurrent: 10 }
+    ]
+  });
+  const externalRoot = makeTempDir('rjmm-csv-ext-');
+  try {
+    const batch = h.coord.saveBatchDraft({
+      name: 'Formula Safety Batch',
+      settings: { kind: 'image', mode: 'text', accountPref: 'acc-1', repeat: 1 },
+      rows: [
+        { line: 1, prompt: '=HYPERLINK("http://evil.test","click")', reference: null },
+        { line: 2, prompt: '+cmd|calc', reference: null },
+        { line: 3, prompt: '-1+1', reference: null },
+        { line: 4, prompt: '@SUM(A1:A2)', reference: null },
+        { line: 5, prompt: '\tTabbedPrompt', reference: null },
+        { line: 6, prompt: '\rCRPrompt', reference: null }
+      ]
+    });
+    const now = Date.now();
+    const jobs = [];
+    for (let i = 0; i < batch.rows.length; i += 1) {
+      const row = batch.rows[i];
+      const inserted = h.studioStore.insertJob({
+        batchId: batch.id,
+        kind: 'image',
+        mode: 'text',
+        operation: 'generate',
+        prompt: row.prompt,
+        referenceIds: [],
+        accountPref: 'acc-1',
+        state: i === 0 ? 'failed' : 'completed',
+        priority: 0,
+        clientRequestId: null,
+        now: now + i
+      });
+      const job = h.studioStore.updateJob(
+        inserted.id,
+        {
+          accountId: 'acc-1',
+          errorMessage: i === 0 ? '=ERR("boom")' : null
+        },
+        now + i
+      );
+      jobs.push(job);
+    }
+
+    // Relocated asset whose raw DB path points to an old external folder while file exists in local libraryDir.
+    const localLibDir = path.join(h.media.libraryDir(), '2026-04');
+    fs.mkdirSync(localLibDir, { recursive: true });
+    const localImgPath = path.join(localLibDir, 'relocated.png');
+    fs.writeFileSync(localImgPath, makePng(7));
+
+    const oldExternalPath = path.join(externalRoot, 'library', '2026-04', 'relocated.png');
+    fs.mkdirSync(path.dirname(oldExternalPath), { recursive: true });
+    fs.writeFileSync(oldExternalPath, makePng(7));
+
+    h.studioStore.insertAsset({
+      jobId: jobs[1].id,
+      batchId: batch.id,
+      path: oldExternalPath,
+      sha256: 'd'.repeat(64),
+      kind: 'image',
+      mime: 'image/png',
+      filename: 'relocated.png',
+      width: 1,
+      height: 1,
+      durationMs: null,
+      bytes: 16,
+      accountAlias: '@creator',
+      prompt: '+cmd|calc',
+      createdAt: now
+    });
+
+    // Unresolvable asset falls back to raw path (and gets neutralized if starting with a formula char).
+    h.studioStore.insertAsset({
+      jobId: jobs[2].id,
+      batchId: batch.id,
+      path: '=missing/file.png',
+      sha256: 'e'.repeat(64),
+      kind: 'image',
+      mime: 'image/png',
+      filename: 'file.png',
+      width: 1,
+      height: 1,
+      durationMs: null,
+      bytes: 16,
+      accountAlias: '@creator',
+      prompt: '-1+1',
+      createdAt: now
+    });
+
+    const { csv } = h.coord.exportBatchCsv(batch.id);
+    assert.ok(csv.startsWith('\uFEFFprompt,kind,mode,state,account,error,files\r\n'));
+    assert.ok(csv.includes(`"'=HYPERLINK(""http://evil.test"",""click"")"`), 'leading = must be neutralized');
+    assert.ok(csv.includes(`"'+cmd|calc"`), 'leading + must be neutralized');
+    assert.ok(csv.includes(`"'-1+1"`), 'leading - must be neutralized');
+    assert.ok(csv.includes(`"'@SUM(A1:A2)"`), 'leading @ must be neutralized');
+    assert.ok(csv.includes(`"'\tTabbedPrompt"`), 'leading tab must be neutralized');
+    assert.ok(csv.includes(`"'\rCRPrompt"`), 'leading CR must be neutralized');
+    assert.ok(csv.includes(`"'@creator"`), 'account alias starting with @ must be neutralized');
+    assert.ok(csv.includes(`"'=ERR(""boom"")"`), 'error cell starting with = must be neutralized');
+    assert.ok(csv.includes(`"${localImgPath}"`), 'exportBatchCsv must resolve relocated asset paths via resolveAssetPath');
+    assert.equal(csv.includes(oldExternalPath), false, 'raw external path must not be emitted when rerooted');
+    assert.ok(csv.includes(`"'=missing/file.png"`), 'unresolvable fallback asset path must be formula-neutralized');
+  } finally {
+    fs.rmSync(externalRoot, { recursive: true, force: true });
+    await h.cleanup();
+  }
+});
+
+test('K37-08: resolveReview rejects invalid or non-string resolution values with validation error', async () => {
+  const h = makeHarness();
+  try {
+    const now = Date.now();
+    const inserted = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Needs review prompt',
+      referenceIds: [],
+      accountPref: 'acc-1',
+      state: 'needs_review',
+      priority: 0,
+      clientRequestId: null,
+      now
+    });
+    const job = h.studioStore.updateJob(
+      inserted.id,
+      { accountId: 'acc-1', remoteRef: 'rem-1' },
+      now
+    );
+
+    for (const bad of ['bogus', '', 'IMPORT', null, undefined, 123, {}]) {
+      assert.throws(
+        () => h.coord.resolveReview(job.id, bad),
+        (err) => err instanceof StudioCommandError && err.code === 'validation',
+        `expected validation StudioCommandError for resolution=${String(bad)}`
+      );
+    }
+
+    // Job must remain untouched in needs_review after rejected resolutions.
+    assert.equal(h.studioStore.getJob(job.id).state, 'needs_review');
+
+    // Valid resolution still works cleanly.
+    const dismissed = h.coord.resolveReview(job.id, 'dismiss');
+    assert.equal(dismissed.state, 'cancelled');
   } finally {
     await h.cleanup();
   }

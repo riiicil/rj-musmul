@@ -4,17 +4,19 @@ import { notifyOverlayOpen, notifyRoute } from './services/ipc_bridge.js';
 import { flushPendingSettingsSaves } from './services/settings_autosave.js';
 import { getState, setState } from './state.js';
 
-export const ALLOWED_ROUTES = ['deck', 'workforce', 'studio', 'settings'];
+export const ALLOWED_ROUTES = ['deck', 'workforce', 'studio', 'connect', 'settings'];
 
 const ROUTE_LABELS = {
   deck: 'Deck',
   workforce: 'Workforce',
   studio: 'Studio',
+  connect: 'Connect',
   settings: 'Settings'
 };
 
 const renderers = new Map();
 let currentCleanup = null;
+let overlaySeq = 0;
 
 function runCleanup() {
   if (typeof currentCleanup === 'function') {
@@ -37,7 +39,8 @@ export function registerRoute(name, renderFn) {
 export function syncOverlayState() {
   const st = getState();
   const shouldHideDeckView = st.route !== 'deck' || st.overlayCount > 0;
-  return notifyOverlayOpen(shouldHideDeckView);
+  overlaySeq += 1;
+  return notifyOverlayOpen(shouldHideDeckView, overlaySeq);
 }
 
 export function setModalOverlayDelta(delta) {
@@ -95,6 +98,7 @@ export function navigateTo(route) {
     stage.classList.toggle('page-stage--deck', route === 'deck');
     stage.classList.toggle('page-stage--workforce', route === 'workforce');
     stage.classList.toggle('page-stage--studio', route === 'studio');
+    stage.classList.toggle('page-stage--connect', route === 'connect');
     stage.classList.toggle('page-stage--settings', route === 'settings');
     const renderFn = renderers.get(route);
     if (typeof renderFn === 'function') {

@@ -224,7 +224,13 @@ export class RouteGatePool {
 }
 
 export type RoutePhase = 'off' | 'connecting' | 'connected' | 'failed';
-export type RouteEvent = 'begin_connect' | 'verified' | 'failed' | 'begin_direct' | 'direct_ready';
+export type RouteEvent =
+  | 'begin_connect'
+  | 'verified'
+  | 'failed'
+  | 'begin_direct'
+  | 'direct_ready'
+  | 'disconnect';
 
 export class RouteMachine {
   phase: RoutePhase = 'off';
@@ -249,6 +255,9 @@ export class RouteMachine {
         if (this.phase === 'connecting') {
           this.phase = 'off';
         }
+        break;
+      case 'disconnect':
+        this.phase = 'off';
         break;
       case 'failed':
         this.phase = 'failed';

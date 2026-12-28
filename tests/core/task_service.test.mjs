@@ -36,6 +36,7 @@ function createHarness() {
   const accounts = new Map();
   const jobs = new Map();
   const cancelled = [];
+  const deletedJobs = [];
   let jobSeq = 0;
   let now = 1_700_000_000_000;
   let failCancelInAir = false;
@@ -80,6 +81,10 @@ function createHarness() {
       if (j) j.state = 'cancelled';
       cancelled.push({ jobId, opts });
     },
+    deleteJob: (jobId) => {
+      jobs.delete(jobId);
+      deletedJobs.push(jobId);
+    },
     emit: () => undefined,
     log: () => undefined,
     defer: (fn) => fn()
@@ -90,6 +95,7 @@ function createHarness() {
     accounts,
     jobs,
     cancelled,
+    deletedJobs,
     employees,
     tasks,
     setFailCancelInAir: (v) => {
@@ -321,6 +327,73 @@ test('autonomous follow-up caps at 6 turns and viewer scoping isolates non-staff
     assert.equal(turns.length, TASK_AUTO_REPLY_MAX + 1);
     assert.equal(turns[0].origin, 'user');
     assert.equal(turns[TASK_AUTO_REPLY_MAX].origin, 'autonomous');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('K37-09: taskService.remove cleans ended and needs_review staff-turn jobs while leaving live jobs intact', async () => {
+  const h = createHarness();
+  try {
+    h.accounts.set('a1', {
+      id: 'a1',
+      alias: 'A1',
+      state: 'ready',
+      lastActiveAt: 1,
+      maxConcurrent: 5
+    });
+    FakeHttpChannel.fsOf('a1').seed('IDENTITY.md', 'Cleaner');
+    const emp = await h.employees.createFromAccount({ name: 'Cleaner', accountId: 'a1' });
+
+    // 1. Completed task -> remove deletes its ended staff-turn job.
+    const tDone = h.tasks.assign({ employee: emp.id, prompt: 'Complete me' });
+    const doneJobId = h.tasks.get(tDone.code).jobId;
+    assert.ok(doneJobId);
+    const doneJob = h.jobs.get(doneJobId);
+    doneJob.state = 'completed';
+    doneJob.resultText = 'Finished.';
+    h.tasks.onJob(doneJob);
+    assert.equal(h.tasks.get(tDone.code).state, 'done');
+
+    h.tasks.remove(tDone.code);
+    assert.equal(h.jobs.has(doneJobId), false);
+    assert.ok(h.deletedJobs.includes(doneJobId));
+
+    // 2. Task failed via needs_review -> remove cancels review job (stopRemote: false) and deletes it.
+    const tReview = h.tasks.assign({ employee: emp.id, prompt: 'Ambiguous send' });
+    const reviewJobId = h.tasks.get(tReview.code).jobId;
+    const reviewJob = h.jobs.get(reviewJobId);
+    reviewJob.submitIntentAt = Date.now();
+    reviewJob.state = 'needs_review';
+    h.tasks.onJob(reviewJob);
+    assert.equal(h.tasks.get(tReview.code).state, 'failed');
+
+    h.tasks.remove(tReview.code);
+    assert.ok(
+      h.cancelled.some((c) => c.jobId === reviewJobId && c.opts?.stopRemote === false),
+      'needs_review turn job must be dismissed before deletion'
+    );
+    assert.equal(h.jobs.has(reviewJobId), false);
+    assert.ok(h.deletedJobs.includes(reviewJobId));
+
+    // 3. Cancelled task whose turn job is still submitting in-flight -> remove must NOT delete live job.
+    const tLive = h.tasks.assign({ employee: emp.id, prompt: 'Still submitting' });
+    const liveJobId = h.tasks.get(tLive.code).jobId;
+    const liveJob = h.jobs.get(liveJobId);
+    liveJob.state = 'submitting';
+    h.setFailCancelInAir(true);
+    h.tasks.cancel(tLive.code);
+    assert.equal(h.tasks.get(tLive.code).state, 'cancelled');
+
+    h.tasks.remove(tLive.code);
+    assert.equal(h.jobs.has(liveJobId), true, 'still-live submitting job must not be force-deleted');
+    assert.equal(h.deletedJobs.includes(liveJobId), false);
+
+    // Once the live job settles to submitted, cancelLater still fires via onJob.
+    h.setFailCancelInAir(false);
+    liveJob.state = 'submitted';
+    h.tasks.onJob(liveJob);
+    assert.equal(liveJob.state, 'cancelled');
   } finally {
     h.cleanup();
   }

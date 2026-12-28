@@ -46,7 +46,7 @@ function setupDom() {
   return { doc, overlayEvents };
 }
 
-test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+settings), and HUD stays minimal', () => {
+test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+connect+settings), and HUD stays minimal', () => {
   const { doc } = setupDom();
   const brand = doc.getElementById('appTitleBrand');
   assert.ok(brand);
@@ -54,10 +54,10 @@ test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+settin
 
   const navBtns = doc.querySelectorAll('.nav-btn[data-route]');
   const navRoutes = navBtns.map((el) => el.getAttribute('data-route'));
-  assert.deepEqual(navRoutes, ['deck', 'workforce', 'studio', 'settings']);
+  assert.deepEqual(navRoutes, ['deck', 'workforce', 'studio', 'connect', 'settings']);
   assert.deepEqual(
     navBtns.map((el) => el.getAttribute('data-tooltip')),
-    ['Deck (Alt+1)', 'Workforce (Alt+2)', 'Studio (Alt+3)', 'Settings (Ctrl+,)']
+    ['Deck (Alt+1)', 'Workforce (Alt+2)', 'Studio (Alt+3)', 'Connect (Alt+4)', 'Settings (Ctrl+,)']
   );
   for (const btn of navBtns) {
     assert.equal(btn.hasAttribute('title'), false, 'Rail nav buttons must use data-tooltip instead of native title');
@@ -82,6 +82,13 @@ test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+settin
   assert.equal(storagePill.tagName, 'BUTTON');
   assert.equal(storagePill.hidden, true);
   assert.equal(storagePill.hasAttribute('hidden'), true);
+
+  // 3.5 P3U-07 Connect rail badge exists inside #navConnectBtn and is hidden at rest
+  const connectBadge = doc.getElementById('navConnectBadge');
+  assert.ok(connectBadge);
+  assert.equal(connectBadge.parentNode.id, 'navConnectBtn');
+  assert.equal(connectBadge.hidden, true);
+  assert.equal(connectBadge.hasAttribute('hidden'), true);
 });
 
 test('router switches routes cleanly and notifies overlay state for non-deck views', async () => {
@@ -222,6 +229,10 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
 
   navigateTo('workforce');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Workforce');
+  assert.equal(overlayEvents[overlayEvents.length - 1], true);
+
+  navigateTo('connect');
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Connect');
   assert.equal(overlayEvents[overlayEvents.length - 1], true);
 
   navigateTo('settings');

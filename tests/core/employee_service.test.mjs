@@ -642,3 +642,72 @@ test('readFileOptional returns structured missing/existing results and validates
     h.cleanup();
   }
 });
+
+test('K37-06: detach creates cold local snapshot and preserves syncError when live backup fails', async () => {
+  FakeHttpChannel.museFs.clear();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rjmm-emp-detach-'));
+  const opened = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'bak'));
+  const store = new EmployeeStore(opened.db);
+  const blobs = new BlobStore(path.join(dir, 'employees'));
+  const accounts = new Map([
+    ['acc-d', { id: 'acc-d', alias: 'Delta', state: 'ready', lastActiveAt: 1 }]
+  ]);
+  const logs = [];
+  let now = 1_700_000_000_000;
+  let blockLiveSync = false;
+
+  const service = new EmployeeService(store, blobs, {
+    now: () => now,
+    accounts: () => [...accounts.values()],
+    account: (id) => accounts.get(id) ?? null,
+    files: (id) => {
+      if (blockLiveSync) {
+        return {
+          tree: async () => {
+            throw new Error('Route is blocked.');
+          },
+          readEach: async () => undefined
+        };
+      }
+      return new MuseFiles(new FakeHttpChannel(id, {}), { retryDelaysMs: [0, 0] });
+    },
+    channelOpen: () => !blockLiveSync,
+    hold: () => ({ release: () => undefined, signal: new AbortController().signal }),
+    emit: () => undefined,
+    log: (level, scope, msg, data) => logs.push({ level, scope, msg, data })
+  });
+
+  try {
+    const rfs = FakeHttpChannel.fsOf('acc-d');
+    rfs.seed('IDENTITY.md', '# Delta Identity\n');
+    rfs.seed('SOUL.md', '# Delta Soul\n');
+    const emp = await service.createFromAccount({ name: 'Cold Detacher', accountId: 'acc-d' });
+    const beforeSnaps = store.listSnapshots(emp.id);
+    assert.equal(beforeSnaps.length, 1);
+
+    blockLiveSync = true;
+    now += 5000;
+    const detached = await service.detach(emp.id);
+    assert.equal(detached.accountId, null);
+    assert.ok(detached.syncError, 'syncError must be preserved when pre-detach live backup fails');
+    assert.ok(
+      typeof detached.syncErrorAt === 'number' && detached.syncErrorAt > 0,
+      'syncErrorAt must be preserved when pre-detach live backup fails'
+    );
+
+    const afterSnaps = store.listSnapshots(emp.id);
+    assert.equal(afterSnaps.length, 2, 'cold local detach snapshot must be created');
+    assert.equal(afterSnaps[0].reason, 'Before detaching account');
+    assert.equal(afterSnaps[0].fileCount, 2);
+
+    const warnLog = logs.find(
+      (entry) => entry.level === 'warn' && entry.msg === 'final backup before detach failed'
+    );
+    assert.ok(warnLog, 'detach must log a warning when live pre-detach backup fails');
+    assert.equal(warnLog.data?.coldSnapshotId, afterSnaps[0].id);
+  } finally {
+    service.stop();
+    opened.db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

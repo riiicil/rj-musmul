@@ -25,6 +25,11 @@ export interface StageInsets {
 
 export interface ManagedView {
   setBounds(rect: Rect): void;
+  setVisible?(visible: boolean): void;
+  webContents?: {
+    invalidate?: () => void;
+    isDestroyed?: () => boolean;
+  };
 }
 
 export interface BoundsHost {
@@ -189,11 +194,26 @@ export class DeckBoundsController {
       return;
     }
 
+    const wasAttached = this.attached;
     if (!this.attached) {
       this.host.addChildView(this.activeView);
       this.attached = true;
     }
     this.activeView.setBounds(bounds);
+    try {
+      this.activeView.setVisible?.(true);
+    } catch {
+      // Ignore setVisible errors during view teardown.
+    }
+    if (!wasAttached) {
+      try {
+        if (!this.activeView.webContents?.isDestroyed?.()) {
+          this.activeView.webContents?.invalidate?.();
+        }
+      } catch {
+        // Ignore invalidate errors on mock/disposed views.
+      }
+    }
     this.lastBounds = bounds;
   }
 
@@ -210,6 +230,11 @@ export class DeckBoundsController {
   }
 
   private safeRemove(host: BoundsHost, view: ManagedView): void {
+    try {
+      view.setVisible?.(false);
+    } catch {
+      // Ignore setVisible errors during teardown.
+    }
     try {
       host.removeChildView(view);
     } catch {

@@ -17,7 +17,7 @@ export interface SqliteModule {
   DatabaseSync: new (filePath: string, opts?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 6;
 
 export const CONNECTION_PRAGMAS =
   'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;';
@@ -420,6 +420,139 @@ CREATE TABLE IF NOT EXISTS muse_conversations(
   busy_job_id TEXT,
   PRIMARY KEY(account_id, conversation)
 );
+`,
+  5: `
+CREATE TABLE IF NOT EXISTS api_keys(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  name_key TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  token_sha256 TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_active_name ON api_keys(name_key) WHERE revoked_at IS NULL;
+CREATE TABLE IF NOT EXISTS api_requests(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  key_id TEXT,
+  method TEXT NOT NULL,
+  route TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  code TEXT,
+  ip_masked TEXT,
+  via TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_api_requests_ts ON api_requests(ts);
+CREATE TABLE IF NOT EXISTS api_replies(
+  client_request_id TEXT PRIMARY KEY,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_clients(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  redirect_uris TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  grant_types TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS oauth_codes(
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  code_sha256 TEXT NOT NULL,
+  challenge TEXT NOT NULL,
+  method TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS oauth_tokens(
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  family TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  refresh_sha256 TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at INTEGER,
+  replaced_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS oauth_consents(
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  client_name TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  challenge TEXT NOT NULL,
+  method TEXT NOT NULL,
+  state TEXT,
+  pairing TEXT NOT NULL,
+  tries INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  decision TEXT
+);
+`,
+  6: `
+CREATE TABLE IF NOT EXISTS muse_code_providers(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  preset TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  auth_mode TEXT NOT NULL DEFAULT 'bearer',
+  last_latency_ms INTEGER,
+  available_models TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_daily(
+  date TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  provider_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  turns INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  exact_requests INTEGER NOT NULL DEFAULT 0,
+  quota_delta_percent INTEGER NOT NULL DEFAULT 0,
+  last_seen_used_percent INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(date, kind, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_daily_date ON usage_daily(date);
+CREATE TABLE IF NOT EXISTS usage_hourly(
+  hour_start_ms INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  provider_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  turns INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  exact_requests INTEGER NOT NULL DEFAULT 0,
+  quota_delta_percent INTEGER NOT NULL DEFAULT 0,
+  last_seen_used_percent INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(hour_start_ms, kind, entity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_hourly_ts ON usage_hourly(hour_start_ms);
 `
 };
 
@@ -515,6 +648,94 @@ export function readSchemaVersion(db: SqliteDatabase): number {
   } catch {
     return 0;
   }
+}
+
+/**
+ * Deletes an account and clears any dangling `project_chats.account_id`
+ * references inside a single transaction (compatible with existing DBs).
+ */
+export function deleteAccountRecords(db: SqliteDatabase, accountId: string): void {
+  runInTransaction(db, () => {
+    db.prepare("UPDATE project_chats SET account_id = '' WHERE account_id = ?").run(accountId);
+    db.prepare('DELETE FROM accounts WHERE id = ?').run(accountId);
+  });
+}
+
+export function requirePlainObject(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be an object.`);
+  }
+  return value as Record<string, unknown>;
+}
+
+export function requireString(value: unknown, label: string): string {
+  if (typeof value !== 'string') {
+    throw new Error(`${label} must be a string.`);
+  }
+  return value;
+}
+
+export function requireNonEmptyString(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`${label} is required.`);
+  }
+  return value.trim();
+}
+
+export function optionalString(value: unknown, label: string): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`${label} must be a string.`);
+  }
+  return value;
+}
+
+export function optionalNullableString(value: unknown, label: string): string | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`${label} must be a string or null.`);
+  }
+  return value;
+}
+
+export function requireOneOf<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  label: string
+): T {
+  if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
+    throw new Error(`${label} must be one of: ${allowed.join(', ')}.`);
+  }
+  return value as T;
+}
+
+export function normalizeParseBatchDefaults(
+  raw: unknown
+): { kind: 'image' | 'video'; mode: 'text' | 'reference'; repeat: number } {
+  const obj = raw === undefined || raw === null ? {} : requirePlainObject(raw, 'Batch defaults');
+  let kind: 'image' | 'video' = 'image';
+  if (obj.kind !== undefined) {
+    kind = requireOneOf(obj.kind, ['image', 'video'] as const, 'Batch default kind');
+  }
+  let mode: 'text' | 'reference' = 'text';
+  if (obj.mode !== undefined) {
+    mode = requireOneOf(obj.mode, ['text', 'reference'] as const, 'Batch default mode');
+  }
+  let repeat = 1;
+  if (obj.repeat !== undefined) {
+    if (typeof obj.repeat !== 'number' || !Number.isFinite(obj.repeat)) {
+      throw new Error('Batch default repeat must be a finite number.');
+    }
+    repeat = Math.max(1, Math.min(20, Math.trunc(obj.repeat)));
+  }
+  return { kind, mode, repeat };
 }
 
 export function openDatabase(

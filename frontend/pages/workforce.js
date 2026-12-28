@@ -1909,7 +1909,7 @@ function renderBackupsPane(pane, emp, detail) {
         });
         acts.appendChild(retryBtn);
       }
-      if ((sw.state === 'done' || sw.state === 'failed') && !sw.undoneAt) {
+      if (sw.state === 'failed' && !sw.undoneAt && Boolean(sw.destSnapshotId)) {
         const undoBtn = document.createElement('button');
         undoBtn.type = 'button';
         undoBtn.className = 'btn btn--ghost btn--sm';

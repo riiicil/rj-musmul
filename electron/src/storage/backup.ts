@@ -880,9 +880,17 @@ export async function importBackupToDb(
   payloadInput: BackupPayload
 ): Promise<{ accounts: number; folders: number; projects: number; networkProfiles: number }> {
   const payload = validateBackupPayload(payloadInput);
+  let oldProfileRefs: string[] = [];
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    const existingProfileRows = db
+      .prepare('SELECT secret_ref FROM network_profiles WHERE secret_ref IS NOT NULL')
+      .all() as Array<{ secret_ref: string | null }>;
+    oldProfileRefs = existingProfileRows
+      .map((row) => (typeof row.secret_ref === 'string' ? row.secret_ref.trim() : ''))
+      .filter(Boolean);
+
     db.exec('DELETE FROM media_permissions');
     db.exec('DELETE FROM auto_approve_rules');
     db.exec('DELETE FROM project_notes');
@@ -1022,7 +1030,7 @@ export async function importBackupToDb(
     throw err;
   }
 
-  await vault.replaceAll(payload.vaultEntries);
+  await vault.mergeScoped(oldProfileRefs, payload.vaultEntries);
   return {
     accounts: payload.accounts.length,
     folders: payload.folders.length,

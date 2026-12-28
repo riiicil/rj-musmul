@@ -926,6 +926,10 @@ export function renderSettingsPage(container, stateInput) {
 
         <div class="rc-settings-panel rc-settings-shortcuts-pad">
           <div class="shortcut-row">
+            <span>Switch pages (Deck, Workforce, Studio, Connect, Settings)</span>
+            <span class="keycap">Alt+1..5</span>
+          </div>
+          <div class="shortcut-row">
             <span>Switch Deck account (or Deck/Settings when empty)</span>
             <span class="keycap">Ctrl+1..9</span>
           </div>
@@ -1110,12 +1114,27 @@ export function renderSettingsPage(container, stateInput) {
   webrtcChk.checked = iso.blockWebrtc !== false;
 
   // Hydrate Workspace & Hotkeys tab
+  const formatHotkeyLabel = (raw) => {
+    const value = String(raw || '').trim();
+    if (!value || value.toLowerCase() === 'off') {
+      return 'Off';
+    }
+    return value
+      .split('+')
+      .map((part) => {
+        const p = part.trim();
+        if (!p) return '';
+        return p.length === 1 ? p.toUpperCase() : p[0].toUpperCase() + p.slice(1).toLowerCase();
+      })
+      .filter(Boolean)
+      .join('+');
+  };
   const hkSel = shell.querySelector('#setHotkeySelect');
   const sleepInput = shell.querySelector('#setAutoSleepInput');
   const hkBadge = shell.querySelector('#hkActiveBadge');
   hkSel.value = settingsData.globalHotkey || 'ctrl+alt+v';
   sleepInput.value = String(settingsData.autoSleepMinutes || 0);
-  hkBadge.textContent = hkSel.value.toUpperCase();
+  hkBadge.textContent = formatHotkeyLabel(hkSel.value);
 
   const soundSlot = shell.querySelector('#setStudioSoundSlot');
   const soundSwitch = makeSwitchControl(
@@ -1317,7 +1336,7 @@ export function renderSettingsPage(container, stateInput) {
       }
       commitSliceIfCurrent('settingsData', seq, updated, extraPatch);
       if (!isDisposed && hkBadge) {
-        hkBadge.textContent = (updated?.globalHotkey || 'off').toUpperCase();
+        hkBadge.textContent = formatHotkeyLabel(updated?.globalHotkey || 'off');
       }
       return updated;
     },

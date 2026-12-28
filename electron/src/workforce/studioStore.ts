@@ -244,6 +244,7 @@ const JOB_COLS: Record<string, string> = {
 };
 
 const ASSET_COLS: Record<string, string> = {
+  path: 'path',
   favorite: 'favorite',
   trashedAt: 'trashed_at',
   missing: 'missing',
@@ -1149,7 +1150,9 @@ export class StudioStore {
 
   updateAsset(
     id: string,
-    patch: Partial<Pick<AssetRecord, 'favorite' | 'trashedAt' | 'missing' | 'remoteSourceId'>>
+    patch: Partial<
+      Pick<AssetRecord, 'path' | 'favorite' | 'trashedAt' | 'missing' | 'remoteSourceId'>
+    >
   ): AssetRecord {
     const { sets, vals } = buildUpdate(ASSET_COLS, patch as Record<string, unknown>);
     sets.push('rev=?');

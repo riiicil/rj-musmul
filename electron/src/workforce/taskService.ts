@@ -441,6 +441,7 @@ export interface TaskHost {
     clientRequestId: string;
   }): string;
   cancelJob(jobId: string, opts: { stopRemote: boolean }): void;
+  deleteJob?(jobId: string): void;
   emit(type: string, payload: unknown): void;
   notify?(n: {
     kind: 'task_done' | 'task_failed';
@@ -864,7 +865,54 @@ export class TaskService {
     if (!TASK_ENDED.has(t.state)) {
       throw new WorkforceCommandError('Only ended tasks can be deleted.', 'conflict');
     }
+    const turns = this.store.listTurns(t.seq);
+    const jobIds = new Set<string>();
+    if (t.jobId) jobIds.add(t.jobId);
+    for (const turn of turns) {
+      if (turn.jobId) jobIds.add(turn.jobId);
+    }
     this.store.deleteTask(t.seq);
+    for (const jobId of jobIds) {
+      this.sentLogged.delete(jobId);
+      const job = this.host.job(jobId);
+      if (!job) {
+        this.cancelLater.delete(jobId);
+        continue;
+      }
+      if (job.state === 'needs_review') {
+        try {
+          this.host.cancelJob(jobId, { stopRemote: false });
+        } catch (err) {
+          this.host.log('warn', 'task', 'failed to dismiss review turn job on task remove', {
+            taskSeq: t.seq,
+            code: t.code,
+            jobId,
+            error: String((err as Error)?.message ?? err)
+          });
+        }
+      }
+      const after = this.host.job(jobId);
+      if (!after || !LIVE.has(after.state)) {
+        this.cancelLater.delete(jobId);
+        if (
+          after &&
+          !LIVE.has(after.state) &&
+          after.state !== 'needs_review' &&
+          this.host.deleteJob
+        ) {
+          try {
+            this.host.deleteJob(jobId);
+          } catch (err) {
+            this.host.log('warn', 'task', 'failed to clean ended turn job on task remove', {
+              taskSeq: t.seq,
+              code: t.code,
+              jobId,
+              error: String((err as Error)?.message ?? err)
+            });
+          }
+        }
+      }
+    }
     this.host.emit('task.deleted', { seq: t.seq, code: t.code });
     this.employees.touch(t.employeeId);
   }

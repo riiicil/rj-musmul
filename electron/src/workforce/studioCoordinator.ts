@@ -326,6 +326,102 @@ function withBudget<T>(p: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function resolveRealPathBestEffort(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    // Target may not exist yet; resolve nearest existing ancestor to catch symlinked parent dirs.
+    const missing: string[] = [];
+    let cur = resolved;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return resolved;
+      }
+      missing.push(path.basename(cur));
+      cur = parent;
+      try {
+        const realParent = fs.realpathSync(cur);
+        return path.join(realParent, ...missing.reverse());
+      } catch {
+        // Keep walking up.
+      }
+    }
+  }
+}
+
+export function isPathInsideDir(
+  filePath: string,
+  baseDir: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (!filePath || !baseDir) return false;
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  let resolvedBase = p.resolve(baseDir);
+  let resolvedFile = p.resolve(filePath);
+  if (platform === process.platform) {
+    resolvedBase = resolveRealPathBestEffort(resolvedBase);
+    resolvedFile = resolveRealPathBestEffort(resolvedFile);
+  }
+  const normBase = platform === 'win32' ? resolvedBase.toLowerCase() : resolvedBase;
+  const normFile = platform === 'win32' ? resolvedFile.toLowerCase() : resolvedFile;
+  const rel = p.relative(normBase, normFile);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith(`..${p.sep}`) || rel.startsWith('../')) return false;
+  if (p.isAbsolute(rel)) return false;
+  if (platform === 'win32' && (/^[a-z]:/i.test(rel) || rel.startsWith('\\\\'))) return false;
+  return true;
+}
+
+export function rerootLibraryAssetPath(storedPath: string, libraryDir: string): string | null {
+  if (typeof storedPath !== 'string' || typeof libraryDir !== 'string') return null;
+  const trimmed = storedPath.trim();
+  const base = libraryDir.trim();
+  if (!trimmed || !base || trimmed.includes('\0')) return null;
+
+  const normalized = trimmed.replace(/\\/g, '/');
+  const lower = normalized.toLowerCase();
+  const marker = '/library/';
+  const markerIdx = lower.lastIndexOf(marker);
+
+  let tail: string;
+  if (markerIdx !== -1) {
+    tail = normalized.slice(markerIdx + marker.length);
+  } else if (lower.startsWith('library/')) {
+    tail = normalized.slice('library/'.length);
+  } else {
+    if (
+      normalized.startsWith('/') ||
+      /^[a-zA-Z]:/.test(normalized) ||
+      path.isAbsolute(trimmed) ||
+      path.win32.isAbsolute(trimmed)
+    ) {
+      return null;
+    }
+    tail = normalized;
+  }
+
+  if (!tail || tail.startsWith('/') || /^[a-zA-Z]:/.test(tail)) return null;
+  const rawSegments = tail.split('/');
+  const segments: string[] = [];
+  for (const seg of rawSegments) {
+    if (!seg || seg === '..' || /^[a-zA-Z]:/.test(seg)) return null;
+    if (seg === '.') continue;
+    segments.push(seg);
+  }
+  if (!segments.length) return null;
+
+  const candidate = path.join(base, ...segments);
+  return isPathInsideDir(candidate, base) ? candidate : null;
+}
+
 export function attachmentName(ref: { filename?: string | null; sha256: string; mime: string }): string {
   // eslint-disable-next-line no-control-regex
   const given = (ref.filename ?? '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().slice(0, 120);
@@ -2881,6 +2977,12 @@ export class StudioCoordinator {
   }
 
   resolveReview(jobId: string, resolution: 'import' | 'resend' | 'dismiss'): JobRow {
+    if (resolution !== 'import' && resolution !== 'resend' && resolution !== 'dismiss') {
+      throw new StudioCommandError(
+        'Invalid review resolution. Expected import, resend, or dismiss.',
+        'validation'
+      );
+    }
     const j = this.mustJob(jobId);
     if (j.state !== 'needs_review') {
       throw new StudioCommandError('Job does not need review.', 'state');
@@ -3126,17 +3228,21 @@ export class StudioCoordinator {
   async referenceFromAsset(assetId: string): Promise<RefRow> {
     const a = this.store.getAsset(assetId);
     if (!a || a.trashedAt) throw new StudioCommandError('Asset not found.', 'not_found');
-    return this.addReferencePath(a.path);
+    const filePath = this.resolveAssetPath(a);
+    if (!filePath) throw new StudioCommandError('Asset file is missing.', 'not_found');
+    return this.addReferencePath(filePath);
   }
 
   readChatText(assetId: string): { text: string; filename: string } {
     const a = this.store.getAsset(assetId);
     if (!a || a.trashedAt) throw new StudioCommandError('Asset not found.', 'not_found');
-    const name = a.filename ?? path.basename(a.path);
+    const filePath = this.resolveAssetPath(a);
+    if (!filePath) throw new StudioCommandError('Asset file is missing.', 'not_found');
+    const name = a.filename ?? path.basename(filePath);
     if (!canPreviewText(name, a.bytes)) {
       throw new StudioCommandError('This file cannot be previewed inline.', 'unsupported_file');
     }
-    return { text: fs.readFileSync(a.path, 'utf8'), filename: name };
+    return { text: fs.readFileSync(filePath, 'utf8'), filename: name };
   }
 
   // ------------------------------------------------------------------ batches
@@ -3164,11 +3270,21 @@ export class StudioCoordinator {
 
   saveBatchDraft(input: {
     id?: string | null;
-    name: string;
+    name?: string;
     settings: BatchSettings;
     rows: BatchRow[];
   }): Batch {
-    const name = input.name.trim() || `Batch ${new Date(this.now()).toISOString().slice(0, 10)}`;
+    if (
+      !isPlainObject(input) ||
+      (input.id !== undefined && input.id !== null && typeof input.id !== 'string') ||
+      (input.name !== undefined && typeof input.name !== 'string') ||
+      !isPlainObject(input.settings) ||
+      !Array.isArray(input.rows)
+    ) {
+      throw new StudioCommandError('Invalid batch draft payload.', 'validation');
+    }
+    const name =
+      (input.name ?? '').trim() || `Batch ${new Date(this.now()).toISOString().slice(0, 10)}`;
     if (input.id) {
       const b = this.mustBatch(input.id);
       if (b.state !== 'draft') {
@@ -3387,12 +3503,14 @@ export class StudioCoordinator {
     for (const id of assetIds) {
       const a = this.store.getAsset(id);
       if (!a || a.trashedAt || a.kind !== 'image' || a.missing) continue;
+      const filePath = this.resolveAssetPath(a);
+      if (!filePath) continue;
       rows.push({
         line,
         prompt: a.prompt,
         kind: 'video',
         mode: 'reference',
-        reference: a.path,
+        reference: filePath,
         repeat: 1,
         error: null
       });
@@ -3410,13 +3528,19 @@ export class StudioCoordinator {
 
   exportBatchCsv(id: string): { name: string; csv: string } {
     const b = this.mustBatch(id);
-    const q = (s: unknown): string => `"${String(s ?? '').replace(/"/g, '""')}"`;
+    const q = (s: unknown): string => {
+      let text = String(s ?? '');
+      if (/^[=+\-@\t\r]/.test(text)) {
+        text = `'${text}`;
+      }
+      return `"${text.replace(/"/g, '""')}"`;
+    };
     const lines = [['prompt', 'kind', 'mode', 'state', 'account', 'error', 'files'].join(',')];
     const accounts = new Map(this.d.accounts().map((a) => [a.id, a.alias]));
     for (const j of this.store.jobsForBatch(id)) {
       const files = this.store
         .assetsForJob(j.id)
-        .map((a) => a.path)
+        .map((a) => this.resolveAssetPath(a) ?? a.path)
         .join(' | ');
       lines.push(
         [
@@ -3457,6 +3581,18 @@ export class StudioCoordinator {
     return out;
   }
 
+  resolveAssetPath(a: AssetRecord): string | null {
+    const libDir = this.media.libraryDir();
+    if (a.path && isPathInsideDir(a.path, libDir) && fs.existsSync(a.path)) {
+      return a.path;
+    }
+    const rerooted = rerootLibraryAssetPath(a.path, libDir);
+    if (rerooted && isPathInsideDir(rerooted, libDir) && fs.existsSync(rerooted)) {
+      return rerooted;
+    }
+    return null;
+  }
+
   async trashAssets(assetIds: readonly string[]): Promise<{ trashed: number; failed: number }> {
     let trashed = 0;
     let failed = 0;
@@ -3465,8 +3601,9 @@ export class StudioCoordinator {
       const a = this.store.getAsset(id);
       if (!a || a.trashedAt) continue;
       try {
-        if (fs.existsSync(a.path)) {
-          await this.d.trashItem(a.path);
+        const filePath = this.resolveAssetPath(a);
+        if (filePath) {
+          await this.d.trashItem(filePath);
         }
         const out = this.store.updateAsset(id, { trashedAt: now });
         this.emitAsset(out);
@@ -3488,20 +3625,24 @@ export class StudioCoordinator {
     let thumbs = 0;
     for (const a of this.store.allAssets()) {
       if (a.trashedAt) continue;
-      const exists = fs.existsSync(a.path);
-      if (!exists && !a.missing) {
-        this.emitAsset(this.store.updateAsset(a.id, { missing: true }));
-        missing += 1;
-      } else if (exists && a.missing) {
+      const resolved = this.resolveAssetPath(a);
+      if (!resolved) {
+        if (!a.missing) {
+          this.emitAsset(this.store.updateAsset(a.id, { missing: true }));
+          missing += 1;
+        }
+        continue;
+      }
+      const pathChanged = resolved !== a.path;
+      if (pathChanged) {
+        this.emitAsset(this.store.updateAsset(a.id, { path: resolved, missing: false }));
+        restored += 1;
+      } else if (a.missing) {
         this.emitAsset(this.store.updateAsset(a.id, { missing: false }));
         restored += 1;
       }
-      if (
-        exists &&
-        a.kind !== 'file' &&
-        !fs.existsSync(this.media.thumbPath(a.sha256))
-      ) {
-        if (await this.media.regenerateThumb(a.path, a.mime, a.sha256).catch(() => null)) {
+      if (a.kind !== 'file' && !fs.existsSync(this.media.thumbPath(a.sha256))) {
+        if (await this.media.regenerateThumb(resolved, a.mime, a.sha256).catch(() => null)) {
           thumbs += 1;
         }
       }
@@ -3511,7 +3652,8 @@ export class StudioCoordinator {
 
   getAssetFilePath(assetId: string): string | null {
     const a = this.store.getAsset(assetId);
-    return a && !a.trashedAt && fs.existsSync(a.path) ? a.path : null;
+    if (!a || a.trashedAt) return null;
+    return this.resolveAssetPath(a);
   }
 
   async getAssetThumbPath(assetId: string): Promise<string | null> {
@@ -3519,31 +3661,36 @@ export class StudioCoordinator {
     if (!a || a.trashedAt || a.kind === 'file') return null;
     const thumb = this.media.thumbPath(a.sha256);
     if (fs.existsSync(thumb)) return thumb;
-    if (!fs.existsSync(a.path)) return null;
-    const generated = await this.media.regenerateThumb(a.path, a.mime, a.sha256).catch(() => null);
+    const filePath = this.resolveAssetPath(a);
+    if (!filePath) return null;
+    const generated = await this.media
+      .regenerateThumb(filePath, a.mime, a.sha256)
+      .catch(() => null);
     if (generated) return generated;
-    if (a.kind === 'image' && fs.existsSync(a.path)) return a.path;
+    if (a.kind === 'image' && fs.existsSync(filePath)) return filePath;
     return null;
   }
 
   openAssetFolder(assetId: string): boolean {
     const a = this.store.getAsset(assetId);
-    if (!a || a.trashedAt || !fs.existsSync(a.path)) {
+    const filePath = a && !a.trashedAt ? this.resolveAssetPath(a) : null;
+    if (!filePath) {
       throw new StudioCommandError('Asset file is missing.', 'missing');
     }
     if (!this.d.showItemInFolder) return false;
-    this.d.showItemInFolder(a.path);
+    this.d.showItemInFolder(filePath);
     return true;
   }
 
   async openAssetFile(assetId: string): Promise<boolean> {
     const a = this.store.getAsset(assetId);
     if (!a || a.trashedAt) throw new StudioCommandError('Asset not found.', 'not_found');
-    if (!fs.existsSync(a.path)) {
+    const filePath = this.resolveAssetPath(a);
+    if (!filePath) {
       this.emitAsset(this.store.updateAsset(a.id, { missing: true }));
       throw new StudioCommandError('Asset file is missing.', 'missing');
     }
-    const name = a.filename ?? path.basename(a.path);
+    const name = a.filename ?? path.basename(filePath);
     if (!canOpenFile(name)) {
       throw new StudioCommandError(
         'This file type cannot be opened directly for safety; reveal it in its folder instead.',
@@ -3551,7 +3698,7 @@ export class StudioCoordinator {
       );
     }
     if (!this.d.openPath) return false;
-    const err = await this.d.openPath(a.path);
+    const err = await this.d.openPath(filePath);
     if (err) throw new StudioCommandError(err, 'open_failed');
     return true;
   }

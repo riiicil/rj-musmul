@@ -1,0 +1,1170 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { ShimDocument } from './_dom_shim.mjs';
+
+const INDEX_HTML = fs.readFileSync(path.resolve('frontend/index.html'), 'utf8');
+const BODY_MATCH = INDEX_HTML.match(/<body>([\s\S]*)<\/body>/i);
+const BODY_HTML = BODY_MATCH ? BODY_MATCH[1] : '';
+
+const SAMPLE_PRESETS = [
+  { preset: 'magpie', label: 'Local Magpie', defaultName: 'Magpie Local Gateway', baseUrl: 'http://127.0.0.1:3425/v1', authMode: 'none', defaultModel: '', hint: 'Zero-config local gateway.' },
+  { preset: 'ollama', label: 'Ollama (Local)', defaultName: 'Ollama Local', baseUrl: 'http://127.0.0.1:11434/v1', authMode: 'none', defaultModel: '', hint: 'Local Ollama OpenAI-compatible server.' },
+  { preset: 'openrouter', label: 'OpenRouter', defaultName: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', authMode: 'bearer', defaultModel: 'anthropic/claude-sonnet-5.6', hint: 'Multi-provider router.' },
+  { preset: 'gemini', label: 'Gemini OpenAI-Compat', defaultName: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', authMode: 'bearer', defaultModel: 'gemini-4-neon', hint: 'Google AI Studio.' },
+  { preset: 'openai', label: 'OpenAI / GPT', defaultName: 'OpenAI', baseUrl: 'https://api.openai.com/v1', authMode: 'bearer', defaultModel: 'gpt-5.4', hint: 'OpenAI API.' },
+  { preset: 'claude', label: 'Claude (Compat Gateway)', defaultName: 'Claude (OpenRouter)', baseUrl: 'https://openrouter.ai/api/v1', authMode: 'bearer', defaultModel: 'anthropic/claude-sonnet-5.6', hint: 'Via OpenRouter.' },
+  { preset: 'deepseek', label: 'DeepSeek', defaultName: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', authMode: 'bearer', defaultModel: 'deepseek-chat', hint: 'DeepSeek API.' },
+  { preset: 'custom', label: 'Custom Relay / Local', defaultName: 'Custom API', baseUrl: '', authMode: 'bearer', defaultModel: '', hint: 'Custom relay.' }
+];
+
+function setupConnectEnv() {
+  const doc = new ShimDocument();
+  doc.body.innerHTML = BODY_HTML;
+
+  const calls = [];
+  const listeners = new Map();
+
+  const apiState = {
+    enabled: false,
+    port: 47821,
+    access: 'local',
+    tunnelMode: 'off',
+    tunnelHostname: '',
+    listening: false,
+    localUrl: null,
+    lanUrls: [],
+    urls: [],
+    error: null,
+    suggestedPort: null,
+    instanceId: 'inst-1',
+    tunnel: { state: 'off', progress: null, url: null, error: null, since: null, attempt: 0, hasToken: false },
+    keys: [
+      { id: 'k1', name: 'Cursor Key', scope: 'generate', prefix: 'msk_abcd', createdAt: 1700000000000, lastUsedAt: 1700001000000, revokedAt: null }
+    ],
+    oauth: {
+      clients: [
+        { id: 'oc1', name: 'Claude Desktop', scope: ['read', 'generate'], createdAt: 1700000000000, lastUsedAt: 1700002000000, activeTokens: 2 }
+      ],
+      pending: [
+        { id: 'cons1', clientName: 'MCP Inspector', redirectHost: '127.0.0.1', scopes: ['read', 'staff'], pairing: '482910', expiresAt: 1700009000000, triesLeft: 5 }
+      ]
+    },
+    waitsInFlight: 0
+  };
+
+  const recentReqs = Array.from({ length: 30 }, (_, idx) => ({
+    seq: idx + 1,
+    ts: 1700000000000 + idx * 1000,
+    keyName: 'Cursor Key',
+    method: idx % 2 === 0 ? 'GET' : 'POST',
+    route: idx % 2 === 0 ? '/v1/status' : '/mcp',
+    status: idx === 2 ? 401 : 200,
+    durationMs: 12 + idx,
+    code: null,
+    ipMasked: '127.0.0.1',
+    via: 'local'
+  }));
+
+  const providers = [
+    {
+      id: 'p1',
+      name: 'OpenRouter Main',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'anthropic/claude-sonnet-5.6',
+      authMode: 'bearer',
+      hasApiKey: true,
+      maskedApiKey: '****9999',
+      lastLatencyMs: 142,
+      availableModels: ['anthropic/claude-sonnet-5.6', 'openai/gpt-5.4'],
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000
+    }
+  ];
+
+  const mcState = {
+    cliInstalled: true,
+    cliPath: 'C:\\Users\\test\\.local\\bin\\muse.exe',
+    settingsPath: 'C:\\Users\\test\\.config\\muse\\settings.json',
+    settingsExists: true,
+    hasBackup: true,
+    backupPath: 'C:\\Users\\test\\.config\\muse\\settings.json.rjmusmul.bak',
+    activeProviderId: 'p1',
+    currentBaseUrl: 'http://127.0.0.1:18421/v1',
+    currentAuth: 'Bearer ****1234',
+    currentModel: 'anthropic/claude-sonnet-5.6',
+    usingProxy: true,
+    proxy: {
+      enabled: false,
+      running: false,
+      port: 18421,
+      baseUrl: 'http://127.0.0.1:18421/v1',
+      requireLocalAuth: false,
+      hasLocalToken: false,
+      forceProviderModel: false,
+      activeProviderId: 'p1',
+      activeProviderName: 'OpenRouter Main',
+      activeModel: 'anthropic/claude-sonnet-5.6',
+      requestsHandled: 14,
+      lastError: null
+    }
+  };
+
+  function buildUsageSummary(range) {
+    return {
+      range,
+      dayCount: 2,
+      hasHourlyData: range === '24h',
+      hourlyFallbackUsed: false,
+      museTotalTurns: 12,
+      museEstimatedInputTokens: 4000,
+      museEstimatedOutputTokens: 8000,
+      museEstimatedTotalTokens: 12000,
+      museTotalQuotaDeltaPercent: 18,
+      byokTotalRequests: 5,
+      byokExactRequests: 4,
+      byokInputTokens: 3000,
+      byokOutputTokens: 2000,
+      byokTotalTokens: 5000,
+      museRows: [
+        { accountId: 'acc1', alias: 'Noah', turns: 12, estimatedInputTokens: 4000, estimatedOutputTokens: 8000, estimatedTotalTokens: 12000, quotaDeltaPercent: 18 }
+      ],
+      byokRows: [
+        { key: 'muse_code::p1::anthropic/claude-sonnet-5.6', source: 'muse_code', providerId: 'p1', providerName: 'OpenRouter Main', model: 'anthropic/claude-sonnet-5.6', requests: 5, inputTokens: 3000, outputTokens: 2000, totalTokens: 5000, exactRequests: 4 }
+      ],
+      hourlySeries: Array.from({ length: 24 }, (_, h) => ({
+        hourStartMs: 1700000000000 + h * 3600000,
+        label: `${String(h).padStart(2, '0')}:00`,
+        museEstimatedTokens: h === 23 ? 1200 : 200,
+        byokTokens: h === 23 ? 800 : 100
+      })),
+      dailySeries: [
+        { date: '2026-12-26', museEstimatedTokens: 5000, byokTokens: 2000, museTurns: 5, byokRequests: 2 },
+        { date: '2026-12-27', museEstimatedTokens: 7000, byokTokens: 3000, museTurns: 7, byokRequests: 3 }
+      ]
+    };
+  }
+
+  const studioState = {
+    jobs: [],
+    batches: [],
+    chains: [],
+    counts: { unfinished: 0, review: 0, failedUnseen: 0, running: 0, assets: 0 },
+    diskState: 'ok',
+    diskFreeBytes: 64 * 1024 ** 3,
+    compat: 'ok',
+    busyConversations: {},
+    rev: 1
+  };
+
+  const bridge = {
+    getAppStatus: async () => ({
+      version: '0.1.0-dev.0',
+      platform: 'win32',
+      dataDir: 'C:\\Users\\test\\AppData\\Local\\.rjmusmul',
+      dbSchemaVersion: 6,
+      dbMode: 'WAL',
+      vault: { level: 'os', backend: 'dpapi', unreadable: 0, entryCount: 4 },
+      routeLabel: 'Blocked',
+      routePhase: 'off',
+      activeViews: 1,
+      maxViews: 8
+    }),
+    setOverlayOpen: async () => true,
+    setRoute: async (r) => r,
+    studio: {
+      getSnapshot: async () => {
+        calls.push(['studio:getSnapshot']);
+        return structuredClone(studioState);
+      }
+    },
+    api: {
+      getStatus: async () => structuredClone(apiState),
+      updateConfig: async (patch) => {
+        calls.push(['api:updateConfig', patch]);
+        Object.assign(apiState, patch);
+        apiState.listening = Boolean(apiState.enabled);
+        apiState.localUrl = apiState.listening ? `http://127.0.0.1:${apiState.port}` : null;
+        apiState.urls = apiState.localUrl ? [apiState.localUrl] : [];
+        return structuredClone(apiState);
+      },
+      listKeys: async () => structuredClone(apiState.keys),
+      createKey: async (name, scope) => {
+        calls.push(['api:createKey', name, scope]);
+        const key = { id: 'k2', name, scope, prefix: 'msk_new1', createdAt: 1700005000000, lastUsedAt: null, revokedAt: null };
+        apiState.keys.unshift(key);
+        return { key, token: 'msk_new1_secret_token_value' };
+      },
+      revokeKey: async (id) => {
+        calls.push(['api:revokeKey', id]);
+        const found = apiState.keys.find((k) => k.id === id);
+        if (found) found.revokedAt = 1700006000000;
+        return structuredClone(apiState);
+      },
+      recentRequests: async (limit) => {
+        calls.push(['api:recentRequests', limit]);
+        return recentReqs.slice(0, limit || 50);
+      },
+      listOAuthClients: async () => structuredClone(apiState.oauth.clients),
+      revokeOAuthClient: async (id) => {
+        calls.push(['api:revokeOAuthClient', id]);
+        apiState.oauth.clients = apiState.oauth.clients.filter((c) => c.id !== id);
+        return structuredClone(apiState);
+      },
+      pendingConsents: async () => structuredClone(apiState.oauth.pending),
+      getTunnelStatus: async () => structuredClone(apiState.tunnel),
+      setTunnelToken: async (token) => {
+        calls.push(['api:setTunnelToken', token.length]);
+        apiState.tunnel.hasToken = true;
+        return structuredClone(apiState);
+      },
+      clearTunnelToken: async () => {
+        calls.push(['api:clearTunnelToken']);
+        apiState.tunnel.hasToken = false;
+        return structuredClone(apiState);
+      },
+      retryTunnel: async () => {
+        calls.push(['api:retryTunnel']);
+        return structuredClone(apiState);
+      }
+    },
+    museCode: {
+      getStatus: async () => structuredClone(mcState),
+      listPresets: async () => structuredClone(SAMPLE_PRESETS),
+      listProviders: async () => structuredClone(providers),
+      saveProvider: async (input) => {
+        calls.push(['museCode:saveProvider', input]);
+        const rec = {
+          id: input.id || 'p2',
+          name: input.name,
+          preset: input.preset || 'custom',
+          baseUrl: input.baseUrl,
+          model: input.model || '',
+          authMode: input.authMode || 'bearer',
+          hasApiKey: Boolean(input.apiKey),
+          maskedApiKey: input.apiKey ? '****0000' : null,
+          lastLatencyMs: null,
+          availableModels: [],
+          createdAt: 1700007000000,
+          updatedAt: 1700007000000
+        };
+        const idx = providers.findIndex((p) => p.id === rec.id);
+        if (idx >= 0) providers[idx] = rec;
+        else providers.push(rec);
+        return rec;
+      },
+      deleteProvider: async (id) => {
+        calls.push(['museCode:deleteProvider', id]);
+        const idx = providers.findIndex((p) => p.id === id);
+        if (idx >= 0) providers.splice(idx, 1);
+        return true;
+      },
+      applyProvider: async (id) => {
+        calls.push(['museCode:applyProvider', id]);
+        mcState.activeProviderId = id || 'official';
+        return structuredClone(mcState);
+      },
+      restoreBackup: async () => {
+        calls.push(['museCode:restoreBackup']);
+        return structuredClone(mcState);
+      },
+      testProvider: async (input) => {
+        calls.push(['museCode:testProvider', input]);
+        return {
+          ok: true,
+          latencyMs: 88,
+          statusCode: 200,
+          models: [
+            'anthropic/claude-sonnet-5.6',
+            'openai/gpt-5.4',
+            'openai/text-embedding-3-large',
+            'openai/whisper-1',
+            'openai/dall-e-3',
+            'custom/meta-embed'
+          ],
+          modelMeta: {
+            'anthropic/claude-sonnet-5.6': { mode: 'chat', context_length: 200000 },
+            'custom/meta-embed': { mode: 'embedding' }
+          },
+          message: 'Connected (88ms), loaded 6 models.'
+        };
+      },
+      updateProxyConfig: async (patch) => {
+        calls.push(['museCode:updateProxyConfig', patch]);
+        if (patch.enabled !== undefined) {
+          mcState.proxy.enabled = patch.enabled;
+          mcState.proxy.running = patch.enabled;
+        }
+        if (patch.port !== undefined) {
+          mcState.proxy.port = patch.port;
+          mcState.proxy.baseUrl = `http://127.0.0.1:${patch.port}/v1`;
+        }
+        if (patch.requireLocalAuth !== undefined) {
+          mcState.proxy.requireLocalAuth = patch.requireLocalAuth;
+          mcState.proxy.hasLocalToken = patch.requireLocalAuth;
+        }
+        if (patch.forceProviderModel !== undefined) {
+          mcState.proxy.forceProviderModel = Boolean(patch.forceProviderModel);
+        }
+        return structuredClone(mcState);
+      }
+    },
+    usage: {
+      getSummary: async (range = '7d') => {
+        calls.push(['usage:getSummary', range]);
+        return buildUsageSummary(range);
+      },
+      getLedger: async () => ({ version: 1, updatedAtMs: 1700000000000, days: [], hours: [] }),
+      exportCsv: async (range) => {
+        calls.push(['usage:exportCsv', range]);
+        return 'category,source,name\nmuse_account,muse_web,Noah';
+      },
+      exportJson: async (range) => {
+        calls.push(['usage:exportJson', range]);
+        return JSON.stringify({ range });
+      },
+      reset: async (scope) => {
+        calls.push(['usage:reset', scope]);
+        return { ok: true };
+      }
+    },
+    windowControls: {
+      minimize: async () => {},
+      maximizeOrRestore: async () => false,
+      close: async () => {}
+    },
+    on: (ch, fn) => {
+      if (!listeners.has(ch)) listeners.set(ch, new Set());
+      listeners.get(ch).add(fn);
+      return () => listeners.get(ch)?.delete(fn);
+    }
+  };
+
+  globalThis.document = doc;
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    rjMusmul: bridge
+  };
+  globalThis.rjMusmul = bridge;
+
+  return { doc, calls, listeners, apiState, mcState, studioState, providers };
+}
+
+test('Connect page Agent API tab: server toggle, OpenAPI /v1/openapi.json, key creation + one-time token, OAuth pairing code, tunnel controls, and docked pagination', async () => {
+  const { doc, calls, listeners } = setupConnectEnv();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Verify push channel subscriptions for Connect
+  assert.ok(listeners.get('rjmm:apiChanged')?.size >= 1);
+  assert.ok(listeners.get('rjmm:museCodeChanged')?.size >= 1);
+  assert.ok(listeners.get('rjmm:usageChanged')?.size >= 1);
+
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Connect');
+  assert.ok(doc.getElementById('connectApiEnableSwitch'));
+  assert.ok(doc.getElementById('connectOAuthPendingRegion').textContent.includes('482910'));
+  assert.ok(doc.getElementById('connectOAuthPendingRegion').textContent.includes('MCP Inspector'));
+  // Title Case tunnel badge
+  assert.equal(doc.getElementById('connectTunnelStateBadge').textContent, 'Off');
+
+  // Docked pagination renders for 30 requests (25 per page -> 2 pages)
+  const pagHost = doc.getElementById('connectApiReqPagination');
+  assert.ok(pagHost);
+  assert.equal(pagHost.hidden, false);
+  assert.ok(pagHost.textContent.includes('Showing 1-25 of 30'));
+
+  // Toggle Agent API enable switch -> verify OpenAPI 3.1 endpoint uses /v1/openapi.json (C36-02)
+  const enableSw = doc.getElementById('connectApiEnableSwitch');
+  enableSw.checked = true;
+  enableSw.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calls.some(([fn, arg]) => fn === 'api:updateConfig' && arg?.enabled === true));
+  assert.ok(doc.getElementById('connectApiStatusBadge').textContent.includes('Listening'));
+
+  const endpointCodes = doc.querySelectorAll('.connect-endpoint-url').map((el) => el.textContent);
+  assert.ok(
+    endpointCodes.some((url) => url.endsWith('/v1/openapi.json')),
+    `Expected /v1/openapi.json endpoint, got: ${JSON.stringify(endpointCodes)}`
+  );
+  assert.equal(
+    endpointCodes.some((url) => url.endsWith('/openapi.json') && !url.endsWith('/v1/openapi.json')),
+    false,
+    'Must not render broken /openapi.json endpoint'
+  );
+
+  // Zero dead badge--neutral usage in Connect API pane
+  assert.equal(doc.querySelectorAll('#connectPaneHost .badge--neutral').length, 0);
+
+  // Create API key via modal -> opens one-time token modal
+  doc.getElementById('connectCreateKeyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  const keyNameInp = doc.getElementById('connectKeyNameInput');
+  assert.ok(keyNameInp);
+  keyNameInp.value = 'CI Agent';
+  const submitBtn = doc.querySelector('.rc-modal-footer .btn--primary');
+  submitBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.ok(calls.some(([fn, name]) => fn === 'api:createKey' && name === 'CI Agent'));
+  const tokenInp = doc.getElementById('connectCreatedTokenInput');
+  assert.ok(tokenInp, 'Expected one-time token reveal modal');
+  assert.equal(tokenInp.value, 'msk_new1_secret_token_value');
+
+  // Switch tunnel mode to named -> token controls appear in rc-settings-row
+  const closeDoneBtn = doc.querySelector('.connect-modal-inline-actions .btn');
+  closeDoneBtn?.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+
+  const tunSel = doc.getElementById('connectTunnelModeSelect');
+  tunSel.value = 'named';
+  tunSel.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calls.some(([fn, arg]) => fn === 'api:updateConfig' && arg?.tunnelMode === 'named'));
+  assert.ok(doc.getElementById('connectTunnelSetTokenBtn'));
+});
+
+test('Connect page Muse Code Proxy tab: 8 presets (4x2 with Ollama), CLI Actions dropdown, Local Bearer Auth + Rotate Token disabled when OFF, Force active provider model, and provider save', async () => {
+  const { doc, calls } = setupConnectEnv();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 20));
+
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Tab switch triggers is-tab-entering animation
+  const paneHost = doc.getElementById('connectPaneHost');
+  assert.ok(paneHost);
+
+  // 8 presets (4x2) including Ollama (Local) with uniform 'domain | auth' subtitles
+  const presetBtns = doc.querySelectorAll('#connectMcPresetGrid .connect-preset-btn');
+  assert.equal(presetBtns.length, 8, 'Must render all 8 Muse Code presets including Ollama');
+  const ollamaBtn = doc.querySelector('[data-preset-kind="ollama"]');
+  assert.ok(ollamaBtn, 'Expected Ollama (Local) preset');
+  assert.ok(ollamaBtn.textContent.includes('127.0.0.1:11434 | No Auth'));
+  const orBtn = doc.querySelector('[data-preset-kind="openrouter"]');
+  assert.ok(orBtn.textContent.includes('openrouter.ai | Bearer'));
+
+  // Leaked internal ID '(R-04)' must not appear anywhere in the pane
+  assert.equal(paneHost.textContent.includes('(R-04)'), false, 'Must not leak (R-04) in UI');
+  assert.ok(paneHost.textContent.includes('Local Bearer Auth'));
+
+  // Deduplicated Active Endpoint with inline Copy button (no duplicate Proxy Base URL row)
+  assert.ok(doc.getElementById('connectMcActiveEndpoint'));
+  assert.ok(doc.getElementById('connectMcCopyEndpointBtn'));
+  assert.equal(paneHost.textContent.includes('Proxy Base URL'), false);
+
+  // CLI Actions dropdown houses Switch to Official & Restore Backup with balanced overlay guard
+  const cliActionsBtn = doc.getElementById('connectMcCliActionsBtn');
+  const cliMenu = doc.getElementById('connectMcCliActionsMenu');
+  assert.ok(cliActionsBtn && cliMenu);
+  assert.equal(cliMenu.hidden, true);
+  assert.ok(cliMenu.querySelector('#connectMcOfficialBtn'));
+  assert.ok(cliMenu.querySelector('#connectMcRestoreBtn'));
+  const ovBefore = getState().overlayCount;
+  cliActionsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(cliMenu.hidden, false);
+  assert.equal(getState().overlayCount, ovBefore + 1);
+  cliActionsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(cliMenu.hidden, true);
+  assert.equal(getState().overlayCount, ovBefore);
+
+  // Rotate Token must be disabled while Local Bearer Auth is OFF
+  const rotateBtnOff = doc.getElementById('connectMcProxyRotateBtn');
+  assert.ok(rotateBtnOff);
+  assert.equal(rotateBtnOff.disabled, true, 'Rotate Token must be disabled when auth is OFF');
+
+  // Toggle proxy on and enable Local Bearer Auth
+  const proxySw = doc.getElementById('connectMcProxyEnableSwitch');
+  proxySw.checked = true;
+  proxySw.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calls.some(([fn, arg]) => fn === 'museCode:updateProxyConfig' && arg?.enabled === true));
+
+  const authSw = doc.getElementById('connectMcProxyAuthSwitch');
+  authSw.checked = true;
+  authSw.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    calls.some(([fn, arg]) => fn === 'museCode:updateProxyConfig' && arg?.requireLocalAuth === true)
+  );
+
+  // Rotate Token is now enabled -> clicking rotates and shows updated settings.json toast (E-04)
+  const rotateBtnOn = doc.getElementById('connectMcProxyRotateBtn');
+  assert.equal(rotateBtnOn.disabled, false, 'Rotate Token must be enabled when auth is ON');
+  rotateBtnOn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    calls.some(([fn, arg]) => fn === 'museCode:updateProxyConfig' && arg?.rotateToken === true)
+  );
+  assert.ok(
+    doc.getElementById('toastRegion').textContent.includes('settings.json updated'),
+    'Rotate toast must report settings.json updated when using proxy'
+  );
+
+  // Force active provider model switch wired to updateProxyConfig({ forceProviderModel })
+  const forceSw = doc.getElementById('connectMcProxyForceModelSwitch');
+  assert.ok(forceSw, 'Expected Force active provider model switch');
+  forceSw.checked = true;
+  forceSw.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    calls.some(([fn, arg]) => fn === 'museCode:updateProxyConfig' && arg?.forceProviderModel === true)
+  );
+
+  // Zero dead badge--neutral usage in Connect Proxy pane
+  assert.equal(doc.querySelectorAll('#connectPaneHost .badge--neutral').length, 0);
+
+  // Test existing provider
+  const testBtn = doc.querySelector('[data-test-provider-id="p1"]');
+  assert.ok(testBtn);
+  testBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(calls.some(([fn, arg]) => fn === 'museCode:testProvider' && arg?.providerId === 'p1'));
+
+  // Click DeepSeek preset -> opens pre-filled provider modal -> save
+  const dsPreset = doc.querySelector('[data-preset-kind="deepseek"]');
+  dsPreset.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(doc.getElementById('mcProvBaseUrlInput').value, 'https://api.deepseek.com/v1');
+  const saveBtn = doc.querySelector('.rc-modal-footer .btn--primary');
+  saveBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(calls.some(([fn, arg]) => fn === 'museCode:saveProvider' && arg?.preset === 'deepseek'));
+});
+
+test('3.6 M36-01: Provider modal Fetch Models, searchable CustomSelect, Chat models only filter, and custom fallback input', async () => {
+  const { doc, calls } = setupConnectEnv();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 20));
+
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Open OpenRouter preset modal
+  doc.querySelector('[data-preset-kind="openrouter"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+
+  const fetchBtn = doc.getElementById('mcProvFetchModelsBtn');
+  const modelSel = doc.getElementById('mcProvModelSelect');
+  const chatOnlyChk = doc.getElementById('mcProvChatOnlyCheck');
+  const modelInp = doc.getElementById('mcProvModelInput');
+  const fetchBadge = doc.getElementById('mcProvFetchBadge');
+
+  assert.ok(fetchBtn && modelSel && chatOnlyChk && modelInp && fetchBadge);
+  assert.equal(modelSel.getAttribute('data-searchable'), 'true');
+  assert.equal(chatOnlyChk.checked, true);
+
+  const modelInst = CustomSelect.instances.get(modelSel);
+  assert.ok(modelInst, 'Expected CustomSelect instance on #mcProvModelSelect');
+  assert.equal(modelInst.overlay, true);
+  assert.equal(typeof modelInst.onOpenChange, 'function');
+
+  // Click Fetch Models -> invokes museCode.testProvider with modal fields
+  fetchBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.ok(
+    calls.some(
+      ([fn, arg]) =>
+        fn === 'museCode:testProvider' &&
+        arg?.baseUrl === 'https://openrouter.ai/api/v1' &&
+        arg?.authMode === 'bearer'
+    )
+  );
+  assert.equal(fetchBadge.hidden, false);
+  assert.ok(fetchBadge.textContent.includes('6 models'));
+  assert.ok(fetchBadge.textContent.includes('88ms'));
+
+  // With 'Chat models only' checked, non-chat IDs and meta.mode='embedding' are filtered out
+  const chatValues = Array.from(modelSel.options).map((o) => o.value).filter(Boolean);
+  assert.deepEqual(chatValues, ['anthropic/claude-sonnet-5.6', 'openai/gpt-5.4']);
+  assert.ok(modelInst.searchInput, 'Searchable CustomSelect must render filter search input');
+
+  // Uncheck 'Chat models only' -> all 6 fetched models become selectable
+  chatOnlyChk.checked = false;
+  chatOnlyChk.dispatchEvent({ type: 'change' });
+  const allValues = Array.from(modelSel.options).map((o) => o.value).filter(Boolean);
+  assert.equal(allValues.length, 6);
+  assert.ok(allValues.includes('openai/text-embedding-3-large'));
+  assert.ok(allValues.includes('custom/meta-embed'));
+
+  // Selecting from searchable CustomSelect updates custom fallback input
+  modelSel.value = 'openai/gpt-5.4';
+  modelSel.dispatchEvent({ type: 'change' });
+  assert.equal(modelInp.value, 'openai/gpt-5.4');
+
+  // Free-text custom model ID still allowed and saved with fetched availableModels, lastLatencyMs, and modelMeta
+  modelInp.value = 'custom/my-finetuned-model';
+  modelInp.dispatchEvent({ type: 'input' });
+  doc.querySelector('.rc-modal-footer .btn--primary').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  const savedCall = calls.find(
+    ([fn, arg]) => fn === 'museCode:saveProvider' && arg?.model === 'custom/my-finetuned-model'
+  );
+  assert.ok(savedCall, 'Expected saveProvider call with custom model ID');
+  const savedPayload = savedCall[1];
+  assert.equal(savedPayload.lastLatencyMs, 88);
+  assert.equal(Array.isArray(savedPayload.availableModels), true);
+  assert.equal(savedPayload.availableModels.length, 6);
+  assert.equal(savedPayload.modelMeta?.['anthropic/claude-sonnet-5.6']?.mode, 'chat');
+  assert.equal(savedPayload.modelMeta?.['custom/meta-embed']?.mode, 'embedding');
+});
+
+test('Connect page Usage Analytics tab: 7d/24h SVG trend chart, CSV/JSON export, reset modal, studioSnapshot fetch & diskState paused/warn/ok mapping (C36-03)', async () => {
+  const { doc, calls, studioState } = setupConnectEnv();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { getLastExportedUsagePayload, patchConnectLive, refreshConnectState } = await import(
+    '../../frontend/pages/connect.js'
+  );
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  await bootstrapApp();
+  // Simulate fresh boot where studioSnapshot had not yet been populated before Connect opens
+  setState({ studioSnapshot: null });
+  const studioCallsBefore = calls.filter(([fn]) => fn === 'studio:getSnapshot').length;
+
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.ok(
+    calls.filter(([fn]) => fn === 'studio:getSnapshot').length > studioCallsBefore,
+    'refreshConnectState must fetch studioSnapshot so Studio Disk Free is not stuck Unavailable'
+  );
+
+  doc.getElementById('connectTab_analytics').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Verify daily SVG chart + diagnostics diskFreeBytes (64.0 GB) + Title Case Disk: OK badge
+  const svg = doc.getElementById('connectUsageChartSvg');
+  assert.ok(svg, 'Expected inline SVG usage trend chart');
+  assert.ok(svg.querySelectorAll('rect').length >= 2);
+  assert.equal(doc.getElementById('connectDiskFreeVal').textContent, '64.0 GB');
+  const diskBadgeOk = doc.getElementById('connectDiskStateBadge');
+  assert.equal(diskBadgeOk.textContent, 'Disk: OK');
+  assert.ok(diskBadgeOk.classList.contains('badge--ok'));
+
+  // C36-03: diskState 'warn' -> badge--warn, 'paused' -> badge--err
+  studioState.diskState = 'warn';
+  await refreshConnectState({ api: false, museCode: false, usage: false, studio: true, requests: false });
+  patchConnectLive(getState());
+  const diskBadgeWarn = doc.getElementById('connectDiskStateBadge');
+  assert.equal(diskBadgeWarn.textContent, 'Disk: Warn');
+  assert.ok(diskBadgeWarn.classList.contains('badge--warn'));
+
+  studioState.diskState = 'paused';
+  await refreshConnectState({ api: false, museCode: false, usage: false, studio: true, requests: false });
+  patchConnectLive(getState());
+  const diskBadgePaused = doc.getElementById('connectDiskStateBadge');
+  assert.equal(diskBadgePaused.textContent, 'Disk: Paused');
+  assert.ok(diskBadgePaused.classList.contains('badge--err'));
+
+  // Zero dead badge--neutral usage in Connect Analytics pane; Title Case accuracy badge
+  assert.equal(doc.querySelectorAll('#connectPaneHost .badge--neutral').length, 0);
+  assert.ok(doc.getElementById('connectPaneHost').textContent.includes('Mixed'));
+
+  // Horizontal sidecars strip with .status-dot indicators
+  const sidecarsStrip = doc.getElementById('connectSidecarsStrip');
+  assert.ok(sidecarsStrip);
+  assert.equal(sidecarsStrip.querySelectorAll('.status-dot').length, 3);
+
+  // Switch to 24h rolling hourly view
+  const btn24h = doc.querySelector('[data-usage-range="24h"]');
+  btn24h.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(calls.some(([fn, arg]) => fn === 'usage:getSummary' && arg === '24h'));
+  const svg24 = doc.getElementById('connectUsageChartSvg');
+  assert.ok(svg24 && svg24.querySelectorAll('rect').length >= 24);
+
+  // Export CSV and JSON
+  doc.getElementById('connectUsageCsvBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(calls.some(([fn]) => fn === 'usage:exportCsv'));
+  assert.ok(getLastExportedUsagePayload()?.filename?.endsWith('.csv'));
+
+  doc.getElementById('connectUsageJsonBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(calls.some(([fn]) => fn === 'usage:exportJson'));
+  assert.ok(getLastExportedUsagePayload()?.filename?.endsWith('.json'));
+
+  // Reset modal with scope selection
+  doc.getElementById('connectUsageResetBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const scopeSel = doc.getElementById('connectUsageResetScopeSelect');
+  scopeSel.value = 'byok';
+  const resetSubmit = doc.querySelector('.rc-modal-footer .btn--danger');
+  resetSubmit.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(calls.some(([fn, arg]) => fn === 'usage:reset' && arg === 'byok'));
+});
+
+test('3.6 C36-01 & 3.5 P3U-01/04: Compact numeric port inputs (no stepper), uniform Apply buttons, CustomSelect.refresh preset switch, .rj-checkbox, and in-page overlayHook', async () => {
+  const { doc } = setupConnectEnv();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 25));
+
+  // C36-01: #connectApiPortInput is a compact numeric text input (NO .rj-stepper) + uniform Apply button
+  const apiPortInp = doc.getElementById('connectApiPortInput');
+  assert.ok(apiPortInp);
+  assert.equal(apiPortInp.getAttribute('type'), 'text');
+  assert.equal(apiPortInp.getAttribute('inputmode'), 'numeric');
+  assert.equal(apiPortInp.getAttribute('data-stepper'), null);
+  assert.ok(apiPortInp.classList.contains('connect-port-input'));
+  assert.equal(apiPortInp.parentNode.classList.contains('rj-stepper'), false);
+  assert.equal(doc.getElementById('connectApiPortSaveBtn').textContent, 'Apply');
+
+  // P3U-04: in-page CustomSelect uses { overlay: true, onOpenChange: overlayHook }
+  const accessSel = doc.getElementById('connectApiAccessSelect');
+  const accessInst = CustomSelect.instances.get(accessSel);
+  assert.ok(accessInst, 'Expected CustomSelect instance on #connectApiAccessSelect');
+  assert.equal(accessInst.overlay, true);
+  assert.equal(typeof accessInst.onOpenChange, 'function');
+  const prevOverlay = getState().overlayCount;
+  CustomSelect.open(accessSel);
+  assert.equal(getState().overlayCount, prevOverlay + 1);
+  assert.ok(accessInst.dropdown.classList.contains('is-viewport-overlay'));
+  CustomSelect.close(accessSel);
+  assert.equal(getState().overlayCount, prevOverlay);
+
+  // Switch to Muse Code Proxy tab
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // C36-01: #connectMcProxyPortInput is a compact numeric text input (NO .rj-stepper) + uniform Apply button
+  const proxyPortInp = doc.getElementById('connectMcProxyPortInput');
+  assert.ok(proxyPortInp);
+  assert.equal(proxyPortInp.getAttribute('type'), 'text');
+  assert.equal(proxyPortInp.getAttribute('inputmode'), 'numeric');
+  assert.equal(proxyPortInp.getAttribute('data-stepper'), null);
+  assert.ok(proxyPortInp.classList.contains('connect-port-input'));
+  assert.equal(proxyPortInp.parentNode.classList.contains('rj-stepper'), false);
+  assert.equal(doc.getElementById('connectMcProxyPortSaveBtn').textContent, 'Apply');
+
+  // P3U-01: changing #mcProvPresetSelect calls CustomSelect.refresh without TypeError
+  doc.getElementById('connectMcAddProviderBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const presetSel = doc.getElementById('mcProvPresetSelect');
+  const authSel = doc.getElementById('mcProvAuthSelect');
+  assert.ok(presetSel && authSel);
+  presetSel.value = 'openrouter';
+  presetSel.dispatchEvent({ type: 'change' });
+  assert.equal(authSel.value, 'bearer');
+  presetSel.value = 'ollama';
+  assert.doesNotThrow(() => {
+    presetSel.dispatchEvent({ type: 'change' });
+  });
+  assert.equal(authSel.value, 'none');
+  const authInst = CustomSelect.instances.get(authSel);
+  assert.ok(authInst.triggerText.textContent.includes('None'));
+
+  // Close Add modal and open Edit modal for p1 (hasApiKey: true) -> .rj-checkbox
+  doc.querySelector('.rc-modal-close')?.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const editBtn = doc
+    .querySelectorAll('#connectMcProvidersList button')
+    .find((b) => b.getAttribute('aria-label') === 'Edit OpenRouter Main');
+  assert.ok(editBtn);
+  editBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const clearCheck = doc.getElementById('mcProvClearKeyCheck');
+  assert.ok(clearCheck);
+  assert.ok(clearCheck.classList.contains('rj-checkbox'));
+  doc.querySelector('.rc-modal-close')?.dispatchEvent({ type: 'click' });
+});
+
+test('3.6 C36-04 & C36-05 + 3.5 P3U-02/05: fingerprinting no-op, armFocusOutGuard preserves adjacent Apply click, onMuseCodeChanged refreshes providers without redundant getStatus, and microtask token modal chaining', async () => {
+  const { doc, calls, listeners, apiState, mcState, providers } = setupConnectEnv();
+  let apiGetStatusCount = 0;
+  let mcGetStatusCount = 0;
+  let mcListProvidersCount = 0;
+  const origApiGet = globalThis.rjMusmul.api.getStatus;
+  globalThis.rjMusmul.api.getStatus = async () => {
+    apiGetStatusCount += 1;
+    return origApiGet();
+  };
+  const origMcGet = globalThis.rjMusmul.museCode.getStatus;
+  globalThis.rjMusmul.museCode.getStatus = async () => {
+    mcGetStatusCount += 1;
+    return origMcGet();
+  };
+  const origMcList = globalThis.rjMusmul.museCode.listProviders;
+  globalThis.rjMusmul.museCode.listProviders = async () => {
+    mcListProvidersCount += 1;
+    return origMcList();
+  };
+
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { patchConnectLive } = await import('../../frontend/pages/connect.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Fingerprint no-op: identical state does not replace DOM nodes inside #connectPaneHost
+  const portBefore = doc.getElementById('connectApiPortInput');
+  patchConnectLive(getState());
+  assert.equal(doc.getElementById('connectApiPortInput'), portBefore);
+
+  // Focus guard + C36-05: typing in #connectApiPortInput while apiChanged push arrives,
+  // then clicking adjacent Apply button (mousedown -> focusout -> mouseup -> click) MUST NOT drop the click!
+  const getCountBeforePush = apiGetStatusCount;
+  const reqCountBeforePush = calls.filter(([fn]) => fn === 'api:recentRequests').length;
+  const applyBtnBefore = doc.getElementById('connectApiPortSaveBtn');
+  portBefore.focus();
+  portBefore.value = '49123';
+  const nextApi = structuredClone(apiState);
+  nextApi.enabled = true;
+  nextApi.listening = true;
+  nextApi.port = 47821;
+  nextApi.localUrl = 'http://127.0.0.1:47821';
+  nextApi.urls = ['http://127.0.0.1:47821'];
+  Object.assign(apiState, nextApi);
+  for (const fn of listeners.get('rjmm:apiChanged') || []) {
+    fn(nextApi);
+  }
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Zero redundant api:getStatus IPC calls on object push
+  assert.equal(apiGetStatusCount, getCountBeforePush);
+  assert.equal(
+    calls.filter(([fn]) => fn === 'api:recentRequests').length,
+    reqCountBeforePush + 1
+  );
+  // Focused input kept typed value
+  assert.equal(doc.getElementById('connectApiPortInput'), portBefore);
+  assert.equal(portBefore.value, '49123');
+  assert.equal(doc.getElementById('connectApiStatusBadge').textContent, 'Stopped');
+
+  // Simulate real browser click sequence on adjacent Apply button:
+  // pointerdown/mousedown on Apply -> blur/focusout on Port input -> mouseup -> click on Apply
+  applyBtnBefore.dispatchEvent({ type: 'mousedown', bubbles: true, target: applyBtnBefore });
+  portBefore.blur();
+  portBefore.dispatchEvent({
+    type: 'focusout',
+    bubbles: true,
+    relatedTarget: applyBtnBefore
+  });
+  // DOM must NOT have been wiped yet!
+  assert.equal(doc.getElementById('connectApiPortInput'), portBefore);
+  assert.equal(portBefore.value, '49123');
+  doc.dispatchEvent({ type: 'mouseup', bubbles: true, target: applyBtnBefore });
+  applyBtnBefore.dispatchEvent({ type: 'click', bubbles: true, target: applyBtnBefore });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.ok(
+    calls.some(([fn, arg]) => fn === 'api:updateConfig' && arg?.port === 49123),
+    'Adjacent Apply click must NOT be dropped by armFocusOutGuard'
+  );
+  assert.ok(doc.getElementById('connectApiStatusBadge').textContent.includes('Listening'));
+
+  // Blur away without clicking any button -> focusout flushes deferred repaint cleanly
+  const portAfter = doc.getElementById('connectApiPortInput');
+  portAfter.focus();
+  portAfter.value = '49999';
+  const nextApi2 = structuredClone(apiState);
+  nextApi2.enabled = false;
+  nextApi2.listening = false;
+  for (const fn of listeners.get('rjmm:apiChanged') || []) {
+    fn(nextApi2);
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(doc.getElementById('connectApiPortInput'), portAfter);
+  portAfter.blur();
+  portAfter.dispatchEvent({ type: 'focusout', bubbles: true });
+  assert.equal(doc.getElementById('connectApiStatusBadge').textContent, 'Stopped');
+
+  // C36-04: Proxy tab object push on rjmm:museCodeChanged updates status with 0 redundant getStatus
+  // AND refreshes connectMuseCodeProviders so newly added/edited providers appear live!
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  const mcGetBefore = mcGetStatusCount;
+  const mcProvBefore = mcListProvidersCount;
+  providers.push({
+    id: 'p_live',
+    name: 'Live Push Provider',
+    preset: 'ollama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'llama3.2',
+    authMode: 'none',
+    hasApiKey: false,
+    maskedApiKey: null,
+    lastLatencyMs: 12,
+    availableModels: ['llama3.2'],
+    createdAt: 1700008000000,
+    updatedAt: 1700008000000
+  });
+  const nextMc = structuredClone(mcState);
+  nextMc.proxy.running = true;
+  nextMc.proxy.enabled = true;
+  for (const fn of listeners.get('rjmm:museCodeChanged') || []) {
+    fn(nextMc);
+  }
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(mcGetStatusCount, mcGetBefore, 'Must not redundantly call museCode.getStatus');
+  assert.equal(
+    mcListProvidersCount,
+    mcProvBefore + 1,
+    'onMuseCodeChanged must refresh connectMuseCodeProviders when on Connect route'
+  );
+  assert.ok(doc.getElementById('connectMcProxyBadge').textContent.includes('Running'));
+  assert.ok(
+    doc.getElementById('connectMcProvidersList').textContent.includes('Live Push Provider'),
+    'Live-refreshed provider must render in Connect Proxy tab'
+  );
+
+  // P3U-05: Create API key chains openOneTimeTokenModal via microtask and checks route
+  doc.getElementById('connectTab_api').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  doc.getElementById('connectCreateKeyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 5));
+  doc.getElementById('connectKeyNameInput').value = 'Microtask Key';
+  doc.querySelector('.rc-modal-footer .btn--primary').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(doc.getElementById('connectCreatedTokenInput'));
+  assert.equal(getState().overlayCount, 1);
+  doc.querySelector('.connect-modal-inline-actions .btn')?.dispatchEvent({ type: 'click' });
+  assert.equal(getState().overlayCount, 0);
+});
+
+test('3.5 P3U-06, P3U-07, P3U-08: SVG chart math/30d ticks/B suffix/no-<title>, OAuth nav badge & off-route toast, Enter submit & busy states, table title >36, sidecar diagnostics, and request slice-seq guard', async () => {
+  const { doc, calls, listeners, apiState } = setupConnectEnv();
+
+  globalThis.rjMusmul.settings = {
+    get: async () => ({
+      globalHotkey: 'ctrl+alt+v',
+      autoSleepMinutes: 0,
+      studioSoundEnabled: false,
+      defaultIsolation: {},
+      places: [],
+      sidecars: {
+        wireproxy: { available: true, source: 'bundled' },
+        xray: { available: false, source: 'missing' }
+      }
+    })
+  };
+
+  const longRoute = '/v1/employees/emp-1234567890/conversations/very-long-route-path';
+  const shortRoute = '/v1/status';
+  const customReqs = [
+    { seq: 1, ts: 1700000000000, keyName: 'K1', method: 'GET', route: shortRoute, status: 200, durationMs: 5, via: 'local' },
+    { seq: 2, ts: 1700000001000, keyName: 'K1', method: 'POST', route: longRoute, status: 200, durationMs: 9, via: 'local' }
+  ];
+  globalThis.rjMusmul.api.recentRequests = async (limit) => {
+    calls.push(['api:recentRequests', limit]);
+    return structuredClone(customReqs);
+  };
+
+  globalThis.rjMusmul.usage.getSummary = async (range) => {
+    calls.push(['usage:getSummary', range]);
+    return {
+      range,
+      dayCount: 30,
+      hasHourlyData: false,
+      hourlyFallbackUsed: range === '24h',
+      museTotalTurns: 50,
+      museEstimatedInputTokens: 500_000_000,
+      museEstimatedOutputTokens: 1_000_000_000,
+      museEstimatedTotalTokens: 1_500_000_000,
+      museTotalQuotaDeltaPercent: 40,
+      byokTotalRequests: 10,
+      byokExactRequests: 10,
+      byokInputTokens: 1000,
+      byokOutputTokens: 1000,
+      byokTotalTokens: 2000,
+      museRows: [],
+      byokRows: [
+        { key: 's1', source: 'muse_code', providerId: 'p1', providerName: 'Short', model: 'gpt-5.4', requests: 2, inputTokens: 100, outputTokens: 100, totalTokens: 200, exactRequests: 2 },
+        { key: 's2', source: 'muse_code', providerId: 'p2', providerName: 'OpenRouter Enterprise', model: 'anthropic/claude-sonnet-5.6-20260514', requests: 8, inputTokens: 900, outputTokens: 900, totalTokens: 1800, exactRequests: 8 }
+      ],
+      hourlySeries: [],
+      dailySeries: Array.from({ length: 30 }, (_, idx) => ({
+        date: `2026-11-${String(idx + 1).padStart(2, '0')}`,
+        museEstimatedTokens: idx === 0 ? 1_500_000_000 : idx === 1 ? 1 : 50_000_000,
+        byokTokens: idx === 0 ? 1 : idx === 1 ? 1 : 10_000_000,
+        museTurns: 1,
+        byokRequests: 1
+      }))
+    };
+  };
+
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { refreshConnectState } = await import('../../frontend/pages/connect.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const navBadge = doc.getElementById('navConnectBadge');
+  assert.ok(navBadge);
+  assert.equal(navBadge.hidden, false);
+  assert.equal(navBadge.textContent, '1');
+
+  assert.equal(getState().route, 'deck');
+  const withNewConsent = structuredClone(apiState);
+  withNewConsent.oauth.pending.push({
+    id: 'cons2',
+    clientName: 'Cursor MCP',
+    redirectHost: '127.0.0.1',
+    scopes: ['read'],
+    pairing: '918273',
+    expiresAt: 1700010000000,
+    triesLeft: 5
+  });
+  for (const fn of listeners.get('rjmm:apiChanged') || []) {
+    fn(withNewConsent);
+  }
+  assert.equal(navBadge.textContent, '2');
+  const toastText = doc.getElementById('toastRegion').textContent;
+  assert.ok(toastText.includes('Cursor MCP'));
+  assert.ok(toastText.includes('918273'));
+  assert.ok(toastText.includes('(Open Connect Alt+4)'));
+
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 25));
+
+  const routeCells = doc.querySelectorAll('.connect-table td.connect-cell-truncate');
+  assert.equal(routeCells.length, 2);
+  assert.equal(routeCells[0].getAttribute('title'), null, 'Short route <=36 chars must not set title');
+  assert.equal(routeCells[1].getAttribute('title'), longRoute, 'Long route >36 chars must set title');
+
+  let resolvePortUpdate;
+  const origUpdateCfg = globalThis.rjMusmul.api.updateConfig;
+  globalThis.rjMusmul.api.updateConfig = (patch) =>
+    new Promise((resolve) => {
+      calls.push(['api:updateConfig', patch]);
+      resolvePortUpdate = () => resolve(origUpdateCfg(patch));
+    });
+  const portInp = doc.getElementById('connectApiPortInput');
+  const portBtn = doc.getElementById('connectApiPortSaveBtn');
+  portInp.value = '48111';
+  portInp.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  assert.equal(portBtn.disabled, true, 'Port Apply button must be disabled while in flight');
+  resolvePortUpdate();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(doc.getElementById('connectApiPortSaveBtn').disabled, false);
+  assert.ok(calls.some(([fn, arg]) => fn === 'api:updateConfig' && arg?.port === 48111));
+  globalThis.rjMusmul.api.updateConfig = origUpdateCfg;
+
+  const tunSel = doc.getElementById('connectTunnelModeSelect');
+  tunSel.value = 'named';
+  tunSel.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+  const hostInp = doc.getElementById('connectTunnelHostInput');
+  assert.ok(hostInp);
+  hostInp.value = 'mcp.example.com';
+  hostInp.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calls.some(([fn, arg]) => fn === 'api:updateConfig' && arg?.tunnelHostname === 'mcp.example.com'));
+
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  const mcPortInp = doc.getElementById('connectMcProxyPortInput');
+  mcPortInp.value = '18499';
+  mcPortInp.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calls.some(([fn, arg]) => fn === 'museCode:updateProxyConfig' && arg?.port === 18499));
+
+  doc.getElementById('connectTab_analytics').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  doc.querySelector('[data-usage-range="30d"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  const svg = doc.getElementById('connectUsageChartSvg');
+  assert.ok(svg);
+  assert.ok(svg.textContent.includes('1.5B'), 'Expected 1.5B compact token label');
+  const firstLine = svg.querySelector('line');
+  assert.equal(firstLine.getAttribute('x1'), '56');
+
+  assert.equal(svg.querySelectorAll('title').length, 0, 'Must not contain native SVG <title> elements');
+  const barGroups = svg.querySelectorAll('g.connect-chart-bar-group');
+  assert.equal(barGroups.length, 30);
+  for (const g of barGroups) {
+    assert.ok(g.getAttribute('aria-label'));
+    assert.ok(g.getAttribute('title'));
+    const rects = g.querySelectorAll('rect');
+    for (const r of rects) {
+      const y = Number(r.getAttribute('y'));
+      const h = Number(r.getAttribute('height'));
+      assert.ok(y >= 13.9, `Rect top ${y} must be >= padTop (14)`);
+      assert.ok(y + h <= 154.1, `Rect bottom ${y + h} must be <= padTop + plotH (154)`);
+    }
+    if (rects.length === 2) {
+      const byokY = Number(rects[0].getAttribute('y'));
+      const museY = Number(rects[1].getAttribute('y'));
+      const museH = Number(rects[1].getAttribute('height'));
+      assert.ok(museY + museH <= byokY + 0.11, `Stacked rects must not overlap: ${museY + museH} <= ${byokY}`);
+    }
+  }
+
+  const xLabels = svg.querySelectorAll('g.connect-chart-bar-group text');
+  assert.ok(xLabels.length >= 2);
+  const lastX = Number(xLabels[xLabels.length - 1].getAttribute('x'));
+  const prevX = Number(xLabels[xLabels.length - 2].getAttribute('x'));
+  assert.ok(lastX - prevX >= 40, `Expected >=40px gap between last two 30d X labels, got ${lastX - prevX}`);
+
+  const byokCells = doc.querySelectorAll('.connect-table td.connect-cell-truncate');
+  assert.equal(byokCells.length, 2);
+  assert.equal(byokCells[0].getAttribute('title'), null);
+  assert.ok(byokCells[1].getAttribute('title')?.includes('OpenRouter Enterprise'));
+  assert.ok(doc.getElementById('connectPaneHost').textContent.includes('Exact'));
+
+  assert.equal(doc.getElementById('connectDiagWireproxy').textContent, 'bundled');
+  assert.equal(doc.getElementById('connectDiagXray').textContent, 'missing');
+  assert.ok(doc.getElementById('connectDiagCloudflared').textContent.length > 0);
+
+  let resolveSlow;
+  let resolveFast;
+  let reqCallIdx = 0;
+  globalThis.rjMusmul.api.recentRequests = () => {
+    reqCallIdx += 1;
+    if (reqCallIdx === 1) {
+      return new Promise((r) => {
+        resolveSlow = () => r([{ seq: 1, route: '/stale', method: 'GET', status: 200, durationMs: 1, ts: 1 }]);
+      });
+    }
+    return new Promise((r) => {
+      resolveFast = () => r([{ seq: 2, route: '/fresh', method: 'GET', status: 200, durationMs: 1, ts: 2 }]);
+    });
+  };
+  const slowP = refreshConnectState({ api: false, museCode: false, usage: false, studio: false, requests: true });
+  const fastP = refreshConnectState({ api: false, museCode: false, usage: false, studio: false, requests: true });
+  resolveFast();
+  await fastP;
+  assert.equal(getState().connectApiRequests[0]?.route, '/fresh');
+  resolveSlow();
+  await slowP;
+  assert.equal(getState().connectApiRequests[0]?.route, '/fresh', 'Stale recentRequests must be rejected by slice seq');
+});

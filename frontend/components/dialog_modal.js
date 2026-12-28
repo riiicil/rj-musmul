@@ -228,6 +228,8 @@ function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChang
     }
     // Close open dropdown menus immediately without tearing down custom wrappers mid-exit.
     CustomSelect.closeAll();
+    // Release overlayCount immediately so post-close refreshes and WebContentsView re-attach are not delayed by the 180ms fade.
+    notifyClose();
     if (!immediate && shouldAnimateExit()) {
       closingModals.add(stackEntry);
       backdrop.classList.add('is-closing');
