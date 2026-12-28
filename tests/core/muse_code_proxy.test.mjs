@@ -14,6 +14,7 @@ const { openDatabase } = require('../../electron/dist/storage/db.js');
 const { AsyncVault } = require('../../electron/dist/storage/vault.js');
 const { UsageTracker } = require('../../electron/dist/addons/usageTracker.js');
 const {
+  MUSE_CODE_MAX_MODELS,
   MUSE_CODE_PRESETS,
   applyProviderAt,
   backupFilePathFor,
@@ -26,11 +27,14 @@ const {
 } = require('../../electron/dist/addons/museCodeConfig.js');
 const {
   MAX_PROXY_ERROR_BODY_BYTES,
+  MUSE_CODE_SETTING_KEYS,
   MUSE_CODE_VAULT_KEYS,
   MuseCodeController,
   MuseCodeProxyServer,
+  detectRejectedParams,
   isAllowedLoopbackHost,
-  resolveUpstreamUrl
+  resolveUpstreamUrl,
+  sanitizeChatPayload
 } = require('../../electron/dist/addons/museCodeProxy.js');
 const {
   runBoundedStep,
@@ -169,8 +173,18 @@ test('museCodeConfig: presets, atomic apply, one-time backup, proxy auth, status
     'openai',
     'claude',
     'deepseek',
+    'ollama',
     'custom'
   ]);
+  const presetById = Object.fromEntries(MUSE_CODE_PRESETS.map((p) => [p.preset, p]));
+  assert.equal(presetById.openrouter.defaultModel, 'anthropic/claude-sonnet-5.6');
+  assert.equal(presetById.gemini.defaultModel, 'gemini-4-neon');
+  assert.equal(presetById.openai.defaultModel, 'gpt-5.4');
+  assert.equal(presetById.claude.defaultModel, 'anthropic/claude-sonnet-5.6');
+  assert.equal(presetById.deepseek.defaultModel, 'deepseek-chat');
+  assert.equal(presetById.ollama.baseUrl, 'http://127.0.0.1:11434/v1');
+  assert.equal(presetById.ollama.authMode, 'none');
+  assert.equal(presetById.ollama.defaultModel, '');
   assert.equal(normalizeBaseUrl(' https://openrouter.ai/api/v1/// '), 'https://openrouter.ai/api/v1');
   assert.equal(validateHttpBaseUrl('http://127.0.0.1:3425/v1/'), 'http://127.0.0.1:3425/v1');
   assert.throws(() => validateHttpBaseUrl('ftp://example.com/v1'));
@@ -580,7 +594,8 @@ test('MuseCodeController: off by default, vault-only secrets, proxy + local auth
     const bootStatus = ctrl.getStatus();
     assert.equal(bootStatus.proxy.enabled, false);
     assert.equal(bootStatus.proxy.running, false);
-    assert.equal(ctrl.listPresets().length, 7);
+    assert.equal(bootStatus.proxy.forceProviderModel, false);
+    assert.equal(ctrl.listPresets().length, 8);
 
     // Save provider: API key stored in AsyncVault, NEVER in SQLite or public return object.
     const saved = await ctrl.saveProvider({
@@ -1245,6 +1260,619 @@ test('P3B-07: updateProxyConfig re-applies settings.json and testProvider refuse
     });
     assert.equal(seenFetches[2].url, 'https://other.example/v1/models');
     assert.equal(seenFetches[2].auth, 'Bearer sk-explicit-only');
+  } finally {
+    await ctrl.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ 9. M36-01 2000-Model Cap, Gemini Strip, modelMeta
+
+test('M36-01: testProvider & saveProvider support 2000-model cap, Gemini models/ strip, and modelMeta parsing', async () => {
+  assert.equal(MUSE_CODE_MAX_MODELS, 2000);
+
+  // 1. 2500 models -> capped at 2000 (preserving models well past the old 200 cap)
+  const manyModels = [];
+  for (let i = 0; i < 2497; i += 1) {
+    manyModels.push({ id: `m-${String(i).padStart(4, '0')}` });
+  }
+  manyModels.push(
+    {
+      id: 'openai/gpt-5.4',
+      supported_parameters: ['max_completion_tokens', 'reasoning_effort'],
+      context_length: 256000,
+      mode: 'chat'
+    },
+    { id: 'qwen/qwen-3-coder', context_length: 131072, mode: 'chat' },
+    { id: 'z-ai/glm-5', supported_parameters: ['max_tokens', 'temperature'], mode: 'chat' }
+  );
+
+  const bigRes = await testProvider('https://openrouter.ai/api/v1', 'sk-or-test', 'bearer', {
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ data: manyModels }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+  });
+  assert.equal(bigRes.ok, true);
+  assert.equal(bigRes.models.length, 2000);
+  // Sorted alphabetically: 'm-0000'..'m-1999' occupy 2000 slots; test with 500 models including tail vendors
+  const tailModels = [];
+  for (let i = 0; i < 450; i += 1) {
+    tailModels.push({ id: `a-vendor/model-${String(i).padStart(3, '0')}` });
+  }
+  tailModels.push(
+    {
+      id: 'openai/gpt-5.4',
+      supported_parameters: ['max_completion_tokens', 'reasoning_effort'],
+      context_length: 256000,
+      mode: 'chat'
+    },
+    { id: 'qwen/qwen-3-coder', context_length: 131072, mode: 'chat' },
+    { id: 'x-ai/grok-4', mode: 'chat' },
+    { id: 'z-ai/glm-5', supported_parameters: ['max_tokens', 'temperature'], mode: 'chat' }
+  );
+  const tailRes = await testProvider('https://openrouter.ai/api/v1', 'sk-or-test', 'bearer', {
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ data: tailModels }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+  });
+  assert.equal(tailRes.ok, true);
+  assert.equal(tailRes.models.length, 454);
+  assert.ok(tailRes.models.includes('openai/gpt-5.4'));
+  assert.ok(tailRes.models.includes('qwen/qwen-3-coder'));
+  assert.ok(tailRes.models.includes('x-ai/grok-4'));
+  assert.ok(tailRes.models.includes('z-ai/glm-5'));
+  assert.deepEqual(tailRes.modelMeta['openai/gpt-5.4'], {
+    supported_parameters: ['max_completion_tokens', 'reasoning_effort'],
+    context_length: 256000,
+    mode: 'chat'
+  });
+  assert.deepEqual(tailRes.modelMeta['z-ai/glm-5'], {
+    supported_parameters: ['max_tokens', 'temperature'],
+    mode: 'chat'
+  });
+
+  // 2. Gemini OpenAI-compat strips leading 'models/' prefix
+  const gemRes = await testProvider(
+    'https://generativelanguage.googleapis.com/v1beta/openai',
+    'sk-gem-test',
+    'bearer',
+    {
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              { id: 'models/gemini-4-neon', input_token_limit: 1048576 },
+              { id: 'models/text-embedding-004', mode: 'embedding' },
+              { id: 'gemini-2.5-flash' }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+    }
+  );
+  assert.equal(gemRes.ok, true);
+  assert.deepEqual(gemRes.models, ['gemini-2.5-flash', 'gemini-4-neon', 'text-embedding-004']);
+  assert.equal(gemRes.modelMeta['gemini-4-neon'].context_length, 1048576);
+  assert.equal(gemRes.modelMeta['text-embedding-004'].mode, 'embedding');
+
+  // 3. saveProvider preserves up to 2000 availableModels (and caps > 2000)
+  const dir = makeTempDir('rjmm-mc-m3601-');
+  const db = openTestDb(dir);
+  const vault = makePlainAsyncVault(dir);
+  await vault.init();
+  const usage = new UsageTracker(db);
+  const ctrl = new MuseCodeController({
+    db,
+    vault,
+    usage,
+    settingsPath: path.join(dir, 'settings.json')
+  });
+  try {
+    await ctrl.init();
+    const list2100 = Array.from({ length: 2100 }, (_, i) => `model-${i}`);
+    const saved = await ctrl.saveProvider({
+      name: 'Large Catalog',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-5.4',
+      lastLatencyMs: 88,
+      availableModels: list2100,
+      modelMeta: {
+        'openai/gpt-5.4': {
+          supported_parameters: ['max_completion_tokens', 'reasoning_effort'],
+          context_length: 256000,
+          mode: 'chat'
+        }
+      }
+    });
+    assert.equal(saved.availableModels.length, 2000);
+    assert.equal(saved.availableModels[1999], 'model-1999');
+    assert.equal(saved.lastLatencyMs, 88);
+    assert.deepEqual(ctrl.proxy.getModelMeta(saved.id, 'openai/gpt-5.4'), {
+      supported_parameters: ['max_completion_tokens', 'reasoning_effort'],
+      context_length: 256000,
+      mode: 'chat'
+    });
+  } finally {
+    await ctrl.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ 10. M36-02 3-Layer sanitizeChatPayload (Unit)
+
+test('M36-02: sanitizeChatPayload applies L1 metadata, L2 provider/model heuristics, and forceProviderModel', () => {
+  // L1: metadata-driven strip & max_tokens -> max_completion_tokens remap
+  const l1Forward = sanitizeChatPayload(
+    {
+      model: 'custom/reasoning-x',
+      messages: [{ role: 'user', content: 'hi' }],
+      temperature: 0.7,
+      top_p: 0.9,
+      stop: ['END'],
+      seed: 42,
+      presence_penalty: 0.1,
+      frequency_penalty: 0.2,
+      reasoning: { effort: 'high' },
+      reasoning_effort: 'high',
+      verbosity: 'low',
+      max_tokens: 1024
+    },
+    {
+      baseUrl: 'https://openrouter.ai/api/v1',
+      supportedParameters: ['max_completion_tokens', 'reasoning_effort']
+    }
+  );
+  assert.equal(l1Forward.changed, true);
+  assert.equal(l1Forward.payload.max_tokens, undefined);
+  assert.equal(l1Forward.payload.max_completion_tokens, 1024);
+  assert.equal(l1Forward.payload.reasoning_effort, 'high');
+  assert.equal(l1Forward.payload.temperature, undefined);
+  assert.equal(l1Forward.payload.top_p, undefined);
+  assert.equal(l1Forward.payload.stop, undefined);
+  assert.equal(l1Forward.payload.seed, undefined);
+  assert.equal(l1Forward.payload.presence_penalty, undefined);
+  assert.equal(l1Forward.payload.frequency_penalty, undefined);
+  assert.equal(l1Forward.payload.reasoning, undefined);
+  assert.equal(l1Forward.payload.verbosity, undefined);
+
+  // L1: reverse remap max_completion_tokens -> max_tokens
+  const l1Reverse = sanitizeChatPayload(
+    { model: 'custom/chat', max_completion_tokens: 512, temperature: 0.5 },
+    {
+      baseUrl: 'https://openrouter.ai/api/v1',
+      supportedParameters: ['max_tokens', 'temperature']
+    }
+  );
+  assert.equal(l1Reverse.payload.max_completion_tokens, undefined);
+  assert.equal(l1Reverse.payload.max_tokens, 512);
+  assert.equal(l1Reverse.payload.temperature, 0.5);
+
+  // L2: OpenAI reasoning/frontier models (o1, o3, o4, gpt-5, gpt-6, with or without prefix)
+  for (const modelId of ['o1', 'o3-mini', 'openai/o3', 'o4-mini', 'gpt-5.4', 'openai/gpt-6']) {
+    const res = sanitizeChatPayload(
+      {
+        model: modelId,
+        max_tokens: 2048,
+        temperature: 0.6,
+        top_p: 0.9,
+        presence_penalty: 0.1,
+        frequency_penalty: 0.1,
+        stop: ['###']
+      },
+      { baseUrl: 'https://api.openai.com/v1', preset: 'openai' }
+    );
+    assert.equal(res.payload.max_tokens, undefined, `${modelId} should remap max_tokens`);
+    assert.equal(res.payload.max_completion_tokens, 2048, `${modelId} should set max_completion_tokens`);
+    assert.equal(res.payload.temperature, undefined);
+    assert.equal(res.payload.top_p, undefined);
+    assert.equal(res.payload.presence_penalty, undefined);
+    assert.equal(res.payload.frequency_penalty, undefined);
+    assert.equal(res.payload.stop, undefined);
+  }
+
+  // L2: Gemini OpenAI-compat remaps max_completion_tokens -> max_tokens and strips penalties + OpenRouter keys
+  const gemOut = sanitizeChatPayload(
+    {
+      model: 'gemini-4-neon',
+      max_completion_tokens: 4096,
+      presence_penalty: 0.5,
+      frequency_penalty: 0.5,
+      provider: { order: ['Google'] },
+      transforms: ['middle-out'],
+      route: 'fallback',
+      models: ['gemini-4-neon'],
+      temperature: 0.4
+    },
+    { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', preset: 'gemini' }
+  );
+  assert.equal(gemOut.payload.max_completion_tokens, undefined);
+  assert.equal(gemOut.payload.max_tokens, 4096);
+  assert.equal(gemOut.payload.temperature, 0.4);
+  assert.equal(gemOut.payload.presence_penalty, undefined);
+  assert.equal(gemOut.payload.frequency_penalty, undefined);
+  assert.equal(gemOut.payload.provider, undefined);
+  assert.equal(gemOut.payload.transforms, undefined);
+  assert.equal(gemOut.payload.route, undefined);
+  assert.equal(gemOut.payload.models, undefined);
+
+  // L2: Anthropic / Claude strips seed/penalties and deletes top_p when both temperature and top_p are set
+  const claudeBoth = sanitizeChatPayload(
+    {
+      model: 'anthropic/claude-sonnet-5.6',
+      temperature: 0.3,
+      top_p: 0.8,
+      seed: 123,
+      presence_penalty: 0.2,
+      frequency_penalty: 0.2,
+      transforms: ['middle-out']
+    },
+    { baseUrl: 'https://openrouter.ai/api/v1', preset: 'openrouter' }
+  );
+  assert.equal(claudeBoth.payload.temperature, 0.3);
+  assert.equal(claudeBoth.payload.top_p, undefined);
+  assert.equal(claudeBoth.payload.seed, undefined);
+  assert.equal(claudeBoth.payload.presence_penalty, undefined);
+  assert.equal(claudeBoth.payload.frequency_penalty, undefined);
+  // OpenRouter host keeps OpenRouter extension keys!
+  assert.deepEqual(claudeBoth.payload.transforms, ['middle-out']);
+
+  // Claude keeps top_p when temperature is NOT set
+  const claudeTopPOnly = sanitizeChatPayload(
+    { model: 'claude-sonnet-5.6', top_p: 0.85 },
+    { baseUrl: 'https://relay.example.com/v1', preset: 'custom' }
+  );
+  assert.equal(claudeTopPOnly.payload.top_p, 0.85);
+
+  // L2: Non-OpenRouter hosts strip OpenRouter extension keys (transforms, route, object provider)
+  const nonOr = sanitizeChatPayload(
+    {
+      model: 'deepseek-chat',
+      transforms: ['middle-out'],
+      route: 'fallback',
+      provider: { allow_fallbacks: false }
+    },
+    { baseUrl: 'https://api.deepseek.com/v1', preset: 'deepseek' }
+  );
+  assert.equal(nonOr.payload.transforms, undefined);
+  assert.equal(nonOr.payload.route, undefined);
+  assert.equal(nonOr.payload.provider, undefined);
+
+  // forceProviderModel rewrites incoming model
+  const forced = sanitizeChatPayload(
+    { model: 'client-requested-model', messages: [] },
+    { forceProviderModel: true, providerModel: 'active-provider-model' }
+  );
+  assert.equal(forced.payload.model, 'active-provider-model');
+  assert.equal(forced.resolvedModel, 'active-provider-model');
+  assert.equal(forced.changed, true);
+
+  // detectRejectedParams only matches params actually present in sentPayload
+  const detected = detectRejectedParams(
+    JSON.stringify({
+      error: {
+        message: "Unsupported parameter: 'max_tokens' is not supported. Use 'max_completion_tokens' instead."
+      }
+    }),
+    { model: 'x', max_tokens: 100 }
+  );
+  assert.deepEqual(detected, ['max_tokens']);
+});
+
+// ------------------------------------------------------------------ 11. M36-02 Live L1/L3 Retry, Learning Cache & forceProviderModel
+
+test('M36-02: live proxy runs L1 metadata cache, L3 400/422 reactive retry + learning cache, and forceProviderModel', async () => {
+  const dir = makeTempDir('rjmm-mc-m3602-');
+  const db = openTestDb(dir);
+  const vault = makePlainAsyncVault(dir);
+  await vault.init();
+  const usage = new UsageTracker(db);
+  const settingsPath = path.join(dir, 'settings.json');
+  const seenUpstream = [];
+
+  const ctrl = new MuseCodeController({
+    db,
+    vault,
+    usage,
+    settingsPath,
+    fetchImpl: async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/models')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'meta-strict-model',
+                supported_parameters: ['max_tokens']
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const bodyText = init?.body ? Buffer.from(init.body).toString('utf8') : '';
+      const bodyJson = bodyText ? JSON.parse(bodyText) : null;
+      seenUpstream.push(bodyJson);
+
+      // Simulate strict provider rejecting temperature (400), then max_tokens (422)
+      if (bodyJson?.model === 'quirky-model') {
+        if (bodyJson.temperature !== undefined) {
+          return new Response(
+            JSON.stringify({
+              error: { param: 'temperature', message: 'Unsupported parameter: temperature' }
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (bodyJson.max_tokens !== undefined) {
+          return new Response(
+            JSON.stringify({
+              detail: [{ loc: ['body', 'max_tokens'], msg: 'Use max_completion_tokens instead of max_tokens' }]
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+      }
+
+      return new Response(
+        JSON.stringify({
+          id: 'ok-1',
+          model: bodyJson?.model ?? 'default',
+          choices: [{ message: { role: 'assistant', content: 'sanitized ok' } }],
+          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+  });
+
+  try {
+    await ctrl.init();
+    const saved = await ctrl.saveProvider({
+      name: 'Sanitizer Test Relay',
+      preset: 'custom',
+      baseUrl: 'https://relay.example.test/v1',
+      model: 'forced-model-v1',
+      authMode: 'bearer',
+      apiKey: 'sk-relay-1234'
+    });
+    const st = await ctrl.updateProxyConfig({ enabled: true, port: 0, requireLocalAuth: false });
+    await ctrl.applyProvider(saved.id);
+    const port = st.proxy.port;
+
+    // 1. Fetch models via testProvider -> populates L1 modelMeta cache for meta-strict-model
+    const tRes = await ctrl.testProvider({ providerId: saved.id });
+    assert.equal(tRes.ok, true);
+    assert.deepEqual(tRes.modelMeta['meta-strict-model'].supported_parameters, ['max_tokens']);
+
+    const l1Res = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        model: 'meta-strict-model',
+        temperature: 0.8,
+        seed: 7,
+        max_completion_tokens: 333,
+        messages: [{ role: 'user', content: 'l1 check' }]
+      }
+    });
+    assert.equal(l1Res.status, 200);
+    assert.equal(seenUpstream.length, 1);
+    assert.equal(seenUpstream[0].temperature, undefined);
+    assert.equal(seenUpstream[0].seed, undefined);
+    assert.equal(seenUpstream[0].max_completion_tokens, undefined);
+    assert.equal(seenUpstream[0].max_tokens, 333);
+
+    // 2. L3 reactive 400 -> 422 -> 200 (2 retries) + learning cache
+    seenUpstream.length = 0;
+    const l3First = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        model: 'quirky-model',
+        temperature: 0.5,
+        max_tokens: 256,
+        messages: [{ role: 'user', content: 'l3 check' }]
+      }
+    });
+    assert.equal(l3First.status, 200);
+    assert.equal(seenUpstream.length, 3);
+    assert.equal(seenUpstream[0].temperature, 0.5);
+    assert.equal(seenUpstream[0].max_tokens, 256);
+    assert.equal(seenUpstream[1].temperature, undefined);
+    assert.equal(seenUpstream[1].max_tokens, 256);
+    assert.equal(seenUpstream[2].temperature, undefined);
+    assert.equal(seenUpstream[2].max_tokens, undefined);
+    assert.equal(seenUpstream[2].max_completion_tokens, 256);
+
+    // Second request to quirky-model uses learned cache on attempt 1 (only 1 upstream call!)
+    seenUpstream.length = 0;
+    const l3Second = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        model: 'quirky-model',
+        temperature: 0.9,
+        max_tokens: 512,
+        messages: [{ role: 'user', content: 'l3 cached' }]
+      }
+    });
+    assert.equal(l3Second.status, 200);
+    assert.equal(seenUpstream.length, 1);
+    assert.equal(seenUpstream[0].temperature, undefined);
+    assert.equal(seenUpstream[0].max_tokens, undefined);
+    assert.equal(seenUpstream[0].max_completion_tokens, 512);
+
+    // 3. forceProviderModel setting rewrites incoming model to provider.model
+    const stForce = await ctrl.updateProxyConfig({ forceProviderModel: true });
+    assert.equal(stForce.proxy.forceProviderModel, true);
+    const persisted = db
+      .prepare('SELECT value FROM settings WHERE key=?')
+      .get(MUSE_CODE_SETTING_KEYS.forceModel);
+    assert.equal(persisted.value, '1');
+
+    seenUpstream.length = 0;
+    const forcedRes = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        model: 'client-wanted-other-model',
+        messages: [{ role: 'user', content: 'force model check' }]
+      }
+    });
+    assert.equal(forcedRes.status, 200);
+    assert.equal(seenUpstream.length, 1);
+    assert.equal(seenUpstream[0].model, 'forced-model-v1');
+  } finally {
+    await ctrl.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ 12. C36-06 & C36-07
+
+test('C36-06: mid-SSE client disconnect (Ctrl+C) does NOT set persistent lastError', async () => {
+  const dir = makeTempDir('rjmm-mc-c3606-');
+  const db = openTestDb(dir);
+  const usage = new UsageTracker(db);
+
+  let abortedResolve = null;
+  const abortedPromise = new Promise((r) => {
+    abortedResolve = r;
+  });
+
+  const proxy = new MuseCodeProxyServer(usage, {
+    upstreamTimeoutMs: 5_000,
+    fetchImpl: async (_url, init) => {
+      init?.signal?.addEventListener('abort', () => abortedResolve?.());
+      let sent = false;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"id":"c3606","choices":[{"delta":{"content":"hello"}}]}\n\n'
+              )
+            );
+            return;
+          }
+          return new Promise(() => {});
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' }
+      });
+    }
+  });
+
+  try {
+    const port = await proxy.start(0);
+    proxy.setActiveProvider({
+      id: 'p-c3606',
+      name: 'ClientAbortTest',
+      preset: 'custom',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'gpt-5.4',
+      authMode: 'bearer',
+      hasApiKey: true,
+      maskedApiKey: '****1234',
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: 'sk-test-1234'
+    });
+
+    await new Promise((resolve) => {
+      const payload = Buffer.from(
+        JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'ctrl-c' }] }),
+        'utf8'
+      );
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: {
+            Host: `127.0.0.1:${port}`,
+            'Content-Type': 'application/json',
+            'Content-Length': String(payload.length)
+          }
+        },
+        (res) => {
+          res.once('data', () => {
+            req.destroy();
+            resolve();
+          });
+        }
+      );
+      req.on('error', () => undefined);
+      req.write(payload);
+      req.end();
+    });
+
+    await Promise.race([
+      abortedPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Upstream did not abort')), 1000))
+    ]);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(proxy.status().lastError, null);
+  } finally {
+    await proxy.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C36-07: failed settings.json write in applyProvider does NOT advance activeProviderId', async () => {
+  const dir = makeTempDir('rjmm-mc-c3607-');
+  const db = openTestDb(dir);
+  const vault = makePlainAsyncVault(dir);
+  await vault.init();
+  const usage = new UsageTracker(db);
+  // Point settingsPath to an existing directory so writing settings.json throws EISDIR / EPERM.
+  const badSettingsPath = path.join(dir, 'settings-is-a-directory');
+  fs.mkdirSync(badSettingsPath, { recursive: true });
+
+  const ctrl = new MuseCodeController({
+    db,
+    vault,
+    usage,
+    settingsPath: badSettingsPath
+  });
+
+  try {
+    await ctrl.init();
+    const p1 = await ctrl.saveProvider({
+      name: 'First Provider',
+      preset: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-5.4',
+      apiKey: 'sk-first-1234'
+    });
+
+    await assert.rejects(() => ctrl.applyProvider(p1.id));
+
+    const savedRow = db
+      .prepare('SELECT value FROM settings WHERE key=?')
+      .get(MUSE_CODE_SETTING_KEYS.activeProviderId);
+    assert.equal(savedRow?.value ?? '', '');
+    assert.equal(ctrl.proxy.status().activeProviderId, null);
   } finally {
     await ctrl.stop();
     db.close();

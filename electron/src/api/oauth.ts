@@ -1042,7 +1042,7 @@ export class OAuthService {
         fail(
           400,
           'invalid_client_metadata',
-          `Maximum of ${OAUTH_CLIENT_MAX} connected OAuth clients reached. Revoke an unused client in Settings.`
+          `Maximum of ${OAUTH_CLIENT_MAX} connected OAuth clients reached. Revoke an unused client in Connect.`
         );
       }
       this.d.store.deleteClient(stale.id);
@@ -1690,7 +1690,7 @@ ${error ? `<div class="warn">${escHtml(error)}</div>` : ''}
     <button class="no" name="decision" value="deny" formnovalidate>Deny</button>
   </div>
 </form>
-<p class="hint" style="margin-top:14px">You can revoke this client at any time from RJ Musmul Settings.</p>`;
+<p class="hint" style="margin-top:14px">You can revoke this client at any time from RJ Musmul Connect.</p>`;
 
   return renderHtmlPage(title, body);
 }

@@ -12,7 +12,16 @@ export type MuseCodePresetKind =
   | 'openai'
   | 'claude'
   | 'deepseek'
+  | 'ollama'
   | 'custom';
+
+export const MUSE_CODE_MAX_MODELS = 2000;
+
+export interface MuseCodeModelMeta {
+  supported_parameters?: string[];
+  context_length?: number;
+  mode?: string;
+}
 
 export type MuseCodeAuthMode = 'bearer' | 'none';
 
@@ -52,6 +61,7 @@ export interface MuseCodeProxyStatus {
   baseUrl: string;
   requireLocalAuth: boolean;
   hasLocalToken: boolean;
+  forceProviderModel: boolean;
   activeProviderId: string | null;
   activeProviderName: string | null;
   activeModel: string | null;
@@ -79,6 +89,7 @@ export interface MuseCodeTestResult {
   latencyMs: number;
   statusCode: number | null;
   models: string[];
+  modelMeta?: Record<string, MuseCodeModelMeta>;
   message: string;
 }
 
@@ -103,7 +114,7 @@ export const MUSE_CODE_PRESETS: readonly MuseCodePreset[] = [
     defaultName: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',
     authMode: 'bearer',
-    defaultModel: 'google/gemini-2.5-pro',
+    defaultModel: 'anthropic/claude-sonnet-5.6',
     hint: 'One key for Gemini, GPT, Claude, and DeepSeek.'
   },
   {
@@ -112,7 +123,7 @@ export const MUSE_CODE_PRESETS: readonly MuseCodePreset[] = [
     defaultName: 'Google Gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
     authMode: 'bearer',
-    defaultModel: 'gemini-2.5-pro',
+    defaultModel: 'gemini-4-neon',
     hint: 'Direct Google AI Studio OpenAI-compatible endpoint.'
   },
   {
@@ -121,7 +132,7 @@ export const MUSE_CODE_PRESETS: readonly MuseCodePreset[] = [
     defaultName: 'OpenAI',
     baseUrl: 'https://api.openai.com/v1',
     authMode: 'bearer',
-    defaultModel: 'gpt-4.1',
+    defaultModel: 'gpt-5.4',
     hint: 'Direct OpenAI API endpoint.'
   },
   {
@@ -130,7 +141,7 @@ export const MUSE_CODE_PRESETS: readonly MuseCodePreset[] = [
     defaultName: 'Claude (OpenRouter)',
     baseUrl: 'https://openrouter.ai/api/v1',
     authMode: 'bearer',
-    defaultModel: 'anthropic/claude-sonnet-4',
+    defaultModel: 'anthropic/claude-sonnet-5.6',
     hint: 'Muse Code requires OpenAI-compatible endpoints: use OpenRouter, local Magpie, or a compatible relay (direct api.anthropic.com is unsupported).'
   },
   {
@@ -141,6 +152,15 @@ export const MUSE_CODE_PRESETS: readonly MuseCodePreset[] = [
     authMode: 'bearer',
     defaultModel: 'deepseek-chat',
     hint: 'Direct DeepSeek API endpoint.'
+  },
+  {
+    preset: 'ollama',
+    label: 'Ollama (Local)',
+    defaultName: 'Ollama Local',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    authMode: 'none',
+    defaultModel: '',
+    hint: 'Local Ollama OpenAI-compatible server (auth: none).'
   },
   {
     preset: 'custom',
@@ -535,6 +555,8 @@ export async function testProvider(
     }
 
     const modelSet = new Set<string>();
+    const rawMetaMap = new Map<string, MuseCodeModelMeta>();
+    const isGeminiCompat = cleanBase.toLowerCase().includes('generativelanguage.googleapis.com');
     try {
       const parsed = JSON.parse(body) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -542,9 +564,47 @@ export async function testProvider(
         if (Array.isArray(data)) {
           for (const item of data) {
             if (item && typeof item === 'object' && !Array.isArray(item)) {
-              const id = (item as { id?: unknown }).id;
-              if (typeof id === 'string' && id.trim()) {
-                modelSet.add(id.trim());
+              const rec = item as Record<string, unknown>;
+              const rawId = rec.id;
+              if (typeof rawId === 'string' && rawId.trim()) {
+                let modelId = rawId.trim();
+                if (
+                  modelId.startsWith('models/') &&
+                  (isGeminiCompat || /^models\/gemini/i.test(modelId))
+                ) {
+                  modelId = modelId.slice('models/'.length).trim();
+                }
+                if (!modelId) continue;
+                modelSet.add(modelId);
+
+                const meta: MuseCodeModelMeta = {};
+                if (Array.isArray(rec.supported_parameters)) {
+                  const params = [
+                    ...new Set(
+                      rec.supported_parameters
+                        .filter((p): p is string => typeof p === 'string')
+                        .map((p) => p.trim().toLowerCase())
+                        .filter(Boolean)
+                    )
+                  ];
+                  if (params.length > 0) {
+                    meta.supported_parameters = params;
+                  }
+                }
+                const rawCtx = rec.context_length ?? rec.input_token_limit;
+                if (typeof rawCtx === 'number' && Number.isFinite(rawCtx) && rawCtx > 0) {
+                  meta.context_length = Math.trunc(rawCtx);
+                }
+                if (typeof rec.mode === 'string' && rec.mode.trim()) {
+                  meta.mode = rec.mode.trim().toLowerCase();
+                }
+                if (
+                  meta.supported_parameters !== undefined ||
+                  meta.context_length !== undefined ||
+                  meta.mode !== undefined
+                ) {
+                  rawMetaMap.set(modelId, meta);
+                }
               }
             }
           }
@@ -554,7 +614,23 @@ export async function testProvider(
       // Non-JSON or non-standard response still counts as reachable HTTP 2xx.
     }
 
-    const models = [...modelSet].sort().slice(0, 200);
+    const models = [...modelSet].sort().slice(0, MUSE_CODE_MAX_MODELS);
+    let modelMeta: Record<string, MuseCodeModelMeta> | undefined;
+    if (rawMetaMap.size > 0) {
+      const filtered: Record<string, MuseCodeModelMeta> = {};
+      let count = 0;
+      for (const m of models) {
+        const entry = rawMetaMap.get(m);
+        if (entry) {
+          filtered[m] = entry;
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        modelMeta = filtered;
+      }
+    }
+
     const message =
       models.length === 0
         ? `Connected (${latencyMs}ms), no model list returned.`
@@ -565,6 +641,7 @@ export async function testProvider(
       latencyMs,
       statusCode,
       models,
+      ...(modelMeta ? { modelMeta } : {}),
       message
     };
   } catch (err) {

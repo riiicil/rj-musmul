@@ -7,6 +7,7 @@ import type net from 'node:net';
 import type { SqliteDatabase } from '../storage/db';
 import type { AsyncVault } from '../storage/vault';
 import {
+  MUSE_CODE_MAX_MODELS,
   MUSE_CODE_PRESETS,
   applyProviderAt,
   isMuseCodeAuthMode,
@@ -19,6 +20,7 @@ import {
   testProvider as runTestProvider,
   validateHttpBaseUrl,
   type MuseCodeAuthMode,
+  type MuseCodeModelMeta,
   type MuseCodePreset,
   type MuseCodePresetKind,
   type MuseCodeProviderRecord,
@@ -42,6 +44,7 @@ export const MUSE_CODE_SETTING_KEYS = {
   proxyEnabled: 'muse_code_proxy_enabled',
   proxyPort: 'muse_code_proxy_port',
   proxyAuthEnabled: 'muse_code_proxy_auth_enabled',
+  forceModel: 'muse_code_force_model',
   activeProviderId: 'muse_code_active_provider_id'
 } as const;
 
@@ -88,6 +91,7 @@ export interface MuseCodeProviderInput {
   clearApiKey?: boolean;
   lastLatencyMs?: number | null;
   availableModels?: string[];
+  modelMeta?: Record<string, MuseCodeModelMeta>;
 }
 
 export interface MuseCodeTestInput {
@@ -103,6 +107,7 @@ export interface MuseCodeProxyConfigPatch {
   port?: number;
   requireLocalAuth?: boolean;
   rotateToken?: boolean;
+  forceProviderModel?: boolean;
 }
 
 export interface MuseCodeControllerOptions {
@@ -425,6 +430,331 @@ class PayloadTooLargeError extends Error {
   }
 }
 
+class ClientDisconnectError extends Error {
+  constructor() {
+    super('Client disconnected.');
+    this.name = 'ClientDisconnectError';
+  }
+}
+
+function isClientDisconnect(
+  res: http.ServerResponse,
+  ac: AbortController,
+  err?: unknown
+): boolean {
+  if (ac.signal.reason instanceof ClientDisconnectError || err instanceof ClientDisconnectError) {
+    return true;
+  }
+  const reason = ac.signal.reason;
+  if (reason instanceof Error && reason.message.startsWith('Upstream timed out')) {
+    return false;
+  }
+  return res.destroyed || (res.closed && !res.writableEnded);
+}
+
+// ------------------------------------------------------------------ 3-Layer Payload Sanitizer
+
+const L1_OPTIONAL_PARAMS = [
+  'temperature',
+  'top_p',
+  'stop',
+  'seed',
+  'presence_penalty',
+  'frequency_penalty',
+  'reasoning',
+  'reasoning_effort',
+  'verbosity'
+] as const;
+
+const REACTIVE_DETECTABLE_PARAMS = [
+  'stream_options',
+  'temperature',
+  'top_p',
+  'max_tokens',
+  'max_completion_tokens',
+  'seed',
+  'stop',
+  'presence_penalty',
+  'frequency_penalty',
+  'reasoning_effort',
+  'reasoning',
+  'verbosity'
+] as const;
+
+const OPENAI_REASONING_RE = /^(?:o1|o3|o4|gpt-5|gpt-6)(?:$|[.\-_:])/;
+
+export interface SanitizeChatPayloadContext {
+  providerId?: string;
+  preset?: MuseCodePresetKind | string;
+  baseUrl?: string;
+  model?: string;
+  supportedParameters?: readonly string[] | null;
+  learnedUnsupported?: ReadonlySet<string> | readonly string[] | null;
+  forceProviderModel?: boolean;
+  providerModel?: string;
+}
+
+export interface SanitizeChatPayloadResult {
+  payload: Record<string, unknown>;
+  resolvedModel: string;
+  stripped: string[];
+  remapped: Array<{ from: string; to: string }>;
+  changed: boolean;
+}
+
+export function sanitizeChatPayload(
+  payload: Record<string, unknown>,
+  ctx: SanitizeChatPayloadContext = {}
+): SanitizeChatPayloadResult {
+  const out: Record<string, unknown> = { ...payload };
+  const stripped: string[] = [];
+  const remapped: Array<{ from: string; to: string }> = [];
+  let changed = false;
+
+  const stripKey = (key: string): void => {
+    if (Object.prototype.hasOwnProperty.call(out, key) && out[key] !== undefined) {
+      delete out[key];
+      stripped.push(key);
+      changed = true;
+    }
+  };
+
+  const remapKey = (from: string, to: string): void => {
+    if (!Object.prototype.hasOwnProperty.call(out, from) || out[from] === undefined) {
+      return;
+    }
+    if (out[to] === undefined) {
+      out[to] = out[from];
+      remapped.push({ from, to });
+    } else {
+      stripped.push(from);
+    }
+    delete out[from];
+    changed = true;
+  };
+
+  // Model resolution & optional forceProviderModel rewrite.
+  const providerModel = String(ctx.providerModel ?? '').trim();
+  const reqModel = typeof out.model === 'string' ? out.model.trim() : '';
+  let resolvedModel = '';
+  if (ctx.forceProviderModel === true && providerModel) {
+    if (out.model !== providerModel) {
+      out.model = providerModel;
+      changed = true;
+    }
+    resolvedModel = providerModel;
+  } else if (reqModel) {
+    resolvedModel = reqModel;
+  } else if (providerModel) {
+    out.model = providerModel;
+    changed = true;
+    resolvedModel = providerModel;
+  } else {
+    resolvedModel = String(ctx.model ?? '').trim();
+  }
+
+  const effectiveModel = (resolvedModel || String(ctx.model ?? '').trim()).toLowerCase();
+
+  // Layer 1: Metadata-driven sanitization via cached supported_parameters.
+  const hasL1 = Array.isArray(ctx.supportedParameters) && ctx.supportedParameters.length > 0;
+  let supportsMaxTokens = false;
+  let supportsMaxCompletion = false;
+  if (hasL1) {
+    const supported = new Set(
+      ctx.supportedParameters!
+        .map((p) => String(p).trim().toLowerCase())
+        .filter(Boolean)
+    );
+    supportsMaxTokens = supported.has('max_tokens');
+    supportsMaxCompletion = supported.has('max_completion_tokens');
+
+    for (const param of L1_OPTIONAL_PARAMS) {
+      if (!supported.has(param)) {
+        stripKey(param);
+      }
+    }
+
+    if (out.max_tokens !== undefined && !supportsMaxTokens && supportsMaxCompletion) {
+      remapKey('max_tokens', 'max_completion_tokens');
+    } else if (out.max_completion_tokens !== undefined && !supportsMaxCompletion && supportsMaxTokens) {
+      remapKey('max_completion_tokens', 'max_tokens');
+    }
+  }
+
+  // Layer 2: Provider and model-family heuristics.
+  let host = '';
+  if (ctx.baseUrl) {
+    try {
+      host = new URL(normalizeBaseUrl(ctx.baseUrl)).hostname.toLowerCase();
+    } catch {
+      host = ctx.baseUrl.toLowerCase();
+    }
+  }
+  const preset = String(ctx.preset ?? '').toLowerCase();
+  const isOpenRouter =
+    preset === 'openrouter' || host === 'openrouter.ai' || host.endsWith('.openrouter.ai');
+  const isGemini =
+    preset === 'gemini' ||
+    host === 'generativelanguage.googleapis.com' ||
+    host.endsWith('.googleapis.com');
+
+  const slashIdx = effectiveModel.lastIndexOf('/');
+  const baseModel = slashIdx >= 0 ? effectiveModel.slice(slashIdx + 1) : effectiveModel;
+  const isOpenAiReasoning = OPENAI_REASONING_RE.test(baseModel);
+  const isAnthropic = effectiveModel.includes('claude');
+
+  if (isOpenAiReasoning) {
+    if (!hasL1 || !supportsMaxTokens || supportsMaxCompletion) {
+      remapKey('max_tokens', 'max_completion_tokens');
+    }
+    stripKey('temperature');
+    stripKey('top_p');
+    stripKey('presence_penalty');
+    stripKey('frequency_penalty');
+    stripKey('stop');
+  }
+
+  if (isGemini) {
+    if (!hasL1 || !supportsMaxCompletion || supportsMaxTokens) {
+      remapKey('max_completion_tokens', 'max_tokens');
+    }
+    stripKey('presence_penalty');
+    stripKey('frequency_penalty');
+    stripKey('provider');
+    stripKey('transforms');
+    stripKey('route');
+    stripKey('models');
+  }
+
+  if (isAnthropic) {
+    stripKey('seed');
+    stripKey('presence_penalty');
+    stripKey('frequency_penalty');
+    if (out.temperature !== undefined && out.top_p !== undefined) {
+      stripKey('top_p');
+    }
+  }
+
+  if (!isOpenRouter) {
+    stripKey('transforms');
+    stripKey('route');
+    if (out.provider !== null && typeof out.provider === 'object') {
+      stripKey('provider');
+    }
+  }
+
+  // Layer 3 learned unsupported parameters from previous 400/422 responses.
+  if (ctx.learnedUnsupported) {
+    const learnedSet = new Set<string>();
+    for (const p of ctx.learnedUnsupported) {
+      const clean = String(p).trim().toLowerCase();
+      if (clean) learnedSet.add(clean);
+    }
+    for (const key of learnedSet) {
+      if (key === 'max_tokens') {
+        if (out.max_tokens !== undefined) {
+          if (!learnedSet.has('max_completion_tokens')) {
+            remapKey('max_tokens', 'max_completion_tokens');
+          } else {
+            stripKey('max_tokens');
+          }
+        }
+      } else if (key === 'max_completion_tokens') {
+        if (out.max_completion_tokens !== undefined) {
+          if (!learnedSet.has('max_tokens')) {
+            remapKey('max_completion_tokens', 'max_tokens');
+          } else {
+            stripKey('max_completion_tokens');
+          }
+        }
+      } else {
+        stripKey(key);
+      }
+    }
+  }
+
+  return {
+    payload: out,
+    resolvedModel,
+    stripped,
+    remapped,
+    changed
+  };
+}
+
+export function detectRejectedParams(
+  errorText: string,
+  sentPayload: Record<string, unknown>
+): string[] {
+  const found = new Set<string>();
+  const detectableSet = new Set<string>(REACTIVE_DETECTABLE_PARAMS);
+
+  // 1. Check structured JSON error fields (e.g., error.param, detail[].loc).
+  try {
+    const parsed = JSON.parse(errorText) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const errObj =
+        obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
+          ? (obj.error as Record<string, unknown>)
+          : null;
+      if (errObj && typeof errObj.param === 'string') {
+        const p = errObj.param.trim().toLowerCase();
+        if (detectableSet.has(p) && sentPayload[p] !== undefined) {
+          found.add(p);
+        }
+      }
+      if (Array.isArray(obj.detail)) {
+        for (const item of obj.detail) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            const loc = (item as { loc?: unknown }).loc;
+            if (Array.isArray(loc)) {
+              for (const seg of loc) {
+                if (typeof seg === 'string') {
+                  const p = seg.trim().toLowerCase();
+                  if (detectableSet.has(p) && sentPayload[p] !== undefined) {
+                    found.add(p);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-JSON error body: fall through to regex inspection.
+  }
+
+  // 2. Inspect error text for known parameter names present in sentPayload.
+  const lower = errorText.toLowerCase();
+  for (const param of REACTIVE_DETECTABLE_PARAMS) {
+    if (sentPayload[param] === undefined || found.has(param)) {
+      continue;
+    }
+    if (param === 'stop') {
+      const quotedStop = /['"`]stop['"`]/.test(lower);
+      const paramStop =
+        /(?:parameter|param|field|argument|key|property|unsupported|unknown|unexpected|invalid|disallowed|forbidden|extra)[^.\n]{0,40}(?:^|[^a-z0-9_])stop(?:$|[^a-z0-9_])/.test(
+          lower
+        ) ||
+        /(?:^|[^a-z0-9_])stop(?:$|[^a-z0-9_])[^.\n]{0,40}(?:unsupported|not supported|not allowed|unknown|unexpected|invalid|forbidden|unrecognized|extra)/.test(
+          lower
+        );
+      if (quotedStop || paramStop) {
+        found.add('stop');
+      }
+      continue;
+    }
+    const re = new RegExp(`(?:^|[^a-z0-9_])${param}(?:$|[^a-z0-9_])`);
+    if (re.test(lower)) {
+      found.add(param);
+    }
+  }
+
+  return [...found];
+}
+
 async function readBoundedRequestBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
   const clHeader = req.headers['content-length'];
   if (clHeader !== undefined) {
@@ -542,6 +872,8 @@ async function readBoundedResponseBuffer(
 // ------------------------------------------------------------------ MuseCodeProxyServer
 
 export class MuseCodeProxyServer {
+  private static readonly MAX_LEARNED_CACHE_KEYS = 500;
+  private static readonly MAX_MODEL_META_CACHE_KEYS = 4000;
   private server: http.Server | null = null;
   private readonly sockets = new Set<net.Socket>();
   private enabled = false;
@@ -549,8 +881,11 @@ export class MuseCodeProxyServer {
   private port = MUSE_CODE_PROXY_DEFAULT_PORT;
   private activeProvider: MuseCodeProviderSecret | null = null;
   private localBearerToken: string | null = null;
+  private forceProviderModel = false;
   private requestsHandled = 0;
   private lastError: string | null = null;
+  private readonly modelMetaCache = new Map<string, MuseCodeModelMeta>();
+  private readonly learnedUnsupported = new Map<string, Set<string>>();
   private readonly fetchImpl: typeof fetch;
   private readonly upstreamTimeoutMs: number;
   private readonly onChange?: () => void;
@@ -564,6 +899,84 @@ export class MuseCodeProxyServer {
     this.upstreamTimeoutMs = opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
   }
 
+  private cacheKey(providerId: string, model: string): string {
+    return `${providerId}:${model.trim().toLowerCase()}`;
+  }
+
+  setProviderModelMeta(
+    providerId: string,
+    modelMeta: Record<string, MuseCodeModelMeta> | undefined
+  ): void {
+    const prefix = `${providerId}:`;
+    for (const k of [...this.modelMetaCache.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.modelMetaCache.delete(k);
+      }
+    }
+    if (!modelMeta) return;
+    for (const [model, meta] of Object.entries(modelMeta)) {
+      const key = this.cacheKey(providerId, model);
+      if (
+        !this.modelMetaCache.has(key) &&
+        this.modelMetaCache.size >= MuseCodeProxyServer.MAX_MODEL_META_CACHE_KEYS
+      ) {
+        const oldest = this.modelMetaCache.keys().next().value;
+        if (oldest !== undefined) {
+          this.modelMetaCache.delete(oldest);
+        }
+      }
+      this.modelMetaCache.set(key, meta);
+    }
+  }
+
+  getModelMeta(providerId: string, model: string): MuseCodeModelMeta | undefined {
+    if (!providerId || !model.trim()) return undefined;
+    return this.modelMetaCache.get(this.cacheKey(providerId, model));
+  }
+
+  getLearnedUnsupported(providerId: string, model: string): ReadonlySet<string> | undefined {
+    if (!providerId || !model.trim()) return undefined;
+    return this.learnedUnsupported.get(this.cacheKey(providerId, model));
+  }
+
+  private recordLearnedUnsupported(
+    providerId: string,
+    model: string,
+    params: readonly string[]
+  ): void {
+    if (!providerId || !model.trim() || params.length === 0) return;
+    const key = this.cacheKey(providerId, model);
+    let set = this.learnedUnsupported.get(key);
+    if (!set) {
+      if (this.learnedUnsupported.size >= MuseCodeProxyServer.MAX_LEARNED_CACHE_KEYS) {
+        const oldest = this.learnedUnsupported.keys().next().value;
+        if (oldest !== undefined) {
+          this.learnedUnsupported.delete(oldest);
+        }
+      }
+      set = new Set<string>();
+      this.learnedUnsupported.set(key, set);
+    }
+    for (const p of params) {
+      const clean = p.trim().toLowerCase();
+      if (clean) set.add(clean);
+    }
+  }
+
+  clearProviderCaches(providerId: string): void {
+    const prefix = `${providerId}:`;
+    for (const k of [...this.modelMetaCache.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.modelMetaCache.delete(k);
+      }
+    }
+    for (const k of [...this.learnedUnsupported.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.learnedUnsupported.delete(k);
+      }
+    }
+  }
+
   setActiveProvider(provider: MuseCodeProviderSecret | null): void {
     this.activeProvider = provider ? { ...provider } : null;
     this.onChange?.();
@@ -575,6 +988,11 @@ export class MuseCodeProxyServer {
     this.onChange?.();
   }
 
+  setForceProviderModel(force: boolean): void {
+    this.forceProviderModel = Boolean(force);
+    this.onChange?.();
+  }
+
   status(): MuseCodeProxyStatus {
     return {
       enabled: this.enabled,
@@ -583,6 +1001,7 @@ export class MuseCodeProxyServer {
       baseUrl: `http://127.0.0.1:${this.port}/v1`,
       requireLocalAuth: this.localBearerToken !== null,
       hasLocalToken: this.localBearerToken !== null,
+      forceProviderModel: this.forceProviderModel,
       activeProviderId: this.activeProvider?.id ?? null,
       activeProviderName: this.activeProvider?.name ?? null,
       activeModel: this.activeProvider?.model.trim() || null,
@@ -769,8 +1188,7 @@ export class MuseCodeProxyServer {
 
       let requestedModel = provider.model.trim();
       let isStream = false;
-      let injectedStreamOptions = false;
-      let bodyWithoutStreamOptions = originalBody;
+      let workingPayload: Record<string, unknown> | null = null;
       let bodyToSend = originalBody;
       let estInputText = '';
 
@@ -779,28 +1197,43 @@ export class MuseCodeProxyServer {
           const parsed = JSON.parse(originalBody.toString('utf8')) as unknown;
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             const json = parsed as Record<string, unknown>;
-            let modified = false;
-            if (typeof json.model === 'string' && json.model.trim()) {
-              requestedModel = json.model.trim();
-            } else if (provider.model.trim()) {
-              json.model = provider.model.trim();
-              requestedModel = provider.model.trim();
-              modified = true;
-            }
-            if (modified) {
-              bodyWithoutStreamOptions = Buffer.from(JSON.stringify(json), 'utf8');
-              bodyToSend = bodyWithoutStreamOptions;
-            }
-            isStream = json.stream === true;
-            estInputText = extractEstimatedInputText(json);
+            const initialModel =
+              this.forceProviderModel && provider.model.trim()
+                ? provider.model.trim()
+                : typeof json.model === 'string' && json.model.trim()
+                  ? json.model.trim()
+                  : provider.model.trim();
+            const cachedMeta = this.getModelMeta(provider.id, initialModel);
+            const learned = this.getLearnedUnsupported(provider.id, initialModel);
+
+            const sanitized = sanitizeChatPayload(json, {
+              providerId: provider.id,
+              preset: provider.preset,
+              baseUrl: provider.baseUrl,
+              model: initialModel,
+              supportedParameters: cachedMeta?.supported_parameters,
+              learnedUnsupported: learned,
+              forceProviderModel: this.forceProviderModel,
+              providerModel: provider.model
+            });
+
+            workingPayload = sanitized.payload;
+            requestedModel = sanitized.resolvedModel || initialModel;
+            isStream = workingPayload.stream === true;
+            estInputText = extractEstimatedInputText(workingPayload);
+
+            let bodyModified = sanitized.changed;
             if (
               isStream &&
               pathname.includes('/chat/completions') &&
-              json.stream_options === undefined
+              workingPayload.stream_options === undefined &&
+              !learned?.has('stream_options')
             ) {
-              json.stream_options = { include_usage: true };
-              injectedStreamOptions = true;
-              bodyToSend = Buffer.from(JSON.stringify(json), 'utf8');
+              workingPayload.stream_options = { include_usage: true };
+              bodyModified = true;
+            }
+            if (bodyModified) {
+              bodyToSend = Buffer.from(JSON.stringify(workingPayload), 'utf8');
             }
           }
         } catch {
@@ -853,12 +1286,12 @@ export class MuseCodeProxyServer {
       };
       const onClientClose = (): void => {
         if (!res.writableEnded) {
-          ac.abort(new Error('Client disconnected.'));
+          ac.abort(new ClientDisconnectError());
         }
       };
       res.once('close', onClientClose);
       if (res.destroyed || (res.closed && !res.writableEnded)) {
-        ac.abort(new Error('Client disconnected.'));
+        ac.abort(new ClientDisconnectError());
       }
 
       try {
@@ -875,22 +1308,36 @@ export class MuseCodeProxyServer {
           return await this.fetchImpl(targetUrl, init);
         };
 
-        let upstreamResp: Response;
-        try {
-          upstreamResp = await sendUpstream(bodyToSend);
-        } catch (err) {
-          if (ac.signal.aborted && (res.destroyed || res.closed)) {
+        // 8. Dispatch upstream with Layer 3 reactive 400/422 auto-sanitize retry (max 2 retries).
+        const MAX_SANITIZE_RETRIES = 2;
+        let currentPayload = workingPayload;
+        let currentBody = bodyToSend;
+        let upstreamResp!: Response;
+
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            upstreamResp = await sendUpstream(currentBody);
+          } catch (err) {
+            if (isClientDisconnect(res, ac, err)) {
+              return;
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            this.lastError =
+              attempt === 0 ? `Upstream request failed: ${msg}` : `Upstream retry failed: ${msg}`;
+            this.onChange?.();
+            sendJsonError(res, 502, this.lastError);
             return;
           }
-          const msg = err instanceof Error ? err.message : String(err);
-          this.lastError = `Upstream request failed: ${msg}`;
-          this.onChange?.();
-          sendJsonError(res, 502, this.lastError);
-          return;
-        }
 
-        // 8. Automatic single retry if upstream rejects injected stream_options with 400.
-        if (upstreamResp.status === 400 && injectedStreamOptions) {
+          if (
+            !isChatOrComp ||
+            currentPayload === null ||
+            attempt >= MAX_SANITIZE_RETRIES ||
+            (upstreamResp.status !== 400 && upstreamResp.status !== 422)
+          ) {
+            break;
+          }
+
           let errBuf: Buffer;
           try {
             armUpstreamTimer();
@@ -901,7 +1348,7 @@ export class MuseCodeProxyServer {
             );
             errBuf = readRes.buffer;
           } catch (err) {
-            if (ac.signal.aborted && (res.destroyed || res.closed)) {
+            if (isClientDisconnect(res, ac, err)) {
               return;
             }
             const msg = err instanceof Error ? err.message : String(err);
@@ -912,27 +1359,12 @@ export class MuseCodeProxyServer {
           }
 
           const errText = errBuf.toString('utf8');
-          if (errText.toLowerCase().includes('stream_options')) {
-            if (ac.signal.aborted) {
-              return;
-            }
-            try {
-              upstreamResp = await sendUpstream(bodyWithoutStreamOptions);
-            } catch (err) {
-              if (ac.signal.aborted && (res.destroyed || res.closed)) {
-                return;
-              }
-              const msg = err instanceof Error ? err.message : String(err);
-              this.lastError = `Upstream retry failed: ${msg}`;
-              this.onChange?.();
-              sendJsonError(res, 502, this.lastError);
-              return;
-            }
-          } else {
-            const ct400 = upstreamResp.headers.get('content-type') || 'application/json';
+          const rejected = detectRejectedParams(errText, currentPayload);
+          if (rejected.length === 0) {
+            const ctErr = upstreamResp.headers.get('content-type') || 'application/json';
             if (!res.destroyed && !res.writableEnded) {
-              res.writeHead(400, {
-                'Content-Type': ct400,
+              res.writeHead(upstreamResp.status, {
+                'Content-Type': ctErr,
                 'Content-Length': String(errBuf.length),
                 Connection: 'close'
               });
@@ -940,6 +1372,38 @@ export class MuseCodeProxyServer {
             }
             return;
           }
+
+          this.recordLearnedUnsupported(provider.id, requestedModel, rejected);
+          const resanitized = sanitizeChatPayload(currentPayload, {
+            providerId: provider.id,
+            preset: provider.preset,
+            baseUrl: provider.baseUrl,
+            model: requestedModel,
+            supportedParameters: this.getModelMeta(provider.id, requestedModel)?.supported_parameters,
+            learnedUnsupported: this.getLearnedUnsupported(provider.id, requestedModel),
+            forceProviderModel: this.forceProviderModel,
+            providerModel: provider.model
+          });
+
+          if (!resanitized.changed) {
+            const ctErr = upstreamResp.headers.get('content-type') || 'application/json';
+            if (!res.destroyed && !res.writableEnded) {
+              res.writeHead(upstreamResp.status, {
+                'Content-Type': ctErr,
+                'Content-Length': String(errBuf.length),
+                Connection: 'close'
+              });
+              res.end(errBuf);
+            }
+            return;
+          }
+
+          if (ac.signal.aborted) {
+            return;
+          }
+
+          currentPayload = resanitized.payload;
+          currentBody = Buffer.from(JSON.stringify(currentPayload), 'utf8');
         }
 
         const statusCode = upstreamResp.status;
@@ -1091,7 +1555,7 @@ export class MuseCodeProxyServer {
       };
       const onSseResClose = (): void => {
         if (!res.writableEnded) {
-          ac.abort(new Error('Client disconnected.'));
+          ac.abort(new ClientDisconnectError());
           cancelReader();
         }
       };
@@ -1102,7 +1566,7 @@ export class MuseCodeProxyServer {
       try {
         if (ac.signal.aborted || res.destroyed || (res.closed && !res.writableEnded)) {
           if (!ac.signal.aborted) {
-            ac.abort(new Error('Client disconnected.'));
+            ac.abort(new ClientDisconnectError());
           }
           cancelReader();
           throw ac.signal.reason instanceof Error
@@ -1115,7 +1579,7 @@ export class MuseCodeProxyServer {
           const { done, value } = await reader.read();
           if (ac.signal.aborted || res.destroyed || (res.closed && !res.writableEnded)) {
             if (!ac.signal.aborted) {
-              ac.abort(new Error('Client disconnected.'));
+              ac.abort(new ClientDisconnectError());
             }
             cancelReader();
             throw ac.signal.reason instanceof Error
@@ -1135,9 +1599,11 @@ export class MuseCodeProxyServer {
           processLine(lineBuf);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.lastError = `Upstream stream interrupted: ${msg}`;
-        this.onChange?.();
+        if (!isClientDisconnect(res, ac, err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.lastError = `Upstream stream interrupted: ${msg}`;
+          this.onChange?.();
+        }
         if (!res.destroyed) {
           res.destroy();
         }
@@ -1240,7 +1706,7 @@ export class MuseCodeProxyServer {
           chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
         }
       } catch (err) {
-        if (ac.signal.aborted && (res.destroyed || res.closed)) {
+        if (isClientDisconnect(res, ac, err)) {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -1478,6 +1944,9 @@ export class MuseCodeController {
       this.proxy.setLocalBearerToken(null);
     }
 
+    const forceModel = this.getSetting(MUSE_CODE_SETTING_KEYS.forceModel, '0') === '1';
+    this.proxy.setForceProviderModel(forceModel);
+
     // OFF by default on boot unless explicitly enabled in settings.
     const enabled = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, '0') === '1';
     if (enabled) {
@@ -1505,13 +1974,15 @@ export class MuseCodeController {
     const configuredPort = this.readProxyPortSetting();
     const configuredEnabled = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, '0') === '1';
     const configuredAuth = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, '0') === '1';
+    const configuredForceModel = this.getSetting(MUSE_CODE_SETTING_KEYS.forceModel, '0') === '1';
 
     const effectiveProxy: MuseCodeProxyStatus = {
       ...proxyStatus,
       enabled: proxyStatus.running ? true : configuredEnabled,
       port: proxyStatus.running ? proxyStatus.port : configuredPort,
       baseUrl: `http://127.0.0.1:${proxyStatus.running ? proxyStatus.port : configuredPort}/v1`,
-      requireLocalAuth: configuredAuth
+      requireLocalAuth: configuredAuth,
+      forceProviderModel: configuredForceModel
     };
 
     return readStatusAt(this.settingsPath, providers, savedActiveId, effectiveProxy);
@@ -1566,7 +2037,7 @@ export class MuseCodeController {
             .map((m) => m.trim())
             .filter(Boolean)
         )
-      ].slice(0, 200);
+      ].slice(0, MUSE_CODE_MAX_MODELS);
       availableModelsJson = JSON.stringify(cleaned);
     }
 
@@ -1599,6 +2070,13 @@ export class MuseCodeController {
       throw new Error('Failed to load saved provider.');
     }
 
+    if (existing && normalizeBaseUrl(existing.base_url) !== cleanBase) {
+      this.proxy.clearProviderCaches(id);
+    }
+    if (input.modelMeta && typeof input.modelMeta === 'object' && !Array.isArray(input.modelMeta)) {
+      this.proxy.setProviderModelMeta(id, input.modelMeta);
+    }
+
     const activeId = this.getSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '').trim();
     if (activeId === id) {
       this.proxy.setActiveProvider(secret);
@@ -1618,6 +2096,7 @@ export class MuseCodeController {
     this.opts.db.prepare('DELETE FROM muse_code_providers WHERE id=?').run(cleanId);
     await this.opts.vault.delete(this.keyVaultRef(cleanId));
     this.keyMetaCache.delete(cleanId);
+    this.proxy.clearProviderCaches(cleanId);
 
     const activeId = this.getSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '').trim();
     if (activeId === cleanId) {
@@ -1644,9 +2123,6 @@ export class MuseCodeController {
       throw new Error(`Muse Code provider not found: ${cleanId}`);
     }
 
-    this.setSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, secret.id);
-    this.proxy.setActiveProvider(secret);
-
     const proxyEnabled = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, '0') === '1';
     if (proxyEnabled) {
       const requireLocalAuth =
@@ -1654,9 +2130,6 @@ export class MuseCodeController {
       let localBearerToken: string | null = null;
       if (requireLocalAuth) {
         localBearerToken = await this.ensureLocalBearerToken(false);
-        this.proxy.setLocalBearerToken(localBearerToken);
-      } else {
-        this.proxy.setLocalBearerToken(null);
       }
 
       const proxyStatus = this.proxy.status();
@@ -1665,10 +2138,13 @@ export class MuseCodeController {
         baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
         localBearerToken
       });
+      this.proxy.setLocalBearerToken(localBearerToken);
     } else {
       applyProviderAt(this.settingsPath, secret, null);
     }
 
+    this.setSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, secret.id);
+    this.proxy.setActiveProvider(secret);
     this.emitChange();
     return this.getStatus();
   }
@@ -1684,12 +2160,13 @@ export class MuseCodeController {
     let baseUrl = rawInputBaseUrl;
     let authMode: MuseCodeAuthMode = isMuseCodeAuthMode(input.authMode) ? input.authMode : 'bearer';
     let apiKey = input.apiKey ?? '';
+    let baseUrlOverridden = false;
 
     const providerId = input.providerId?.trim();
     if (providerId) {
       const secret = await this.loadProviderSecret(providerId);
       if (secret) {
-        const baseUrlOverridden =
+        baseUrlOverridden =
           rawInputBaseUrl.length > 0 &&
           normalizeBaseUrl(rawInputBaseUrl) !== normalizeBaseUrl(secret.baseUrl);
         if (!baseUrl) baseUrl = secret.baseUrl;
@@ -1705,7 +2182,10 @@ export class MuseCodeController {
       fetchImpl: this.opts.fetchImpl
     });
 
-    if (providerId && result.ok) {
+    if (providerId && result.ok && !baseUrlOverridden) {
+      if (result.modelMeta) {
+        this.proxy.setProviderModelMeta(providerId, result.modelMeta);
+      }
       const row = this.queryProviderRow(providerId);
       if (row) {
         const modelsJson =
@@ -1754,6 +2234,14 @@ export class MuseCodeController {
       }
       requireLocalAuth = patch.requireLocalAuth;
       this.setSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, requireLocalAuth ? '1' : '0');
+    }
+
+    if (patch.forceProviderModel !== undefined) {
+      if (typeof patch.forceProviderModel !== 'boolean') {
+        throw new Error('`forceProviderModel` must be a boolean.');
+      }
+      this.setSetting(MUSE_CODE_SETTING_KEYS.forceModel, patch.forceProviderModel ? '1' : '0');
+      this.proxy.setForceProviderModel(patch.forceProviderModel);
     }
 
     let localBearerToken: string | null = null;

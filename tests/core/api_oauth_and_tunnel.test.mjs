@@ -27,6 +27,7 @@ const { ApiStore } = require('../../electron/dist/api/store.js');
 const { ApiService } = require('../../electron/dist/api/service.js');
 const { McpHandler } = require('../../electron/dist/api/mcp.js');
 const {
+  OAUTH_CLIENT_MAX,
   OAuthHttp,
   OAuthService,
   OAuthStore,
@@ -311,6 +312,8 @@ test('OAuth 2.1 end-to-end: discovery, dynamic registration, consent pairing/sta
     assert.equal(authGet1.headers['x-frame-options'], 'DENY');
     assert.match(String(authGet1.headers['content-security-policy']), /default-src 'none'/);
     assert.match(authGet1.text, /<html lang="en">/);
+    assert.match(authGet1.text, /RJ Musmul Connect/);
+    assert.equal(authGet1.text.includes('RJ Musmul Settings'), false);
     const staffInputMatch = /<input[^>]*name="grant_staff"[^>]*>/.exec(authGet1.text);
     assert.ok(staffInputMatch, 'expected grant_staff checkbox in consent HTML');
     assert.equal(/\bchecked\b/i.test(staffInputMatch[0]), false, 'grant_staff must NOT be checked by default');
@@ -1231,4 +1234,32 @@ test('P3B-09: CLI --wait 120 chunks every HTTP ?wait= request to <= 50s in gener
     ]
   );
   assert.equal(JSON.parse(job.outText).status, 'succeeded');
+});
+
+test('C36-08: OAuth client-cap error message directs users to Connect instead of Settings', async () => {
+  const fixedNow = 1_750_000_000_000;
+  const h = await createOAuthServerHarness({ now: () => fixedNow });
+  try {
+    for (let i = 0; i < OAUTH_CLIENT_MAX; i += 1) {
+      h.oauthService.register({
+        client_name: `Cap Client ${i}`,
+        redirect_uris: [`http://127.0.0.1:${53300 + i}/cb`],
+        scope: 'read'
+      });
+    }
+    assert.throws(
+      () =>
+        h.oauthService.register({
+          client_name: 'Cap Client Overflow',
+          redirect_uris: ['http://127.0.0.1:53999/cb'],
+          scope: 'read'
+        }),
+      (err) =>
+        err.code === 'invalid_client_metadata' &&
+        /Revoke an unused client in Connect\./.test(err.message) &&
+        !err.message.includes('Settings')
+    );
+  } finally {
+    await h.close();
+  }
 });

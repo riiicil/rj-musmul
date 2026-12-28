@@ -68,6 +68,7 @@ let pushRefreshNeeds = {
   connectApi: false,
   connectApiRequests: false,
   connectMuseCode: false,
+  connectMuseCodeProviders: false,
   connectUsage: false
 };
 let refreshEpoch = 0;
@@ -413,6 +414,7 @@ function schedulePushRefresh({
   connectApi = false,
   connectApiRequests = false,
   connectMuseCode = false,
+  connectMuseCodeProviders = false,
   connectUsage = false
 }) {
   pushRefreshNeeds.status = pushRefreshNeeds.status || status;
@@ -423,6 +425,8 @@ function schedulePushRefresh({
   pushRefreshNeeds.connectApi = pushRefreshNeeds.connectApi || connectApi;
   pushRefreshNeeds.connectApiRequests = pushRefreshNeeds.connectApiRequests || connectApiRequests;
   pushRefreshNeeds.connectMuseCode = pushRefreshNeeds.connectMuseCode || connectMuseCode;
+  pushRefreshNeeds.connectMuseCodeProviders =
+    pushRefreshNeeds.connectMuseCodeProviders || connectMuseCodeProviders;
   pushRefreshNeeds.connectUsage = pushRefreshNeeds.connectUsage || connectUsage;
   if (pushRefreshScheduled) {
     return;
@@ -444,6 +448,7 @@ function schedulePushRefresh({
       connectApi: false,
       connectApiRequests: false,
       connectMuseCode: false,
+      connectMuseCodeProviders: false,
       connectUsage: false
     };
 
@@ -508,13 +513,16 @@ function schedulePushRefresh({
       needs.connectApi ||
       needs.connectApiRequests ||
       needs.connectMuseCode ||
+      needs.connectMuseCodeProviders ||
       needs.connectUsage
     ) {
       tasks.push(
         refreshConnectState({
           api: needs.connectApi,
           museCode: needs.connectMuseCode,
+          museCodeProviders: needs.connectMuseCodeProviders && !needs.connectMuseCode,
           usage: needs.connectUsage,
+          studio: needs.connectUsage,
           requests:
             needs.connectApiRequests ||
             (needs.connectApi && getState().route === 'connect' && getState().connectTab === 'api')
@@ -547,6 +555,7 @@ export async function bootstrapApp() {
     connectApi: false,
     connectApiRequests: false,
     connectMuseCode: false,
+    connectMuseCodeProviders: false,
     connectUsage: false
   };
   pendingLivePatch = false;
@@ -754,6 +763,7 @@ export async function bootstrapApp() {
         commitSliceIfCurrent('connectMuseCodeStatus', seq, payload);
         if (getState().route === 'connect') {
           applyLiveRoutePatch();
+          schedulePushRefresh({ connectMuseCodeProviders: true });
         }
       } else if (getState().route === 'connect') {
         schedulePushRefresh({ connectMuseCode: true });

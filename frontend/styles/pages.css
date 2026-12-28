@@ -3269,9 +3269,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 10px 16px;
+    padding: 10px 20px;
     border-bottom: 1px solid var(--rc-border-subtle);
-    background: var(--bg-canvas);
+    background: var(--bg-surface);
     overflow-x: auto;
   }
 
@@ -3284,12 +3284,16 @@
   }
 
   .connect-pane {
-    max-width: 1080px;
+    max-width: 960px;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 14px;
     min-width: 0;
+  }
+
+  .connect-pane.is-tab-entering {
+    animation: rjRouteFadeIn 140ms var(--ease-out) backwards;
   }
 
   .connect-card {
@@ -3367,6 +3371,57 @@
   .connect-inline-field > .rj-stepper {
     flex: 1;
     min-width: 0;
+  }
+
+  .connect-port-input,
+  .connect-inline-field > .field-input.connect-port-input {
+    flex: 0 0 112px;
+    width: 112px;
+    height: 32px;
+    padding: 0 10px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .connect-rows {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--rc-border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    overflow: visible;
+  }
+
+  .connect-rows > .rc-settings-row {
+    padding: 10px 12px;
+  }
+
+  .connect-row-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .connect-control-240 {
+    width: 240px;
+    flex-shrink: 0;
+  }
+
+  .connect-cli-menu[hidden] {
+    display: none;
+  }
+
+  .connect-empty-state {
+    margin: 0;
+    padding: 14px 12px;
+    border-radius: var(--radius-md);
+    border: 1px dashed var(--rc-border-subtle);
+    color: var(--text-muted);
+    font-size: 12px;
+    line-height: 1.45;
+    text-align: center;
   }
 
   .connect-grid-2 {
@@ -3472,7 +3527,9 @@
     color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    padding-top: 4px;
+    border-top: 1px solid var(--rc-border-subtle);
+    padding-top: 10px;
+    margin-top: 2px;
   }
 
   .connect-pairing-card {
@@ -3562,9 +3619,42 @@
     cursor: pointer;
   }
 
+  .connect-model-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .connect-model-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .connect-model-picker-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .connect-model-filter-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .connect-model-filter-row .connect-inline-check {
+    margin-top: 0;
+  }
+
   .connect-preset-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
   }
 
@@ -3769,6 +3859,44 @@
     white-space: nowrap;
   }
 
+  .connect-sidecars-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--rc-border-subtle);
+  }
+
+  .connect-sidecar-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .connect-sidecar-name {
+    font-weight: 500;
+    color: var(--text-ink);
+  }
+
+  .connect-sidecar-val {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .connect-pane.is-tab-entering {
+      animation: none;
+    }
+  }
+
   @media (max-width: 960px) {
     .connect-grid-2,
     .connect-controls-row,
@@ -3778,6 +3906,16 @@
 
     .connect-kpi-grid,
     .connect-diag-strip {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .connect-control-240 {
+      width: 196px;
+    }
+  }
+
+  @media (max-width: 760px) {
+    .connect-preset-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }

@@ -1,8 +1,4 @@
-import {
-  enhanceNumberStepper,
-  makeSwitchControl,
-  syncStepper
-} from '../components/custom_controls.js';
+import { makeSwitchControl } from '../components/custom_controls.js';
 import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
@@ -17,6 +13,7 @@ import {
   connectApi,
   formatIpcError,
   museCodeApi,
+  studioApi,
   usageApi
 } from '../services/ipc_bridge.js';
 import {
@@ -63,6 +60,9 @@ const RESET_SCOPE_OPTIONS = Object.freeze([
   { value: 'byok', label: 'BYOK external providers only' }
 ]);
 
+const NON_CHAT_MODEL_RE =
+  /(?:^|[/._:-])(embed|embeddings?|text-embedding|whisper|tts|dall-?e|imagen|gpt-image|image-?gen|stable-diffusion|sdxl|midjourney|flux|moderat(?:ion|e)|rerank(?:er)?|transcrib(?:e|er)|speech|sora|veo|musicgen)(?:$|[/._:-]|\d)/i;
+
 let busyAction = null;
 let lastExportedPayload = null;
 let lastConnectTab = null;
@@ -70,16 +70,51 @@ let lastPaneFingerprint = null;
 let pendingConnectRepaint = false;
 let boundFocusOutPane = null;
 let focusOutHandler = null;
+let pointerDownHandler = null;
+let pointerUpHandler = null;
+let pointerDownInPane = false;
+let deferredFlushTimer = null;
+let activeCliMenuCleanup = null;
+
+function cleanupCliMenu() {
+  if (typeof activeCliMenuCleanup === 'function') {
+    const fn = activeCliMenuCleanup;
+    activeCliMenuCleanup = null;
+    fn();
+  }
+}
+
+function clearDeferredFlushTimer() {
+  if (deferredFlushTimer !== null) {
+    clearTimeout(deferredFlushTimer);
+    deferredFlushTimer = null;
+  }
+}
 
 function unbindFocusOutGuard() {
-  if (boundFocusOutPane && focusOutHandler) {
-    boundFocusOutPane.removeEventListener('focusout', focusOutHandler);
+  clearDeferredFlushTimer();
+  pointerDownInPane = false;
+  if (boundFocusOutPane) {
+    if (focusOutHandler) {
+      boundFocusOutPane.removeEventListener('focusout', focusOutHandler);
+    }
+    if (pointerDownHandler) {
+      boundFocusOutPane.removeEventListener('pointerdown', pointerDownHandler);
+      boundFocusOutPane.removeEventListener('mousedown', pointerDownHandler);
+    }
+    if (pointerUpHandler && typeof document !== 'undefined') {
+      document.removeEventListener('pointerup', pointerUpHandler);
+      document.removeEventListener('mouseup', pointerUpHandler);
+    }
   }
   boundFocusOutPane = null;
   focusOutHandler = null;
+  pointerDownHandler = null;
+  pointerUpHandler = null;
 }
 
 function resetConnectRenderCache() {
+  cleanupCliMenu();
   lastConnectTab = null;
   lastPaneFingerprint = null;
   pendingConnectRepaint = false;
@@ -97,6 +132,19 @@ function isEditableControl(el) {
   return false;
 }
 
+function isInteractivePaneControl(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (typeof el.closest === 'function') {
+    return Boolean(
+      el.closest(
+        'button, [role="button"], a, label, .rj-select-trigger, .rj-switch, input[type="checkbox"], input[type="radio"]'
+      )
+    );
+  }
+  const tag = String(el.tagName || '').toUpperCase();
+  return tag === 'BUTTON' || tag === 'A' || tag === 'LABEL';
+}
+
 function hasActiveEditableInside(pane) {
   if (!pane || typeof document === 'undefined') return false;
   const active = document.activeElement;
@@ -104,38 +152,83 @@ function hasActiveEditableInside(pane) {
   return typeof pane.contains === 'function' ? pane.contains(active) : false;
 }
 
+function flushDeferredConnectRepaint() {
+  clearDeferredFlushTimer();
+  if (!pendingConnectRepaint) return;
+  if (busyAction !== null) return;
+  if (getState().route !== 'connect' || getState().overlayCount > 0) return;
+  const livePane = document.getElementById('connectPaneHost');
+  if (!livePane) return;
+  if (hasActiveEditableInside(livePane)) {
+    armFocusOutGuard(livePane);
+    return;
+  }
+  pendingConnectRepaint = false;
+  unbindFocusOutGuard();
+  patchConnectLive(getState());
+}
+
 function armFocusOutGuard(pane) {
   if (!pane || boundFocusOutPane === pane) return;
   unbindFocusOutGuard();
-  const handler = (evt) => {
-    unbindFocusOutGuard();
-    const related = evt?.relatedTarget;
-    if (related && pane.contains?.(related) && isEditableControl(related)) {
-      armFocusOutGuard(pane);
-      return;
-    }
-    if (!pendingConnectRepaint) return;
-    const flush = () => {
-      if (!pendingConnectRepaint) return;
-      if (getState().route !== 'connect' || getState().overlayCount > 0) return;
-      const livePane = document.getElementById('connectPaneHost');
-      if (!livePane) return;
-      if (hasActiveEditableInside(livePane)) {
-        armFocusOutGuard(livePane);
-        return;
-      }
-      pendingConnectRepaint = false;
-      patchConnectLive(getState());
-    };
-    if (hasActiveEditableInside(pane)) {
-      queueMicrotask(flush);
-    } else {
-      flush();
+
+  const onPointerDown = (evt) => {
+    const target = evt?.target;
+    if (target && pane.contains?.(target) && isInteractivePaneControl(target)) {
+      pointerDownInPane = true;
+      clearDeferredFlushTimer();
+      deferredFlushTimer = setTimeout(() => {
+        pointerDownInPane = false;
+        flushDeferredConnectRepaint();
+      }, 350);
     }
   };
+
+  const onPointerUp = () => {
+    if (!pointerDownInPane) return;
+    pointerDownInPane = false;
+    if (!pendingConnectRepaint) {
+      clearDeferredFlushTimer();
+      return;
+    }
+    clearDeferredFlushTimer();
+    deferredFlushTimer = setTimeout(() => {
+      flushDeferredConnectRepaint();
+    }, 20);
+  };
+
+  const onFocusOut = (evt) => {
+    const related = evt?.relatedTarget;
+    if (related && pane.contains?.(related)) {
+      if (isEditableControl(related) || isInteractivePaneControl(related)) {
+        return;
+      }
+    }
+    if (pointerDownInPane) {
+      return;
+    }
+    if (!pendingConnectRepaint) {
+      unbindFocusOutGuard();
+      return;
+    }
+    if (hasActiveEditableInside(pane)) {
+      queueMicrotask(flushDeferredConnectRepaint);
+    } else {
+      flushDeferredConnectRepaint();
+    }
+  };
+
   boundFocusOutPane = pane;
-  focusOutHandler = handler;
-  pane.addEventListener('focusout', handler);
+  focusOutHandler = onFocusOut;
+  pointerDownHandler = onPointerDown;
+  pointerUpHandler = onPointerUp;
+  pane.addEventListener('focusout', onFocusOut);
+  pane.addEventListener('pointerdown', onPointerDown);
+  pane.addEventListener('mousedown', onPointerDown);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('pointerup', onPointerUp);
+    document.addEventListener('mouseup', onPointerUp);
+  }
 }
 
 function computeConnectFingerprint(tab, st) {
@@ -232,6 +325,107 @@ function formatTimeShort(ts) {
   }
 }
 
+function formatTitleCase(value, fallback = 'Off') {
+  const str = String(value ?? '').trim();
+  if (!str) return fallback;
+  return str.charAt(0).toUpperCase() + str.slice(1).toLowerCase();
+}
+
+function formatTunnelBadge(tunnel) {
+  const state = String(tunnel?.state || 'off').toLowerCase();
+  if (state === 'online') return { cls: 'badge--ok', text: 'Online' };
+  if (state === 'error') return { cls: 'badge--err', text: 'Error' };
+  if (state === 'downloading') {
+    const pct =
+      typeof tunnel?.progress === 'number' ? ` ${Math.round(tunnel.progress * 100)}%` : '';
+    return { cls: 'badge--warn', text: `Downloading${pct}` };
+  }
+  if (state === 'starting' || state === 'retrying') {
+    return { cls: 'badge--warn', text: formatTitleCase(state) };
+  }
+  return { cls: '', text: 'Off' };
+}
+
+function formatDiskBadge(diskState) {
+  const norm = String(diskState || 'ok').toLowerCase();
+  if (norm === 'paused' || norm === 'critical') {
+    return { cls: 'badge--err', text: 'Disk: Paused' };
+  }
+  if (norm === 'warn' || norm === 'low') {
+    return { cls: 'badge--warn', text: 'Disk: Warn' };
+  }
+  return { cls: 'badge--ok', text: 'Disk: OK' };
+}
+
+function formatPresetSubtitle(preset) {
+  const authLabel = preset?.authMode === 'none' ? 'No Auth' : 'Bearer';
+  const rawUrl = String(preset?.baseUrl || '').trim();
+  if (!rawUrl) {
+    return `Custom URL | ${authLabel}`;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.host} | ${authLabel}`;
+  } catch {
+    return `${rawUrl} | ${authLabel}`;
+  }
+}
+
+function normalizeModelMetaMap(rawMeta) {
+  const map = new Map();
+  if (!rawMeta || typeof rawMeta !== 'object') return map;
+  if (Array.isArray(rawMeta)) {
+    for (const item of rawMeta) {
+      if (item && typeof item === 'object' && typeof item.id === 'string' && item.id) {
+        map.set(item.id, item);
+      }
+    }
+    return map;
+  }
+  for (const [k, v] of Object.entries(rawMeta)) {
+    if (k && v && typeof v === 'object') {
+      map.set(k, v);
+    }
+  }
+  return map;
+}
+
+export function isChatModelId(modelId, meta = null) {
+  const id = String(modelId || '').trim();
+  if (!id) return false;
+  if (meta && typeof meta.mode === 'string' && meta.mode.trim()) {
+    const mode = meta.mode.trim().toLowerCase();
+    if (mode === 'chat' || mode === 'responses') return true;
+    if (/^(embed|image|audio|tts|stt|transcri|speech|moderat|rerank|video)/.test(mode)) {
+      return false;
+    }
+  }
+  return !NON_CHAT_MODEL_RE.test(id);
+}
+
+function makeEmptyState(text) {
+  const el = document.createElement('p');
+  el.className = 'connect-empty-state';
+  el.textContent = text;
+  return el;
+}
+
+function makePortInput(id, value, disabled) {
+  const input = document.createElement('input');
+  input.id = id;
+  input.type = 'text';
+  input.setAttribute('type', 'text');
+  input.setAttribute('inputmode', 'numeric');
+  input.setAttribute('pattern', '[0-9]*');
+  input.setAttribute('maxlength', '5');
+  input.setAttribute('autocomplete', 'off');
+  input.setAttribute('spellcheck', 'false');
+  input.className = 'field-input mono connect-port-input';
+  input.value = String(value);
+  input.disabled = Boolean(disabled);
+  return input;
+}
+
 async function copyText(text, label = 'Copied to clipboard.') {
   const value = String(text ?? '');
   if (!value) return false;
@@ -325,7 +519,9 @@ function createSelect(id, options, selectedValue, ariaLabel) {
 export async function refreshConnectState({
   api = true,
   museCode = true,
+  museCodeProviders = false,
   usage = true,
+  studio = usage,
   requests = true
 } = {}) {
   const tasks = [];
@@ -356,17 +552,33 @@ export async function refreshConnectState({
 
   if (museCode) {
     const seq = nextSliceSeq('connectMuseCodeStatus');
+    const provSeq = nextSliceSeq('connectMuseCodeProviders');
     tasks.push(
       Promise.all([
         museCodeApi.getStatus().catch(() => null),
         museCodeApi.listPresets().catch(() => []),
         museCodeApi.listProviders().catch(() => [])
       ]).then(([status, presets, providers]) => {
+        const provList = Array.isArray(providers) ? providers : [];
+        commitSliceIfCurrent('connectMuseCodeProviders', provSeq, provList);
         commitSliceIfCurrent('connectMuseCodeStatus', seq, status, {
-          connectMuseCodePresets: Array.isArray(presets) ? presets : [],
-          connectMuseCodeProviders: Array.isArray(providers) ? providers : []
+          connectMuseCodePresets: Array.isArray(presets) ? presets : []
         });
       })
+    );
+  } else if (museCodeProviders) {
+    const provSeq = nextSliceSeq('connectMuseCodeProviders');
+    tasks.push(
+      museCodeApi
+        .listProviders()
+        .then((providers) => {
+          commitSliceIfCurrent(
+            'connectMuseCodeProviders',
+            provSeq,
+            Array.isArray(providers) ? providers : []
+          );
+        })
+        .catch(() => undefined)
     );
   }
 
@@ -378,6 +590,20 @@ export async function refreshConnectState({
         .getSummary(range)
         .then((summary) => {
           commitSliceIfCurrent('connectUsageSummary', seq, summary);
+        })
+        .catch(() => undefined)
+    );
+  }
+
+  if (studio) {
+    const studioSeq = nextSliceSeq('studioSnapshot');
+    tasks.push(
+      studioApi
+        .getSnapshot()
+        .then((snap) => {
+          if (snap) {
+            commitSliceIfCurrent('studioSnapshot', studioSeq, snap);
+          }
         })
         .catch(() => undefined)
     );
@@ -549,7 +775,12 @@ function openCreateApiKeyModal() {
       scopeLbl.className = 'field-label';
       scopeLbl.setAttribute('for', 'connectKeyScopeSelect');
       scopeLbl.textContent = 'Scope';
-      scopeSelect = createSelect('connectKeyScopeSelect', API_SCOPE_OPTIONS, 'generate', 'API key scope');
+      scopeSelect = createSelect(
+        'connectKeyScopeSelect',
+        API_SCOPE_OPTIONS,
+        'generate',
+        'API key scope'
+      );
       const scopeHint = document.createElement('p');
       scopeHint.className = 'field-hint';
       scopeHint.textContent =
@@ -566,7 +797,13 @@ function openCreateApiKeyModal() {
         throw new Error('Key name is required.');
       }
       const created = await connectApi.createKey(name, scope);
-      await refreshConnectState({ api: true, museCode: false, usage: false, requests: false });
+      await refreshConnectState({
+        api: true,
+        museCode: false,
+        usage: false,
+        studio: false,
+        requests: false
+      });
       if (getState().overlayCount === 0) {
         patchConnectLive(getState());
       }
@@ -654,8 +891,22 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
   let authModeSelect = null;
   let apiKeyInput = null;
   let clearKeyCheckbox = null;
+  let modelSelect = null;
+  let chatOnlyCheck = null;
+  let modelCountHint = null;
+  let fetchBtn = null;
+  let fetchBadge = null;
   let modelInput = null;
   let hintEl = null;
+
+  let fetchedModels = Array.isArray(existing?.availableModels)
+    ? [...existing.availableModels]
+    : [];
+  let modelMetaMap = normalizeModelMetaMap(existing?.modelMeta);
+  let hasFetchedModels = false;
+  let fetchedLatencyMs = null;
+  let fetchedBaseUrl = '';
+  let fetchingModels = false;
 
   openFormModal({
     title: isEdit ? `Edit Provider: ${existing.name}` : `Add Provider (${matchedPreset.label})`,
@@ -663,7 +914,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
     submitLabel: isEdit ? 'Save Provider' : 'Add Provider',
     submittingLabel: 'Saving…',
     onOpenChange: overlayHook,
-    renderContent: (body) => {
+    renderContent: (body, _close, ctx) => {
       hintEl = document.createElement('p');
       hintEl.className = 'field-hint';
       hintEl.textContent = matchedPreset.hint || '';
@@ -718,22 +969,8 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       appendAll(urlGroup, urlLbl, baseUrlInput);
       body.appendChild(urlGroup);
 
-      const row2 = document.createElement('div');
-      row2.className = 'connect-form-grid';
-
-      const modelGroup = document.createElement('div');
-      modelGroup.className = 'field-group';
-      const modelLbl = document.createElement('label');
-      modelLbl.className = 'field-label';
-      modelLbl.setAttribute('for', 'mcProvModelInput');
-      modelLbl.textContent = 'Default Model';
-      modelInput = document.createElement('input');
-      modelInput.id = 'mcProvModelInput';
-      modelInput.type = 'text';
-      modelInput.className = 'field-input mono';
-      modelInput.value = existing?.model ?? matchedPreset.defaultModel ?? '';
-      modelInput.placeholder = 'google/gemini-2.5-pro';
-      appendAll(modelGroup, modelLbl, modelInput);
+      const authKeyGrid = document.createElement('div');
+      authKeyGrid.className = 'connect-form-grid';
 
       const authGroup = document.createElement('div');
       authGroup.className = 'field-group';
@@ -752,9 +989,6 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       );
       appendAll(authGroup, authLbl, authModeSelect);
 
-      appendAll(row2, modelGroup, authGroup);
-      body.appendChild(row2);
-
       const keyGroup = document.createElement('div');
       keyGroup.className = 'field-group';
       const keyLbl = document.createElement('label');
@@ -762,7 +996,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       keyLbl.setAttribute('for', 'mcProvApiKeyInput');
       keyLbl.textContent = existing?.hasApiKey
         ? `API Key (saved: ${existing.maskedApiKey || '****'})`
-        : 'API Key (stored in OS Vault)';
+        : 'API Key (OS Vault)';
       apiKeyInput = document.createElement('input');
       apiKeyInput.id = 'mcProvApiKeyInput';
       apiKeyInput.type = 'password';
@@ -784,32 +1018,226 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
         appendAll(clearRow, clearKeyCheckbox, txt);
         keyGroup.appendChild(clearRow);
       }
-      body.appendChild(keyGroup);
 
-      if (Array.isArray(existing?.availableModels) && existing.availableModels.length > 0) {
-        const discoveredGroup = document.createElement('div');
-        discoveredGroup.className = 'field-group';
-        const dLbl = document.createElement('label');
-        dLbl.className = 'field-label';
-        dLbl.setAttribute('for', 'mcProvDiscoveredSelect');
-        dLbl.textContent = `Discovered Models (${existing.availableModels.length})`;
-        const dSel = createSelect(
-          'mcProvDiscoveredSelect',
-          [
-            { value: '', label: 'Select a tested model to fill…' },
-            ...existing.availableModels.map((m) => ({ value: m, label: m }))
-          ],
-          '',
-          'Discovered models'
-        );
-        dSel.addEventListener('change', () => {
-          if (dSel.value && modelInput) {
-            modelInput.value = dSel.value;
-          }
-        });
-        appendAll(discoveredGroup, dLbl, dSel);
-        body.appendChild(discoveredGroup);
+      appendAll(authKeyGrid, authGroup, keyGroup);
+      body.appendChild(authKeyGrid);
+
+      // --- Unified Model Picker + Live Fetch Models + Custom Fallback
+      const modelGroup = document.createElement('div');
+      modelGroup.className = 'field-group';
+
+      const modelHead = document.createElement('div');
+      modelHead.className = 'connect-model-head';
+      const modelLbl = document.createElement('label');
+      modelLbl.className = 'field-label';
+      modelLbl.setAttribute('for', 'mcProvModelInput');
+      modelLbl.textContent = 'Default Model';
+
+      const modelHeadActions = document.createElement('div');
+      modelHeadActions.className = 'connect-model-head-actions';
+      fetchBadge = document.createElement('span');
+      fetchBadge.id = 'mcProvFetchBadge';
+      fetchBadge.className = 'badge';
+      if (fetchedModels.length > 0) {
+        fetchBadge.textContent =
+          existing?.lastLatencyMs !== null && existing?.lastLatencyMs !== undefined
+            ? `${fetchedModels.length} models | ${existing.lastLatencyMs}ms`
+            : `${fetchedModels.length} cached`;
+      } else {
+        fetchBadge.hidden = true;
       }
+
+      fetchBtn = document.createElement('button');
+      fetchBtn.type = 'button';
+      fetchBtn.id = 'mcProvFetchModelsBtn';
+      fetchBtn.className = 'btn btn--sm btn--accent-soft';
+      fetchBtn.innerHTML = `${ICONS.reload} Fetch Models`;
+
+      appendAll(modelHeadActions, fetchBadge, fetchBtn);
+      appendAll(modelHead, modelLbl, modelHeadActions);
+      modelGroup.appendChild(modelHead);
+
+      const pickerStack = document.createElement('div');
+      pickerStack.className = 'connect-model-picker-stack';
+
+      modelSelect = createSelect(
+        'mcProvModelSelect',
+        [{ value: '', label: 'Click Fetch Models to load catalog…' }],
+        '',
+        'Fetched provider models'
+      );
+      modelSelect.setAttribute('data-searchable', 'true');
+      pickerStack.appendChild(modelSelect);
+
+      const filterRow = document.createElement('div');
+      filterRow.className = 'connect-model-filter-row';
+      const chatOnlyLabel = document.createElement('label');
+      chatOnlyLabel.className = 'connect-inline-check';
+      chatOnlyCheck = document.createElement('input');
+      chatOnlyCheck.type = 'checkbox';
+      chatOnlyCheck.id = 'mcProvChatOnlyCheck';
+      chatOnlyCheck.className = 'rj-checkbox';
+      chatOnlyCheck.checked = true;
+      const chatOnlyTxt = document.createElement('span');
+      chatOnlyTxt.textContent = 'Chat models only';
+      appendAll(chatOnlyLabel, chatOnlyCheck, chatOnlyTxt);
+
+      modelCountHint = document.createElement('span');
+      modelCountHint.id = 'mcProvModelCountHint';
+      modelCountHint.className = 'field-hint';
+      appendAll(filterRow, chatOnlyLabel, modelCountHint);
+      pickerStack.appendChild(filterRow);
+
+      modelInput = document.createElement('input');
+      modelInput.id = 'mcProvModelInput';
+      modelInput.type = 'text';
+      modelInput.className = 'field-input mono';
+      modelInput.value = existing?.model ?? matchedPreset.defaultModel ?? '';
+      modelInput.placeholder = 'anthropic/claude-sonnet-5.6 or custom model ID';
+      pickerStack.appendChild(modelInput);
+
+      modelGroup.appendChild(pickerStack);
+      body.appendChild(modelGroup);
+
+      const rebuildModelPicker = ({ refreshCustomSelect = true } = {}) => {
+        const chatOnly = Boolean(chatOnlyCheck?.checked);
+        const filtered = chatOnly
+          ? fetchedModels.filter((m) => isChatModelId(m, modelMetaMap.get(m)))
+          : fetchedModels;
+
+        modelSelect.innerHTML = '';
+        if (fetchedModels.length === 0) {
+          const emptyOpt = document.createElement('option');
+          emptyOpt.value = '';
+          emptyOpt.textContent = 'Click Fetch Models to load catalog…';
+          emptyOpt.selected = true;
+          emptyOpt.setAttribute('selected', '');
+          modelSelect.appendChild(emptyOpt);
+          modelSelect.value = '';
+          modelSelect.disabled = true;
+          if (modelCountHint) {
+            modelCountHint.textContent = 'Pick a fetched model or type any custom model ID below.';
+          }
+        } else {
+          modelSelect.disabled = false;
+          const currentTyped = String(modelInput?.value || '').trim();
+          const hasMatch = currentTyped !== '' && filtered.includes(currentTyped);
+          const placeholderOpt = document.createElement('option');
+          placeholderOpt.value = '';
+          placeholderOpt.textContent =
+            filtered.length > 0
+              ? `Pick from ${filtered.length} models…`
+              : 'No chat models matched (uncheck filter)';
+          if (!hasMatch) {
+            placeholderOpt.selected = true;
+            placeholderOpt.setAttribute('selected', '');
+          }
+          modelSelect.appendChild(placeholderOpt);
+
+          for (const m of filtered) {
+            const opt = document.createElement('option');
+            opt.value = m;
+            opt.textContent = m;
+            if (hasMatch && m === currentTyped) {
+              opt.selected = true;
+              opt.setAttribute('selected', '');
+            }
+            modelSelect.appendChild(opt);
+          }
+          modelSelect.value = hasMatch ? currentTyped : '';
+          if (modelCountHint) {
+            modelCountHint.textContent = chatOnly
+              ? `Showing ${filtered.length} of ${fetchedModels.length} models`
+              : `Showing all ${fetchedModels.length} models`;
+          }
+        }
+
+        if (refreshCustomSelect) {
+          CustomSelect.refresh(modelSelect);
+        }
+      };
+
+      rebuildModelPicker({ refreshCustomSelect: false });
+
+      modelSelect.addEventListener('change', () => {
+        if (modelSelect.value && modelInput) {
+          modelInput.value = modelSelect.value;
+        }
+      });
+
+      chatOnlyCheck.addEventListener('change', () => {
+        rebuildModelPicker({ refreshCustomSelect: true });
+      });
+
+      modelInput.addEventListener('input', () => {
+        if (fetchedModels.length === 0) return;
+        const typed = String(modelInput.value || '').trim();
+        const opts = Array.from(modelSelect.options || []);
+        const match = opts.find((o) => o.value === typed);
+        const nextVal = match ? typed : '';
+        if (modelSelect.value !== nextVal) {
+          modelSelect.value = nextVal;
+          CustomSelect.refresh(modelSelect);
+        }
+      });
+
+      fetchBtn.addEventListener('click', async () => {
+        if (fetchingModels) return;
+        const baseUrl = String(baseUrlInput?.value || '').trim();
+        if (!baseUrl) {
+          showToast('Enter a Base URL before fetching models.', 'warn');
+          return;
+        }
+        fetchingModels = true;
+        fetchBtn.disabled = true;
+        fetchBtn.innerHTML = `${ICONS.loader} Fetching…`;
+        try {
+          const res = await museCodeApi.testProvider({
+            providerId: !clearKeyCheckbox?.checked ? existing?.id : undefined,
+            baseUrl,
+            authMode: authModeSelect?.value || 'bearer',
+            apiKey: String(apiKeyInput?.value || '').trim() || undefined
+          });
+          if (ctx?.isClosed?.()) return;
+          if (res?.ok) {
+            hasFetchedModels = true;
+            fetchedBaseUrl = baseUrl.replace(/\/+$/, '');
+            fetchedLatencyMs =
+              typeof res.latencyMs === 'number' && Number.isFinite(res.latencyMs)
+                ? Math.max(0, Math.round(res.latencyMs))
+                : null;
+            fetchedModels = Array.isArray(res.models) ? res.models : [];
+            modelMetaMap = normalizeModelMetaMap(res.modelMeta);
+            fetchBadge.hidden = false;
+            fetchBadge.className = 'badge badge--ok';
+            const latPart = fetchedLatencyMs !== null ? ` | ${fetchedLatencyMs}ms` : '';
+            fetchBadge.textContent = `${fetchedModels.length} models${latPart}`;
+            rebuildModelPicker({ refreshCustomSelect: true });
+            showToast(
+              res.message || `Loaded ${fetchedModels.length} models.`,
+              'ok'
+            );
+          } else {
+            fetchBadge.hidden = false;
+            fetchBadge.className = 'badge badge--err';
+            fetchBadge.textContent = res?.statusCode ? `HTTP ${res.statusCode}` : 'Failed';
+            showToast(res?.message || 'Failed to fetch models.', 'err');
+          }
+        } catch (err) {
+          if (!ctx?.isClosed?.()) {
+            fetchBadge.hidden = false;
+            fetchBadge.className = 'badge badge--err';
+            fetchBadge.textContent = 'Failed';
+            showToast(formatIpcError(err), 'err');
+          }
+        } finally {
+          fetchingModels = false;
+          if (!ctx?.isClosed?.()) {
+            fetchBtn.disabled = false;
+            fetchBtn.innerHTML = `${ICONS.reload} Fetch Models`;
+          }
+        }
+      });
 
       presetSelect.addEventListener('change', () => {
         const chosen = effectivePresets.find((p) => p.preset === presetSelect.value);
@@ -823,6 +1251,16 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
             authModeSelect.value = chosen.authMode || 'bearer';
             CustomSelect.refresh(authModeSelect);
           }
+          hasFetchedModels = false;
+          fetchedLatencyMs = null;
+          fetchedBaseUrl = '';
+          fetchedModels = [];
+          modelMetaMap = new Map();
+          if (fetchBadge) {
+            fetchBadge.hidden = true;
+            fetchBadge.textContent = '';
+          }
+          rebuildModelPicker({ refreshCustomSelect: true });
         }
       });
 
@@ -843,6 +1281,15 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
         apiKey: String(apiKeyInput?.value || '').trim() || undefined,
         clearApiKey: Boolean(clearKeyCheckbox?.checked)
       };
+      if (hasFetchedModels && fetchedBaseUrl === payload.baseUrl.replace(/\/+$/, '')) {
+        payload.availableModels = [...fetchedModels];
+        if (fetchedLatencyMs !== null) {
+          payload.lastLatencyMs = fetchedLatencyMs;
+        }
+        if (modelMetaMap.size > 0) {
+          payload.modelMeta = Object.fromEntries(modelMetaMap.entries());
+        }
+      }
       if (!payload.name) {
         throw new Error('Provider name is required.');
       }
@@ -850,7 +1297,13 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
         throw new Error('Base URL is required.');
       }
       await museCodeApi.saveProvider(payload);
-      await refreshConnectState({ api: false, museCode: true, usage: false, requests: false });
+      await refreshConnectState({
+        api: false,
+        museCode: true,
+        usage: false,
+        studio: false,
+        requests: false
+      });
       if (getState().overlayCount === 0) {
         patchConnectLive(getState());
       }
@@ -895,7 +1348,13 @@ function openUsageResetModal() {
     onSubmit: async () => {
       const scope = scopeSelect?.value || 'all';
       await usageApi.reset(scope);
-      await refreshConnectState({ api: false, museCode: false, usage: true, requests: false });
+      await refreshConnectState({
+        api: false,
+        museCode: false,
+        usage: true,
+        studio: false,
+        requests: false
+      });
       if (getState().overlayCount === 0) {
         patchConnectLive(getState());
       }
@@ -908,6 +1367,7 @@ function openUsageResetModal() {
 // ------------------------------------------------------------------ Tab 1: Agent API
 
 function renderApiPane(paneEl, st) {
+  cleanupCliMenu();
   CustomSelect.destroyAll(paneEl);
   const oldPag = paneEl.querySelector('#connectApiReqPagination');
   if (oldPag) destroyPaginationBar(oldPag);
@@ -948,7 +1408,7 @@ function renderApiPane(paneEl, st) {
     ? 'badge badge--err'
     : api.listening
       ? 'badge badge--ok'
-      : 'badge badge--neutral';
+      : 'badge';
   srvBadge.textContent = api.error
     ? 'Bind Error'
     : api.listening
@@ -968,7 +1428,7 @@ function renderApiPane(paneEl, st) {
   const enableLabel = document.createElement('label');
   enableLabel.className = 'connect-switch-label';
   const enableText = document.createElement('span');
-  enableText.textContent = api.enabled ? 'Enabled' : 'Disabled';
+  enableText.textContent = api.enabled ? 'Active' : 'Off';
   const enableSwitch = makeSwitchControl('connectApiEnableSwitch', Boolean(api.enabled), {
     ariaLabel: 'Enable Agent API Server'
   });
@@ -1037,28 +1497,29 @@ function renderApiPane(paneEl, st) {
     srvCard.appendChild(errBox);
   }
 
-  const controlsRow = document.createElement('div');
-  controlsRow.className = 'connect-controls-row';
+  const srvRows = document.createElement('div');
+  srvRows.className = 'connect-rows';
 
-  const portGroup = document.createElement('div');
-  portGroup.className = 'field-group';
-  const portLbl = document.createElement('label');
-  portLbl.className = 'field-label';
-  portLbl.setAttribute('for', 'connectApiPortInput');
-  portLbl.textContent = 'Port (1024-65535)';
+  const portRow = document.createElement('div');
+  portRow.className = 'rc-settings-row';
+  const portCopy = document.createElement('div');
+  portCopy.className = 'rc-toggle-copy';
+  const portTitle = document.createElement('label');
+  portTitle.className = 'rc-toggle-title';
+  portTitle.setAttribute('for', 'connectApiPortInput');
+  portTitle.textContent = 'Port';
+  const portDesc = document.createElement('span');
+  portDesc.className = 'rc-toggle-desc';
+  portDesc.textContent = 'TCP listening port for REST /v1 and MCP (1024-65535).';
+  appendAll(portCopy, portTitle, portDesc);
+
   const portInline = document.createElement('div');
-  portInline.className = 'connect-inline-field';
-  const portInput = document.createElement('input');
-  portInput.id = 'connectApiPortInput';
-  portInput.type = 'number';
-  portInput.setAttribute('min', '1024');
-  portInput.setAttribute('max', '65535');
-  portInput.setAttribute('step', '1');
-  portInput.setAttribute('data-stepper', 'true');
-  portInput.setAttribute('data-stepper-size', 'compact');
-  portInput.className = 'field-input mono';
-  portInput.value = String(api.port || 47821);
-  portInput.disabled = busyAction === 'apiPort';
+  portInline.className = 'connect-inline-field connect-row-controls';
+  const portInput = makePortInput(
+    'connectApiPortInput',
+    api.port || 47821,
+    busyAction === 'apiPort'
+  );
   const portSaveBtn = document.createElement('button');
   portSaveBtn.type = 'button';
   portSaveBtn.id = 'connectApiPortSaveBtn';
@@ -1067,7 +1528,8 @@ function renderApiPane(paneEl, st) {
   portSaveBtn.textContent = 'Apply';
   const submitApiPort = async ({ fromEnter = false } = {}) => {
     if (busyAction === 'apiPort') return;
-    const portVal = Number(portInput.value);
+    const raw = String(portInput.value || '').trim();
+    const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
     if (!Number.isInteger(portVal) || portVal < 1024 || portVal > 65535) {
       showToast('Port must be an integer between 1024 and 65535.', 'err');
       return;
@@ -1075,7 +1537,6 @@ function renderApiPane(paneEl, st) {
     busyAction = 'apiPort';
     portSaveBtn.disabled = true;
     portInput.disabled = true;
-    syncStepper(portInput);
     try {
       const next = await connectApi.updateConfig({ port: portVal });
       const seq = nextSliceSeq('connectApiStatus');
@@ -1087,7 +1548,8 @@ function renderApiPane(paneEl, st) {
       busyAction = null;
       portSaveBtn.disabled = false;
       portInput.disabled = false;
-      syncStepper(portInput);
+      pendingConnectRepaint = false;
+      unbindFocusOutGuard();
       if (getState().overlayCount === 0) {
         patchConnectLive(getState(), { ignoreFocus: fromEnter });
       }
@@ -1101,15 +1563,23 @@ function renderApiPane(paneEl, st) {
     }
   });
   appendAll(portInline, portInput, portSaveBtn);
-  enhanceNumberStepper(portInput);
-  appendAll(portGroup, portLbl, portInline);
+  appendAll(portRow, portCopy, portInline);
 
-  const accessGroup = document.createElement('div');
-  accessGroup.className = 'field-group';
-  const accessLbl = document.createElement('label');
-  accessLbl.className = 'field-label';
-  accessLbl.setAttribute('for', 'connectApiAccessSelect');
-  accessLbl.textContent = 'Bind Scope';
+  const accessRow = document.createElement('div');
+  accessRow.className = 'rc-settings-row';
+  const accessCopy = document.createElement('div');
+  accessCopy.className = 'rc-toggle-copy';
+  const accessTitle = document.createElement('label');
+  accessTitle.className = 'rc-toggle-title';
+  accessTitle.setAttribute('for', 'connectApiAccessSelect');
+  accessTitle.textContent = 'Bind Scope';
+  const accessDesc = document.createElement('span');
+  accessDesc.className = 'rc-toggle-desc';
+  accessDesc.textContent = 'Restrict to local loopback or expose on private LAN interfaces.';
+  appendAll(accessCopy, accessTitle, accessDesc);
+
+  const accessCtrl = document.createElement('div');
+  accessCtrl.className = 'connect-control-240';
   const accessSel = createSelect(
     'connectApiAccessSelect',
     ACCESS_MODE_OPTIONS,
@@ -1138,10 +1608,11 @@ function renderApiPane(paneEl, st) {
       }
     }
   });
-  appendAll(accessGroup, accessLbl, accessSel);
+  accessCtrl.appendChild(accessSel);
+  appendAll(accessRow, accessCopy, accessCtrl);
 
-  appendAll(controlsRow, portGroup, accessGroup);
-  srvCard.appendChild(controlsRow);
+  appendAll(srvRows, portRow, accessRow);
+  srvCard.appendChild(srvRows);
 
   const primaryBase = api.urls?.[0] || api.localUrl;
   if (api.listening && primaryBase) {
@@ -1150,7 +1621,7 @@ function renderApiPane(paneEl, st) {
     const endpoints = [
       { label: 'REST /v1', url: `${primaryBase}/v1` },
       { label: 'MCP (33 tools)', url: `${primaryBase}/mcp` },
-      { label: 'OpenAPI 3.1', url: `${primaryBase}/openapi.json` }
+      { label: 'OpenAPI 3.1', url: `${primaryBase}/v1/openapi.json` }
     ];
     for (const ep of endpoints) {
       const row = document.createElement('div');
@@ -1200,10 +1671,9 @@ function renderApiPane(paneEl, st) {
   keysList.className = 'connect-list';
   const keys = Array.isArray(api.keys) ? api.keys : [];
   if (keys.length === 0) {
-    const empty = document.createElement('p');
-    empty.className = 'field-hint';
-    empty.textContent = 'No API keys created yet. Create a scoped key for MCP or REST clients.';
-    keysList.appendChild(empty);
+    keysList.appendChild(
+      makeEmptyState('No API keys created yet. Create a scoped key for MCP or REST clients.')
+    );
   } else {
     for (const k of keys) {
       const row = document.createElement('div');
@@ -1221,8 +1691,8 @@ function renderApiPane(paneEl, st) {
           ? 'badge badge--warn'
           : k.scope === 'generate'
             ? 'badge badge--ok'
-            : 'badge badge--neutral';
-      scopeBadge.textContent = k.scope;
+            : 'badge';
+      scopeBadge.textContent = formatTitleCase(k.scope, 'Read');
       appendAll(top, nameSpan, scopeBadge);
       if (k.revokedAt) {
         const revBadge = document.createElement('span');
@@ -1284,11 +1754,11 @@ function renderApiPane(paneEl, st) {
   pendingRegion.className = 'connect-list';
   const pendingConsents = Array.isArray(api.oauth?.pending) ? api.oauth.pending : [];
   if (pendingConsents.length === 0) {
-    const quiet = document.createElement('p');
-    quiet.className = 'field-hint';
-    quiet.textContent =
-      'No pending OAuth consent requests. External OAuth 2.1 clients will display a 6-digit pairing code here during sign-in.';
-    pendingRegion.appendChild(quiet);
+    pendingRegion.appendChild(
+      makeEmptyState(
+        'No pending OAuth consent requests. External clients show a 6-digit pairing code here during sign-in.'
+      )
+    );
   } else {
     for (const consent of pendingConsents) {
       const pCard = document.createElement('div');
@@ -1337,10 +1807,7 @@ function renderApiPane(paneEl, st) {
   clientsList.className = 'connect-list';
   const clients = Array.isArray(api.oauth?.clients) ? api.oauth.clients : [];
   if (clients.length === 0) {
-    const empty = document.createElement('p');
-    empty.className = 'field-hint';
-    empty.textContent = 'No authorized OAuth clients.';
-    clientsList.appendChild(empty);
+    clientsList.appendChild(makeEmptyState('No authorized OAuth clients.'));
   } else {
     for (const cl of clients) {
       const row = document.createElement('div');
@@ -1355,8 +1822,8 @@ function renderApiPane(paneEl, st) {
       top.appendChild(nameSpan);
       for (const sc of cl.scope || []) {
         const b = document.createElement('span');
-        b.className = sc === 'staff' ? 'badge badge--warn' : 'badge badge--neutral';
-        b.textContent = sc;
+        b.className = sc === 'staff' ? 'badge badge--warn' : 'badge';
+        b.textContent = formatTitleCase(sc, 'Read');
         top.appendChild(b);
       }
       const sub = document.createElement('div');
@@ -1397,7 +1864,7 @@ function renderApiPane(paneEl, st) {
   appendAll(midGrid, keysCard, oauthCard);
   paneEl.appendChild(midGrid);
 
-  // --- Card 3: Cloudflare Tunnel
+  // --- Card 3: Cloudflare Tunnel (rc-settings-row rhythm)
   const tunnel = api.tunnel || {
     state: 'off',
     progress: null,
@@ -1415,20 +1882,11 @@ function renderApiPane(paneEl, st) {
   const tunTitle = document.createElement('h3');
   tunTitle.className = 'connect-card-title';
   tunTitle.textContent = 'Cloudflare Tunnel (cloudflared)';
+  const tunBadgeMeta = formatTunnelBadge(tunnel);
   const tunBadge = document.createElement('span');
   tunBadge.id = 'connectTunnelStateBadge';
-  tunBadge.className =
-    tunnel.state === 'online'
-      ? 'badge badge--ok'
-      : tunnel.state === 'error'
-        ? 'badge badge--err'
-        : tunnel.state === 'off'
-          ? 'badge badge--neutral'
-          : 'badge badge--warn';
-  tunBadge.textContent =
-    tunnel.state === 'downloading' && typeof tunnel.progress === 'number'
-      ? `Downloading ${Math.round(tunnel.progress * 100)}%`
-      : tunnel.state || 'off';
+  tunBadge.className = tunBadgeMeta.cls ? `badge ${tunBadgeMeta.cls}` : 'badge';
+  tunBadge.textContent = tunBadgeMeta.text;
   appendAll(tunTitleWrap, tunTitle, tunBadge);
 
   const tunActions = document.createElement('div');
@@ -1464,14 +1922,24 @@ function renderApiPane(paneEl, st) {
   appendAll(tunHead, tunTitleWrap, tunActions);
   tunCard.appendChild(tunHead);
 
-  const tunControls = document.createElement('div');
-  tunControls.className = 'connect-controls-row';
-  const modeGroup = document.createElement('div');
-  modeGroup.className = 'field-group';
-  const modeLbl = document.createElement('label');
-  modeLbl.className = 'field-label';
-  modeLbl.setAttribute('for', 'connectTunnelModeSelect');
-  modeLbl.textContent = 'Tunnel Mode';
+  const tunRows = document.createElement('div');
+  tunRows.className = 'connect-rows';
+
+  const modeRow = document.createElement('div');
+  modeRow.className = 'rc-settings-row';
+  const modeCopy = document.createElement('div');
+  modeCopy.className = 'rc-toggle-copy';
+  const modeTitle = document.createElement('label');
+  modeTitle.className = 'rc-toggle-title';
+  modeTitle.setAttribute('for', 'connectTunnelModeSelect');
+  modeTitle.textContent = 'Tunnel Mode';
+  const modeDesc = document.createElement('span');
+  modeDesc.className = 'rc-toggle-desc';
+  modeDesc.textContent = 'Expose Agent API remotely via on-demand verified cloudflared binary.';
+  appendAll(modeCopy, modeTitle, modeDesc);
+
+  const modeCtrl = document.createElement('div');
+  modeCtrl.className = 'connect-control-240';
   const modeSel = createSelect(
     'connectTunnelModeSelect',
     TUNNEL_MODE_OPTIONS,
@@ -1500,18 +1968,26 @@ function renderApiPane(paneEl, st) {
       }
     }
   });
-  appendAll(modeGroup, modeLbl, modeSel);
-  tunControls.appendChild(modeGroup);
+  modeCtrl.appendChild(modeSel);
+  appendAll(modeRow, modeCopy, modeCtrl);
+  tunRows.appendChild(modeRow);
 
   if (api.tunnelMode === 'named') {
-    const hostGroup = document.createElement('div');
-    hostGroup.className = 'field-group';
-    const hostLbl = document.createElement('label');
-    hostLbl.className = 'field-label';
-    hostLbl.setAttribute('for', 'connectTunnelHostInput');
-    hostLbl.textContent = 'Public Hostname';
+    const hostRow = document.createElement('div');
+    hostRow.className = 'rc-settings-row';
+    const hostCopy = document.createElement('div');
+    hostCopy.className = 'rc-toggle-copy';
+    const hostTitle = document.createElement('label');
+    hostTitle.className = 'rc-toggle-title';
+    hostTitle.setAttribute('for', 'connectTunnelHostInput');
+    hostTitle.textContent = 'Public Hostname';
+    const hostDesc = document.createElement('span');
+    hostDesc.className = 'rc-toggle-desc';
+    hostDesc.textContent = 'Custom Zero Trust domain routed to this local API instance.';
+    appendAll(hostCopy, hostTitle, hostDesc);
+
     const hostInline = document.createElement('div');
-    hostInline.className = 'connect-inline-field';
+    hostInline.className = 'connect-inline-field connect-row-controls';
     const hostInput = document.createElement('input');
     hostInput.id = 'connectTunnelHostInput';
     hostInput.type = 'text';
@@ -1541,6 +2017,8 @@ function renderApiPane(paneEl, st) {
         busyAction = null;
         hostSaveBtn.disabled = false;
         hostInput.disabled = false;
+        pendingConnectRepaint = false;
+        unbindFocusOutGuard();
         if (getState().overlayCount === 0) {
           patchConnectLive(getState(), { ignoreFocus: fromEnter });
         }
@@ -1554,21 +2032,25 @@ function renderApiPane(paneEl, st) {
       }
     });
     appendAll(hostInline, hostInput, hostSaveBtn);
-    appendAll(hostGroup, hostLbl, hostInline);
-    tunControls.appendChild(hostGroup);
-  }
-  tunCard.appendChild(tunControls);
+    appendAll(hostRow, hostCopy, hostInline);
+    tunRows.appendChild(hostRow);
 
-  if (api.tunnelMode === 'named') {
     const tokenRow = document.createElement('div');
-    tokenRow.className = 'connect-token-bar';
-    const tokenMeta = document.createElement('span');
-    tokenMeta.className = 'field-hint';
-    tokenMeta.textContent = tunnel.hasToken
-      ? 'Named tunnel token is stored in OS Vault.'
+    tokenRow.className = 'rc-settings-row';
+    const tokenCopy = document.createElement('div');
+    tokenCopy.className = 'rc-toggle-copy';
+    const tokenTitle = document.createElement('span');
+    tokenTitle.className = 'rc-toggle-title';
+    tokenTitle.textContent = 'Tunnel Token';
+    const tokenDesc = document.createElement('span');
+    tokenDesc.className = 'rc-toggle-desc';
+    tokenDesc.textContent = tunnel.hasToken
+      ? 'Named tunnel token is stored encrypted in OS Vault.'
       : 'No named tunnel token saved yet.';
+    appendAll(tokenCopy, tokenTitle, tokenDesc);
+
     const tokBtns = document.createElement('div');
-    tokBtns.className = 'connect-card-actions';
+    tokBtns.className = 'connect-row-controls';
     const setTokBtn = document.createElement('button');
     setTokBtn.type = 'button';
     setTokBtn.id = 'connectTunnelSetTokenBtn';
@@ -1605,9 +2087,10 @@ function renderApiPane(paneEl, st) {
       });
       tokBtns.appendChild(clearTokBtn);
     }
-    appendAll(tokenRow, tokenMeta, tokBtns);
-    tunCard.appendChild(tokenRow);
+    appendAll(tokenRow, tokenCopy, tokBtns);
+    tunRows.appendChild(tokenRow);
   }
+  tunCard.appendChild(tunRows);
 
   if (tunnel.url) {
     const urlRow = document.createElement('div');
@@ -1657,7 +2140,13 @@ function renderApiPane(paneEl, st) {
     busyAction = 'apiReqRefresh';
     reqRefreshBtn.disabled = true;
     try {
-      await refreshConnectState({ api: true, museCode: false, usage: false, requests: true });
+      await refreshConnectState({
+        api: true,
+        museCode: false,
+        usage: false,
+        studio: false,
+        requests: true
+      });
     } finally {
       busyAction = null;
       reqRefreshBtn.disabled = false;
@@ -1677,10 +2166,7 @@ function renderApiPane(paneEl, st) {
   const tableWrap = document.createElement('div');
   tableWrap.className = 'connect-table-wrap';
   if (paged.items.length === 0) {
-    const empty = document.createElement('p');
-    empty.className = 'field-hint';
-    empty.textContent = 'No API requests logged yet.';
-    tableWrap.appendChild(empty);
+    tableWrap.appendChild(makeEmptyState('No API requests logged yet.'));
   } else {
     const tbl = document.createElement('table');
     tbl.className = 'connect-table';
@@ -1753,6 +2239,7 @@ function renderApiPane(paneEl, st) {
 // ------------------------------------------------------------------ Tab 2: Muse Code Proxy
 
 function renderProxyPane(paneEl, st) {
+  cleanupCliMenu();
   CustomSelect.destroyAll(paneEl);
   paneEl.innerHTML = '';
 
@@ -1775,6 +2262,7 @@ function renderProxyPane(paneEl, st) {
       baseUrl: 'http://127.0.0.1:18421/v1',
       requireLocalAuth: false,
       hasLocalToken: false,
+      forceProviderModel: false,
       activeProviderId: null,
       activeProviderName: null,
       activeModel: null,
@@ -1789,6 +2277,7 @@ function renderProxyPane(paneEl, st) {
     baseUrl: 'http://127.0.0.1:18421/v1',
     requireLocalAuth: false,
     hasLocalToken: false,
+    forceProviderModel: false,
     requestsHandled: 0,
     lastError: null
   };
@@ -1812,20 +2301,96 @@ function renderProxyPane(paneEl, st) {
     ? 'badge badge--ok'
     : proxy.lastError
       ? 'badge badge--err'
-      : 'badge badge--neutral';
+      : 'badge';
   statusBadge.textContent = proxy.running ? `Running :${proxy.port}` : 'Stopped';
   appendAll(titleWrap, title, statusBadge);
 
   const headActions = document.createElement('div');
   headActions.className = 'connect-card-actions';
 
+  // Compact CLI Actions dropdown menu with balanced setModalOverlayDelta overlay guard
+  const cliMenuWrap = document.createElement('div');
+  cliMenuWrap.id = 'connectMcCliActionsWrap';
+  cliMenuWrap.className = 'rj-action-menu-wrap';
+
+  const cliMenuBtn = document.createElement('button');
+  cliMenuBtn.type = 'button';
+  cliMenuBtn.id = 'connectMcCliActionsBtn';
+  cliMenuBtn.className = 'btn btn--sm';
+  cliMenuBtn.setAttribute('aria-haspopup', 'menu');
+  cliMenuBtn.setAttribute('aria-expanded', 'false');
+  cliMenuBtn.setAttribute('aria-controls', 'connectMcCliActionsMenu');
+  cliMenuBtn.innerHTML = `CLI Actions ${ICONS.chevronDown}`;
+
+  const cliMenu = document.createElement('div');
+  cliMenu.id = 'connectMcCliActionsMenu';
+  cliMenu.className = 'rj-action-menu connect-cli-menu';
+  cliMenu.setAttribute('role', 'menu');
+  cliMenu.setAttribute('aria-label', 'Muse Code CLI actions');
+  cliMenu.hidden = true;
+
   const officialBtn = document.createElement('button');
   officialBtn.type = 'button';
   officialBtn.id = 'connectMcOfficialBtn';
-  officialBtn.className = 'btn btn--sm';
+  officialBtn.className = 'rj-action-menu-item';
+  officialBtn.setAttribute('role', 'menuitem');
   officialBtn.disabled = busyAction === 'mcOfficial';
-  officialBtn.textContent = 'Switch to Official';
+  officialBtn.innerHTML = `${ICONS.reload} Switch to Official`;
+
+  const restoreBtn = document.createElement('button');
+  restoreBtn.type = 'button';
+  restoreBtn.id = 'connectMcRestoreBtn';
+  restoreBtn.className = 'rj-action-menu-item';
+  restoreBtn.setAttribute('role', 'menuitem');
+  restoreBtn.disabled = !mc.hasBackup;
+  restoreBtn.innerHTML = `${ICONS.history} Restore Backup`;
+
+  appendAll(cliMenu, officialBtn, restoreBtn);
+  appendAll(cliMenuWrap, cliMenuBtn, cliMenu);
+
+  let cliMenuOpen = false;
+  const setCliMenuOpen = (nextOpen) => {
+    const open = Boolean(nextOpen);
+    if (cliMenuOpen === open) return;
+    cliMenuOpen = open;
+    cliMenu.hidden = !open;
+    cliMenuWrap.classList.toggle('is-open', open);
+    cliMenuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    void setModalOverlayDelta(open ? 1 : -1);
+  };
+
+  cliMenuBtn.addEventListener('click', (event) => {
+    event?.stopPropagation?.();
+    setCliMenuOpen(!cliMenuOpen);
+  });
+
+  const onDocClickCliMenu = (event) => {
+    if (!cliMenuOpen) return;
+    if (!cliMenuWrap.contains?.(event?.target)) {
+      setCliMenuOpen(false);
+    }
+  };
+  const onDocKeyCliMenu = (event) => {
+    if (event?.key === 'Escape' && cliMenuOpen) {
+      event.preventDefault?.();
+      setCliMenuOpen(false);
+      cliMenuBtn.focus?.();
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', onDocClickCliMenu);
+    document.addEventListener('keydown', onDocKeyCliMenu);
+  }
+  activeCliMenuCleanup = () => {
+    setCliMenuOpen(false);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('click', onDocClickCliMenu);
+      document.removeEventListener('keydown', onDocKeyCliMenu);
+    }
+  };
+
   officialBtn.addEventListener('click', async () => {
+    setCliMenuOpen(false);
     if (busyAction === 'mcOfficial') return;
     busyAction = 'mcOfficial';
     officialBtn.disabled = true;
@@ -1844,15 +2409,9 @@ function renderProxyPane(paneEl, st) {
       }
     }
   });
-  headActions.appendChild(officialBtn);
 
-  const restoreBtn = document.createElement('button');
-  restoreBtn.type = 'button';
-  restoreBtn.id = 'connectMcRestoreBtn';
-  restoreBtn.className = 'btn btn--sm';
-  restoreBtn.disabled = !mc.hasBackup;
-  restoreBtn.textContent = 'Restore Backup';
   restoreBtn.addEventListener('click', () => {
+    setCliMenuOpen(false);
     openConfirmModal({
       title: 'Restore Muse Code Backup',
       body: `Restore settings.json from ${mc.backupPath || 'settings.json.rjmusmul.bak'}?`,
@@ -1870,12 +2429,13 @@ function renderProxyPane(paneEl, st) {
       }
     });
   });
-  headActions.appendChild(restoreBtn);
+
+  headActions.appendChild(cliMenuWrap);
 
   const proxySwitchLabel = document.createElement('label');
   proxySwitchLabel.className = 'connect-switch-label';
   const proxySwitchText = document.createElement('span');
-  proxySwitchText.textContent = proxy.enabled ? 'Proxy On' : 'Proxy Off';
+  proxySwitchText.textContent = proxy.enabled ? 'Active' : 'Off';
   const proxySwitch = makeSwitchControl('connectMcProxyEnableSwitch', Boolean(proxy.enabled), {
     ariaLabel: 'Enable Muse Code local hot-switch proxy'
   });
@@ -1920,16 +2480,11 @@ function renderProxyPane(paneEl, st) {
   }
 
   const metaStrip = document.createElement('div');
-  metaStrip.className = 'connect-diag-strip';
+  metaStrip.className = 'connect-diag-strip connect-diag-strip--3';
   const cliItem = document.createElement('div');
   cliItem.className = 'connect-diag-item';
   cliItem.innerHTML = `<span class="connect-diag-label">Muse CLI</span><span class="connect-diag-val mono">${escapeHtml(
     mc.cliInstalled ? mc.cliPath || 'Installed' : 'Not detected'
-  )}</span>`;
-  const activeItem = document.createElement('div');
-  activeItem.className = 'connect-diag-item';
-  activeItem.innerHTML = `<span class="connect-diag-label">Active Endpoint</span><span class="connect-diag-val mono">${escapeHtml(
-    mc.currentBaseUrl || 'Official Muse'
   )}</span>`;
   const modelItem = document.createElement('div');
   modelItem.className = 'connect-diag-item';
@@ -1941,40 +2496,70 @@ function renderProxyPane(paneEl, st) {
   reqsItem.innerHTML = `<span class="connect-diag-label">Proxy Requests</span><span class="connect-diag-val mono tabular-nums">${formatNumber(
     proxy.requestsHandled || 0
   )}</span>`;
-  appendAll(metaStrip, cliItem, activeItem, modelItem, reqsItem);
+  appendAll(metaStrip, cliItem, modelItem, reqsItem);
   proxyCard.appendChild(metaStrip);
 
-  const proxyControls = document.createElement('div');
-  proxyControls.className = 'connect-controls-row';
+  // Deduplicated Active Endpoint row with inline Copy icon button
+  const activeEndpoint =
+    mc.currentBaseUrl || (proxy.enabled ? proxy.baseUrl : null) || 'Official Muse';
+  const endpointRow = document.createElement('div');
+  endpointRow.className = 'connect-endpoint-row';
+  const epLbl = document.createElement('span');
+  epLbl.className = 'connect-endpoint-label';
+  epLbl.textContent = 'Active Endpoint';
+  const epCode = document.createElement('code');
+  epCode.id = 'connectMcActiveEndpoint';
+  epCode.className = 'connect-endpoint-url mono';
+  epCode.textContent = activeEndpoint;
+  const copyEpBtn = document.createElement('button');
+  copyEpBtn.type = 'button';
+  copyEpBtn.id = 'connectMcCopyEndpointBtn';
+  copyEpBtn.className = 'btn btn--sm btn--icon';
+  copyEpBtn.setAttribute('title', 'Copy Active Endpoint');
+  copyEpBtn.setAttribute('aria-label', 'Copy Active Endpoint');
+  copyEpBtn.innerHTML = ICONS.copy;
+  copyEpBtn.disabled = !/^https?:\/\//i.test(activeEndpoint);
+  copyEpBtn.addEventListener('click', () =>
+    void copyText(activeEndpoint, 'Active endpoint copied.')
+  );
+  appendAll(endpointRow, epLbl, epCode, copyEpBtn);
+  proxyCard.appendChild(endpointRow);
 
-  const portGroup = document.createElement('div');
-  portGroup.className = 'field-group';
-  const portLbl = document.createElement('label');
-  portLbl.className = 'field-label';
-  portLbl.setAttribute('for', 'connectMcProxyPortInput');
-  portLbl.textContent = 'Loopback Port (127.0.0.1)';
+  // Horizontal rc-settings-row controls: Loopback Port, Local Bearer Auth, Force active provider model
+  const proxyRows = document.createElement('div');
+  proxyRows.className = 'connect-rows';
+
+  // Row 1: Loopback Port
+  const portRow = document.createElement('div');
+  portRow.className = 'rc-settings-row';
+  const portCopy = document.createElement('div');
+  portCopy.className = 'rc-toggle-copy';
+  const portTitle = document.createElement('label');
+  portTitle.className = 'rc-toggle-title';
+  portTitle.setAttribute('for', 'connectMcProxyPortInput');
+  portTitle.textContent = 'Loopback Port';
+  const portDesc = document.createElement('span');
+  portDesc.className = 'rc-toggle-desc';
+  portDesc.textContent = 'Local 127.0.0.1 OpenAI-compatible proxy listener (1024-65535).';
+  appendAll(portCopy, portTitle, portDesc);
+
   const portInline = document.createElement('div');
-  portInline.className = 'connect-inline-field';
-  const portInput = document.createElement('input');
-  portInput.id = 'connectMcProxyPortInput';
-  portInput.type = 'number';
-  portInput.setAttribute('min', '1024');
-  portInput.setAttribute('max', '65535');
-  portInput.setAttribute('step', '1');
-  portInput.setAttribute('data-stepper', 'true');
-  portInput.setAttribute('data-stepper-size', 'compact');
-  portInput.className = 'field-input mono';
-  portInput.value = String(proxy.port || 18421);
-  portInput.disabled = busyAction === 'mcProxyPort';
+  portInline.className = 'connect-inline-field connect-row-controls';
+  const portInput = makePortInput(
+    'connectMcProxyPortInput',
+    proxy.port || 18421,
+    busyAction === 'mcProxyPort'
+  );
   const portSaveBtn = document.createElement('button');
   portSaveBtn.type = 'button';
   portSaveBtn.id = 'connectMcProxyPortSaveBtn';
   portSaveBtn.className = 'btn btn--sm';
   portSaveBtn.disabled = busyAction === 'mcProxyPort';
-  portSaveBtn.textContent = 'Save Port';
+  portSaveBtn.textContent = 'Apply';
   const submitMcProxyPort = async ({ fromEnter = false } = {}) => {
     if (busyAction === 'mcProxyPort') return;
-    const portVal = Number(portInput.value);
+    const raw = String(portInput.value || '').trim();
+    const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
     if (!Number.isInteger(portVal) || portVal < 1024 || portVal > 65535) {
       showToast('Proxy port must be an integer between 1024 and 65535.', 'err');
       return;
@@ -1982,7 +2567,6 @@ function renderProxyPane(paneEl, st) {
     busyAction = 'mcProxyPort';
     portSaveBtn.disabled = true;
     portInput.disabled = true;
-    syncStepper(portInput);
     try {
       const next = await museCodeApi.updateProxyConfig({ port: portVal });
       const seq = nextSliceSeq('connectMuseCodeStatus');
@@ -1994,7 +2578,8 @@ function renderProxyPane(paneEl, st) {
       busyAction = null;
       portSaveBtn.disabled = false;
       portInput.disabled = false;
-      syncStepper(portInput);
+      pendingConnectRepaint = false;
+      unbindFocusOutGuard();
       if (getState().overlayCount === 0) {
         patchConnectLive(getState(), { ignoreFocus: fromEnter });
       }
@@ -2008,16 +2593,29 @@ function renderProxyPane(paneEl, st) {
     }
   });
   appendAll(portInline, portInput, portSaveBtn);
-  enhanceNumberStepper(portInput);
-  appendAll(portGroup, portLbl, portInline);
+  appendAll(portRow, portCopy, portInline);
 
-  const authGroup = document.createElement('div');
-  authGroup.className = 'field-group';
-  const authLbl = document.createElement('span');
-  authLbl.className = 'field-label';
-  authLbl.textContent = 'Local Bearer Auth (R-04)';
+  // Row 2: Local Bearer Auth
   const authRow = document.createElement('div');
-  authRow.className = 'connect-inline-field';
+  authRow.className = 'rc-settings-row';
+  const authCopy = document.createElement('div');
+  authCopy.className = 'rc-toggle-copy';
+  const authTitle = document.createElement('span');
+  authTitle.className = 'rc-toggle-title';
+  authTitle.textContent = 'Local Bearer Auth';
+  const authDesc = document.createElement('span');
+  authDesc.className = 'rc-toggle-desc';
+  authDesc.textContent = proxy.requireLocalAuth
+    ? 'Token active in OS Vault (never forwarded upstream).'
+    : 'Require a local bearer token before forwarding requests upstream.';
+  appendAll(authCopy, authTitle, authDesc);
+
+  const authControls = document.createElement('div');
+  authControls.className = 'connect-row-controls';
+  const authSwitchLabel = document.createElement('label');
+  authSwitchLabel.className = 'connect-switch-label';
+  const authStateText = document.createElement('span');
+  authStateText.textContent = proxy.requireLocalAuth ? 'Active' : 'Off';
   const authSwitch = makeSwitchControl(
     'connectMcProxyAuthSwitch',
     Boolean(proxy.requireLocalAuth),
@@ -2050,19 +2648,19 @@ function renderProxyPane(paneEl, st) {
       }
     }
   });
-  const authTxt = document.createElement('span');
-  authTxt.className = 'field-hint';
-  authTxt.textContent = proxy.requireLocalAuth
-    ? 'Token active in vault (never forwarded upstream)'
-    : 'Optional local bearer protection';
+  appendAll(authSwitchLabel, authStateText, authSwitch.wrap);
+
   const rotateBtn = document.createElement('button');
   rotateBtn.type = 'button';
   rotateBtn.id = 'connectMcProxyRotateBtn';
   rotateBtn.className = 'btn btn--sm';
-  rotateBtn.disabled = busyAction === 'mcProxyRotate';
+  rotateBtn.disabled = !proxy.requireLocalAuth || busyAction === 'mcProxyRotate';
+  if (!proxy.requireLocalAuth) {
+    rotateBtn.setAttribute('title', 'Enable Local Bearer Auth to rotate token');
+  }
   rotateBtn.textContent = 'Rotate Token';
   rotateBtn.addEventListener('click', async () => {
-    if (busyAction === 'mcProxyRotate') return;
+    if (!proxy.requireLocalAuth || busyAction === 'mcProxyRotate') return;
     busyAction = 'mcProxyRotate';
     rotateBtn.disabled = true;
     try {
@@ -2072,46 +2670,87 @@ function renderProxyPane(paneEl, st) {
       });
       const seq = nextSliceSeq('connectMuseCodeStatus');
       commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-      showToast('Rotated local proxy bearer token. Re-apply active provider to update settings.json.', 'ok');
+      showToast(
+        next?.usingProxy
+          ? 'Local proxy bearer token rotated and Muse Code settings.json updated.'
+          : 'Local proxy bearer token rotated in OS Vault.',
+        'ok'
+      );
     } catch (err) {
       showToast(formatIpcError(err), 'err');
     } finally {
       busyAction = null;
-      rotateBtn.disabled = false;
+      rotateBtn.disabled = !Boolean(getState().connectMuseCodeStatus?.proxy?.requireLocalAuth);
       if (getState().overlayCount === 0) {
         patchConnectLive(getState());
       }
     }
   });
-  appendAll(authRow, authSwitch.wrap, authTxt, rotateBtn);
-  appendAll(authGroup, authLbl, authRow);
+  appendAll(authControls, authSwitchLabel, rotateBtn);
+  appendAll(authRow, authCopy, authControls);
 
-  appendAll(proxyControls, portGroup, authGroup);
-  proxyCard.appendChild(proxyControls);
+  // Row 3: Force active provider model (M36-01)
+  const forceRow = document.createElement('div');
+  forceRow.className = 'rc-settings-row';
+  const forceCopy = document.createElement('div');
+  forceCopy.className = 'rc-toggle-copy';
+  const forceTitle = document.createElement('span');
+  forceTitle.className = 'rc-toggle-title';
+  forceTitle.textContent = 'Force active provider model';
+  const forceDesc = document.createElement('span');
+  forceDesc.className = 'rc-toggle-desc';
+  forceDesc.textContent =
+    'Rewrite incoming client model IDs to the active provider default model before dispatch.';
+  appendAll(forceCopy, forceTitle, forceDesc);
 
-  const proxyUrlRow = document.createElement('div');
-  proxyUrlRow.className = 'connect-endpoint-row';
-  const urlLbl = document.createElement('span');
-  urlLbl.className = 'connect-endpoint-label';
-  urlLbl.textContent = 'Proxy Base URL';
-  const urlCode = document.createElement('code');
-  urlCode.className = 'connect-endpoint-url mono';
-  urlCode.textContent = proxy.baseUrl || `http://127.0.0.1:${proxy.port || 18421}/v1`;
-  const copyUrlBtn = document.createElement('button');
-  copyUrlBtn.type = 'button';
-  copyUrlBtn.className = 'btn btn--sm btn--icon';
-  copyUrlBtn.setAttribute('title', 'Copy Proxy URL');
-  copyUrlBtn.setAttribute('aria-label', 'Copy Proxy URL');
-  copyUrlBtn.innerHTML = ICONS.copy;
-  copyUrlBtn.addEventListener('click', () =>
-    void copyText(urlCode.textContent, 'Proxy base URL copied.')
+  const forceControls = document.createElement('div');
+  forceControls.className = 'connect-row-controls';
+  const forceSwitchLabel = document.createElement('label');
+  forceSwitchLabel.className = 'connect-switch-label';
+  const forceStateText = document.createElement('span');
+  forceStateText.textContent = proxy.forceProviderModel ? 'Active' : 'Off';
+  const forceSwitch = makeSwitchControl(
+    'connectMcProxyForceModelSwitch',
+    Boolean(proxy.forceProviderModel),
+    { ariaLabel: 'Force active provider model' }
   );
-  appendAll(proxyUrlRow, urlLbl, urlCode, copyUrlBtn);
-  proxyCard.appendChild(proxyUrlRow);
+  forceSwitch.input.disabled = busyAction === 'mcProxyForceModel';
+  forceSwitch.input.addEventListener('change', async () => {
+    if (busyAction === 'mcProxyForceModel') return;
+    busyAction = 'mcProxyForceModel';
+    forceSwitch.input.disabled = true;
+    try {
+      const next = await museCodeApi.updateProxyConfig({
+        forceProviderModel: Boolean(forceSwitch.input.checked)
+      });
+      const seq = nextSliceSeq('connectMuseCodeStatus');
+      commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
+      showToast(
+        forceSwitch.input.checked
+          ? 'Proxy will force the active provider default model.'
+          : 'Proxy will preserve client-requested model IDs.',
+        'ok'
+      );
+    } catch (err) {
+      showToast(formatIpcError(err), 'err');
+    } finally {
+      busyAction = null;
+      forceSwitch.input.disabled = false;
+      if (getState().overlayCount === 0) {
+        patchConnectLive(getState());
+      }
+    }
+  });
+  appendAll(forceSwitchLabel, forceStateText, forceSwitch.wrap);
+  forceControls.appendChild(forceSwitchLabel);
+  appendAll(forceRow, forceCopy, forceControls);
+
+  appendAll(proxyRows, portRow, authRow, forceRow);
+  proxyCard.appendChild(proxyRows);
 
   paneEl.appendChild(proxyCard);
 
-  // --- Card 2: 7 Quick Presets Strip
+  // --- Card 2: Symmetrical 4x2 Quick Presets Strip (8 presets)
   const presetCard = document.createElement('section');
   presetCard.className = 'connect-card';
   const presetHead = document.createElement('div');
@@ -2134,8 +2773,8 @@ function renderProxyPane(paneEl, st) {
     lbl.className = 'connect-preset-label';
     lbl.textContent = preset.label;
     const hint = document.createElement('span');
-    hint.className = 'connect-preset-hint';
-    hint.textContent = preset.defaultModel || preset.baseUrl || preset.hint;
+    hint.className = 'connect-preset-hint mono';
+    hint.textContent = formatPresetSubtitle(preset);
     appendAll(btn, lbl, hint);
     btn.addEventListener('click', () => openProviderModal({ preset, presets }));
     presetGrid.appendChild(btn);
@@ -2164,11 +2803,11 @@ function renderProxyPane(paneEl, st) {
   provList.id = 'connectMcProvidersList';
   provList.className = 'connect-list';
   if (providers.length === 0) {
-    const empty = document.createElement('p');
-    empty.className = 'field-hint';
-    empty.textContent =
-      'No custom providers saved yet. Pick a preset above to configure an OpenAI-compatible upstream.';
-    provList.appendChild(empty);
+    provList.appendChild(
+      makeEmptyState(
+        'No custom providers saved yet. Pick a preset above to configure an OpenAI-compatible upstream.'
+      )
+    );
   } else {
     for (const p of providers) {
       const isActive = mc.activeProviderId === p.id;
@@ -2183,8 +2822,8 @@ function renderProxyPane(paneEl, st) {
       const nameSpan = document.createElement('span');
       nameSpan.textContent = p.name;
       const presetBadge = document.createElement('span');
-      presetBadge.className = 'badge badge--neutral';
-      presetBadge.textContent = p.preset;
+      presetBadge.className = 'badge';
+      presetBadge.textContent = formatTitleCase(p.preset, 'Custom');
       appendAll(top, nameSpan, presetBadge);
       if (isActive) {
         const activeBadge = document.createElement('span');
@@ -2196,10 +2835,10 @@ function renderProxyPane(paneEl, st) {
       sub.className = 'connect-list-meta mono';
       const keyDesc =
         p.authMode === 'none'
-          ? 'Auth: none'
+          ? 'Auth: No Auth'
           : p.hasApiKey
             ? `Key: ${p.maskedApiKey || '****'}`
-            : 'Key: not set';
+            : 'Key: Not set';
       const latDesc = p.lastLatencyMs !== null ? ` • ${p.lastLatencyMs}ms` : '';
       sub.textContent = `${p.baseUrl} • ${p.model || 'default'} • ${keyDesc}${latDesc}`;
       appendAll(info, top, sub);
@@ -2245,8 +2884,17 @@ function renderProxyPane(paneEl, st) {
         testBtn.disabled = true;
         try {
           const res = await museCodeApi.testProvider({ providerId: p.id });
-          showToast(res?.message || (res?.ok ? 'Connected.' : 'Test failed.'), res?.ok ? 'ok' : 'err');
-          await refreshConnectState({ api: false, museCode: true, usage: false, requests: false });
+          showToast(
+            res?.message || (res?.ok ? 'Connected.' : 'Test failed.'),
+            res?.ok ? 'ok' : 'err'
+          );
+          await refreshConnectState({
+            api: false,
+            museCode: true,
+            usage: false,
+            studio: false,
+            requests: false
+          });
         } catch (err) {
           showToast(formatIpcError(err), 'err');
         } finally {
@@ -2281,7 +2929,13 @@ function renderProxyPane(paneEl, st) {
           onOpenChange: overlayHook,
           onConfirm: async () => {
             await museCodeApi.deleteProvider(p.id);
-            await refreshConnectState({ api: false, museCode: true, usage: false, requests: false });
+            await refreshConnectState({
+              api: false,
+              museCode: true,
+              usage: false,
+              studio: false,
+              requests: false
+            });
             if (getState().overlayCount === 0) {
               patchConnectLive(getState());
             }
@@ -2305,7 +2959,8 @@ function renderProxyPane(paneEl, st) {
 // ------------------------------------------------------------------ Tab 3: Usage Analytics
 
 function buildUsageTrendSvg(summary, range) {
-  const useHourly = range === '24h' && summary?.hasHourlyData && Array.isArray(summary?.hourlySeries);
+  const useHourly =
+    range === '24h' && summary?.hasHourlyData && Array.isArray(summary?.hourlySeries);
   let points = [];
   if (useHourly) {
     points = summary.hourlySeries.map((h) => ({
@@ -2390,6 +3045,7 @@ function buildUsageTrendSvg(summary, range) {
 }
 
 function renderAnalyticsPane(paneEl, st) {
+  cleanupCliMenu();
   CustomSelect.destroyAll(paneEl);
   paneEl.innerHTML = '';
 
@@ -2431,7 +3087,13 @@ function renderAnalyticsPane(paneEl, st) {
     btn.textContent = r.label;
     btn.addEventListener('click', async () => {
       setState({ connectUsageRange: r.id });
-      await refreshConnectState({ api: false, museCode: false, usage: true, requests: false });
+      await refreshConnectState({
+        api: false,
+        museCode: false,
+        usage: true,
+        studio: false,
+        requests: false
+      });
       patchConnectLive(getState());
     });
     segGroup.appendChild(btn);
@@ -2570,10 +3232,7 @@ function renderAnalyticsPane(paneEl, st) {
   if (svgMarkup) {
     chartWrap.innerHTML = svgMarkup;
   } else {
-    const empty = document.createElement('p');
-    empty.className = 'field-hint';
-    empty.textContent = 'No token usage recorded for this range yet.';
-    chartWrap.appendChild(empty);
+    chartWrap.appendChild(makeEmptyState('No token usage recorded for this range yet.'));
   }
   chartCard.appendChild(chartWrap);
   if (range === '24h' && summary.hourlyFallbackUsed && !summary.hasHourlyData) {
@@ -2591,11 +3250,12 @@ function renderAnalyticsPane(paneEl, st) {
 
   const museCard = document.createElement('section');
   museCard.className = 'connect-card connect-card--table';
-  museCard.innerHTML = '<div class="connect-card-head"><h3 class="connect-card-title">Muse Accounts</h3></div>';
+  museCard.innerHTML =
+    '<div class="connect-card-head"><h3 class="connect-card-title">Muse Accounts</h3></div>';
   const museWrap = document.createElement('div');
   museWrap.className = 'connect-table-wrap';
   if (!Array.isArray(summary.museRows) || summary.museRows.length === 0) {
-    museWrap.innerHTML = '<p class="field-hint">No Muse account usage in this range.</p>';
+    museWrap.appendChild(makeEmptyState('No Muse account usage in this range.'));
   } else {
     const tbl = document.createElement('table');
     tbl.className = 'connect-table';
@@ -2620,11 +3280,12 @@ function renderAnalyticsPane(paneEl, st) {
 
   const byokCard = document.createElement('section');
   byokCard.className = 'connect-card connect-card--table';
-  byokCard.innerHTML = '<div class="connect-card-head"><h3 class="connect-card-title">BYOK Providers &amp; Models</h3></div>';
+  byokCard.innerHTML =
+    '<div class="connect-card-head"><h3 class="connect-card-title">BYOK Providers &amp; Models</h3></div>';
   const byokWrap = document.createElement('div');
   byokWrap.className = 'connect-table-wrap';
   if (!Array.isArray(summary.byokRows) || summary.byokRows.length === 0) {
-    byokWrap.innerHTML = '<p class="field-hint">No BYOK proxy usage in this range.</p>';
+    byokWrap.appendChild(makeEmptyState('No BYOK proxy usage in this range.'));
   } else {
     const tbl = document.createElement('table');
     tbl.className = 'connect-table';
@@ -2636,10 +3297,10 @@ function renderAnalyticsPane(paneEl, st) {
     for (const row of summary.byokRows) {
       const acc =
         row.requests > 0 && row.exactRequests === row.requests
-          ? { label: 'exact', cls: 'badge--ok' }
+          ? { label: 'Exact', cls: 'badge badge--ok' }
           : row.exactRequests > 0
-            ? { label: 'mixed', cls: 'badge--warn' }
-            : { label: 'estimated', cls: 'badge--neutral' };
+            ? { label: 'Mixed', cls: 'badge badge--warn' }
+            : { label: 'Estimated', cls: 'badge' };
       const displayLabel = `${row.providerName || ''} ${row.model || ''}`.trim();
       const cellTitle =
         displayLabel.length > 36
@@ -2653,7 +3314,7 @@ function renderAnalyticsPane(paneEl, st) {
         </td>
         <td class="mono tabular-nums">${formatNumber(row.requests)}</td>
         <td class="mono tabular-nums">${formatNumber(row.totalTokens)}</td>
-        <td><span class="badge ${acc.cls}">${acc.label}</span></td>
+        <td><span class="${acc.cls}">${acc.label}</span></td>
       `;
       tb.appendChild(tr);
     }
@@ -2664,18 +3325,13 @@ function renderAnalyticsPane(paneEl, st) {
   appendAll(tablesGrid, museCard, byokCard);
   paneEl.appendChild(tablesGrid);
 
-  // --- Storage & Diagnostics Card (Blueprint 12.3 diskFree telemetry)
+  // --- Storage & Diagnostics Card (Blueprint 12.3 diskFree telemetry + horizontal .status-dot sidecars strip)
   const diagCard = document.createElement('section');
   diagCard.id = 'connectDiagnosticsCard';
   diagCard.className = 'connect-card';
   const diskFree = st.studioSnapshot?.diskFreeBytes ?? null;
   const diskState = st.studioSnapshot?.diskState || 'ok';
-  const diskBadgeCls =
-    diskState === 'critical'
-      ? 'badge--err'
-      : diskState === 'low'
-        ? 'badge--warn'
-        : 'badge--ok';
+  const diskBadgeMeta = formatDiskBadge(diskState);
   const appStatus = st.status || {};
   const vaultLevel =
     appStatus.vault?.level === 'os'
@@ -2686,8 +3342,21 @@ function renderAnalyticsPane(paneEl, st) {
   const xrInfo = sidecars.xray;
   const cfInfo = sidecars.cloudflared;
   const tunnelState = st.connectApiStatus?.tunnel?.state || 'off';
+
   const wpVal = wpInfo ? (wpInfo.available ? wpInfo.source || 'ready' : 'missing') : 'unknown';
+  const wpDot = wpInfo
+    ? wpInfo.available
+      ? 'status-dot--ok'
+      : 'status-dot--warn'
+    : 'status-dot--idle';
+
   const xrVal = xrInfo ? (xrInfo.available ? xrInfo.source || 'ready' : 'missing') : 'unknown';
+  const xrDot = xrInfo
+    ? xrInfo.available
+      ? 'status-dot--ok'
+      : 'status-dot--warn'
+    : 'status-dot--idle';
+
   const cfVal =
     tunnelState && tunnelState !== 'off'
       ? tunnelState
@@ -2696,12 +3365,22 @@ function renderAnalyticsPane(paneEl, st) {
           ? cfInfo.source || 'ready'
           : 'on-demand'
         : 'on-demand (off)';
+  const cfDot =
+    tunnelState === 'online'
+      ? 'status-dot--ok'
+      : tunnelState === 'error'
+        ? 'status-dot--err'
+        : tunnelState && tunnelState !== 'off'
+          ? 'status-dot--warn'
+          : cfInfo?.available
+            ? 'status-dot--ok'
+            : 'status-dot--idle';
 
   diagCard.innerHTML = `
     <div class="connect-card-head">
       <div class="connect-card-title-wrap">
         <h3 class="connect-card-title">Storage &amp; System Diagnostics</h3>
-        <span class="badge ${diskBadgeCls}" id="connectDiskStateBadge">Disk: ${escapeHtml(diskState)}</span>
+        <span class="badge ${diskBadgeMeta.cls}" id="connectDiskStateBadge">${escapeHtml(diskBadgeMeta.text)}</span>
       </div>
     </div>
     <div class="connect-diag-strip">
@@ -2722,19 +3401,22 @@ function renderAnalyticsPane(paneEl, st) {
         <span class="connect-diag-val mono tabular-nums">${escapeHtml(`${appStatus.activeViews ?? 0}/${appStatus.maxViews ?? 8}`)}</span>
       </div>
     </div>
-    <div class="connect-diag-strip connect-diag-strip--3">
-      <div class="connect-diag-item">
-        <span class="connect-diag-label">Sidecar: wireproxy</span>
-        <span class="connect-diag-val mono" id="connectDiagWireproxy">${escapeHtml(wpVal)}</span>
-      </div>
-      <div class="connect-diag-item">
-        <span class="connect-diag-label">Sidecar: xray</span>
-        <span class="connect-diag-val mono" id="connectDiagXray">${escapeHtml(xrVal)}</span>
-      </div>
-      <div class="connect-diag-item">
-        <span class="connect-diag-label">Sidecar: cloudflared</span>
-        <span class="connect-diag-val mono" id="connectDiagCloudflared">${escapeHtml(cfVal)}</span>
-      </div>
+    <div class="connect-sidecars-strip" id="connectSidecarsStrip">
+      <span class="connect-sidecar-item">
+        <span class="status-dot ${wpDot}" aria-hidden="true"></span>
+        <span class="connect-sidecar-name">wireproxy</span>
+        <span class="connect-sidecar-val" id="connectDiagWireproxy">${escapeHtml(wpVal)}</span>
+      </span>
+      <span class="connect-sidecar-item">
+        <span class="status-dot ${xrDot}" aria-hidden="true"></span>
+        <span class="connect-sidecar-name">xray</span>
+        <span class="connect-sidecar-val" id="connectDiagXray">${escapeHtml(xrVal)}</span>
+      </span>
+      <span class="connect-sidecar-item">
+        <span class="status-dot ${cfDot}" aria-hidden="true"></span>
+        <span class="connect-sidecar-name">cloudflared</span>
+        <span class="connect-sidecar-val" id="connectDiagCloudflared">${escapeHtml(cfVal)}</span>
+      </span>
     </div>
   `;
   paneEl.appendChild(diagCard);
@@ -2795,6 +3477,46 @@ export function renderConnectPage(container, initialState = getState()) {
   tabsWrap.setAttribute('role', 'tablist');
   tabsWrap.setAttribute('aria-label', 'Connect sections');
 
+  let tabAnimTimer = null;
+  let tabAnimEndHandler = null;
+
+  const clearTabAnim = (paneEl) => {
+    if (tabAnimTimer !== null) {
+      clearTimeout(tabAnimTimer);
+      tabAnimTimer = null;
+    }
+    if (paneEl && tabAnimEndHandler && typeof paneEl.removeEventListener === 'function') {
+      paneEl.removeEventListener('animationend', tabAnimEndHandler);
+    }
+    tabAnimEndHandler = null;
+    paneEl?.classList?.remove('is-tab-entering');
+  };
+
+  const prefersReducedMotion = () =>
+    Boolean(
+      typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)')?.matches
+    );
+
+  const triggerTabEnterAnim = (paneEl) => {
+    if (!paneEl) return;
+    clearTabAnim(paneEl);
+    if (prefersReducedMotion()) return;
+    paneEl.classList.add('is-tab-entering');
+    const onEnd = () => clearTabAnim(paneEl);
+    tabAnimEndHandler = onEnd;
+    paneEl.addEventListener?.('animationend', onEnd);
+    tabAnimTimer = setTimeout(onEnd, 200);
+  };
+
+  const body = document.createElement('div');
+  body.className = 'connect-body';
+  const pane = document.createElement('div');
+  pane.id = 'connectPaneHost';
+  pane.className = 'connect-pane';
+  body.appendChild(pane);
+
   for (const tab of CONNECT_TABS) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -2806,14 +3528,18 @@ export function renderConnectPage(container, initialState = getState()) {
     btn.innerHTML = `${ICONS[tab.icon] || ''}<span>${tab.label}</span>`;
     btn.addEventListener('click', () => {
       if (getState().connectTab === tab.id) return;
+      cleanupCliMenu();
+      CustomSelect.closeAll();
       pendingConnectRepaint = false;
       unbindFocusOutGuard();
       setState({ connectTab: tab.id });
       patchConnectLive(getState());
+      triggerTabEnterAnim(pane);
       void refreshConnectState({
         api: tab.id === 'api',
         museCode: tab.id === 'proxy',
         usage: tab.id === 'analytics',
+        studio: tab.id === 'analytics',
         requests: tab.id === 'api'
       }).then(() => {
         if (getState().route === 'connect' && getState().overlayCount === 0) {
@@ -2825,13 +3551,6 @@ export function renderConnectPage(container, initialState = getState()) {
   }
   topbar.appendChild(tabsWrap);
 
-  const body = document.createElement('div');
-  body.className = 'connect-body';
-  const pane = document.createElement('div');
-  pane.id = 'connectPaneHost';
-  pane.className = 'connect-pane';
-  body.appendChild(pane);
-
   appendAll(shell, topbar, body);
   container.appendChild(shell);
 
@@ -2842,6 +3561,7 @@ export function renderConnectPage(container, initialState = getState()) {
     api: true,
     museCode: true,
     usage: true,
+    studio: true,
     requests: activeTab === 'api'
   }).then(() => {
     if (!disposed && getState().route === 'connect' && getState().overlayCount === 0) {
@@ -2851,6 +3571,7 @@ export function renderConnectPage(container, initialState = getState()) {
 
   return () => {
     disposed = true;
+    clearTabAnim(pane);
     resetConnectRenderCache();
     const pag = container.querySelector('#connectApiReqPagination');
     if (pag) destroyPaginationBar(pag);

@@ -616,12 +616,29 @@ async function initWorkforceServices(): Promise<void> {
     },
     shrinkImage: shrinkImageElectron,
     diskFree: async (dir) => {
-      try {
-        const st = await fs.promises.statfs(dir);
-        return Number(st.bavail) * Number(st.bsize);
-      } catch {
-        return null;
+      const candidates: string[] = [];
+      let cur = path.resolve(dir);
+      for (let i = 0; i < 6; i += 1) {
+        candidates.push(cur);
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
       }
+      if (dataDirPath) {
+        const resolvedDataDir = path.resolve(dataDirPath);
+        if (!candidates.includes(resolvedDataDir)) {
+          candidates.push(resolvedDataDir);
+        }
+      }
+      for (const target of candidates) {
+        try {
+          const st = await fs.promises.statfs(target);
+          return Number(st.bavail) * Number(st.bsize);
+        } catch {
+          // Fall back to nearest existing parent directory before lazy library dir creation.
+        }
+      }
+      return null;
     },
     trashItem: (filePath) => shell.trashItem(filePath),
     showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
