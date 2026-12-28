@@ -112,6 +112,11 @@ let lastDirectConvFingerprint = '';
 let lastGroupMessagesFingerprint = '';
 let lastGroupListFingerprint = '';
 let lastDirectAccountFingerprint = '';
+let directChatJobs = null;
+let directJobsQuerySeq = 0;
+let lastDirectJobsRev = -1;
+const DIRECT_CHAT_QUERY_PAGE_SIZE = 500;
+const DIRECT_CHAT_MAX_QUERY_PAGES = 5;
 
 const overlayHook = (open) => {
   void setModalOverlayDelta(open ? 1 : -1);
@@ -721,6 +726,59 @@ export async function refreshGroupChatState({
   } else {
     const detailSeq = nextSliceSeq('groupChatDetail');
     commitSliceIfCurrent('groupChatDetail', detailSeq, null);
+  }
+}
+
+function hasServerDirectJobQuery() {
+  return typeof globalThis.rjMusmul?.studio?.queryJobs === 'function';
+}
+
+function isDirectChatJob(job) {
+  if (!job || job.kind !== 'chat') return false;
+  if (typeof job.origin === 'string' && job.origin) {
+    return job.origin === 'direct_chat';
+  }
+  const reqId = String(job.clientRequestId || '');
+  if (reqId.startsWith('gc_') || reqId.startsWith('staff-turn:')) {
+    return false;
+  }
+  if (String(job.prompt || '').startsWith('Your role in this group chat:')) {
+    return false;
+  }
+  return true;
+}
+
+async function refreshDirectJobs() {
+  if (!hasServerDirectJobQuery()) {
+    return null;
+  }
+  const seq = ++directJobsQuerySeq;
+  const targetRev = Number(getState().studioSnapshot?.rev ?? -1);
+  try {
+    const collected = [];
+    let offset = 0;
+    for (let page = 0; page < DIRECT_CHAT_MAX_QUERY_PAGES; page += 1) {
+      const res = await studioApi.queryJobs({
+        kind: 'chat',
+        origin: 'direct_chat',
+        limit: DIRECT_CHAT_QUERY_PAGE_SIZE,
+        offset
+      });
+      if (seq !== directJobsQuerySeq) return directChatJobs;
+      const items = Array.isArray(res?.items) ? res.items : [];
+      collected.push(...items.filter(isDirectChatJob));
+      const total = Number(res?.total ?? collected.length);
+      if (items.length < DIRECT_CHAT_QUERY_PAGE_SIZE || offset + items.length >= total) {
+        break;
+      }
+      offset += items.length;
+    }
+    if (seq !== directJobsQuerySeq) return directChatJobs;
+    directChatJobs = collected;
+    lastDirectJobsRev = targetRev;
+    return collected;
+  } catch {
+    return directChatJobs;
   }
 }
 
@@ -1723,8 +1781,12 @@ function renderGroupStage(root, st) {
 // ------------------------------------------------------------------ Direct Chat Tab Rendering
 
 function buildDirectConversations(st) {
-  const jobs = Array.isArray(st.studioSnapshot?.jobs) ? st.studioSnapshot.jobs : [];
-  const chatJobs = jobs.filter((j) => j.kind === 'chat');
+  const sourceJobs = Array.isArray(directChatJobs)
+    ? directChatJobs
+    : Array.isArray(st.studioSnapshot?.jobs)
+      ? st.studioSnapshot.jobs
+      : [];
+  const chatJobs = sourceJobs.filter(isDirectChatJob);
   const map = new Map();
   for (const job of chatJobs) {
     const key = job.conversationId || `job:${job.id}`;
@@ -2218,6 +2280,15 @@ export function patchGroupChatLive(st = getState()) {
     renderGroupStage(activeRoot, st);
   } else {
     renderDirectPane(activeRoot, st);
+    const snapRev = Number(st.studioSnapshot?.rev ?? -1);
+    if (hasServerDirectJobQuery() && (directChatJobs === null || snapRev !== lastDirectJobsRev)) {
+      void refreshDirectJobs().then(() => {
+        if (activeRoot && activeRoot.isConnected && getState().groupChatTab === 'direct') {
+          lastDirectConvFingerprint = '';
+          renderDirectPane(activeRoot, getState());
+        }
+      });
+    }
     const convId = st.directChatConversationId;
     if (convId && !String(convId).startsWith('job:')) {
       void refreshDirectConversation(convId).then(() => {
@@ -2235,6 +2306,8 @@ export function renderGroupChatPage(container, initialState = getState()) {
   lastGroupMessagesFingerprint = '';
   lastDirectConvFingerprint = '';
   lastDirectAccountFingerprint = '';
+  directChatJobs = null;
+  lastDirectJobsRev = -1;
 
   const activeTab = initialState.groupChatTab === 'direct' ? 'direct' : 'groups';
 
@@ -2556,7 +2629,10 @@ export function renderGroupChatPage(container, initialState = getState()) {
 
   shell.querySelector('#dcRefreshBtn')?.addEventListener('click', async () => {
     try {
-      const snap = await studioApi.getSnapshot();
+      const [snap] = await Promise.all([
+        studioApi.getSnapshot(),
+        refreshDirectJobs()
+      ]);
       const seq = nextSliceSeq('studioSnapshot');
       commitSliceIfCurrent('studioSnapshot', seq, snap);
       const convId = getState().directChatConversationId;
@@ -2644,7 +2720,10 @@ export function renderGroupChatPage(container, initialState = getState()) {
         directChatAttachments: [],
         directChatConversationId: nextConvId
       });
-      const snap = await studioApi.getSnapshot().catch(() => null);
+      const [snap] = await Promise.all([
+        studioApi.getSnapshot().catch(() => null),
+        refreshDirectJobs()
+      ]);
       if (snap) {
         const seq = nextSliceSeq('studioSnapshot');
         commitSliceIfCurrent('studioSnapshot', seq, snap);
@@ -2699,6 +2778,8 @@ export function renderGroupChatPage(container, initialState = getState()) {
   return () => {
     destroyPaginationBar(shell.querySelector('#gcGroupPagination'));
     CustomSelect.destroyAll(shell);
+    directChatJobs = null;
+    lastDirectJobsRev = -1;
     if (activeRoot === shell) {
       activeRoot = null;
     }

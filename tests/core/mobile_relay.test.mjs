@@ -27,6 +27,8 @@ const {
   RELAY_AAD,
   RELAY_SUBPROTOCOL,
   RELAY_WORKER_SERVICE,
+  WS_DECRYPT_COOLDOWN_MS,
+  WS_DECRYPT_FAIL_LIMIT,
   decryptEnvelope,
   encryptEnvelope,
   generateRandomBase64Url,
@@ -205,9 +207,9 @@ test('schema v8 migration upgrades v7 DB cleanly and enforces relay_pairings mod
 
     const upgraded = openDatabase(sqlite, dbFile, backupDir);
     try {
-      assert.equal(SCHEMA_VERSION, 8);
+      assert.equal(SCHEMA_VERSION, 9);
       assert.equal(upgraded.migratedFrom, 7);
-      assert.equal(readSchemaVersion(upgraded.db), 8);
+      assert.equal(readSchemaVersion(upgraded.db), 9);
       assert.equal(
         upgraded.db.prepare("SELECT value FROM settings WHERE key='keep_me'").get().value,
         'yes'
@@ -908,5 +910,388 @@ test('Worker mode authenticates via Sec-WebSocket-Protocol subprotocol (no query
       // Ignore.
     }
     await new Promise((resolve) => mockServer.close(resolve));
+  }
+});
+
+// ------------------------------------------------------------------ 8. Phase 4.3 hardening tests
+
+test('P4B-02: invalid bind host preserves lanError after stopLanServer', async () => {
+  const h = await createTestHarness({
+    networkInterfaces: () => ({
+      WAN: [
+        {
+          address: '8.8.8.8',
+          family: 'IPv4',
+          internal: false,
+          netmask: '255.255.255.0',
+          mac: '',
+          cidr: null
+        }
+      ]
+    })
+  });
+  try {
+    // Bypass configure validation by writing an invalid bind host via mocked listInterfaces override.
+    // Force listInterfaces() to return a disallowed public IPv4 to trigger the guard inside applyRunningState.
+    h.service.listInterfaces = () => [
+      { address: '8.8.8.8', name: 'WAN', kind: 'lan', label: '8.8.8.8 (WAN)' }
+    ];
+    const st = await h.service.configure({ enabled: true, bindHost: '' });
+    assert.equal(st.lanRunning, false);
+    assert.ok(
+      typeof st.lanError === 'string' && st.lanError.includes('not an allowed'),
+      `expected preserved lanError, got: ${st.lanError}`
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P4B-03: wrangler.toml run_worker_first includes "/", worker.js enforces CSP, WS Origin, and optional RELAY_SECRET, transport.js restricts #host=', async () => {
+  const repoRoot = path.resolve(
+    path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')),
+    '..',
+    '..'
+  );
+  const wranglerToml = fs.readFileSync(path.join(repoRoot, 'relay-worker', 'wrangler.toml'), 'utf8');
+  assert.match(wranglerToml, /run_worker_first\s*=\s*\[[^\]]*"\/"[^\]]*\]/);
+
+  const workerMod = await import('../../relay-worker/src/worker.js');
+  const workerDefault = workerMod.default;
+  const transportMod = await import('../../frontend/mobile/transport.js');
+
+  const prevWsPair = globalThis.WebSocketPair;
+  const prevResponse = globalThis.Response;
+  class WorkerResponse {
+    constructor(body, init = {}) {
+      this.body = body;
+      this.status = init.status ?? 200;
+      this.statusText = init.statusText ?? '';
+      this.headers = new Headers(init.headers || {});
+      this.webSocket = init.webSocket ?? null;
+    }
+    async text() {
+      return this.body == null ? '' : String(this.body);
+    }
+    async json() {
+      return JSON.parse(await this.text());
+    }
+  }
+  const makePair = () => {
+    const mk = () => ({ closed: false, sent: [], send(d) { this.sent.push(d); }, close() { this.closed = true; } });
+    return { 0: mk(), 1: mk() };
+  };
+  globalThis.WebSocketPair = function WebSocketPair() { return makePair(); };
+  globalThis.Response = WorkerResponse;
+
+  try {
+    const envAssets = {
+      ASSETS: {
+        fetch: async () => new WorkerResponse('<!doctype html>', { status: 200 })
+      },
+      RELAY_ROOM: {
+        idFromName: (n) => n,
+        get: () => ({
+          fetch: async () => new WorkerResponse(null, { status: 101, headers: { 'Sec-WebSocket-Protocol': RELAY_SUBPROTOCOL } })
+        })
+      }
+    };
+
+    // Root "/" and "/m/" emit strict CSP with no unsafe-inline and exact same-origin wss connect-src
+    const rootRes = await workerDefault.fetch(new Request('https://relay.example.workers.dev/'), envAssets);
+    assert.equal(rootRes.status, 200);
+    const csp = rootRes.headers.get('Content-Security-Policy') || '';
+    assert.ok(csp.includes("default-src 'self'"));
+    assert.ok(csp.includes("script-src 'self'"));
+    assert.ok(csp.includes("font-src 'self'"));
+    assert.ok(csp.includes("connect-src 'self' wss://relay.example.workers.dev"));
+    assert.ok(csp.includes("base-uri 'none'"));
+    assert.ok(csp.includes("frame-ancestors 'none'"));
+    assert.equal(csp.includes('unsafe-inline'), false);
+
+    // /health also includes CSP
+    const healthRes = await workerDefault.fetch(new Request('https://relay.example.workers.dev/health'), envAssets);
+    assert.ok((healthRes.headers.get('Content-Security-Policy') || '').includes("default-src 'self'"));
+
+    // /ws Origin validation: missing allowed, same-origin allowed, mismatched 403
+    const wsUrl = 'https://relay.example.workers.dev/ws?room=room_12345678901234567890&role=client';
+    const noOrigin = await workerDefault.fetch(new Request(wsUrl, { headers: { Upgrade: 'websocket' } }), envAssets);
+    assert.equal(noOrigin.status, 101);
+    const sameOrigin = await workerDefault.fetch(
+      new Request(wsUrl, { headers: { Upgrade: 'websocket', Origin: 'https://relay.example.workers.dev' } }),
+      envAssets
+    );
+    assert.equal(sameOrigin.status, 101);
+    const badOrigin = await workerDefault.fetch(
+      new Request(wsUrl, { headers: { Upgrade: 'websocket', Origin: 'https://evil.example' } }),
+      envAssets
+    );
+    assert.equal(badOrigin.status, 403);
+    assert.ok((badOrigin.headers.get('Content-Security-Policy') || '').includes("default-src 'self'"));
+
+    // Optional RELAY_SECRET gate
+    const envSecret = { ...envAssets, RELAY_SECRET: 'super_secret_gate_value_99' };
+    const noSecret = await workerDefault.fetch(new Request(wsUrl, { headers: { Upgrade: 'websocket' } }), envSecret);
+    assert.equal(noSecret.status, 403);
+    const wrongSecret = await workerDefault.fetch(
+      new Request(wsUrl, { headers: { Upgrade: 'websocket', 'X-Relay-Secret': 'wrong' } }),
+      envSecret
+    );
+    assert.equal(wrongSecret.status, 403);
+    const headerSecretOk = await workerDefault.fetch(
+      new Request(wsUrl, { headers: { Upgrade: 'websocket', 'X-Relay-Secret': 'super_secret_gate_value_99' } }),
+      envSecret
+    );
+    assert.equal(headerSecretOk.status, 101);
+    const protoSecretOk = await workerDefault.fetch(
+      new Request(wsUrl, {
+        headers: {
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Protocol': `${RELAY_SUBPROTOCOL}, secret.super_secret_gate_value_99`
+        }
+      }),
+      envSecret
+    );
+    assert.equal(protoSecretOk.status, 101);
+    assert.equal(protoSecretOk.headers.get('Sec-WebSocket-Protocol'), RELAY_SUBPROTOCOL);
+  } finally {
+    globalThis.WebSocketPair = prevWsPair;
+    globalThis.Response = prevResponse;
+  }
+
+  // transport.js #host= allowlist
+  const key = generateRandomBase64Url(32);
+  const token = generateRandomBase64Url(32);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://10.0.0.5:18422'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://172.16.4.2:18422'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://172.31.255.1:18422'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://192.168.1.44:18422'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://100.64.0.12:18422'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://100.127.255.254:18422'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://127.0.0.2:18422'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://localhost:18422'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://[::1]:18422'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('https://same.example:8443', 'https://same.example:8443'), true);
+  assert.equal(transportMod.isAllowedLanHostUrl('https://evil.example'), false);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://169.254.1.1:18422'), false);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://172.32.0.1:18422'), false);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://100.128.0.1:18422'), false);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://0.0.0.0:18422'), false);
+  assert.equal(transportMod.isAllowedLanHostUrl('http://user:pass@192.168.1.1:18422'), false);
+
+  assert.equal(
+    transportMod.parsePairingFragment(
+      `http://192.168.1.44:18422/m/#t=${token}&k=${key}&host=${encodeURIComponent('https://evil.example')}`
+    ),
+    null
+  );
+  assert.deepEqual(
+    transportMod.parsePairingFragment(
+      `http://192.168.1.44:18422/m/#t=${token}&k=${key}&host=${encodeURIComponent('http://100.64.5.6:18422')}`
+    ),
+    { mode: 'lan', hostUrl: 'http://100.64.5.6:18422', token, key }
+  );
+  const badStorage = {
+    getItem: () =>
+      JSON.stringify({ mode: 'lan', hostUrl: 'https://evil.example', token, key })
+  };
+  assert.equal(transportMod.loadSavedConnection({ storage: badStorage }), null);
+});
+
+test('P4B-05: testWorker enforces redirect error and 64 KiB response cap', async () => {
+  const seenOpts = [];
+  let mode = 'ok';
+  let cancelled = false;
+  const fakeFetch = async (_url, opts) => {
+    seenOpts.push(opts);
+    if (mode === 'ok') {
+      return {
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ ok: true, service: RELAY_WORKER_SERVICE })
+      };
+    }
+    if (mode === 'header_big') {
+      return {
+        status: 200,
+        headers: new Headers({ 'content-length': String(MAX_BODY_BYTES + 1) }),
+        body: {
+          cancel: async () => { cancelled = true; }
+        }
+      };
+    }
+    if (mode === 'stream_big') {
+      let sent = false;
+      const reader = {
+        async read() {
+          if (sent) return { done: true, value: undefined };
+          sent = true;
+          return { done: false, value: new Uint8Array(MAX_BODY_BYTES + 10) };
+        },
+        async cancel() {
+          cancelled = true;
+        },
+        releaseLock() {}
+      };
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: { getReader: () => reader }
+      };
+    }
+    throw new Error('redirected');
+  };
+
+  const h = await createTestHarness({ fetchImpl: fakeFetch });
+  try {
+    const okRes = await h.service.testWorker('https://relay.example.com');
+    assert.equal(okRes.ok, true);
+    assert.equal(seenOpts[0].redirect, 'error');
+
+    mode = 'header_big';
+    cancelled = false;
+    const hdrRes = await h.service.testWorker('https://relay.example.com');
+    assert.equal(hdrRes.ok, false);
+    assert.ok(hdrRes.detail.includes('64 KiB'));
+    assert.equal(cancelled, true);
+
+    mode = 'stream_big';
+    cancelled = false;
+    const strmRes = await h.service.testWorker('https://relay.example.com');
+    assert.equal(strmRes.ok, false);
+    assert.ok(strmRes.detail.includes('64 KiB'));
+    assert.equal(cancelled, true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P4B-06: opQueue serialization, disposed guard, Worker key cache, decrypt failure throttle, and room rotation on revoke', async () => {
+  let fakeNow = 1_700_000_000_000;
+  const wsCalls = [];
+  const fakeSockets = [];
+  const makeFakeWs = (url, protos) => {
+    const listeners = new Map();
+    const sock = {
+      url,
+      protos,
+      readyState: 1,
+      sent: [],
+      closed: false,
+      send(data) { this.sent.push(data); },
+      close() { this.closed = true; this.readyState = 3; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      emit(type, ev) {
+        for (const fn of listeners.get(type) || []) fn(ev);
+      }
+    };
+    wsCalls.push({ url, protos });
+    fakeSockets.push(sock);
+    return sock;
+  };
+
+  const h = await createTestHarness({
+    now: () => fakeNow,
+    webSocketFactory: makeFakeWs,
+    wsPingIntervalMs: 60_000
+  });
+
+  try {
+    const port = await getFreePort();
+    // Concurrent configure calls serialize cleanly via opQueue
+    await Promise.all([
+      h.service.configure({ bindHost: '127.0.0.1', port }),
+      h.service.configure({ workerBaseUrl: 'https://relay.example.workers.dev', enabled: true })
+    ]);
+    await new Promise((r) => setTimeout(r, 15));
+
+    const paired1 = await h.service.pair({ label: 'Phone A', mode: 'worker' });
+    const frag1 = new URLSearchParams(paired1.url.split('#')[1]);
+    const room1 = frag1.get('room');
+    const key1 = frag1.get('k');
+    const hostToken1 = await h.vault.get(MOBILE_RELAY_VAULT_KEYS.hostToken);
+    assert.ok(room1 && key1 && hostToken1);
+
+    const sock1 = fakeSockets[fakeSockets.length - 1];
+    sock1.emit('open', {});
+
+    // Wrap vault.get to count reads during steady-state Worker frames
+    let vaultGetCalls = 0;
+    const origGet = h.vault.get.bind(h.vault);
+    h.vault.get = async (k) => {
+      if (k.startsWith(MOBILE_RELAY_VAULT_KEYS.keyPrefix)) {
+        vaultGetCalls += 1;
+      }
+      return origGet(k);
+    };
+
+    for (let i = 0; i < 3; i += 1) {
+      const env = encryptEnvelope(
+        { id: `cache-${i}`, ts: fakeNow, nonce: `cache-nonce-${i}-abcdef`, method: 'ping', params: {} },
+        key1
+      );
+      sock1.emit('message', { data: JSON.stringify(env) });
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(sock1.sent.length, 3);
+    assert.equal(vaultGetCalls, 0, 'Worker key should already be cached in memory after pair()');
+
+    // Consecutive decrypt failures trigger cooldown drop
+    const wrongKey = generateRandomBase64Url(32);
+    for (let i = 0; i < WS_DECRYPT_FAIL_LIMIT; i += 1) {
+      const badEnv = encryptEnvelope(
+        { id: `bad-${i}`, ts: fakeNow, nonce: `bad-nonce-${i}-abcdef`, method: 'ping', params: {} },
+        wrongKey
+      );
+      sock1.emit('message', { data: JSON.stringify(badEnv) });
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    // During cooldown, even a valid frame is dropped
+    const validDuringCooldown = encryptEnvelope(
+      { id: 'drop-me', ts: fakeNow, nonce: 'drop-nonce-123456', method: 'ping', params: {} },
+      key1
+    );
+    sock1.emit('message', { data: JSON.stringify(validDuringCooldown) });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sock1.sent.length, 3, 'Frame during decrypt cooldown must be dropped');
+
+    // After cooldown window expires, valid frame succeeds again and resets counter
+    fakeNow += WS_DECRYPT_COOLDOWN_MS + 1;
+    const validAfterCooldown = encryptEnvelope(
+      { id: 'after-cd', ts: fakeNow, nonce: 'after-cd-nonce-1234', method: 'ping', params: {} },
+      key1
+    );
+    sock1.emit('message', { data: JSON.stringify(validAfterCooldown) });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sock1.sent.length, 4);
+
+    // Revoking a LAN pairing does NOT rotate roomId
+    const lanPair = await h.service.pair({ label: 'LAN Tab', mode: 'lan' });
+    const lanRevoke = await h.service.revoke(lanPair.pairingId);
+    assert.equal(lanRevoke.roomRotated, false);
+    assert.equal(h.service.getStatus().roomId, room1);
+
+    // Revoking a Worker pairing rotates roomId & hostToken and reconnects WS to new room
+    const workerRevoke = await h.service.revoke(paired1.pairingId);
+    assert.equal(workerRevoke.roomRotated, true);
+    const room2 = h.service.getStatus().roomId;
+    const hostToken2 = await h.vault.get(MOBILE_RELAY_VAULT_KEYS.hostToken);
+    assert.notEqual(room2, room1);
+    assert.notEqual(hostToken2, hostToken1);
+    assert.equal(sock1.closed, true);
+    await new Promise((r) => setTimeout(r, 15));
+    const latestWsUrl = wsCalls[wsCalls.length - 1].url;
+    assert.ok(latestWsUrl.includes(`room=${encodeURIComponent(room2)}`));
+
+    // dispose() marks service disposed and rejects subsequent lifecycle calls
+    await h.service.dispose();
+    await assert.rejects(() => h.service.start(), (err) => err instanceof MobileRelayError && err.code === 'disposed');
+    await assert.rejects(() => h.service.configure({ port: 18423 }), (err) => err instanceof MobileRelayError && err.code === 'disposed');
+    await h.service.dispose(); // idempotent
+  } finally {
+    await h.cleanup();
   }
 });

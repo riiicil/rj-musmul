@@ -114,6 +114,100 @@ function parseNodeToken(token) {
 
 let mermaidMarkerSeq = 0;
 
+function splitFlowchartChain(line) {
+  const nodes = [];
+  const edges = [];
+  const len = line.length;
+  let segStart = 0;
+  let quote = null;
+  let squareDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+
+  const labeledArrowAtRe = /^--\s*([^|>\n-](?:(?!---|-->|-\.->|==>|\s--\s).)*?)\s*-->/;
+  const opArrowAtRe = /^(-->|-\.->|==>|---|--)\s*(?:\|([^|\n]+)\|)?/;
+
+  let i = 0;
+  while (i < len) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      squareDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ']' && squareDepth > 0) {
+      squareDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth -= 1;
+      i += 1;
+      continue;
+    }
+
+    if (squareDepth === 0 && parenDepth === 0 && braceDepth === 0) {
+      const rest = line.slice(i);
+      const mLabel = rest.match(labeledArrowAtRe);
+      if (mLabel) {
+        nodes.push(line.slice(segStart, i).trim());
+        edges.push({ label: mLabel[1].trim(), dashed: false, thick: false });
+        i += mLabel[0].length;
+        segStart = i;
+        continue;
+      }
+      const mOp = rest.match(opArrowAtRe);
+      if (mOp) {
+        const op = mOp[1];
+        nodes.push(line.slice(segStart, i).trim());
+        edges.push({
+          label: (mOp[2] || '').trim(),
+          dashed: op.includes('.'),
+          thick: op.includes('=')
+        });
+        i += mOp[0].length;
+        segStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  nodes.push(line.slice(segStart).trim());
+  return { nodes, edges };
+}
+
 function renderFlowchart(lines, header, pal, markerId) {
   const dirMatch = header.match(/^(?:flowchart|graph)\s+(TD|TB|BT|LR|RL)\b/i);
   const dir = dirMatch ? dirMatch[1].toUpperCase() : 'TD';
@@ -140,39 +234,23 @@ function renderFlowchart(lines, header, pal, markerId) {
     if (!line || /^(?:subgraph|end|classDef|class|style|linkStyle|click)\b/i.test(line)) {
       continue;
     }
-    const edgeRe = /^(.+?)\s*(-->|-\.->|==>|---|--)\s*(?:\|([^|]+)\|)?\s*(.+)$/;
-    const labeledArrowRe = /^(.+?)\s*--\s*([^-][^->]*?)\s*-->\s*(.+)$/;
-    const mLabel = line.match(labeledArrowRe);
-    const mEdge = mLabel ? null : line.match(edgeRe);
-
-    if (mLabel) {
-      const left = parseNodeToken(mLabel[1]);
-      const right = parseNodeToken(mLabel[3]);
-      if (left && right) {
-        upsertNode(left);
-        upsertNode(right);
-        edges.push({
-          from: left.id,
-          to: right.id,
-          label: mLabel[2].trim(),
-          dashed: false,
-          thick: false
-        });
-      }
-    } else if (mEdge) {
-      const left = parseNodeToken(mEdge[1]);
-      const right = parseNodeToken(mEdge[4]);
-      if (left && right) {
-        upsertNode(left);
-        upsertNode(right);
-        const op = mEdge[2];
-        edges.push({
-          from: left.id,
-          to: right.id,
-          label: (mEdge[3] || '').trim(),
-          dashed: op.includes('.'),
-          thick: op.includes('=')
-        });
+    const chain = splitFlowchartChain(line);
+    if (chain.edges.length > 0) {
+      for (let idx = 0; idx < chain.edges.length; idx += 1) {
+        const left = parseNodeToken(chain.nodes[idx]);
+        const right = parseNodeToken(chain.nodes[idx + 1]);
+        if (left && right) {
+          upsertNode(left);
+          upsertNode(right);
+          const e = chain.edges[idx];
+          edges.push({
+            from: left.id,
+            to: right.id,
+            label: e.label,
+            dashed: e.dashed,
+            thick: e.thick
+          });
+        }
       }
     } else {
       const solo = parseNodeToken(line);

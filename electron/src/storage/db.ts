@@ -17,7 +17,7 @@ export interface SqliteModule {
   DatabaseSync: new (filePath: string, opts?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 export const CONNECTION_PRAGMAS =
   'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;';
@@ -613,6 +613,30 @@ CREATE TABLE IF NOT EXISTS relay_pairings(
   revoked_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_relay_pairings_mode_active ON relay_pairings(mode, revoked_at);
+`,
+  9: `
+ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT 'studio' CHECK(origin IN ('studio', 'direct_chat', 'group_chat', 'workforce'));
+CREATE INDEX IF NOT EXISTS idx_jobs_origin ON jobs(origin, seq);
+UPDATE jobs
+   SET origin = 'group_chat'
+ WHERE kind = 'chat'
+   AND (
+     client_request_id LIKE 'gc\\_%' ESCAPE '\\'
+     OR prompt LIKE 'Your role in this group chat:%'
+   );
+UPDATE jobs
+   SET origin = 'workforce'
+ WHERE kind = 'chat'
+   AND origin = 'studio'
+   AND client_request_id LIKE 'staff-turn:%';
+UPDATE jobs
+   SET origin = 'direct_chat'
+ WHERE kind = 'chat'
+   AND origin = 'studio'
+   AND (
+     client_request_id LIKE 'chat\\_%' ESCAPE '\\'
+     OR api_key_id IS NULL
+   );
 `
 };
 
@@ -717,6 +741,12 @@ export function readSchemaVersion(db: SqliteDatabase): number {
 export function deleteAccountRecords(db: SqliteDatabase, accountId: string): void {
   runInTransaction(db, () => {
     db.prepare("UPDATE project_chats SET account_id = '' WHERE account_id = ?").run(accountId);
+    const hasGroupMembers = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_chat_members'")
+      .get();
+    if (hasGroupMembers) {
+      db.prepare('DELETE FROM group_chat_members WHERE account_id = ?').run(accountId);
+    }
     db.prepare('DELETE FROM accounts WHERE id = ?').run(accountId);
   });
 }

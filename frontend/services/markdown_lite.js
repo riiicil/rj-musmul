@@ -326,5 +326,12 @@ export function redactSensitiveText(raw) {
     /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
     'eyJ********'
   );
+  // Mobile Relay pairing URL fragments (#t=...&k=... or #relay=...&room=...&k=...)
+  out = out.replace(
+    /#(?=(?:[^#\s"'`)]*&)?(?:t|k|relay|room)=)[^\s"'`)]+/gi,
+    '#[REDACTED]'
+  );
+  // Mobile Relay Worker WebSocket host auth subprotocol (auth.<hostToken>)
+  out = out.replace(/\bauth\.[A-Za-z0-9_-]{12,}\b/g, 'auth.[REDACTED]');
   return out;
 }

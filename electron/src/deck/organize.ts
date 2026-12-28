@@ -982,7 +982,12 @@ export class OrganizeStore {
 
   renameProject(id: string, name: string, nowSecs: number = Math.floor(Date.now() / 1000)): void {
     const cleaned = cleanName(name);
-    this.db.prepare('UPDATE projects SET name=?, updated_at=? WHERE id=?').run(cleaned, Math.trunc(nowSecs), id);
+    const res = this.db
+      .prepare('UPDATE projects SET name=?, updated_at=? WHERE id=?')
+      .run(cleaned, Math.trunc(nowSecs), id) as { changes?: number };
+    if (Number(res?.changes ?? 0) === 0) {
+      throw new Error('Project not found.');
+    }
   }
 
   setProjectCollapsed(id: string, collapsed: boolean): void {

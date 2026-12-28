@@ -117,9 +117,11 @@ import type {
   AssetRecord,
   AttemptRow,
   ChainRow,
+  JobOrigin,
   JobQuery,
   JobRow,
   MuseSourceRef,
+  OriginFilter,
   RefRow,
   StudioStore
 } from './studioStore';
@@ -2313,6 +2315,7 @@ export class StudioCoordinator {
     return this.store.insertJob({
       batchId: null,
       kind: 'video',
+      origin: 'studio',
       mode: 'text',
       operation: 'extend',
       prompt: root?.prompt || 'Extend video',
@@ -2737,6 +2740,7 @@ export class StudioCoordinator {
         this.store.insertJob({
           batchId: null,
           kind: input.kind,
+          origin: 'studio',
           mode: input.mode,
           prompt: p.value,
           referenceIds: refIds,
@@ -2761,6 +2765,7 @@ export class StudioCoordinator {
     accountPref?: string;
     clientRequestId?: string;
     conversationId?: string | null;
+    origin?: JobOrigin;
     api?: { keyId: string; fingerprint: string };
     bind?: boolean;
   }): string {
@@ -2825,11 +2830,22 @@ export class StudioCoordinator {
       bound = accountPref;
     }
 
+    const resolvedOrigin: JobOrigin =
+      input.origin ??
+      (reqId.startsWith('gc_')
+        ? 'group_chat'
+        : isTaskTurnRequest(reqId)
+          ? 'workforce'
+          : input.api
+            ? 'studio'
+            : 'direct_chat');
+
     const now = this.now();
     const id = this.store.tx(() => {
       const job = this.store.insertJob({
         batchId: null,
         kind: 'chat',
+        origin: resolvedOrigin,
         mode: 'text',
         prompt: p.value,
         referenceIds: refIds,
@@ -3043,8 +3059,8 @@ export class StudioCoordinator {
     };
   }
 
-  jobStateCounts(batchId?: string | null, search?: string): Record<string, number> {
-    return this.store.stateCounts(batchId, search);
+  jobStateCounts(batchId?: string | null, search?: string, opts?: OriginFilter): Record<string, number> {
+    return this.store.stateCounts(batchId, search, opts);
   }
 
   markFailedSeen(): void {
@@ -3346,6 +3362,7 @@ export class StudioCoordinator {
           this.store.insertJob({
             batchId,
             kind: r.kind,
+            origin: 'studio',
             mode: r.mode,
             prompt: r.prompt,
             referenceIds: refId ? [refId] : [],
@@ -3704,16 +3721,17 @@ export class StudioCoordinator {
   }
 
   getSnapshot(): StudioSnapshot {
-    const jobsPage = this.queryJobs({ limit: 100 });
+    const studioFilter: OriginFilter = { excludeOrigins: ['group_chat', 'direct_chat'] };
+    const jobsPage = this.queryJobs({ limit: 100, ...studioFilter });
     const assetsPage = this.store.queryAssets({ limit: 1 });
     return {
       jobs: jobsPage.items,
       batches: this.listBatches(),
       chains: this.listChains(),
       counts: {
-        unfinished: this.store.countUnfinished(),
-        review: this.store.countJobs(['needs_review']),
-        failedUnseen: this.store.countFailedUnseen(),
+        unfinished: this.store.countUnfinished(studioFilter),
+        review: this.store.countJobs(['needs_review'], studioFilter),
+        failedUnseen: this.store.countFailedUnseen(studioFilter),
         running: this.running.size,
         assets: assetsPage.total
       },

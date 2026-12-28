@@ -200,6 +200,25 @@ test('@mention parsing, routing strip, commander assignment parsing, and trailin
   assert.equal(parseTrailingRelayTarget(trailing, members), 'm3');
 });
 
+test('4.3 P4B-07: redactSensitiveText strips Mobile Relay #t/#k fragments and auth.<hostToken>', () => {
+  const lanUrl = 'http://192.168.1.10:39123/m/#t=pairToken12345678&k=aesKeyBase64UrlSecretValue=';
+  const redactedLan = redactSensitiveText(`Scan ${lanUrl} now`);
+  assert.ok(!redactedLan.includes('pairToken12345678'));
+  assert.ok(!redactedLan.includes('aesKeyBase64UrlSecretValue'));
+  assert.ok(redactedLan.includes('#t=********&k=********'));
+
+  const workerUrl = 'https://relay.example.com/m/#relay=wss%3A%2F%2Frelay.example.com&room=r1&k=SecretWorkerKey999';
+  const redactedWorker = redactSensitiveText(workerUrl);
+  assert.ok(!redactedWorker.includes('SecretWorkerKey999'));
+  assert.ok(redactedWorker.includes('&k=********'));
+
+  const protoText = 'Subprotocol auth.hostSecretTokenValue987654 and file auth.ts stay distinct';
+  const redactedProto = redactSensitiveText(protoText);
+  assert.ok(!redactedProto.includes('hostSecretTokenValue987654'));
+  assert.ok(redactedProto.includes('auth.********'));
+  assert.ok(redactedProto.includes('auth.ts'));
+});
+
 test('parallel mode dispatches all members concurrently and respects @mention subset', async () => {
   await withTestDb(async (db) => {
     let inFlight = 0;
@@ -709,6 +728,7 @@ test('Muse dispatcher reuses StudioCoordinator.createChatJob, persists conversat
     assert.equal(afterFirst.members[0].conversationId, 'conv_123');
     assert.equal(createdInputs[0].accountPref, 'acc-noah');
     assert.equal(createdInputs[0].conversationId, null);
+    assert.equal(createdInputs[0].origin, 'group_chat');
 
     // Second turn reuses persisted conversationId
     engine.send({ groupId: group.id, text: 'Second turn' });
@@ -727,6 +747,7 @@ test('Muse dispatcher reuses StudioCoordinator.createChatJob, persists conversat
 test('OpenAI dispatcher resolves provider from vault, sanitizes payload, caps 1 MiB response, and records usage', async () => {
   let seenUrl = '';
   let seenAuth = '';
+  let seenRedirect = '';
   let seenBody = null;
   const recorded = [];
 
@@ -749,6 +770,7 @@ test('OpenAI dispatcher resolves provider from vault, sanitizes payload, caps 1 
     fetchImpl: async (url, init) => {
       seenUrl = String(url);
       seenAuth = init.headers.Authorization;
+      seenRedirect = init.redirect;
       seenBody = JSON.parse(init.body);
       return new Response(
         JSON.stringify({
@@ -795,6 +817,7 @@ test('OpenAI dispatcher resolves provider from vault, sanitizes payload, caps 1 
   assert.equal(res.text, 'Provider answer');
   assert.equal(seenUrl, 'https://api.example.test/v1/chat/completions');
   assert.equal(seenAuth, 'Bearer sk-vault-secret-1234567890');
+  assert.equal(seenRedirect, 'error');
   assert.equal(seenBody.stream, false);
   assert.equal(seenBody.model, 'gpt-5.4');
   assert.equal(seenBody.messages.length, 2);

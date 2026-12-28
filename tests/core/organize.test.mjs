@@ -506,6 +506,8 @@ test('OrganizeStore persists folders, ungroups accounts on delete, and manages p
 
       store.deleteProject(proj.id);
       assert.equal(store.listProjects().length, 0);
+
+      assert.throws(() => store.renameProject('non-existent-id', 'Ghost'), /Project not found/);
     } finally {
       res.db.close();
     }

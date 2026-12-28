@@ -93,7 +93,13 @@ import { MuseFiles } from './workforce/museFiles';
 import { TaskService, type TaskListQuery } from './workforce/taskService';
 import { StudioCoordinator, isPathInsideDir } from './workforce/studioCoordinator';
 import { StudioMediaStore } from './workforce/studioMedia';
-import { StudioStore, type AssetQuery, type JobQuery } from './workforce/studioStore';
+import {
+  JOB_ORIGINS,
+  StudioStore,
+  type AssetQuery,
+  type JobOrigin,
+  type JobQuery
+} from './workforce/studioStore';
 import {
   StudioCommandError,
   type BatchRow,
@@ -772,6 +778,7 @@ async function initWorkforceServices(): Promise<void> {
           accountPref: input.accountId,
           conversationId: input.conversationId,
           clientRequestId: input.clientRequestId,
+          origin: 'workforce',
           bind: true
         });
       } catch (err) {
@@ -2821,6 +2828,7 @@ function registerIpcHandlers(): void {
       accountPref: typeof input?.accountPref === 'string' ? input.accountPref : 'auto',
       conversationId:
         typeof input?.conversationId === 'string' ? input.conversationId : null,
+      origin: 'direct_chat',
       clientRequestId:
         typeof input?.clientRequestId === 'string' ? input.clientRequestId : undefined
     });
@@ -2828,7 +2836,25 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('studio:queryJobs', (_event, query?: JobQuery) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.queryJobs(query ?? {});
+    const q: JobQuery = query && typeof query === 'object' ? { ...query } : {};
+    const validOrigins = new Set<JobOrigin>(JOB_ORIGINS);
+    if (q.origin !== undefined && !validOrigins.has(q.origin)) {
+      throw new StudioCommandError('Invalid job origin filter.', 'validation');
+    }
+    if (Array.isArray(q.origins)) {
+      q.origins = q.origins.filter((o): o is JobOrigin => validOrigins.has(o));
+    }
+    if (Array.isArray(q.excludeOrigins)) {
+      q.excludeOrigins = q.excludeOrigins.filter((o): o is JobOrigin => validOrigins.has(o));
+    }
+    if (
+      q.origin === undefined &&
+      (!q.origins || q.origins.length === 0) &&
+      (!q.excludeOrigins || q.excludeOrigins.length === 0)
+    ) {
+      q.excludeOrigins = ['group_chat', 'direct_chat'];
+    }
+    return studioCoordinator.queryJobs(q);
   });
   ipcMain.handle('studio:getJobDetail', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
@@ -2839,7 +2865,9 @@ function registerIpcHandlers(): void {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const safeBatchId = optionalNullableString(batchId, 'Batch ID') ?? null;
     const safeSearch = optionalString(search, 'Search');
-    return studioCoordinator.jobStateCounts(safeBatchId, safeSearch);
+    return studioCoordinator.jobStateCounts(safeBatchId, safeSearch, {
+      excludeOrigins: ['group_chat', 'direct_chat']
+    });
   });
   ipcMain.handle(
     'studio:cancelJob',

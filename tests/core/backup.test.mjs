@@ -281,3 +281,36 @@ test('3.7 K37-01: importBackupToDb preserves BYOK, proxy token, and API vault se
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('4.3 P4B-04: importBackupToDb resets mobile_relay_enabled to 0 and clears stale mobile_relay_room_id', async () => {
+  const dir = makeTempDir('rjmm-bak-p4b04-');
+  try {
+    const dbRes = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'b'));
+    const vault = new AsyncVault(path.join(dir, 'vault.json'), makeAsyncCipher(), 'dpapi');
+    await vault.init();
+
+    const payload = basePayload();
+    payload.settings = {
+      theme: 'dark',
+      mobile_relay_enabled: '1',
+      mobile_relay_room_id: 'stale-room-abc123',
+      mobile_relay_port: '39123'
+    };
+
+    await importBackupToDb(dbRes.db, vault, payload);
+
+    const getSetting = (key) => {
+      const row = dbRes.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+      return row ? row.value : null;
+    };
+
+    assert.equal(getSetting('theme'), 'dark');
+    assert.equal(getSetting('mobile_relay_port'), '39123');
+    assert.equal(getSetting('mobile_relay_enabled'), '0');
+    assert.equal(getSetting('mobile_relay_room_id'), null);
+
+    dbRes.db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

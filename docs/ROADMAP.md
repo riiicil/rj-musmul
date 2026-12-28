@@ -12,7 +12,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[COMPLETE]` |
 | **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), CTA/sleep/folder/modal polish (`2.1`), HUD/sync/launchers (`2.2`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway (`2.3`), AI Employees/Account Swap/Tasks (`2.4`), Studio Image 2 / Video 2 queue (`2.5`), Workforce & Studio UI (`2.6`), lease/auto-connect/error/launcher hardening (`2.7`), Deck/Studio/Workforce UI polish (`2.8`), Studio UX polish (`4a04a38`, merged to `dev` at `2e4c50c`) | `[COMPLETE]` |
 | **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics, Connect UI, E2E audit remediations (`3.4`–`3.5`), live model fetch/sanitizer/Connect polish (`3.6`), & core hardening (`3.7`, merged to `dev` at `0e9f401`) | `[COMPLETE]` |
-| **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio (`4.1`), E2EE Mobile Companion PWA Relay (`4.2`; `4.3` Supabase Room deferred to `0.2.x+`) | `[COMPLETE]` |
+| **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio (`4.1`), E2EE Mobile Companion PWA Relay (`4.2`), Audit Remediation (`4.3`–`4.5`; Supabase Room (formerly 4.3) `[DEFERRED -> 0.2.x+]`) | `[IN_PROGRESS]` |
 | **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, `verify_electron_fuses.mjs` gate, CDP smoke test, `v0.1.0` release | `[PLANNED]` |
 
 ---
@@ -214,7 +214,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ---
 
-### Phase 4: Gateway-Backed Group Chat & Mobile Relay (`task/group-chat-mobile-relay`) `[COMPLETE]` (awaiting `[OWNER CHECKPOINT 4]`)
+### Phase 4: Gateway-Backed Group Chat & Mobile Relay (`task/group-chat-mobile-relay`) `[IN_PROGRESS]`
 
 #### Sub-Phase 4.1 — `feat(groupchat): build gateway-backed multi-account group chat engine` (`684af44`) `[COMPLETE]`
 - [x] Bumped SQLite schema to v7 (`group_chats`, `group_chat_members`, `group_chat_messages`, zero secrets) and built pure-TS `electron/src/addons/groupChat.ts` (zero Electron imports, 4 modes `parallel`/`commander`/`review`/`a2a_relay` hops `1..6`, 4 English templates, quote-reply & ~12k transcript cap, `redactSensitiveText`, PNG magic-byte/32 MiB validator, busy guard, `AbortController` cancel, startup `interrupted` recovery, and Muse/OpenAI/strictly allowlisted CLI dispatchers with `shell: false`, sibling/PATH `node.exe` shim resolution, & `taskkill /T /F`).
@@ -222,7 +222,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Built XSS-safe `frontend/services/{mermaid_lite,markdown_lite}.js` and 2-tab `frontend/pages/groupchat.js` (`Group Chat` | `Direct Chat`, 2x Retina redacted PNG share export, `@mention` ID helper, quote-reply, docked pagination, viewport-fixed `CustomSelect`, Direct Chat `studio.{createChatJob,pickChatAttachment,conversationView}`), added `Group Chat` (`Alt+6`) to the left rail and Settings `Alt+1..6`, and implemented `R1:F-14` Deck Folder/Project rename controls & modals in `frontend/pages/deck.js`.
 - [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`: `0` native emoji across `162` files, `VERSION_OK 0.1.0-dev.0`, Electron `tsc` + `esbuild` build, `232/232` core tests incl. `15` `group_chat.test.mjs`, `37/37` frontend tests incl. `4` `groupchat.test.mjs` & `R1:F-14` rename tests) + live headless Electron CDP smoke `[CDP_SMOKE_41_OK]` (`1280x800` & `960x720`, `0` errors/overflow, `exitCode: 0` in `172ms`, `0` stray processes).
 
-#### Sub-Phase 4.2 — `feat(relay): add e2ee mobile companion pwa relay and self-host worker` *(pending)* `[COMPLETE]`
+#### Sub-Phase 4.2 — `feat(relay): add e2ee mobile companion pwa relay and self-host worker` (`7ad3569`) `[COMPLETE]`
 - [x] Bumped SQLite schema to v8 (`relay_pairings` storing SHA-256 token hashes only + `idx_relay_pairings_mode_active`) and verified `mobileRelay:*` vault secrets survive encrypted backup import via `AsyncVault.mergeScoped`.
 - [x] Built pure-TS `electron/src/addons/qrCode.ts` (ISO/IEC 18004 byte mode, ECC M, auto versions 1-40, 8-mask penalty scoring, sanitized `<svg>`/`<rect>`/`<path>` SVG output) and `electron/src/addons/mobileRelay.ts` (off-by-default, `DEFAULT_RELAY_BASE_URL = ''`, zero third-party URLs, strict `normalizeRelayBaseUrl`, AES-256-GCM AAD `rjmm-relay-v1` `{v:1, iv, ct}`, 120s skew + `NonceLru` + 64 KiB cap, single-interface LAN server refusing `0.0.0.0`, Host `421`, no-CORS + `OPTIONS 405`, traversal-safe `/m/*` CSP static server, `POST /rpc` SHA-256/`timingSafeEqual` + 300ms delay + 60/60s pairing & 10/60s IP auth-fail `429`, Worker WS `Sec-WebSocket-Protocol` `['rjmm-relay-v1', 'auth.<hostToken>']` + backoff reconnect + multi-pairing key decryption, and 6 read-mostly RPCs).
 - [x] Wired `9` `mobileRelay:*` IPC handlers, `rjmm:mobileRelayChanged`, and bounded teardown shutdown into `electron/src/{main,preload}.ts`; added Settings -> Network & Routing "Mobile Companion" card + Pair Device QR modal (`data:image/svg+xml;base64,...`) in `frontend/pages/settings.js` & `frontend/services/ipc_bridge.js`.
@@ -230,7 +230,35 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Resolved all 6 Sub-Phase `4.1` audit findings (Direct Chat `createChatJob` detail-object ID extraction, `job:<id>` -> `conversationId` promotion, existing-conversation `accountPref` binding, `@mention` boundary + longest-alias matching, live candidate refresh on route/deck/provider events, and backend `redactSensitiveText` PEM/JWT parity).
 - [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`: `0` native emoji across `174` files, `VERSION_OK 0.1.0-dev.0`, Electron `tsc` + `esbuild` build, `241/241` core tests incl. `9` `mobile_relay.test.mjs`, `43/43` frontend tests incl. `4` `mobile_relay.test.mjs`) + live headless Electron CDP & LAN loopback smoke (`--remote-debugging-port=9238`, `1280x800` & `960x720`, `0` errors/overflow, `exitCode: 0` in `226ms`, `0` stray processes) -> awaiting `[OWNER CHECKPOINT 4]` before Phase 5.
 
-#### Sub-Phase 4.3 — `[DEFERRED -> 0.2.x+]` `feat(room): integrate optional supabase room and broadcast client` `[DEFERRED]`
+#### Sub-Phase 4.3 — `fix(core): isolate chat origins and harden mobile relay security` *(pending)* `[COMPLETE]`
+- [x] `P4B-01`: Tag job origins (`studio | direct_chat | group_chat | workforce`), filter Direct Chat & Studio Queue strictly, protect Direct Chat from `clearFinishedJobs`, and decouple Direct Chat thread queries from Studio's 100-row queue window.
+- [x] `P4B-02`: Call `stopLanServer()` before setting `lanError` in `mobileRelay.ts` so invalid bind host error is preserved.
+- [x] `P4B-03`: Add `"/"` to `run_worker_first`, emit strict CSP from `worker.js`, restrict `#host=` allowlist in `transport.js`, validate `/ws` `Origin`, and add optional `RELAY_SECRET` gate.
+- [x] `P4B-04`: Reset `mobile_relay_enabled='0'` and clear stale `room_id` on encrypted backup import in `backup.ts`.
+- [x] `P4B-05`: Add `redirect: 'error'` on `testWorker()` and `createOpenAiMemberDispatcher()`, plus `64 KB` body cap on `testWorker()`.
+- [x] `P4B-06`: Serialize `MobileRelayService` lifecycle via `opQueue` + `disposed` flag, cache active room symmetric key in memory, throttle consecutive decrypt failures, and rotate room on revoke.
+- [x] `P4B-07`: Add `#t=...&k=...` fragment and `auth.<hostToken>` patterns to redaction regexes in `groupChat.ts` and `markdown_lite.js`.
+- [x] `P4B-08`: Throw explicit error on `renameProject()` when `changes === 0`, and prune `group_chat_members` on `account:delete`.
+- [x] `P4B-09`: Split chained Mermaid edges (`A --> B --> C`) sequentially in `mermaid_lite.js`.
+- [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`, `0` emoji / `176` files, `VERSION_OK 0.1.0-dev.0`, `tsc` + `esbuild` `64070` bytes, `249/249` core, `46/46` frontend).
+
+#### Sub-Phase 4.4 — `fix(mobile): eliminate pwa polling wipe and polish mobile relay ux` `[PLANNED]`
+- [ ] `P4M-01`: Mount Mobile PWA chrome & composer once and patch only status/list/thread DOM regions on 3s polling.
+- [ ] `P4M-02`: Attach `hashchange` listener in `frontend/mobile/app.js` to re-run `consumeUrlPairing()` and scrub `location.hash`.
+- [ ] `P4M-03`: Add loopback QR warning, gate Pair Device & LAN option when Relay is OFF, add form gap, defer QR `src`, clear default device name, and trim duplicate `LAN - ` prefix.
+- [ ] `P4M-04`: Wrap `Revoke` in confirm modal, validate port inline with `.field-error` + `aria-invalid`, preserve draft/clear stale hint on `Apply`, style `Test` errors, serialize saves, and add loading state.
+- [ ] `P4M-05`: Surface `Mobile Relay` as a dedicated tab in Connect, combine `Bind Interface` + compact `LAN Port` on one row, collapse Worker URL behind toggle when off, and trim repetitive copy.
+- [ ] `P4M-06`: Pending/running assistant labels, `>=44px` tap targets, focus/a11y fixes, manifest icon dimensions, offline fonts, `"Musmul"` branding, remove raw enums/duplicate Ping, add `Re-pair` CTA, and WCAG AA revoked opacity.
+- [ ] Gate: `scripts/check.ps1` (`[CHECK_OK]`, `0` emoji, Mobile PWA & Relay tests).
+
+#### Sub-Phase 4.5 — `fix(ui): polish groupchat modals, portals, a11y, and spatial layout` `[PLANNED]`
+- [ ] `P4U-01`: Fix `New Group Chat` modal focus scroll & visible inline `.field-error`, compact templates/fields, sync `maxlength` + duplicate warning.
+- [ ] `P4U-02`: Fix docked pagination collision/visibility, Settings dock `CustomSelect` portal, Deck empty folders, Edit Group `.get()` fallback, `.badge--info`, and Deck rename double error.
+- [ ] `P4U-03`: `DESIGN.md` polish, toast lift above Send button, contiguous rail hotkeys, move `GC_ICONS` to `icons.js`, a11y/keyboard/nesting fixes, and Connect port inline error.
+- [ ] `P4U-04`: Trim duplicate placeholders/actions, lift title cap, compact `Add Provider` modal, flatten Connect double borders, and pair short Settings fields 2-col.
+- [ ] Gate: `scripts/check.ps1` (`[CHECK_OK]`) + live CDP sweep (`1280x800`, `960x720`, `390x844`) -> `[OWNER CHECKPOINT 4]`.
+
+#### Supabase Room (formerly 4.3) — `[DEFERRED -> 0.2.x+]` `feat(room): integrate optional supabase room and broadcast client` `[DEFERRED]`
 - [ ] Deferred per `ADR-004` (`D-4`).
 
 ---

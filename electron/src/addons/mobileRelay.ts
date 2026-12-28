@@ -38,6 +38,8 @@ export const WORKER_ROOM_BYTES = 18; // 18 bytes -> 24 base64url chars
 export const WORKER_KEY_BYTES = 32;
 export const WORKER_TOKEN_BYTES = 32;
 export const WORKER_TEST_TIMEOUT_MS = 6000;
+export const WS_DECRYPT_FAIL_LIMIT = 5;
+export const WS_DECRYPT_COOLDOWN_MS = 10_000;
 
 export const MOBILE_PWA_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -823,6 +825,14 @@ export class MobileRelayService {
   private wsPingTimer: ReturnType<typeof setInterval> | null = null;
   private wsLastRxAt = 0;
   private wsBackoffIndex = 0;
+  private wsDecryptFailCount = 0;
+  private wsDecryptCooldownUntil = 0;
+
+  private opQueue: Promise<unknown> = Promise.resolve();
+  private disposed = false;
+
+  private readonly pairingKeyCache = new Map<string, string | null>();
+  private activeWorkerPairingIdsCache: string[] | null = null;
 
   private readonly nonceLru = new NonceLru(NONCE_LRU_MAX, MAX_CLOCK_SKEW_MS * 2);
   private readonly pairingLimiter = new SlidingWindowLimiter(
@@ -930,14 +940,128 @@ export class MobileRelayService {
     return Number(row?.cnt ?? 0);
   }
 
+  private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opQueue.then(fn, fn);
+    this.opQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private clearKeyCaches(): void {
+    this.pairingKeyCache.clear();
+    this.activeWorkerPairingIdsCache = null;
+    this.wsDecryptFailCount = 0;
+    this.wsDecryptCooldownUntil = 0;
+  }
+
+  private getActiveWorkerPairingIds(): string[] {
+    if (this.activeWorkerPairingIdsCache !== null) {
+      return this.activeWorkerPairingIdsCache;
+    }
+    const rows = this.db
+      .prepare(
+        "SELECT id FROM relay_pairings WHERE mode='worker' AND revoked_at IS NULL ORDER BY COALESCE(last_seen_at, created_at) DESC"
+      )
+      .all() as Array<{ id: string }>;
+    this.activeWorkerPairingIdsCache = rows.map((r) => r.id);
+    return this.activeWorkerPairingIdsCache;
+  }
+
+  private async getCachedPairingKey(pairingId: string): Promise<string | null> {
+    if (this.pairingKeyCache.has(pairingId)) {
+      return this.pairingKeyCache.get(pairingId) ?? null;
+    }
+    let key: string | null = null;
+    try {
+      key = await this.vault.get(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${pairingId}`);
+    } catch {
+      key = null;
+    }
+    if (!this.disposed) {
+      this.pairingKeyCache.set(pairingId, key ?? null);
+    }
+    return key ?? null;
+  }
+
+  private async readFetchTextCapped(
+    resp: Response,
+    maxBytes: number
+  ): Promise<{ ok: true; text: string } | { ok: false; reason: 'too_large' }> {
+    const contentLen = resp.headers?.get?.('content-length');
+    if (contentLen !== null && contentLen !== undefined && contentLen !== '') {
+      const parsed = Number(contentLen);
+      if (Number.isFinite(parsed) && parsed > maxBytes) {
+        try {
+          await resp.body?.cancel?.();
+        } catch {
+          // Ignore body cancel errors.
+        }
+        return { ok: false, reason: 'too_large' };
+      }
+    }
+
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          if (!value) {
+            continue;
+          }
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            return { ok: false, reason: 'too_large' };
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock?.();
+      }
+      return { ok: true, text: Buffer.concat(chunks, total).toString('utf8') };
+    }
+
+    const text = await resp.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      return { ok: false, reason: 'too_large' };
+    }
+    return { ok: true, text };
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new MobileRelayError('Mobile relay service has been disposed.', 'disposed');
+    }
+  }
+
+  private async rotateRoomCredentials(): Promise<string> {
+    const newRoomId = generateRandomBase64Url(WORKER_ROOM_BYTES);
+    const newHostToken = generateRandomBase64Url(WORKER_TOKEN_BYTES);
+    this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.roomId, newRoomId);
+    await this.vault.set(MOBILE_RELAY_VAULT_KEYS.hostToken, newHostToken);
+    this.wsDecryptFailCount = 0;
+    this.wsDecryptCooldownUntil = 0;
+    return newRoomId;
+  }
+
   // ---------------------------------------------------------------- public API
 
   async init(): Promise<MobileRelayStatus> {
-    const cfg = this.readConfig();
-    if (cfg.enabled) {
-      await this.applyRunningState();
-    }
-    return this.getStatus();
+    return this.enqueueOp(async () => {
+      this.assertNotDisposed();
+      const cfg = this.readConfig();
+      if (cfg.enabled) {
+        await this.applyRunningState();
+      }
+      return this.getStatus();
+    });
   }
 
   listInterfaces(): BindableInterface[] {
@@ -965,86 +1089,106 @@ export class MobileRelayService {
   }
 
   async configure(patch: MobileRelayConfigPatch): Promise<MobileRelayStatus> {
-    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-      throw new MobileRelayError('Relay configuration patch must be an object.');
-    }
+    return this.enqueueOp(async () => {
+      this.assertNotDisposed();
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw new MobileRelayError('Relay configuration patch must be an object.');
+      }
 
-    if (patch.bindHost !== undefined) {
-      if (typeof patch.bindHost !== 'string') {
-        throw new MobileRelayError('Bind host must be a string.');
-      }
-      const trimmedHost = patch.bindHost.trim();
-      if (trimmedHost !== '' && !isAllowedBindHost(trimmedHost)) {
-        throw new MobileRelayError(
-          'Bind host must be a single private LAN, Tailscale, or 127.0.0.1 IPv4 address (0.0.0.0 is forbidden).'
-        );
-      }
-      this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.bindHost, trimmedHost);
-    }
-
-    if (patch.port !== undefined) {
-      if (
-        typeof patch.port !== 'number' ||
-        !Number.isInteger(patch.port) ||
-        patch.port < MIN_RELAY_PORT ||
-        patch.port > MAX_RELAY_PORT
-      ) {
-        throw new MobileRelayError(
-          `Port must be an integer between ${MIN_RELAY_PORT} and ${MAX_RELAY_PORT}.`
-        );
-      }
-      this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.port, String(patch.port));
-    }
-
-    if (patch.workerBaseUrl !== undefined) {
-      if (typeof patch.workerBaseUrl !== 'string') {
-        throw new MobileRelayError('Worker URL must be a string.');
-      }
-      const trimmedUrl = patch.workerBaseUrl.trim();
-      if (trimmedUrl === '') {
-        this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.workerBaseUrl, DEFAULT_RELAY_BASE_URL);
-      } else {
-        const normalized = normalizeRelayBaseUrl(trimmedUrl);
-        if (!normalized) {
+      if (patch.bindHost !== undefined) {
+        if (typeof patch.bindHost !== 'string') {
+          throw new MobileRelayError('Bind host must be a string.');
+        }
+        const trimmedHost = patch.bindHost.trim();
+        if (trimmedHost !== '' && !isAllowedBindHost(trimmedHost)) {
           throw new MobileRelayError(
-            'Worker URL must use https:// (or http://127.0.0.1 / http://localhost for local dev).'
+            'Bind host must be a single private LAN, Tailscale, or 127.0.0.1 IPv4 address (0.0.0.0 is forbidden).'
           );
         }
-        this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.workerBaseUrl, normalized.httpBase);
+        this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.bindHost, trimmedHost);
       }
-    }
 
-    if (patch.enabled !== undefined) {
-      if (typeof patch.enabled !== 'boolean') {
-        throw new MobileRelayError('Enabled flag must be a boolean.');
+      if (patch.port !== undefined) {
+        if (
+          typeof patch.port !== 'number' ||
+          !Number.isInteger(patch.port) ||
+          patch.port < MIN_RELAY_PORT ||
+          patch.port > MAX_RELAY_PORT
+        ) {
+          throw new MobileRelayError(
+            `Port must be an integer between ${MIN_RELAY_PORT} and ${MAX_RELAY_PORT}.`
+          );
+        }
+        this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.port, String(patch.port));
       }
-      this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.enabled, patch.enabled ? '1' : '0');
-    }
 
-    await this.applyRunningState();
-    const status = this.getStatus();
-    this.emitChange(status);
-    return status;
+      if (patch.workerBaseUrl !== undefined) {
+        if (typeof patch.workerBaseUrl !== 'string') {
+          throw new MobileRelayError('Worker URL must be a string.');
+        }
+        const trimmedUrl = patch.workerBaseUrl.trim();
+        if (trimmedUrl === '') {
+          this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.workerBaseUrl, DEFAULT_RELAY_BASE_URL);
+        } else {
+          const normalized = normalizeRelayBaseUrl(trimmedUrl);
+          if (!normalized) {
+            throw new MobileRelayError(
+              'Worker URL must use https:// (or http://127.0.0.1 / http://localhost for local dev).'
+            );
+          }
+          this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.workerBaseUrl, normalized.httpBase);
+        }
+      }
+
+      if (patch.enabled !== undefined) {
+        if (typeof patch.enabled !== 'boolean') {
+          throw new MobileRelayError('Enabled flag must be a boolean.');
+        }
+        this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.enabled, patch.enabled ? '1' : '0');
+      }
+
+      await this.applyRunningState();
+      const status = this.getStatus();
+      this.emitChange(status);
+      return status;
+    });
   }
 
   async start(): Promise<MobileRelayStatus> {
-    this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.enabled, '1');
-    await this.applyRunningState();
-    const status = this.getStatus();
-    this.emitChange(status);
-    return status;
+    return this.enqueueOp(async () => {
+      this.assertNotDisposed();
+      this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.enabled, '1');
+      await this.applyRunningState();
+      const status = this.getStatus();
+      this.emitChange(status);
+      return status;
+    });
   }
 
   async stop(): Promise<MobileRelayStatus> {
-    this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.enabled, '0');
-    await this.shutdownTransports();
-    const status = this.getStatus();
-    this.emitChange(status);
-    return status;
+    return this.enqueueOp(async () => {
+      if (this.disposed) {
+        return this.getStatus();
+      }
+      this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.enabled, '0');
+      await this.shutdownTransports();
+      this.clearKeyCaches();
+      const status = this.getStatus();
+      this.emitChange(status);
+      return status;
+    });
   }
 
   async shutdown(): Promise<void> {
-    await this.shutdownTransports();
+    return this.enqueueOp(async () => {
+      this.disposed = true;
+      await this.shutdownTransports();
+      this.clearKeyCaches();
+    });
+  }
+
+  async dispose(): Promise<void> {
+    return this.shutdown();
   }
 
   listPairings(): RelayPairingRecord[] {
@@ -1071,101 +1215,128 @@ export class MobileRelayService {
   }
 
   async pair(input: { label: string; mode: RelayPairingMode }): Promise<RelayPairResult> {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
-      throw new MobileRelayError('Pair input must be an object.');
-    }
-    const label = typeof input.label === 'string' ? input.label.trim().slice(0, 64) : '';
-    if (!label) {
-      throw new MobileRelayError('Device label is required.');
-    }
-    if (input.mode !== 'lan' && input.mode !== 'worker') {
-      throw new MobileRelayError('Pairing mode must be lan or worker.');
-    }
-
-    const cfg = this.readConfig();
-    if (input.mode === 'lan') {
-      if (!this.server || !this.server.listening || !this.boundHost || !this.boundPort) {
-        throw new MobileRelayError(
-          'Start the Mobile Companion relay on a local interface before pairing a LAN device.',
-          'not_running'
-        );
+    return this.enqueueOp(async () => {
+      this.assertNotDisposed();
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw new MobileRelayError('Pair input must be an object.');
       }
-    } else {
-      if (!cfg.workerBaseUrl) {
-        throw new MobileRelayError(
-          'Configure your self-hosted Cloudflare Worker URL before creating a Worker pairing.',
-          'worker_unconfigured'
-        );
+      const label = typeof input.label === 'string' ? input.label.trim().slice(0, 64) : '';
+      if (!label) {
+        throw new MobileRelayError('Device label is required.');
       }
-    }
-
-    const pairingId = crypto.randomUUID();
-    const aesKey = generateRandomBase64Url(WORKER_KEY_BYTES);
-    const pairToken = generateRandomBase64Url(WORKER_TOKEN_BYTES);
-    const tokenHash = sha256Hex(pairToken);
-    const createdAt = this.now();
-
-    let url = '';
-    if (input.mode === 'lan') {
-      url = `http://${this.boundHost}:${this.boundPort}/m/#t=${pairToken}&k=${aesKey}`;
-    } else {
-      const normalized = normalizeRelayBaseUrl(cfg.workerBaseUrl);
-      if (!normalized) {
-        throw new MobileRelayError('Configured Worker URL is invalid.');
+      if (input.mode !== 'lan' && input.mode !== 'worker') {
+        throw new MobileRelayError('Pairing mode must be lan or worker.');
       }
-      const roomId = this.ensureRoomId();
-      await this.ensureHostToken();
-      url = `${normalized.httpBase}/m/#relay=${encodeURIComponent(normalized.wsBase)}&room=${roomId}&k=${aesKey}`;
-    }
 
-    await this.vault.set(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${pairingId}`, aesKey);
-    try {
-      this.db
-        .prepare(
-          'INSERT INTO relay_pairings(id, label, mode, token_hash, created_at, last_seen_at, revoked_at) VALUES(?, ?, ?, ?, ?, NULL, NULL)'
-        )
-        .run(pairingId, label, input.mode, tokenHash, createdAt);
-    } catch (err) {
-      await this.vault.delete(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${pairingId}`).catch(() => undefined);
-      throw err;
-    }
+      const cfg = this.readConfig();
+      if (input.mode === 'lan') {
+        if (!this.server || !this.server.listening || !this.boundHost || !this.boundPort) {
+          throw new MobileRelayError(
+            'Start the Mobile Companion relay on a local interface before pairing a LAN device.',
+            'not_running'
+          );
+        }
+      } else {
+        if (!cfg.workerBaseUrl) {
+          throw new MobileRelayError(
+            'Configure your self-hosted Cloudflare Worker URL before creating a Worker pairing.',
+            'worker_unconfigured'
+          );
+        }
+      }
 
-    const matrix = encodeQr(url);
-    const svg = qrToSvg(matrix, { margin: 4 });
+      const pairingId = crypto.randomUUID();
+      const aesKey = generateRandomBase64Url(WORKER_KEY_BYTES);
+      const pairToken = generateRandomBase64Url(WORKER_TOKEN_BYTES);
+      const tokenHash = sha256Hex(pairToken);
+      const createdAt = this.now();
 
-    if (input.mode === 'worker' && cfg.enabled && !this.ws) {
-      this.startWorkerLoop(cfg.workerBaseUrl);
-    }
+      let url = '';
+      if (input.mode === 'lan') {
+        url = `http://${this.boundHost}:${this.boundPort}/m/#t=${pairToken}&k=${aesKey}`;
+      } else {
+        const normalized = normalizeRelayBaseUrl(cfg.workerBaseUrl);
+        if (!normalized) {
+          throw new MobileRelayError('Configured Worker URL is invalid.');
+        }
+        const roomId = this.ensureRoomId();
+        await this.ensureHostToken();
+        url = `${normalized.httpBase}/m/#relay=${encodeURIComponent(normalized.wsBase)}&room=${roomId}&k=${aesKey}`;
+      }
 
-    this.emitChange(this.getStatus());
-    return {
-      pairingId,
-      label,
-      mode: input.mode,
-      url,
-      svg,
-      createdAt
-    };
+      await this.vault.set(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${pairingId}`, aesKey);
+      try {
+        this.db
+          .prepare(
+            'INSERT INTO relay_pairings(id, label, mode, token_hash, created_at, last_seen_at, revoked_at) VALUES(?, ?, ?, ?, ?, NULL, NULL)'
+          )
+          .run(pairingId, label, input.mode, tokenHash, createdAt);
+      } catch (err) {
+        await this.vault.delete(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${pairingId}`).catch(() => undefined);
+        throw err;
+      }
+
+      this.pairingKeyCache.set(pairingId, aesKey);
+      if (input.mode === 'worker') {
+        this.activeWorkerPairingIdsCache = null;
+      }
+
+      const matrix = encodeQr(url);
+      const svg = qrToSvg(matrix, { margin: 4 });
+
+      if (input.mode === 'worker' && cfg.enabled && !this.ws) {
+        this.startWorkerLoop(cfg.workerBaseUrl);
+      }
+
+      this.emitChange(this.getStatus());
+      return {
+        pairingId,
+        label,
+        mode: input.mode,
+        url,
+        svg,
+        createdAt
+      };
+    });
   }
 
-  async revoke(pairingId: string): Promise<{ ok: true; pairingId: string }> {
-    const cleanId = typeof pairingId === 'string' ? pairingId.trim() : '';
-    if (!cleanId) {
-      throw new MobileRelayError('Pairing ID is required.');
-    }
-    const existing = this.db
-      .prepare('SELECT id FROM relay_pairings WHERE id=?')
-      .get(cleanId) as { id?: string } | undefined;
-    if (!existing) {
-      throw new MobileRelayError('Pairing not found.', 'not_found');
-    }
-    const revokedAt = this.now();
-    this.db
-      .prepare('UPDATE relay_pairings SET revoked_at=? WHERE id=? AND revoked_at IS NULL')
-      .run(revokedAt, cleanId);
-    await this.vault.delete(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${cleanId}`);
-    this.emitChange(this.getStatus());
-    return { ok: true, pairingId: cleanId };
+  async revoke(pairingId: string): Promise<{ ok: true; pairingId: string; roomRotated: boolean }> {
+    return this.enqueueOp(async () => {
+      this.assertNotDisposed();
+      const cleanId = typeof pairingId === 'string' ? pairingId.trim() : '';
+      if (!cleanId) {
+        throw new MobileRelayError('Pairing ID is required.');
+      }
+      const existing = this.db
+        .prepare('SELECT id, mode FROM relay_pairings WHERE id=?')
+        .get(cleanId) as { id?: string; mode?: RelayPairingMode } | undefined;
+      if (!existing) {
+        throw new MobileRelayError('Pairing not found.', 'not_found');
+      }
+      const revokedAt = this.now();
+      this.db
+        .prepare('UPDATE relay_pairings SET revoked_at=? WHERE id=? AND revoked_at IS NULL')
+        .run(revokedAt, cleanId);
+      await this.vault.delete(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${cleanId}`);
+
+      let roomRotated = false;
+      if (existing.mode === 'worker') {
+        this.clearKeyCaches();
+        await this.rotateRoomCredentials();
+        roomRotated = true;
+        const cfg = this.readConfig();
+        if (cfg.enabled && cfg.workerBaseUrl) {
+          this.startWorkerLoop(cfg.workerBaseUrl);
+        } else {
+          this.stopWorkerLoop();
+        }
+      } else {
+        this.pairingKeyCache.delete(cleanId);
+      }
+
+      this.emitChange(this.getStatus());
+      return { ok: true, pairingId: cleanId, roomRotated };
+    });
   }
 
   async testWorker(rawUrl: string): Promise<WorkerTestResult> {
@@ -1184,11 +1355,17 @@ export class MobileRelayService {
     try {
       const resp = await this.fetchImpl(`${normalized.httpBase}/health`, {
         method: 'GET',
+        redirect: 'error',
         headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(WORKER_TEST_TIMEOUT_MS)
       });
       const latencyMs = Math.max(0, this.now() - t0);
       if (resp.status !== 200) {
+        try {
+          await resp.body?.cancel?.();
+        } catch {
+          // Ignore body cancel errors.
+        }
         return {
           ok: false,
           normalizedUrl: normalized.httpBase,
@@ -1197,7 +1374,17 @@ export class MobileRelayService {
           detail: `Worker health endpoint returned HTTP ${resp.status}.`
         };
       }
-      const text = await resp.text();
+      const bodyRes = await this.readFetchTextCapped(resp, MAX_BODY_BYTES);
+      if (!bodyRes.ok) {
+        return {
+          ok: false,
+          normalizedUrl: normalized.httpBase,
+          wsUrl: normalized.wsBase,
+          latencyMs,
+          detail: 'Worker health response exceeded 64 KiB limit.'
+        };
+      }
+      const text = bodyRes.text;
       let parsed: Record<string, unknown> | null = null;
       try {
         const rawJson = JSON.parse(text);
@@ -1250,6 +1437,7 @@ export class MobileRelayService {
     const cfg = this.readConfig();
     if (!cfg.enabled) {
       await this.shutdownTransports();
+      this.clearKeyCaches();
       return;
     }
 
@@ -1261,8 +1449,8 @@ export class MobileRelayService {
       this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.bindHost, targetHost);
     }
     if (!isAllowedBindHost(targetHost)) {
-      this.lanError = 'Bind host is not an allowed private LAN, Tailscale, or loopback address.';
       await this.stopLanServer();
+      this.lanError = 'Bind host is not an allowed private LAN, Tailscale, or loopback address.';
     } else if (!this.server || !this.server.listening || this.boundHost !== targetHost || this.boundPort !== cfg.port) {
       await this.stopLanServer();
       await this.startLanServer(targetHost, cfg.port);
@@ -1549,7 +1737,7 @@ export class MobileRelayService {
       return;
     }
 
-    const aesKey = await this.vault.get(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${pairing.id}`);
+    const aesKey = await this.getCachedPairingKey(pairing.id);
     if (!aesKey) {
       this.sendJson(res, 401, { ok: false, error: 'unauthorized' });
       return;
@@ -1586,6 +1774,9 @@ export class MobileRelayService {
   // ---------------------------------------------------------------- Worker WebSocket host
 
   private startWorkerLoop(workerBaseUrl: string): void {
+    if (this.disposed) {
+      return;
+    }
     const normalized = normalizeRelayBaseUrl(workerBaseUrl);
     if (!normalized) {
       this.stopWorkerLoop();
@@ -1622,7 +1813,7 @@ export class MobileRelayService {
   }
 
   private scheduleWorkerReconnect(wsBase: string, gen: number): void {
-    if (this.wsGen !== gen) {
+    if (this.disposed || this.wsGen !== gen) {
       return;
     }
     const delay =
@@ -1642,7 +1833,7 @@ export class MobileRelayService {
   }
 
   private async connectWorker(wsBase: string, gen: number): Promise<void> {
-    if (this.wsGen !== gen) {
+    if (this.disposed || this.wsGen !== gen) {
       return;
     }
     let hostToken: string;
@@ -1752,6 +1943,9 @@ export class MobileRelayService {
   }
 
   private async handleWorkerFrame(socket: WebSocketLike, rawData: unknown): Promise<void> {
+    if (this.disposed || this.ws !== socket) {
+      return;
+    }
     let rawText = '';
     if (typeof rawData === 'string') {
       if (Buffer.byteLength(rawData, 'utf8') > MAX_FRAME_BYTES) {
@@ -1803,29 +1997,35 @@ export class MobileRelayService {
       return;
     }
 
-    const activeWorkerPairings = this.db
-      .prepare(
-        "SELECT id, label, mode, token_hash, created_at, last_seen_at, revoked_at FROM relay_pairings WHERE mode='worker' AND revoked_at IS NULL ORDER BY COALESCE(last_seen_at, created_at) DESC"
-      )
-      .all() as PairingDbRow[];
+    const nowPre = this.now();
+    if (this.wsDecryptCooldownUntil > nowPre) {
+      return;
+    }
+    if (this.wsDecryptCooldownUntil > 0) {
+      this.wsDecryptCooldownUntil = 0;
+      this.wsDecryptFailCount = 0;
+    }
 
-    let matchedPairing: PairingDbRow | null = null;
+    const activeWorkerIds = this.getActiveWorkerPairingIds();
+    if (activeWorkerIds.length === 0) {
+      return;
+    }
+
+    let matchedPairingId: string | null = null;
     let matchedKey = '';
     let decrypted: unknown = null;
 
-    for (const row of activeWorkerPairings) {
-      let key: string | null = null;
-      try {
-        key = await this.vault.get(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${row.id}`);
-      } catch {
-        key = null;
+    for (const pairingId of activeWorkerIds) {
+      const key = await this.getCachedPairingKey(pairingId);
+      if (this.disposed || this.ws !== socket) {
+        return;
       }
       if (!key) {
         continue;
       }
       try {
         decrypted = decryptEnvelope(obj, key);
-        matchedPairing = row;
+        matchedPairingId = pairingId;
         matchedKey = key;
         break;
       } catch {
@@ -1833,9 +2033,20 @@ export class MobileRelayService {
       }
     }
 
-    if (!matchedPairing || !matchedKey) {
+    if (!matchedPairingId || !matchedKey) {
+      this.wsDecryptFailCount += 1;
+      if (this.wsDecryptFailCount >= WS_DECRYPT_FAIL_LIMIT) {
+        this.wsDecryptCooldownUntil = this.now() + WS_DECRYPT_COOLDOWN_MS;
+        this.log?.(
+          'warn',
+          `Throttling Worker frames for ${WS_DECRYPT_COOLDOWN_MS}ms after ${this.wsDecryptFailCount} consecutive decrypt failures.`
+        );
+      }
       return;
     }
+
+    this.wsDecryptFailCount = 0;
+    this.wsDecryptCooldownUntil = 0;
 
     const now = this.now();
     const rawReqId =
@@ -1843,7 +2054,7 @@ export class MobileRelayService {
         ? String((decrypted as Record<string, unknown>).id).slice(0, 128)
         : '';
 
-    if (!this.pairingLimiter.consume(matchedPairing.id, now)) {
+    if (!this.pairingLimiter.consume(matchedPairingId, now)) {
       if (rawReqId) {
         this.sendEncryptedWs(socket, { id: rawReqId, ok: false, error: 'rate_limited' }, matchedKey);
       }
@@ -1858,8 +2069,11 @@ export class MobileRelayService {
       return;
     }
 
-    this.touchPairingLastSeen(matchedPairing.id, now);
+    this.touchPairingLastSeen(matchedPairingId, now);
     const rpcResp = await this.dispatchRpc(validated.request);
+    if (this.disposed || this.ws !== socket) {
+      return;
+    }
     this.sendEncryptedWs(socket, rpcResp, matchedKey);
   }
 

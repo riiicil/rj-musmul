@@ -903,6 +903,13 @@ export async function importBackupToDb(
 
     const insertSetting = db.prepare('INSERT INTO settings(key, value) VALUES(?, ?)');
     for (const [k, v] of Object.entries(payload.settings)) {
+      if (k === 'mobile_relay_enabled') {
+        insertSetting.run(k, '0');
+        continue;
+      }
+      if (k === 'mobile_relay_room_id') {
+        continue;
+      }
       insertSetting.run(k, v);
     }
 

@@ -41,11 +41,27 @@ export interface MuseSourceRef {
   output: string;
 }
 
+export type JobOrigin = 'studio' | 'direct_chat' | 'group_chat' | 'workforce';
+
+export const JOB_ORIGINS: readonly JobOrigin[] = Object.freeze([
+  'studio',
+  'direct_chat',
+  'group_chat',
+  'workforce'
+]);
+
+export interface OriginFilter {
+  origin?: JobOrigin;
+  origins?: readonly JobOrigin[];
+  excludeOrigins?: readonly JobOrigin[];
+}
+
 export interface JobRow {
   seq: number;
   id: string;
   batchId: string | null;
   kind: StudioJobKind;
+  origin: JobOrigin;
   mode: StudioJobMode;
   operation: StudioJobOperation;
   prompt: string;
@@ -189,7 +205,7 @@ export interface MuseConversationRow {
   busyJobId: string | null;
 }
 
-export interface JobQuery {
+export interface JobQuery extends OriginFilter {
   states?: readonly StudioJobState[];
   batchId?: string | null;
   kind?: StudioJobKind;
@@ -326,6 +342,7 @@ export class StudioStore {
       id: String(r.id),
       batchId: S(r.batch_id),
       kind: String(r.kind) as StudioJobKind,
+      origin: (S(r.origin) ?? 'studio') as JobOrigin,
       mode: String(r.mode) as StudioJobMode,
       operation: (S(r.operation) ?? 'generate') as StudioJobOperation,
       prompt: String(r.prompt),
@@ -671,6 +688,7 @@ export class StudioStore {
     id?: string;
     batchId: string | null;
     kind: StudioJobKind;
+    origin?: JobOrigin;
     mode: StudioJobMode;
     operation?: StudioJobOperation;
     prompt: string;
@@ -695,16 +713,17 @@ export class StudioStore {
     this.db
       .prepare(
         `INSERT INTO jobs(
-          id, batch_id, kind, mode, operation, prompt, reference_ids, account_pref,
+          id, batch_id, kind, origin, mode, operation, prompt, reference_ids, account_pref,
           bound_account_id, source_asset_id, chain_id, step_index, extend_mode, directive,
           state, priority, conversation_id, client_request_id, api_key_id, api_fingerprint,
           created_at, updated_at, seen, rev
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
       )
       .run(
         id,
         input.batchId,
         input.kind,
+        input.origin ?? 'studio',
         input.mode,
         input.operation ?? 'generate',
         input.prompt,
@@ -770,38 +789,31 @@ export class StudioStore {
 
   clearFinishedJobs(): number {
     return this.tx(() => {
+      const targetWhere =
+        "state IN ('completed', 'failed', 'cancelled') AND origin NOT IN ('direct_chat', 'group_chat')";
       const countRow = this.db
-        .prepare("SELECT COUNT(*) AS n FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')")
+        .prepare(`SELECT COUNT(*) AS n FROM jobs WHERE ${targetWhere}`)
         .get() as { n: number };
       if (Number(countRow?.n ?? 0) === 0) return 0;
 
-      // Never delete assets or media files on disk; clear any stale conversation references.
+      // Never delete assets, media files, Direct Chat history, or Group Chat turns.
       this.db
         .prepare(
           `UPDATE muse_conversations SET busy_job_id=NULL
-            WHERE busy_job_id IN (
-              SELECT id FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')
-            )`
+            WHERE busy_job_id IN (SELECT id FROM jobs WHERE ${targetWhere})`
         )
         .run();
       this.db
         .prepare(
           `UPDATE muse_conversations SET unresolved_job_id=NULL
-            WHERE unresolved_job_id IN (
-              SELECT id FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')
-            )`
+            WHERE unresolved_job_id IN (SELECT id FROM jobs WHERE ${targetWhere})`
         )
         .run();
       this.db
-        .prepare(
-          `DELETE FROM attempts
-            WHERE job_id IN (
-              SELECT id FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')
-            )`
-        )
+        .prepare(`DELETE FROM attempts WHERE job_id IN (SELECT id FROM jobs WHERE ${targetWhere})`)
         .run();
       const res = this.db
-        .prepare("DELETE FROM jobs WHERE state IN ('completed', 'failed', 'cancelled')")
+        .prepare(`DELETE FROM jobs WHERE ${targetWhere}`)
         .run() as { changes?: number };
       const deleted = Number(res?.changes ?? 0);
       if (deleted > 0) {
@@ -855,6 +867,22 @@ export class StudioStore {
     return rows.map((r) => this.mapJob(r));
   }
 
+  private pushOriginFilter(where: string[], params: Array<string | number>, opts?: OriginFilter): void {
+    if (!opts) return;
+    if (opts.origin) {
+      where.push('origin=?');
+      params.push(opts.origin);
+    }
+    if (opts.origins?.length) {
+      where.push(`origin IN (${opts.origins.map(() => '?').join(', ')})`);
+      params.push(...opts.origins);
+    }
+    if (opts.excludeOrigins?.length) {
+      where.push(`origin NOT IN (${opts.excludeOrigins.map(() => '?').join(', ')})`);
+      params.push(...opts.excludeOrigins);
+    }
+  }
+
   queryJobs(q: JobQuery = {}): { items: JobRow[]; total: number } {
     const where: string[] = [];
     const params: Array<string | number> = [];
@@ -870,6 +898,7 @@ export class StudioStore {
       where.push('kind=?');
       params.push(q.kind);
     }
+    this.pushOriginFilter(where, params, q);
     if (q.search?.trim()) {
       where.push('LOWER(prompt) LIKE ?');
       params.push(`%${q.search.trim().toLowerCase()}%`);
@@ -886,33 +915,41 @@ export class StudioStore {
     return { items: rows.map((r) => this.mapJob(r)), total: Number(totalRow?.n ?? 0) };
   }
 
-  countJobs(states: readonly StudioJobState[]): number {
+  countJobs(states: readonly StudioJobState[], opts?: OriginFilter): number {
     if (!states.length) return 0;
-    const ph = states.map(() => '?').join(', ');
+    const where: string[] = [`state IN (${states.map(() => '?').join(', ')})`];
+    const params: Array<string | number> = [...states];
+    this.pushOriginFilter(where, params, opts);
     const r = this.db
-      .prepare(`SELECT COUNT(*) AS n FROM jobs WHERE state IN (${ph})`)
-      .get(...states) as { n: number };
+      .prepare(`SELECT COUNT(*) AS n FROM jobs WHERE ${where.join(' AND ')}`)
+      .get(...params) as { n: number };
     return Number(r?.n ?? 0);
   }
 
-  countUnfinished(): number {
-    return this.countJobs([
-      'queued',
-      'held',
-      'retry_wait',
-      'preparing',
-      'submitting',
-      'submitted',
-      'generating',
-      'downloading',
-      'download_retry'
-    ]);
+  countUnfinished(opts?: OriginFilter): number {
+    return this.countJobs(
+      [
+        'queued',
+        'held',
+        'retry_wait',
+        'preparing',
+        'submitting',
+        'submitted',
+        'generating',
+        'downloading',
+        'download_retry'
+      ],
+      opts
+    );
   }
 
-  countFailedUnseen(): number {
+  countFailedUnseen(opts?: OriginFilter): number {
+    const where: string[] = ["state='failed'", 'seen=0'];
+    const params: Array<string | number> = [];
+    this.pushOriginFilter(where, params, opts);
     const r = this.db
-      .prepare("SELECT COUNT(*) AS n FROM jobs WHERE state='failed' AND seen=0")
-      .get() as { n: number };
+      .prepare(`SELECT COUNT(*) AS n FROM jobs WHERE ${where.join(' AND ')}`)
+      .get(...params) as { n: number };
     return Number(r?.n ?? 0);
   }
 
@@ -920,13 +957,14 @@ export class StudioStore {
     this.db.prepare("UPDATE jobs SET seen=1 WHERE state='failed' AND seen=0").run();
   }
 
-  stateCounts(batchId?: string | null, search?: string): Record<string, number> {
+  stateCounts(batchId?: string | null, search?: string, opts?: OriginFilter): Record<string, number> {
     const where: string[] = [];
     const params: Array<string | number> = [];
     if (batchId) {
       where.push('batch_id=?');
       params.push(batchId);
     }
+    this.pushOriginFilter(where, params, opts);
     if (search?.trim()) {
       where.push('LOWER(prompt) LIKE ?');
       params.push(`%${search.trim().toLowerCase()}%`);

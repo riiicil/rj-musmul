@@ -20,11 +20,57 @@ export const RATE_MAX_FRAMES = 180;
 const ROOM_ID_RE = /^[A-Za-z0-9_-]{12,64}$/;
 const HOST_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
+export const CONTENT_SECURITY_POLICY =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'";
+
 const SECURITY_HEADERS = {
+  'Content-Security-Policy': CONTENT_SECURITY_POLICY,
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY'
 };
+
+function buildCsp(url) {
+  if (!url) {
+    return CONTENT_SECURITY_POLICY;
+  }
+  const wsProto = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsOrigin = `${wsProto}//${url.host}`;
+  return `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' ${wsOrigin}; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'`;
+}
+
+function isAllowedWsOrigin(request, url) {
+  const rawOrigin = request.headers.get('Origin');
+  if (!rawOrigin || !rawOrigin.trim()) {
+    // Allow non-browser / Electron WebSocket clients that omit Origin.
+    return true;
+  }
+  try {
+    return new URL(rawOrigin.trim()).origin === url.origin;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyRelaySecret(request, env) {
+  const configured = typeof env?.RELAY_SECRET === 'string' ? env.RELAY_SECRET : '';
+  if (!configured) {
+    return true;
+  }
+  const headerSecret = (request.headers.get('X-Relay-Secret') || '').trim();
+  const protocols = parseSubprotocols(request.headers.get('Sec-WebSocket-Protocol'));
+  const protoEntry = protocols.find((p) => p.startsWith('secret.'));
+  const protoSecret = protoEntry ? protoEntry.slice('secret.'.length).trim() : '';
+  const candidate = headerSecret || protoSecret;
+  if (!candidate) {
+    return false;
+  }
+  const [candHash, expectedHash] = await Promise.all([
+    sha256Hex(candidate),
+    sha256Hex(configured)
+  ]);
+  return constantTimeEqual(candHash, expectedHash);
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -86,10 +132,14 @@ function hasUnsafePath(rawUrl, pathname) {
   return segments.some((seg) => seg === '..');
 }
 
-function withSecurityHeaders(response) {
+function withSecurityHeaders(response, url) {
   const headers = new Headers(response.headers);
   headers.delete('Access-Control-Allow-Origin');
+  headers.set('Content-Security-Policy', buildCsp(url));
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    if (k === 'Content-Security-Policy') {
+      continue;
+    }
     if (!headers.has(k)) {
       headers.set(k, v);
     }
@@ -135,7 +185,7 @@ async function serveStaticPwa(request, env, url) {
     headers: request.headers
   });
   const res = await env.ASSETS.fetch(assetReq);
-  return withSecurityHeaders(res);
+  return withSecurityHeaders(res, url);
 }
 
 export default {
@@ -176,6 +226,18 @@ export default {
       if ((request.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') {
         return new Response('Expected WebSocket upgrade', {
           status: 426,
+          headers: SECURITY_HEADERS
+        });
+      }
+      if (!isAllowedWsOrigin(request, url)) {
+        return new Response('Forbidden: cross-origin WebSocket rejected', {
+          status: 403,
+          headers: SECURITY_HEADERS
+        });
+      }
+      if (!(await verifyRelaySecret(request, env))) {
+        return new Response('Forbidden: invalid relay secret', {
+          status: 403,
           headers: SECURITY_HEADERS
         });
       }

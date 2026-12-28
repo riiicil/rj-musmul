@@ -26,9 +26,82 @@ export const RELAY_SUBPROTOCOL = 'rjmm-relay-v1';
 const ROOM_ID_RE = /^[A-Za-z0-9_-]{12,64}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
+const IPV4_STRICT_RE = /^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/;
+
 function isLoopbackHost(hostname) {
-  const h = String(hostname || '').toLowerCase();
-  return h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1';
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h === '::1') {
+    return true;
+  }
+  if (!IPV4_STRICT_RE.test(h)) {
+    return false;
+  }
+  const parts = h.split('.').map(Number);
+  return parts.length === 4 && parts.every((n) => n >= 0 && n <= 255) && parts[0] === 127;
+}
+
+function isPrivateLanOrTailscaleHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (isLoopbackHost(h)) {
+    return true;
+  }
+  if (!IPV4_STRICT_RE.test(h)) {
+    return false;
+  }
+  const parts = h.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  if (a === 10) {
+    return true;
+  }
+  if (a === 172 && b >= 16 && b <= 31) {
+    return true;
+  }
+  if (a === 192 && b === 168) {
+    return true;
+  }
+  if (a === 100 && b >= 64 && b <= 127) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validate a LAN/Tailscale host origin URL.
+ * Allows ONLY same-origin OR RFC1918 / Tailscale (100.64.0.0/10) / loopback hosts.
+ * Rejects arbitrary public origins to prevent LAN Bearer token exfiltration.
+ *
+ * @param {string} hostUrl
+ * @param {string} [sameOrigin='']
+ * @returns {boolean}
+ */
+export function isAllowedLanHostUrl(hostUrl, sameOrigin = '') {
+  const text = String(hostUrl || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/\s]+$/i.test(text)) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return false;
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    return false;
+  }
+  if (sameOrigin) {
+    try {
+      const refOrigin = new URL(sameOrigin).origin;
+      if (parsed.origin === refOrigin) {
+        return true;
+      }
+    } catch {
+      // ignore invalid reference origin
+    }
+  }
+  return isPrivateLanOrTailscaleHost(parsed.hostname);
 }
 
 /**
@@ -142,8 +215,10 @@ export function parsePairingFragment(raw, fallbackOrigin = '') {
   }
 
   const token = (sp.get('t') || '').trim();
-  const hostCandidate = (sp.get('host') || originFromUrl || '').trim().replace(/\/+$/, '');
-  if (token && TOKEN_RE.test(token) && /^https?:\/\/[^/\s]+$/i.test(hostCandidate)) {
+  const explicitHost = (sp.get('host') || '').trim().replace(/\/+$/, '');
+  const hostCandidate = explicitHost || originFromUrl.replace(/\/+$/, '');
+  const sameOriginRef = explicitHost ? originFromUrl : String(fallbackOrigin || originFromUrl).trim();
+  if (token && TOKEN_RE.test(token) && isAllowedLanHostUrl(hostCandidate, sameOriginRef)) {
     return {
       mode: 'lan',
       hostUrl: hostCandidate,
@@ -199,10 +274,12 @@ export function loadSavedConnection(env = {}) {
     if (!obj || typeof obj !== 'object' || !validateAesKey(obj.key)) {
       return null;
     }
+    const loc = env.location || (typeof window !== 'undefined' ? window.location : null);
+    const sameOriginRef = loc && loc.origin ? String(loc.origin) : '';
     if (
       obj.mode === 'lan' &&
       typeof obj.hostUrl === 'string' &&
-      /^https?:\/\/[^/\s]+$/i.test(obj.hostUrl) &&
+      isAllowedLanHostUrl(obj.hostUrl, sameOriginRef) &&
       typeof obj.token === 'string' &&
       TOKEN_RE.test(obj.token)
     ) {

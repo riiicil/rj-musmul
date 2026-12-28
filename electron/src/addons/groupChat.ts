@@ -346,6 +346,10 @@ export function redactSensitiveText(raw: string): string {
     /\b(PrivateKey|PresharedKey)\s*=\s*[A-Za-z0-9+/=]{16,}/gi,
     '$1 = ********'
   );
+  // Mobile Relay pairing fragment parameters (#t=...&k=... or #relay=...&room=...&k=...)
+  out = out.replace(/([#&](?:t|k)=)[A-Za-z0-9._~+/-]{8,}=*/gi, '$1********');
+  // Mobile Relay WebSocket subprotocol host token (auth.<hostToken>)
+  out = out.replace(/\b(auth\.)[A-Za-z0-9._~+/-]{12,}=*/gi, '$1********');
   return out;
 }
 
@@ -998,6 +1002,7 @@ export interface MuseChatStudioLike {
     accountPref?: string;
     conversationId?: string | null;
     clientRequestId?: string;
+    origin?: 'studio' | 'direct_chat' | 'group_chat' | 'workforce';
     bind?: boolean;
   }): string;
   cancelJob(jobId: string, opts?: { stopRemote?: boolean }): unknown;
@@ -1051,6 +1056,7 @@ export function createMuseMemberDispatcher(deps: MuseDispatcherDeps): MemberDisp
           accountPref: member.accountId!,
           conversationId: convId,
           clientRequestId: convId ? reqId : `${reqId}_fresh`,
+          origin: 'group_chat',
           bind: true
         });
 
@@ -1300,6 +1306,7 @@ export function createOpenAiMemberDispatcher(deps: OpenAiDispatcherDeps): Member
           method: 'POST',
           headers,
           body: JSON.stringify(sanitized.payload),
+          redirect: 'error',
           signal: ac.signal
         });
         const buf = await readBoundedFetchBuffer(resp, maxBytes, ac.signal);

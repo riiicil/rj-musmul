@@ -6,7 +6,8 @@ Optional self-hosted Cloudflare Worker + Durable Object (`RelayRoom`) that lets 
 
 - **Zero plaintext visibility:** Desktop host and mobile PWA encrypt every RPC request and response locally using **AES-256-GCM** (`AAD = "rjmm-relay-v1"`) with a 32-byte key shared strictly via the URL fragment (`#relay=...&room=...&k=...`), which is never transmitted to the Worker.
 - **No token in query strings:** The desktop host authenticates over WebSocket subprotocols (`['rjmm-relay-v1', 'auth.<hostToken>']`). On first host connection for a room, the Durable Object stores `SHA-256(hostToken)` and compares subsequent host connections in constant time.
-- **Opaque routing with hard limits:** Frames are capped at 64 KiB, rooms allow at most 16 mobile clients, per-socket rate limiting enforces 180 frames per 10 seconds, and no wildcard CORS headers are emitted.
+- **Opaque routing with hard limits:** Frames are capped at 64 KiB, rooms allow at most 16 mobile clients, per-socket rate limiting enforces 180 frames per 10 seconds, strict CSP is emitted on all responses, `/ws` rejects mismatched browser `Origin` headers, and no wildcard CORS headers are emitted.
+- **Optional `RELAY_SECRET` gate:** Disabled when unset. When configured as a Cloudflare Worker secret (`wrangler secret put RELAY_SECRET`), `/ws` upgrades require a matching value via the `X-Relay-Secret` header or the `secret.<value>` WebSocket subprotocol, compared via SHA-256 in constant time.
 - **Self-hosted PWA assets:** Wrangler bundles `../frontend/mobile` directly into the same Worker origin so pairing URLs (`<workerBase>/m/#relay=...`) never depend on any third-party host.
 
 ## Quick Deploy

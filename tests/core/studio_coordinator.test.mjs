@@ -1660,3 +1660,81 @@ test('K37-08: resolveReview rejects invalid or non-string resolution values with
     await h.cleanup();
   }
 });
+
+test('4.3 P4B-01: job origin tags isolate Group Chat and Direct Chat from Studio Queue and protect history from clearFinishedJobs', async () => {
+  const h = makeHarness();
+  try {
+    const now = Date.now();
+    const dcId = h.coord.createChatJob({
+      prompt: 'Direct chat hello',
+      accountPref: 'acc-1',
+      origin: 'direct_chat'
+    });
+    const gcId = h.coord.createChatJob({
+      prompt: 'Your role in this group chat: Analyst',
+      accountPref: 'acc-1',
+      clientRequestId: 'gc_run1_m1',
+      origin: 'group_chat'
+    });
+    const wfId = h.coord.createChatJob({
+      prompt: 'Staff turn prompt',
+      accountPref: 'acc-1',
+      clientRequestId: 'staff-turn:t1:1',
+      origin: 'workforce'
+    });
+    const [studioId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Studio image prompt',
+      accountPref: 'acc-1'
+    });
+
+    assert.equal(h.studioStore.getJob(dcId).origin, 'direct_chat');
+    assert.equal(h.studioStore.getJob(gcId).origin, 'group_chat');
+    assert.equal(h.studioStore.getJob(wfId).origin, 'workforce');
+    assert.equal(h.studioStore.getJob(studioId).origin, 'studio');
+
+    // Mark all 4 settled.
+    for (const id of [dcId, gcId, wfId, studioId]) {
+      h.studioStore.updateJob(id, { state: 'completed', completedAt: now }, now);
+    }
+
+    // Studio snapshot excludes group_chat and direct_chat.
+    const snap = h.coord.getSnapshot();
+    const snapIds = new Set(snap.jobs.map((j) => j.id));
+    assert.equal(snapIds.has(studioId), true);
+    assert.equal(snapIds.has(dcId), false);
+    assert.equal(snapIds.has(gcId), false);
+
+    // Query by origin isolates Direct Chat cleanly even when Studio has > 100 jobs.
+    for (let i = 0; i < 105; i += 1) {
+      h.studioStore.insertJob({
+        batchId: null,
+        kind: 'image',
+        origin: 'studio',
+        mode: 'text',
+        prompt: `Studio filler ${i}`,
+        referenceIds: [],
+        accountPref: 'auto',
+        state: 'completed',
+        priority: 0,
+        clientRequestId: null,
+        now: now + i + 1
+      });
+    }
+    assert.equal(h.coord.getSnapshot().jobs.length, 100);
+    const dcPage = h.coord.queryJobs({ kind: 'chat', origin: 'direct_chat', limit: 500 });
+    assert.equal(dcPage.total, 1);
+    assert.equal(dcPage.items[0].id, dcId);
+
+    // clearFinishedJobs deletes studio + workforce settled jobs, skips direct_chat and group_chat.
+    const cleared = h.coord.clearFinishedJobs();
+    assert.equal(cleared.deleted, 107);
+    assert.ok(h.studioStore.getJob(dcId), 'direct_chat history must survive clearFinishedJobs');
+    assert.ok(h.studioStore.getJob(gcId), 'group_chat turns must survive clearFinishedJobs');
+    assert.equal(h.studioStore.getJob(studioId), null);
+    assert.equal(h.studioStore.getJob(wfId), null);
+  } finally {
+    await h.cleanup();
+  }
+});

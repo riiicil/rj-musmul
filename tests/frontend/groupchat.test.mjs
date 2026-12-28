@@ -946,3 +946,113 @@ test('Auditor finding 5 regression: app.js refreshes groupChatCandidates on rout
     globalThis.rjMusmul = prevBridge;
   }
 });
+
+test('4.3 P4B-01: Direct Chat filters out group_chat/workforce origins and queries outside Studio 100-row snapshot window', async () => {
+  const { doc } = setupGroupChatEnv({
+    candidates: {
+      muse: [{ accountId: 'acc-1', name: 'Noah', ready: true, reason: null }],
+      providers: [],
+      clis: []
+    },
+    conversations: {
+      'conv-dc-old': {
+        conversationId: 'conv-dc-old',
+        accountId: 'acc-1',
+        accountAlias: 'Noah',
+        busy: false,
+        turns: []
+      }
+    },
+    studioSnapshot: {
+      jobs: [
+        {
+          id: 'job-gc-leak',
+          kind: 'chat',
+          origin: 'group_chat',
+          prompt: 'Your role in this group chat: Critic',
+          clientRequestId: 'gc_r1_m1',
+          accountId: 'acc-1',
+          conversationId: 'conv-gc-leak',
+          state: 'completed',
+          createdAt: 100,
+          updatedAt: 100
+        },
+        {
+          id: 'job-wf-leak',
+          kind: 'chat',
+          origin: 'workforce',
+          prompt: 'Staff task turn',
+          clientRequestId: 'staff-turn:t1:1',
+          accountId: 'acc-1',
+          conversationId: 'conv-wf-leak',
+          state: 'completed',
+          createdAt: 101,
+          updatedAt: 101
+        }
+      ],
+      batches: [],
+      chains: [],
+      counts: { unfinished: 0, review: 0, failedUnseen: 0, running: 0, assets: 0 },
+      diskState: 'ok',
+      rev: 5
+    }
+  });
+
+  const queryCalls = [];
+  globalThis.rjMusmul.studio.queryJobs = async (query) => {
+    queryCalls.push(query);
+    return {
+      items: [
+        {
+          id: 'job-dc-101',
+          kind: 'chat',
+          origin: 'direct_chat',
+          prompt: 'Direct chat beyond 100-row window',
+          accountId: 'acc-1',
+          conversationId: 'conv-dc-old',
+          state: 'completed',
+          createdAt: 50,
+          updatedAt: 50
+        },
+        {
+          id: 'job-gc-filtered',
+          kind: 'chat',
+          origin: 'group_chat',
+          prompt: 'Should never show in Direct Chat',
+          accountId: 'acc-1',
+          conversationId: 'conv-gc-2',
+          state: 'completed',
+          createdAt: 55,
+          updatedAt: 55
+        }
+      ],
+      total: 2
+    };
+  };
+
+  const { setState } = await import('../../frontend/state.js');
+  setState({
+    groupChatTab: 'direct',
+    directChatAccountPref: 'auto',
+    directChatConversationId: null,
+    directChatConversation: null,
+    directChatAttachments: []
+  });
+
+  const { renderGroupChatPage } = await import('../../frontend/pages/groupchat.js');
+  const stage = doc.getElementById('pageStage');
+  const cleanup = renderGroupChatPage(stage);
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.ok(queryCalls.length >= 1, 'expected Direct Chat to query studio.queryJobs');
+  assert.equal(queryCalls[0].origin, 'direct_chat');
+  assert.equal(queryCalls[0].kind, 'chat');
+
+  const listText = doc.getElementById('dcConvList').textContent;
+  assert.ok(listText.includes('Direct chat beyond 100-row window'));
+  assert.ok(!listText.includes('Your role in this group chat:'));
+  assert.ok(!listText.includes('Staff task turn'));
+  assert.ok(!listText.includes('Should never show in Direct Chat'));
+
+  cleanup();
+});
