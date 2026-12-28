@@ -107,14 +107,22 @@ export function installModalFocusTrap(modalRoot, { restoreFocusTo = null } = {})
   const focusables = getModalFocusableElements(modalRoot);
   const initialTarget = pickInitialFocusElement(modalRoot, focusables);
   if (initialTarget) {
-    initialTarget.focus?.();
+    try {
+      initialTarget.focus?.({ preventScroll: true });
+    } catch {
+      initialTarget.focus?.();
+    }
   } else {
     const dialogEl = modalRoot.querySelector?.('.rc-modal');
     if (dialogEl) {
       if (!dialogEl.hasAttribute?.('tabindex')) {
         dialogEl.setAttribute?.('tabindex', '-1');
       }
-      dialogEl.focus?.();
+      try {
+        dialogEl.focus?.({ preventScroll: true });
+      } catch {
+        dialogEl.focus?.();
+      }
     }
   }
 

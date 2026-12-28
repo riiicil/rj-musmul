@@ -6,7 +6,7 @@
  */
 import { ICONS } from './icons.js';
 
-const AUTO_OVERLAY_SELECTOR = '.rc-modal, .rc-modal-body, .studio-pagination-dock, .rc-ac-pagination';
+const AUTO_OVERLAY_SELECTOR = '.rc-modal, .rc-modal-body, .studio-pagination-dock, .rc-ac-pagination, .rc-settings-scroll';
 const VIEWPORT_MARGIN = 8;
 const MAX_DROPDOWN_HEIGHT = 220;
 const MIN_DROPDOWN_HEIGHT = 96;

@@ -2019,7 +2019,7 @@ function renderComposerPane(pane, st) {
     left.appendChild(refPanel);
 
     const controls = document.createElement('div');
-    controls.className = 'field-row';
+    controls.className = 'field-row studio-account-repeat-row';
     const accSel = document.createElement('select');
     accSel.className = 'field-select rj-select';
     populateAccountSelect(accSel, { includeAuto: true, value: 'auto' });

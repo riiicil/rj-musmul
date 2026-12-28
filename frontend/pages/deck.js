@@ -897,7 +897,7 @@ function openCreateAccountModal(foldersInput, profilesInput) {
             </select>
           </div>
         </div>
-        <div class="field-group">
+        <div class="field-group" id="accProfileGroup" hidden>
           <label class="field-label" for="accProfileSelect">Per-Account Profile (Optional)</label>
           <select class="field-select rj-select" id="accProfileSelect">
             <option value="">None</option>
@@ -905,7 +905,16 @@ function openCreateAccountModal(foldersInput, profilesInput) {
         </div>
       `;
       const folderSel = body.querySelector('#accFolderSelect');
+      const modeSel = body.querySelector('#accRouteModeSelect');
+      const profGroup = body.querySelector('#accProfileGroup');
       const profSel = body.querySelector('#accProfileSelect');
+      const syncProfileVisibility = () => {
+        if (profGroup) {
+          profGroup.hidden = modeSel?.value !== 'account_proxy';
+        }
+      };
+      syncProfileVisibility();
+      modeSel?.addEventListener('change', syncProfileVisibility);
       CustomSelect.initAll(body, { onOpenChange: overlayHook });
 
       const syncLists = (snap) => {
@@ -1009,7 +1018,7 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
             </select>
           </div>
         </div>
-        <div class="field-group">
+        <div class="field-group" id="editAccProfileGroup"${origRouteMode === 'account_proxy' ? '' : ' hidden'}>
           <label class="field-label" for="editAccProfile">Per-Account Profile</label>
           <select class="field-select rj-select" id="editAccProfile">
             <option value="">None</option>
@@ -1019,8 +1028,16 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
       body.querySelector('#editAccName').value = accountInput.name;
       const folderSel = body.querySelector('#editAccFolder');
       const modeSel = body.querySelector('#editAccRouteMode');
+      const profGroup = body.querySelector('#editAccProfileGroup');
       const profSel = body.querySelector('#editAccProfile');
       modeSel.value = origRouteMode;
+      const syncEditProfileVisibility = () => {
+        if (profGroup) {
+          profGroup.hidden = modeSel.value !== 'account_proxy';
+        }
+      };
+      syncEditProfileVisibility();
+      modeSel.addEventListener('change', syncEditProfileVisibility);
       CustomSelect.initAll(body, { onOpenChange: overlayHook });
 
       const syncLists = (snap) => {
@@ -1137,7 +1154,7 @@ function openDecisionInboxModal(snapshotInput) {
       const notice = document.createElement('div');
       notice.className = activeCfg.warned ? 'field-hint inbox-notice-quiet' : 'notice-banner';
       notice.textContent =
-        'U-02 [UNVERIFIED]: Live muse.ai approval-card selectors are heuristic. Auto-approve stays strictly opt-in, off by default, and always blocks checkout, payment, and destructive keywords.';
+        'Live muse.ai approval-card selectors are heuristic. Auto-approve stays strictly opt-in, off by default, and always blocks checkout, payment, and destructive keywords.';
       body.appendChild(notice);
 
       if (activeId) {
@@ -1607,17 +1624,10 @@ function openRenameFolderModal(folder) {
     onSubmit: async (body) => {
       const name = body.querySelector('#renameFolderInput').value.trim();
       if (!name) {
-        const err = new Error('Write a name first.');
-        showToast(formatIpcError(err), 'err');
-        throw err;
+        throw new Error('Write a name first.');
       }
-      try {
-        await organizeApi.renameFolder(folder.id, name);
-        await refreshDeck();
-      } catch (err) {
-        showToast(formatIpcError(err), 'err');
-        throw err;
-      }
+      await organizeApi.renameFolder(folder.id, name);
+      await refreshDeck();
     }
   });
   closeRowMenu({ restoreFocus: false });
@@ -1648,17 +1658,10 @@ function openRenameProjectModal(project) {
     onSubmit: async (body) => {
       const name = body.querySelector('#renameProjectInput').value.trim();
       if (!name) {
-        const err = new Error('Write a name first.');
-        showToast(formatIpcError(err), 'err');
-        throw err;
+        throw new Error('Write a name first.');
       }
-      try {
-        await organizeApi.renameProject(project.id, name);
-        await refreshDeck();
-      } catch (err) {
-        showToast(formatIpcError(err), 'err');
-        throw err;
-      }
+      await organizeApi.renameProject(project.id, name);
+      await refreshDeck();
     }
   });
 }
@@ -1700,7 +1703,8 @@ function reconcileAccountsTab(listEl, snap, state) {
   }
 
   const existingEmpty = listEl.querySelector('[data-empty="accounts"]');
-  if (filtered.length === 0) {
+  const showEmptyFolders = !query && filter === 'all' && folders.length > 0;
+  if (filtered.length === 0 && !showEmptyFolders) {
     listEl.innerHTML = '';
     const empty = document.createElement('div');
     empty.className = 'field-hint list-empty';

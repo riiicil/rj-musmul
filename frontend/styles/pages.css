@@ -953,9 +953,27 @@
 
   .rc-settings-panel {
     border-radius: var(--radius-md);
-    border: 1px solid var(--rc-border-subtle);
+    border: 1px solid var(--border-hairline);
     background: var(--bg-surface);
     overflow: visible;
+  }
+
+  .rc-settings-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 14px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--rc-border-subtle);
+  }
+
+  .rc-settings-grid-2 .field-group {
+    min-width: 0;
+  }
+
+  @media (max-width: 720px) {
+    .rc-settings-grid-2 {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   .rc-settings-row {
@@ -2554,7 +2572,7 @@
     padding: 0;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
-    border: 1px solid var(--rc-border-subtle);
+    border: 1px solid var(--border-hairline);
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
@@ -2565,10 +2583,14 @@
     padding: 12px 14px;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
-    border: 1px solid var(--rc-border-subtle);
+    border: 1px solid var(--border-hairline);
     display: flex;
     flex-direction: column;
     gap: 7px;
+  }
+
+  .studio-account-repeat-row {
+    grid-template-columns: minmax(0, 1fr) 110px;
   }
 
   .studio-job-row:hover,
@@ -3299,7 +3321,7 @@
 
   .connect-card {
     background: var(--bg-surface);
-    border: 1px solid var(--rc-border-subtle);
+    border: 1px solid var(--border-hairline);
     border-radius: var(--radius-lg);
     padding: 14px 16px;
     display: flex;
@@ -3386,14 +3408,12 @@
   .connect-rows {
     display: flex;
     flex-direction: column;
-    border: 1px solid var(--rc-border-subtle);
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
+    border-top: 1px solid var(--rc-border-subtle);
     overflow: visible;
   }
 
   .connect-rows > .rc-settings-row {
-    padding: 10px 12px;
+    padding: 10px 0;
   }
 
   .connect-row-controls {
@@ -3712,7 +3732,7 @@
 
   .connect-kpi-card {
     background: var(--bg-surface);
-    border: 1px solid var(--rc-border-subtle);
+    border: 1px solid var(--border-hairline);
     border-radius: var(--radius-lg);
     padding: 12px 14px;
     display: flex;
@@ -4241,7 +4261,8 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    max-width: 340px;
+    max-width: none;
+    min-width: 0;
   }
 
   .gc-readiness-pill {
@@ -4286,7 +4307,7 @@
 
   .gc-msg-card {
     border-radius: var(--radius-lg);
-    border: 1px solid var(--rc-border-subtle);
+    border: 1px solid var(--border-hairline);
     background: var(--bg-surface);
     padding: 12px 14px;
     display: flex;
@@ -4575,6 +4596,10 @@
     flex-wrap: wrap;
   }
 
+  .gc-mention-bar[hidden] {
+    display: none;
+  }
+
   .gc-mention-bar:empty {
     display: none;
   }
@@ -4696,7 +4721,7 @@
   .gc-empty-card {
     padding: 20px 16px;
     border-radius: var(--radius-lg);
-    border: 1px solid var(--rc-border-subtle);
+    border: 1px solid var(--border-hairline);
     background: var(--bg-elevated);
     display: flex;
     flex-direction: column;
@@ -4736,78 +4761,93 @@
   .gc-modal-stack {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
   }
 
   .gc-modal-section {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
   }
 
   .gc-template-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 2px;
   }
 
   .gc-template-card {
-    padding: 10px 12px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--rc-border-subtle);
-    background: var(--bg-elevated);
+    flex: 0 0 auto;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-surface);
     text-align: left;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
     cursor: pointer;
     transition: border-color 120ms ease, background-color 120ms ease;
   }
 
   .gc-template-card:hover {
-    border-color: var(--rc-control-border);
+    border-color: var(--border-strong);
     background: var(--bg-card);
   }
 
   .gc-template-card.is-selected {
     border-color: var(--accent-border);
-    background: var(--accent-soft);
+    background: rgba(7, 145, 131, 0.14);
   }
 
   .gc-template-top {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
   }
 
   .gc-template-name {
-    font-size: 12.5px;
-    font-weight: 600;
+    font-size: 12px;
+    font-weight: 500;
     color: var(--text-ink);
+    white-space: nowrap;
   }
 
-  .gc-template-desc {
-    margin: 0;
+  .gc-modal-top-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: flex-end;
+  }
+
+  .gc-modal-name-field {
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+
+  .gc-modal-name-dup {
     font-size: 11.5px;
-    line-height: 1.4;
-    color: var(--text-muted);
+    color: var(--status-amber);
+    margin-top: 2px;
   }
 
   .gc-modal-mode-row {
     display: flex;
     align-items: flex-end;
-    gap: 12px;
+    gap: 10px;
     flex-wrap: wrap;
   }
 
   .gc-modal-mode-field {
-    flex: 1 1 auto;
-    min-width: 240px;
+    flex: 0 0 auto;
+    min-width: 210px;
   }
 
   .gc-modal-hops-field {
-    width: 148px;
+    width: 132px;
     flex-shrink: 0;
   }
 
@@ -4816,6 +4856,8 @@
   }
 
   .gc-textarea-fixed {
+    min-height: 54px;
+    max-height: 88px;
     resize: none;
   }
 
@@ -4877,8 +4919,12 @@
 
   .gc-modal-member-fields {
     display: grid;
-    grid-template-columns: minmax(120px, 0.9fr) minmax(180px, 1.4fr);
+    grid-template-columns: minmax(110px, 0.8fr) minmax(0, 1.4fr);
     gap: 8px;
+  }
+
+  .gc-modal-member-fields--openai {
+    grid-template-columns: minmax(100px, 0.75fr) minmax(0, 1.25fr) minmax(130px, 0.9fr);
   }
 
   .field-input--sm {
@@ -4904,8 +4950,8 @@
   }
 
   @media (max-width: 720px) {
-    .gc-template-grid,
-    .gc-modal-member-fields {
+    .gc-modal-member-fields,
+    .gc-modal-member-fields--openai {
       grid-template-columns: minmax(0, 1fr);
     }
   }

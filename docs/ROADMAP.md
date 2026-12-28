@@ -12,7 +12,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | **Phase 1** | `task/hybrid-network-interactive-deck` | Fail-closed SOCKS5 forwarder, `RouteGate`, `wireproxy`/Xray/SSH supervisor, isolated `WebContentsView` Deck, Folders/Projects, Radar, Auto-approve | `[COMPLETE]` |
 | **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), CTA/sleep/folder/modal polish (`2.1`), HUD/sync/launchers (`2.2`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway (`2.3`), AI Employees/Account Swap/Tasks (`2.4`), Studio Image 2 / Video 2 queue (`2.5`), Workforce & Studio UI (`2.6`), lease/auto-connect/error/launcher hardening (`2.7`), Deck/Studio/Workforce UI polish (`2.8`), Studio UX polish (`4a04a38`, merged to `dev` at `2e4c50c`) | `[COMPLETE]` |
 | **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics, Connect UI, E2E audit remediations (`3.4`–`3.5`), live model fetch/sanitizer/Connect polish (`3.6`), & core hardening (`3.7`, merged to `dev` at `0e9f401`) | `[COMPLETE]` |
-| **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio (`4.1`), E2EE Mobile Companion PWA Relay (`4.2`), Audit Remediation (`4.3`–`4.5`; Supabase Room (formerly 4.3) `[DEFERRED -> 0.2.x+]`) | `[IN_PROGRESS]` |
+| **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio (`4.1`), E2EE Mobile Companion PWA Relay (`4.2`), Audit Remediation (`4.3`–`4.5`; Supabase Room (formerly 4.3) `[DEFERRED -> 0.2.x+]`) | `[COMPLETE]` |
 | **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, `verify_electron_fuses.mjs` gate, CDP smoke test, `v0.1.0` release | `[PLANNED]` |
 
 ---
@@ -214,7 +214,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ---
 
-### Phase 4: Gateway-Backed Group Chat & Mobile Relay (`task/group-chat-mobile-relay`) `[IN_PROGRESS]`
+### Phase 4: Gateway-Backed Group Chat & Mobile Relay (`task/group-chat-mobile-relay`) `[COMPLETE]` (awaiting `[OWNER CHECKPOINT 4]`)
 
 #### Sub-Phase 4.1 — `feat(groupchat): build gateway-backed multi-account group chat engine` (`684af44`) `[COMPLETE]`
 - [x] Bumped SQLite schema to v7 (`group_chats`, `group_chat_members`, `group_chat_messages`, zero secrets) and built pure-TS `electron/src/addons/groupChat.ts` (zero Electron imports, 4 modes `parallel`/`commander`/`review`/`a2a_relay` hops `1..6`, 4 English templates, quote-reply & ~12k transcript cap, `redactSensitiveText`, PNG magic-byte/32 MiB validator, busy guard, `AbortController` cancel, startup `interrupted` recovery, and Muse/OpenAI/strictly allowlisted CLI dispatchers with `shell: false`, sibling/PATH `node.exe` shim resolution, & `taskkill /T /F`).
@@ -242,7 +242,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] `P4B-09`: Split chained Mermaid edges (`A --> B --> C`) sequentially in `mermaid_lite.js`.
 - [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`, `0` emoji / `176` files, `VERSION_OK 0.1.0-dev.0`, `tsc` + `esbuild` `64070` bytes, `249/249` core, `46/46` frontend).
 
-#### Sub-Phase 4.4 — `fix(mobile): eliminate pwa polling wipe and polish mobile relay ux` *(pending)* `[COMPLETE]`
+#### Sub-Phase 4.4 — `fix(mobile): eliminate pwa polling wipe and polish mobile relay ux` (`d83e093`) `[COMPLETE]`
 - [x] `P4M-01`: Mount Mobile PWA chrome & composer once and patch only status/list/thread DOM regions on 3s polling.
 - [x] `P4M-02`: Attach `hashchange` listener in `frontend/mobile/app.js` to re-run `consumeUrlPairing()` and scrub `location.hash`.
 - [x] `P4M-03`: Add loopback QR warning, gate Pair Device & LAN option when Relay is OFF, add form gap, defer QR `src`, clear default device name, and trim duplicate `LAN - ` prefix.
@@ -251,12 +251,12 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] `P4M-06`: Pending/running assistant labels, `>=44px` tap targets, focus/a11y fixes, manifest icon dimensions (`256x256`), offline `.woff2` fonts (Worker allowlist + `sw.js` v2, unused `favicon.ico` removed), `"Musmul"` branding, remove raw enums/duplicate Ping, add `Re-pair` CTA, and WCAG AA revoked opacity.
 - [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`, `0` emoji / `176` files, `VERSION_OK 0.1.0-dev.0`, `tsc` + `esbuild` `64070` bytes, `249/249` core, `48/48` frontend).
 
-#### Sub-Phase 4.5 — `fix(ui): polish groupchat modals, portals, a11y, and spatial layout` `[PLANNED]`
-- [ ] `P4U-01`: Fix `New Group Chat` modal focus scroll & visible inline `.field-error`, compact templates/fields, sync `maxlength` + duplicate warning.
-- [ ] `P4U-02`: Fix docked pagination collision/visibility, Settings dock `CustomSelect` portal, Deck empty folders, Edit Group `.get()` fallback, `.badge--info`, and Deck rename double error.
-- [ ] `P4U-03`: `DESIGN.md` polish, toast lift above Send button, contiguous rail hotkeys, move `GC_ICONS` to `icons.js`, a11y/keyboard/nesting fixes, and Connect port inline error.
-- [ ] `P4U-04`: Trim duplicate placeholders/actions, lift title cap, compact `Add Provider` modal, flatten Connect double borders, and pair short Settings fields 2-col.
-- [ ] Gate: `scripts/check.ps1` (`[CHECK_OK]`) + live CDP sweep (`1280x800`, `960x720`, `390x844`) -> `[OWNER CHECKPOINT 4]`.
+#### Sub-Phase 4.5 — `fix(ui): polish groupchat modals, portals, a11y, and spatial layout` *(pending)* `[COMPLETE]`
+- [x] `P4U-01`: Fix `New Group Chat` modal focus scroll (`preventScroll: true`) & visible inline `.field-error` (`aria-invalid`, `scrollIntoView`, `errorInView=true`), compact 1-row template chips, paired top row, 3-col OpenAI member fields, zero scroll (`431/431`), sync `maxlength` + duplicate warning.
+- [x] `P4U-02`: Fix docked pagination collision/visibility (`compact`, `hideSinglePage`), Settings dock `CustomSelect` portal (`.rc-settings-scroll` + `overlay: true`), Deck empty folders (`F-04`), Edit Group `.get()` abort (`F-08`), `.badge--info` (`F-14`), and Deck rename single inline error (`F-18`).
+- [x] `P4U-03`: `DESIGN.md` polish (`.field-textarea` Inter + `--mono`, hairline card borders, `.btn--danger-quiet`, `.badge--accent`, Title Case badges), toast lift (`bottom: 108px`) clear of `#gcSendBtn`, contiguous rail hotkeys (`Alt+1..5` + `Alt+6`/`Ctrl+,`), `GC_ICONS` moved to `icons.js`, `"Musmul"` PNG watermark, zero em dashes in `app.js`, strip `'U-02 [UNVERIFIED]:'`, `'Disk: Low'`, a11y/keyboard/nesting fixes, and Connect port inline error.
+- [x] `P4U-04`: Trim duplicate placeholders/actions, lift `.gc-stage-title` cap, compact `Add Provider` modal, conditional `Per-Account Profile`, flatten `.connect-rows`, `.studio-account-repeat-row`, 2-col short fields in Settings Privacy / Add SSH / Create API Key, and hide HUD `Awake: 0/8` when `0`.
+- [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`, `0` emoji / `176` files, `VERSION_OK 0.1.0-dev.0`, `tsc` + `esbuild` `64070` bytes, `249/249` core, `51/51` frontend) + live CDP sweep (`1280x800`, `960x720`, `390x844`, `exitCode: 0` in `177ms`, `0` orphans) -> `[OWNER CHECKPOINT 4]`.
 
 #### Supabase Room (formerly 4.3) — `[DEFERRED -> 0.2.x+]` `feat(room): integrate optional supabase room and broadcast client` `[DEFERRED]`
 - [ ] Deferred per `ADR-004` (`D-4`).

@@ -136,6 +136,15 @@ export function updateHud(status) {
     const active = Number(status?.activeViews ?? 0);
     const max = Number(status?.maxViews ?? 8);
     viewsText.textContent = `Awake: ${active}/${max}`;
+    if (viewsPill) {
+      if (active <= 0) {
+        viewsPill.hidden = true;
+        viewsPill.setAttribute('hidden', '');
+      } else {
+        viewsPill.hidden = false;
+        viewsPill.removeAttribute('hidden');
+      }
+    }
     let viewsTip =
       'Simultaneously awake Muse views (total accounts unlimited; inactive unpinned views auto-sleep via LRU; pinned accounts bypass LRU).';
     if (active > max) {
@@ -165,7 +174,7 @@ export function updateHud(status) {
       storagePill.removeAttribute('hidden');
       storagePill.setAttribute(
         'title',
-        'Storage or vault degraded — Click to open Backup & Diagnostics'
+        'Storage or vault degraded - Click to open Backup & Diagnostics'
       );
     }
     if (storageText && storageDot) {
@@ -204,18 +213,18 @@ export function updateHudQueue(studioSnapshot) {
   if (review > 0) {
     if (queueText) queueText.textContent = `Queue: ${review} review`;
     if (queueDot) queueDot.className = 'status-dot status-dot--err';
-    queuePill.setAttribute('title', `Studio queue needs review (${review}) — Click to open`);
+    queuePill.setAttribute('title', `Studio queue needs review (${review}) - Click to open`);
   } else if (running > 0) {
     if (queueText) queueText.textContent = `Queue: ${running} running`;
     if (queueDot) queueDot.className = 'status-dot status-dot--warn';
     queuePill.setAttribute(
       'title',
-      `Studio running ${running} job(s), ${unfinished} unfinished — Click to open Queue`
+      `Studio running ${running} job(s), ${unfinished} unfinished - Click to open Queue`
     );
   } else {
     if (queueText) queueText.textContent = `Queue: ${unfinished} queued`;
     if (queueDot) queueDot.className = 'status-dot status-dot--warn';
-    queuePill.setAttribute('title', `Studio has ${unfinished} queued job(s) — Click to open Queue`);
+    queuePill.setAttribute('title', `Studio has ${unfinished} queued job(s) - Click to open Queue`);
   }
 }
 
@@ -317,10 +326,10 @@ function bindNavigation() {
           navigateTo('connect');
         } else if (event.key === '5') {
           event.preventDefault();
-          navigateTo('settings');
+          navigateTo('groupchat');
         } else if (event.key === '6') {
           event.preventDefault();
-          navigateTo('groupchat');
+          navigateTo('settings');
         }
         return;
       }
@@ -370,10 +379,10 @@ function bindNavigation() {
           navigateTo('connect');
         } else if (event.key === '5') {
           event.preventDefault();
-          navigateTo('settings');
+          navigateTo('groupchat');
         } else if (event.key === '6') {
           event.preventDefault();
-          navigateTo('groupchat');
+          navigateTo('settings');
         }
       }
     });
@@ -778,7 +787,7 @@ export async function bootstrapApp() {
             const code = consent.pairing || '------';
             if (isOffRoute) {
               showToast(
-                `OAuth pairing request from ${client} — Code: ${code} (Open Connect Alt+4)`,
+                `OAuth pairing request from ${client} - Code: ${code} (Open Connect Alt+4)`,
                 'warn',
                 { durationMs: 8000 }
               );

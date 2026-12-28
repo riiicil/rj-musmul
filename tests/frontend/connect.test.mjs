@@ -438,8 +438,9 @@ test('Connect page Muse Code Proxy tab: 8 presets (4x2 with Ollama), CLI Actions
   const { doc, calls } = setupConnectEnv();
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
-  const { getState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
   await bootstrapApp();
   navigateTo('connect');
   await new Promise((r) => setTimeout(r, 20));
@@ -665,12 +666,12 @@ test('Connect page Usage Analytics tab: 7d/24h SVG trend chart, CSV/JSON export,
   assert.equal(diskBadgeOk.textContent, 'Disk: OK');
   assert.ok(diskBadgeOk.classList.contains('badge--ok'));
 
-  // C36-03: diskState 'warn' -> badge--warn, 'paused' -> badge--err
+  // C36-03: diskState 'warn' -> Disk: Low + badge--warn, 'paused' -> badge--err
   studioState.diskState = 'warn';
   await refreshConnectState({ api: false, museCode: false, usage: false, studio: true, requests: false });
   patchConnectLive(getState());
   const diskBadgeWarn = doc.getElementById('connectDiskStateBadge');
-  assert.equal(diskBadgeWarn.textContent, 'Disk: Warn');
+  assert.equal(diskBadgeWarn.textContent, 'Disk: Low');
   assert.ok(diskBadgeWarn.classList.contains('badge--warn'));
 
   studioState.diskState = 'paused';
@@ -1443,4 +1444,61 @@ test('Phase 4.4 P4M-03/04/05/06: Connect Mobile Relay tab loading state, LAN Lis
   const revokedRule = pagesCss.match(/\.mobile-relay-pairing-revoked\s*\{[^}]*\}/);
   assert.ok(revokedRule, 'Expected .mobile-relay-pairing-revoked rule');
   assert.equal(revokedRule[0].includes('opacity:'), false, 'Revoked row must not lower container opacity');
+});
+
+test('Phase 4.5 P4U-02/03/04: Connect inline port errors, compact Add Provider modal (hides API key when none), tablist arrow nav, and CSS polish invariants', async () => {
+  const { doc } = setupConnectEnv();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Inline port error on Agent API
+  const apiPortInp = doc.getElementById('connectApiPortInput');
+  apiPortInp.value = '99';
+  doc.getElementById('connectApiPortSaveBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(apiPortInp.getAttribute('aria-invalid'), 'true');
+  assert.equal(doc.getElementById('connectApiPortError').hidden, false);
+
+  // Tablist keyboard navigation: ArrowRight moves from api -> proxy
+  const apiTab = doc.getElementById('connectTab_api');
+  apiTab.dispatchEvent({ type: 'keydown', key: 'ArrowRight', preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getState().connectTab, 'proxy');
+
+  // Inline port error on Muse Code Proxy
+  const proxyPortInp = doc.getElementById('connectMcProxyPortInput');
+  proxyPortInp.value = '70000';
+  doc.getElementById('connectMcProxyPortSaveBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(proxyPortInp.getAttribute('aria-invalid'), 'true');
+  assert.equal(doc.getElementById('connectMcProxyPortError').hidden, false);
+
+  // Compact Add Provider modal hides API key when authMode is 'none'
+  doc.getElementById('connectMcAddProviderBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  const authSel = doc.getElementById('mcProvAuthSelect');
+  const keyInp = doc.getElementById('mcProvApiKeyInput');
+  assert.equal(keyInp.parentNode.hidden, true, 'API Key field should be hidden when default preset is no-auth magpie');
+  authSel.value = 'bearer';
+  authSel.dispatchEvent({ type: 'change' });
+  assert.equal(keyInp.parentNode.hidden, false);
+  doc.querySelector('.rc-modal-close')?.dispatchEvent({ type: 'click' });
+
+  // CSS invariants: .badge--info exists, .field-textarea defaults to var(--font-sans), .toast-region lifted to 108px, .gc-stage-title cap lifted, section 15.4 preserved
+  const compCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  assert.match(compCss, /\.badge--info\s*\{/);
+  assert.match(compCss, /\.field-textarea\s*\{[^}]*font-family:\s*var\(--font-sans\)/);
+  assert.match(compCss, /\.field-textarea--mono\s*\{/);
+  assert.match(compCss, /\.toast-region\s*\{[^}]*bottom:\s*108px;/);
+  assert.match(pagesCss, /\.gc-stage-title\s*\{[^}]*max-width:\s*none;/);
+  assert.match(pagesCss, /\.studio-row-menu\s*\{[^}]*z-index:\s*310;/);
+  assert.match(pagesCss, /\.studio-job-row\.is-running/);
+  assert.match(pagesCss, /\.studio-account-repeat-row\s*\{[^}]*minmax\(0,\s*1fr\)\s+110px;/);
 });

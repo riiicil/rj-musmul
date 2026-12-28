@@ -368,7 +368,7 @@ function formatDiskBadge(diskState) {
     return { cls: 'badge--err', text: 'Disk: Paused' };
   }
   if (norm === 'warn' || norm === 'low') {
-    return { cls: 'badge--warn', text: 'Disk: Warn' };
+    return { cls: 'badge--warn', text: 'Disk: Low' };
   }
   return { cls: 'badge--ok', text: 'Disk: OK' };
 }
@@ -771,6 +771,9 @@ function openCreateApiKeyModal() {
     submittingLabel: 'Creating…',
     onOpenChange: overlayHook,
     renderContent: (body) => {
+      const formGrid = document.createElement('div');
+      formGrid.className = 'field-row';
+
       const nameRow = document.createElement('div');
       nameRow.className = 'field-group';
       const nameLbl = document.createElement('label');
@@ -797,13 +800,16 @@ function openCreateApiKeyModal() {
         'generate',
         'API key scope'
       );
+      appendAll(scopeRow, scopeLbl, scopeSelect);
+
+      appendAll(formGrid, nameRow, scopeRow);
+
       const scopeHint = document.createElement('p');
       scopeHint.className = 'field-hint';
       scopeHint.textContent =
         'read: inspect status/library; generate: run Studio jobs; staff: manage AI employees and tasks.';
-      appendAll(scopeRow, scopeLbl, scopeSelect, scopeHint);
 
-      appendAll(body, nameRow, scopeRow);
+      appendAll(body, formGrid, scopeHint);
       CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
     },
     onSubmit: async (_body, close, ctx) => {
@@ -913,7 +919,6 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
   let fetchBtn = null;
   let fetchBadge = null;
   let modelInput = null;
-  let hintEl = null;
 
   let fetchedModels = Array.isArray(existing?.availableModels)
     ? [...existing.availableModels]
@@ -931,11 +936,6 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
     submittingLabel: 'Saving…',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
-      hintEl = document.createElement('p');
-      hintEl.className = 'field-hint';
-      hintEl.textContent = matchedPreset.hint || '';
-      body.appendChild(hintEl);
-
       const grid = document.createElement('div');
       grid.className = 'connect-form-grid';
 
@@ -1037,6 +1037,18 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
 
       appendAll(authKeyGrid, authGroup, keyGroup);
       body.appendChild(authKeyGrid);
+
+      const syncAuthKeyVisibility = () => {
+        const isNone = authModeSelect.value === 'none';
+        keyGroup.hidden = isNone;
+        if (isNone) {
+          authKeyGrid.classList.remove('connect-form-grid');
+        } else {
+          authKeyGrid.classList.add('connect-form-grid');
+        }
+      };
+      syncAuthKeyVisibility();
+      authModeSelect.addEventListener('change', syncAuthKeyVisibility);
 
       // --- Unified Model Picker + Live Fetch Models + Custom Fallback
       const modelGroup = document.createElement('div');
@@ -1258,7 +1270,6 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       presetSelect.addEventListener('change', () => {
         const chosen = effectivePresets.find((p) => p.preset === presetSelect.value);
         if (!chosen) return;
-        if (hintEl) hintEl.textContent = chosen.hint || '';
         if (!isEdit) {
           if (nameInput && !nameInput.dataset.userEdited) nameInput.value = chosen.defaultName || '';
           if (baseUrlInput) baseUrlInput.value = chosen.baseUrl || '';
@@ -1266,6 +1277,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
           if (authModeSelect) {
             authModeSelect.value = chosen.authMode || 'bearer';
             CustomSelect.refresh(authModeSelect);
+            syncAuthKeyVisibility();
           }
           hasFetchedModels = false;
           fetchedLatencyMs = null;
@@ -1542,14 +1554,32 @@ function renderApiPane(paneEl, st) {
   portSaveBtn.className = 'btn btn--sm';
   portSaveBtn.disabled = busyAction === 'apiPort';
   portSaveBtn.textContent = 'Apply';
+  const portErrRow = document.createElement('div');
+  portErrRow.className = 'rc-settings-row rc-settings-row-stack';
+  portErrRow.hidden = true;
+  const portErrEl = document.createElement('div');
+  portErrEl.className = 'field-error';
+  portErrEl.id = 'connectApiPortError';
+  portErrEl.setAttribute('role', 'alert');
+  portErrEl.hidden = true;
+  portErrRow.appendChild(portErrEl);
+  portInput.setAttribute('aria-describedby', 'connectApiPortError');
+
   const submitApiPort = async ({ fromEnter = false } = {}) => {
     if (busyAction === 'apiPort') return;
     const raw = String(portInput.value || '').trim();
     const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
     if (!Number.isInteger(portVal) || portVal < 1024 || portVal > 65535) {
-      showToast('Port must be an integer between 1024 and 65535.', 'err');
+      portInput.setAttribute('aria-invalid', 'true');
+      portErrEl.textContent = 'Port must be an integer between 1024 and 65535.';
+      portErrEl.hidden = false;
+      portErrRow.hidden = false;
       return;
     }
+    portInput.removeAttribute('aria-invalid');
+    portErrEl.textContent = '';
+    portErrEl.hidden = true;
+    portErrRow.hidden = true;
     busyAction = 'apiPort';
     portSaveBtn.disabled = true;
     portInput.disabled = true;
@@ -1571,6 +1601,18 @@ function renderApiPane(paneEl, st) {
       }
     }
   };
+  portInput.addEventListener('input', () => {
+    if (portInput.getAttribute('aria-invalid') === 'true') {
+      const raw = String(portInput.value || '').trim();
+      const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
+      if (Number.isInteger(portVal) && portVal >= 1024 && portVal <= 65535) {
+        portInput.removeAttribute('aria-invalid');
+        portErrEl.textContent = '';
+        portErrEl.hidden = true;
+        portErrRow.hidden = true;
+      }
+    }
+  });
   portSaveBtn.addEventListener('click', () => void submitApiPort());
   portInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -1627,7 +1669,7 @@ function renderApiPane(paneEl, st) {
   accessCtrl.appendChild(accessSel);
   appendAll(accessRow, accessCopy, accessCtrl);
 
-  appendAll(srvRows, portRow, accessRow);
+  appendAll(srvRows, portRow, portErrRow, accessRow);
   srvCard.appendChild(srvRows);
 
   const primaryBase = api.urls?.[0] || api.localUrl;
@@ -2572,14 +2614,32 @@ function renderProxyPane(paneEl, st) {
   portSaveBtn.className = 'btn btn--sm';
   portSaveBtn.disabled = busyAction === 'mcProxyPort';
   portSaveBtn.textContent = 'Apply';
+  const proxyPortErrRow = document.createElement('div');
+  proxyPortErrRow.className = 'rc-settings-row rc-settings-row-stack';
+  proxyPortErrRow.hidden = true;
+  const proxyPortErrEl = document.createElement('div');
+  proxyPortErrEl.className = 'field-error';
+  proxyPortErrEl.id = 'connectMcProxyPortError';
+  proxyPortErrEl.setAttribute('role', 'alert');
+  proxyPortErrEl.hidden = true;
+  proxyPortErrRow.appendChild(proxyPortErrEl);
+  portInput.setAttribute('aria-describedby', 'connectMcProxyPortError');
+
   const submitMcProxyPort = async ({ fromEnter = false } = {}) => {
     if (busyAction === 'mcProxyPort') return;
     const raw = String(portInput.value || '').trim();
     const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
     if (!Number.isInteger(portVal) || portVal < 1024 || portVal > 65535) {
-      showToast('Proxy port must be an integer between 1024 and 65535.', 'err');
+      portInput.setAttribute('aria-invalid', 'true');
+      proxyPortErrEl.textContent = 'Proxy port must be an integer between 1024 and 65535.';
+      proxyPortErrEl.hidden = false;
+      proxyPortErrRow.hidden = false;
       return;
     }
+    portInput.removeAttribute('aria-invalid');
+    proxyPortErrEl.textContent = '';
+    proxyPortErrEl.hidden = true;
+    proxyPortErrRow.hidden = true;
     busyAction = 'mcProxyPort';
     portSaveBtn.disabled = true;
     portInput.disabled = true;
@@ -2601,6 +2661,18 @@ function renderProxyPane(paneEl, st) {
       }
     }
   };
+  portInput.addEventListener('input', () => {
+    if (portInput.getAttribute('aria-invalid') === 'true') {
+      const raw = String(portInput.value || '').trim();
+      const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
+      if (Number.isInteger(portVal) && portVal >= 1024 && portVal <= 65535) {
+        portInput.removeAttribute('aria-invalid');
+        proxyPortErrEl.textContent = '';
+        proxyPortErrEl.hidden = true;
+        proxyPortErrRow.hidden = true;
+      }
+    }
+  });
   portSaveBtn.addEventListener('click', () => void submitMcProxyPort());
   portInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -2761,7 +2833,7 @@ function renderProxyPane(paneEl, st) {
   forceControls.appendChild(forceSwitchLabel);
   appendAll(forceRow, forceCopy, forceControls);
 
-  appendAll(proxyRows, portRow, authRow, forceRow);
+  appendAll(proxyRows, portRow, proxyPortErrRow, authRow, forceRow);
   proxyCard.appendChild(proxyRows);
 
   paneEl.appendChild(proxyCard);
@@ -4465,6 +4537,7 @@ export function renderConnectPage(container, initialState = getState()) {
   pane.className = 'connect-pane';
   body.appendChild(pane);
 
+  const connectTabButtons = [];
   for (const tab of CONNECT_TABS) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -4474,6 +4547,21 @@ export function renderConnectPage(container, initialState = getState()) {
     btn.setAttribute('data-connect-tab', tab.id);
     btn.setAttribute('aria-selected', tab.id === activeTab ? 'true' : 'false');
     btn.innerHTML = `${ICONS[tab.icon] || ''}<span>${tab.label}</span>`;
+    btn.addEventListener('keydown', (event) => {
+      const idx = connectTabButtons.indexOf(btn);
+      if (idx === -1) return;
+      let nextIdx = -1;
+      if (event.key === 'ArrowRight') nextIdx = (idx + 1) % connectTabButtons.length;
+      else if (event.key === 'ArrowLeft')
+        nextIdx = (idx - 1 + connectTabButtons.length) % connectTabButtons.length;
+      else if (event.key === 'Home') nextIdx = 0;
+      else if (event.key === 'End') nextIdx = connectTabButtons.length - 1;
+      if (nextIdx !== -1) {
+        event.preventDefault?.();
+        connectTabButtons[nextIdx]?.focus?.();
+        connectTabButtons[nextIdx]?.click?.();
+      }
+    });
     btn.addEventListener('click', () => {
       if (getState().connectTab === tab.id) return;
       cleanupCliMenu();
@@ -4497,6 +4585,7 @@ export function renderConnectPage(container, initialState = getState()) {
         });
       }
     });
+    connectTabButtons.push(btn);
     tabsWrap.appendChild(btn);
   }
   topbar.appendChild(tabsWrap);

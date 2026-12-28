@@ -589,13 +589,15 @@ function openSshProfileModal() {
             <input class="field-input" id="sshPort" type="number" data-stepper="true" min="1" max="65535" step="1" value="22" />
           </div>
         </div>
-        <div class="field-group">
-          <label class="field-label" for="sshUser">Username</label>
-          <input class="field-input" id="sshUser" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. tunnel" />
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="sshKnownHosts">Pinned known_hosts Entry</label>
-          <input class="field-input" id="sshKnownHosts" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com ssh-ed25519 <pubkey>" />
+        <div class="field-row">
+          <div class="field-group">
+            <label class="field-label" for="sshUser">Username</label>
+            <input class="field-input" id="sshUser" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. tunnel" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="sshKnownHosts">Pinned known_hosts Entry</label>
+            <input class="field-input" id="sshKnownHosts" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com ssh-ed25519 <pubkey>" />
+          </div>
         </div>
         <div class="field-group">
           <div class="field-label-row">
@@ -802,51 +804,37 @@ export function renderSettingsPage(container, stateInput) {
         </div>
 
         <div class="rc-settings-panel">
-          <div class="rc-settings-row">
-            <div class="rc-toggle-copy">
+          <div class="rc-settings-grid-2">
+            <div class="field-group">
               <label class="rc-toggle-title" for="isoTzMode">Timezone Mode</label>
-              <span class="rc-toggle-desc">Match verified route exit country or override manually</span>
-            </div>
-            <div class="rc-settings-control-220">
               <select class="field-select rj-select" id="isoTzMode">
                 <option value="auto">Auto (match route)</option>
                 <option value="custom">Custom</option>
                 <option value="system">System</option>
               </select>
+              <span class="rc-toggle-desc">Match verified route exit country or override manually</span>
             </div>
-          </div>
 
-          <div class="rc-settings-row">
-            <div class="rc-toggle-copy">
+            <div class="field-group">
               <label class="rc-toggle-title" for="isoCustomTz">Custom Timezone</label>
+              <select class="field-select rj-select" id="isoCustomTz" data-searchable="true"></select>
               <span class="rc-toggle-desc">Enabled only when Timezone Mode is set to Custom</span>
             </div>
-            <div class="rc-settings-control-220">
-              <select class="field-select rj-select" id="isoCustomTz" data-searchable="true"></select>
-            </div>
-          </div>
 
-          <div class="rc-settings-row">
-            <div class="rc-toggle-copy">
+            <div class="field-group">
               <label class="rc-toggle-title" for="isoLangMode">Language Mode</label>
-              <span class="rc-toggle-desc">Controls navigator language and Accept-Language alignment</span>
-            </div>
-            <div class="rc-settings-control-220">
               <select class="field-select rj-select" id="isoLangMode">
                 <option value="auto">Auto (match route)</option>
                 <option value="custom">Custom</option>
                 <option value="system">System</option>
               </select>
+              <span class="rc-toggle-desc">Controls navigator language and Accept-Language alignment</span>
             </div>
-          </div>
 
-          <div class="rc-settings-row">
-            <div class="rc-toggle-copy">
+            <div class="field-group">
               <label class="rc-toggle-title" for="isoCustomLang">Custom Language (BCP 47)</label>
-              <span class="rc-toggle-desc">Enabled only when Language Mode is set to Custom</span>
-            </div>
-            <div class="rc-settings-control-220">
               <input class="field-input" id="isoCustomLang" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. en-SG" />
+              <span class="rc-toggle-desc">Enabled only when Language Mode is set to Custom</span>
             </div>
           </div>
 
@@ -926,16 +914,16 @@ export function renderSettingsPage(container, stateInput) {
 
         <div class="rc-settings-panel rc-settings-shortcuts-pad">
           <div class="shortcut-row">
-            <span>Switch pages (Deck, Workforce, Studio, Connect, Settings, Group Chat)</span>
-            <span class="keycap">Alt+1..6</span>
+            <span>Switch pages (Deck, Workforce, Studio, Connect, Group Chat)</span>
+            <span class="keycap">Alt+1..5</span>
           </div>
           <div class="shortcut-row">
-            <span>Switch Deck account (or Deck/Settings when empty)</span>
+            <span>Switch Deck account (or pages when empty)</span>
             <span class="keycap">Ctrl+1..9</span>
           </div>
           <div class="shortcut-row">
             <span>Open Settings</span>
-            <span class="keycap">Ctrl+,</span>
+            <span class="keycap">Alt+6 / Ctrl+,</span>
           </div>
           <div class="shortcut-row">
             <span>Toggle Window Focus</span>
@@ -1179,7 +1167,7 @@ export function renderSettingsPage(container, stateInput) {
   shell.querySelector('#diagVault').textContent = `${vault.level || 'plain'} (${vault.backend || 'unknown'}, entries: ${vault.entryCount || 0})`;
 
   // Progressive enhancement for CustomSelect and NumberStepper
-  CustomSelect.initAll(shell, { onOpenChange: overlayHook });
+  CustomSelect.initAll(shell, { overlay: true, onOpenChange: overlayHook });
   initSteppers(shell);
 
   let prevTzDisabled = null;
@@ -1236,6 +1224,20 @@ export function renderSettingsPage(container, stateInput) {
         window.matchMedia('(prefers-reduced-motion: reduce)')?.matches
     );
   for (const btn of tabBtns) {
+    btn.addEventListener('keydown', (event) => {
+      const idx = tabBtns.indexOf(btn);
+      if (idx === -1) return;
+      let nextIdx = -1;
+      if (event.key === 'ArrowRight') nextIdx = (idx + 1) % tabBtns.length;
+      else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+      else if (event.key === 'Home') nextIdx = 0;
+      else if (event.key === 'End') nextIdx = tabBtns.length - 1;
+      if (nextIdx !== -1) {
+        event.preventDefault?.();
+        tabBtns[nextIdx]?.focus?.();
+        tabBtns[nextIdx]?.click?.();
+      }
+    });
     btn.addEventListener('click', () => {
       const targetTab = btn.getAttribute('data-settings-tab') || 'network';
       if (targetTab === currentTab) {

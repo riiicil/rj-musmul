@@ -62,8 +62,8 @@ test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+connec
       'Workforce (Alt+2)',
       'Studio (Alt+3)',
       'Connect (Alt+4)',
-      'Group Chat (Alt+6)',
-      'Settings (Ctrl+,)'
+      'Group Chat (Alt+5)',
+      'Settings (Alt+6 / Ctrl+,)'
     ]
   );
   for (const btn of navBtns) {
@@ -126,6 +126,7 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
   assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--ok');
   assert.ok(doc.getElementById('hudRoutePill').getAttribute('title').includes('Exit IP: 198.51.100.42'));
   assert.equal(doc.getElementById('hudViewsText').textContent, 'Awake: 10/8');
+  assert.equal(doc.getElementById('hudViewsPill').hidden, false);
   const viewsTip = doc.getElementById('hudViewsPill').getAttribute('title');
   assert.ok(viewsTip.includes('LRU'));
   assert.ok(viewsTip.includes('Pinned accounts currently exceed the default awake cap.'));
@@ -246,16 +247,32 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Group Chat');
   assert.equal(overlayEvents[overlayEvents.length - 1], true);
 
-  // Alt+6 switches directly to Group Chat while Alt+5 stays Settings
+  // Phase 4.5 P4U-04: Hide Awake pill when activeViews === 0
+  updateHud({
+    version: '0.1.0-dev.0',
+    dbMode: 'WAL',
+    vault: { level: 'os', unreadable: 0 },
+    routePhase: 'off',
+    routeLabel: 'Blocked',
+    activeViews: 0,
+    maxViews: 8
+  });
+  assert.equal(doc.getElementById('hudViewsPill').hidden, true);
+
+  // Contiguous rail hotkeys: Alt+5 switches to Group Chat and Alt+6 switches to Settings
   navigateTo('deck');
-  doc.dispatchEvent({ type: 'keydown', key: '6', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, preventDefault() {} });
+  doc.dispatchEvent({ type: 'keydown', key: '5', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, preventDefault() {} });
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Group Chat');
   assert.equal(getState().route, 'groupchat');
   assert.equal(overlayEvents[overlayEvents.length - 1], true);
 
-  doc.dispatchEvent({ type: 'keydown', key: '5', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, preventDefault() {} });
+  doc.dispatchEvent({ type: 'keydown', key: '6', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, preventDefault() {} });
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');
   assert.equal(getState().route, 'settings');
+
+  // Zero em dashes in frontend/app.js (P4U-03)
+  const appSrc = fs.readFileSync(path.resolve('frontend/app.js'), 'utf8');
+  assert.equal(appSrc.includes('\u2014'), false, 'frontend/app.js must not contain em dashes');
 
   navigateTo('settings');
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');

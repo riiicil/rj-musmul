@@ -358,9 +358,10 @@ test('Deck page renders folders/accounts, filters, projects tab, modals with ove
   assert.ok(doc.body.textContent.includes('SG Proton'));
   doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
 
-  // Open Decision Inbox modal and verify U-02 notice.
+  // Open Decision Inbox modal and verify clean copy without U-02 [UNVERIFIED] prefix.
   doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
-  assert.ok(doc.body.textContent.includes('U-02 [UNVERIFIED]'));
+  assert.equal(doc.body.textContent.includes('U-02 [UNVERIFIED]'), false);
+  assert.ok(doc.body.textContent.includes('Live muse.ai approval-card selectors are heuristic'));
   doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
 
   // Global shortcut Ctrl+2 activates second account when accounts exist.
@@ -1968,11 +1969,12 @@ test('CP2 tooltip guardrails and Decision Inbox UX: focus-visible, ancestor titl
     // Switch label names active account
     assert.equal(doc.getElementById('aaEnabledLabel').textContent, 'Enable Auto-Approve for @scriptwriter');
 
-    // Compact .inbox-notice-quiet when warned === true, still containing U-02 [UNVERIFIED]
+    // Compact .inbox-notice-quiet when warned === true, with U-02 [UNVERIFIED] stripped (P4U-03)
     const quietNotice = modalBody.querySelector('.inbox-notice-quiet');
     assert.ok(quietNotice, 'Expected .inbox-notice-quiet when warned === true');
     assert.equal(modalBody.querySelector('.notice-banner'), null);
-    assert.ok(quietNotice.textContent.includes('U-02 [UNVERIFIED]'));
+    assert.equal(quietNotice.textContent.includes('U-02 [UNVERIFIED]'), false);
+    assert.ok(quietNotice.textContent.includes('Live muse.ai approval-card selectors are heuristic'));
 
     // Trusted Rules chips render and remove via autoApproveApi.removeTrust
     const trustRegion = doc.getElementById('inboxTrustRegion');
@@ -2143,12 +2145,13 @@ test('K37-03 & K37-09: Deck saved-chat failure shows error toast, Settings lists
     assert.ok(errToast, 'expected error toast when opening saved chat for deleted/unavailable account');
     assert.ok(errToast.textContent.includes('Account no longer exists.'));
 
-    // K37-09 / 4.1 (Settings): Keyboard Shortcuts lists Alt+1..6 (incl. Group Chat) and Title Case hotkey badge.
+    // Phase 4.5 (Settings): Keyboard Shortcuts lists contiguous Alt+1..5 and Alt+6 / Ctrl+, for Settings.
     setState({ settingsTab: 'workspace' });
     navigateTo('settings');
     await new Promise((r) => setTimeout(r, 20));
     const shortcutText = doc.querySelector('.rc-settings-shortcuts-pad')?.textContent || '';
-    assert.ok(shortcutText.includes('Alt+1..6'), 'Keyboard Shortcuts must list Alt+1..6');
+    assert.ok(shortcutText.includes('Alt+1..5'), 'Keyboard Shortcuts must list Alt+1..5');
+    assert.ok(shortcutText.includes('Alt+6 / Ctrl+,'), 'Keyboard Shortcuts must list Alt+6 / Ctrl+,');
     assert.ok(
       shortcutText.includes('Deck') &&
         shortcutText.includes('Workforce') &&
@@ -2156,7 +2159,7 @@ test('K37-03 & K37-09: Deck saved-chat failure shows error toast, Settings lists
         shortcutText.includes('Connect') &&
         shortcutText.includes('Group Chat') &&
         shortcutText.includes('Settings'),
-      'Alt+1..6 row must name all 6 pages'
+      'Shortcuts must name all 6 pages'
     );
     const hkBadge = doc.getElementById('hkActiveBadge');
     assert.equal(hkBadge.textContent, 'Ctrl+Alt+V', 'hotkey badge must use Title Case instead of all-caps');
@@ -2264,10 +2267,11 @@ test('R1:F-14: Deck folder and project rename controls wire organizeApi, guard o
       'Studio Ops (2)'
     );
 
-    // Folder rename error toast via formatIpcError
+    // Phase 4.5 F-18: Folder rename error shows SINGLE inline .field-error (no duplicate toast)
     globalThis.rjMusmul.organize.renameFolder = async () => {
       throw new Error("Error invoking remote method 'organize:renameFolder': Error: Folder rename rejected.");
     };
+    const folderToastsBefore = doc.querySelectorAll('#toastRegion .toast--err').length;
     doc.querySelector('[data-folder-id="f1"] [data-action="rename-folder"]').dispatchEvent({
       type: 'click',
       stopPropagation() {}
@@ -2275,11 +2279,11 @@ test('R1:F-14: Deck folder and project rename controls wire organizeApi, guard o
     doc.getElementById('renameFolderInput').value = 'Broken Name';
     doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
     await new Promise((r) => setTimeout(r, 20));
-    const folderErrToasts = doc.querySelectorAll('#toastRegion .toast--err');
-    const lastFolderToast = folderErrToasts[folderErrToasts.length - 1];
-    assert.ok(lastFolderToast, 'expected error toast on folder rename failure');
-    assert.ok(lastFolderToast.textContent.includes('Folder rename rejected.'));
-    assert.equal(lastFolderToast.textContent.includes('Error invoking remote method'), false);
+    assert.equal(doc.querySelectorAll('#toastRegion .toast--err').length, folderToastsBefore, 'Rename error must not emit duplicate toast');
+    const folderInlineErr = doc.querySelector('.rc-modal-backdrop .field-error');
+    assert.ok(folderInlineErr, 'expected inline .field-error on folder rename failure');
+    assert.ok(folderInlineErr.textContent.includes('Folder rename rejected.'));
+    assert.equal(folderInlineErr.textContent.includes('Error invoking remote method'), false);
     assert.ok(doc.querySelector('.rc-modal-backdrop'), 'modal stays open on error');
     doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
     assert.equal(overlayEvents[overlayEvents.length - 1], false);
@@ -2311,10 +2315,11 @@ test('R1:F-14: Deck folder and project rename controls wire organizeApi, guard o
       'Q1 Release (1)'
     );
 
-    // Project rename error toast via formatIpcError
+    // Phase 4.5 F-18: Project rename error shows SINGLE inline .field-error (no duplicate toast)
     globalThis.rjMusmul.organize.renameProject = async () => {
       throw new Error("Error invoking remote method 'organize:renameProject': Error: Project rename rejected.");
     };
+    const projToastsBefore = doc.querySelectorAll('#toastRegion .toast--err').length;
     doc.querySelector('[data-project-id="pr1"] [data-action="rename-project"]').dispatchEvent({
       type: 'click',
       stopPropagation() {}
@@ -2322,11 +2327,11 @@ test('R1:F-14: Deck folder and project rename controls wire organizeApi, guard o
     doc.getElementById('renameProjectInput').value = 'Another Name';
     doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
     await new Promise((r) => setTimeout(r, 20));
-    const projErrToasts = doc.querySelectorAll('#toastRegion .toast--err');
-    const lastProjToast = projErrToasts[projErrToasts.length - 1];
-    assert.ok(lastProjToast, 'expected error toast on project rename failure');
-    assert.ok(lastProjToast.textContent.includes('Project rename rejected.'));
-    assert.equal(lastProjToast.textContent.includes('Error invoking remote method'), false);
+    assert.equal(doc.querySelectorAll('#toastRegion .toast--err').length, projToastsBefore, 'Rename error must not emit duplicate toast');
+    const projInlineErr = doc.querySelector('.rc-modal-backdrop .field-error');
+    assert.ok(projInlineErr, 'expected inline .field-error on project rename failure');
+    assert.ok(projInlineErr.textContent.includes('Project rename rejected.'));
+    assert.equal(projInlineErr.textContent.includes('Error invoking remote method'), false);
     assert.ok(doc.querySelector('.rc-modal-backdrop'), 'modal stays open on error');
     doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
     assert.equal(overlayEvents[overlayEvents.length - 1], false);
@@ -2334,4 +2339,44 @@ test('R1:F-14: Deck folder and project rename controls wire organizeApi, guard o
     globalThis.rjMusmul.organize.renameFolder = origRenameFolder;
     globalThis.rjMusmul.organize.renameProject = origRenameProject;
   }
+});
+
+test('Phase 4.5 F-04/F-03/P4U-04: Empty folders stay visible with 0 accounts, Per-Account Profile hidden unless account_proxy, and Settings CustomSelect uses overlay portal', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ deckSidebarTab: 'accounts', deckFilter: 'all', deckSearch: '' });
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // F-04: folders must stay visible when accounts === 0
+  const emptyAccSnap = { ...getState().deckSnapshot, accounts: [] };
+  patchDeckLive(emptyAccSnap, { ...getState(), deckSnapshot: emptyAccSnap });
+  assert.ok(doc.querySelector('[data-folder-id="f1"]'), 'Folder must stay visible when accounts === 0');
+
+  // P4U-04: Add Account modal hides Per-Account Profile unless routeMode === account_proxy
+  doc.getElementById('deckAddAccountBtn').dispatchEvent({ type: 'click' });
+  const profGroup = doc.getElementById('accProfileGroup');
+  const modeSel = doc.getElementById('accRouteModeSelect');
+  assert.equal(profGroup.hidden, true);
+  modeSel.value = 'account_proxy';
+  modeSel.dispatchEvent({ type: 'change' });
+  assert.equal(profGroup.hidden, false);
+  modeSel.value = 'global_vpn';
+  modeSel.dispatchEvent({ type: 'change' });
+  assert.equal(profGroup.hidden, true);
+  doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+
+  // F-03: Settings selects use overlay: true (.is-viewport-overlay)
+  navigateTo('settings');
+  await new Promise((r) => setTimeout(r, 15));
+  doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
+  const tzSel = doc.getElementById('isoTzMode');
+  const tzInst = CustomSelect.instances.get(tzSel);
+  assert.ok(tzInst, 'Expected CustomSelect instance on #isoTzMode');
+  assert.equal(tzInst.overlay, true, 'Settings CustomSelect must enable overlay portal');
 });
