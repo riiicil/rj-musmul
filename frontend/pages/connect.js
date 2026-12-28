@@ -11,7 +11,9 @@ import { showToast } from '../components/toast.js';
 import { setModalOverlayDelta } from '../router.js';
 import {
   connectApi,
+  defaultMobileRelayStatus,
   formatIpcError,
+  mobileRelayApi,
   museCodeApi,
   studioApi,
   usageApi
@@ -26,7 +28,8 @@ import {
 const CONNECT_TABS = Object.freeze([
   { id: 'api', label: 'Agent API', icon: 'plug' },
   { id: 'proxy', label: 'Muse Code Proxy', icon: 'terminal' },
-  { id: 'analytics', label: 'Usage Analytics', icon: 'barChart' }
+  { id: 'analytics', label: 'Usage Analytics', icon: 'barChart' },
+  { id: 'relay', label: 'Mobile Relay', icon: 'link' }
 ]);
 
 const USAGE_RANGES = Object.freeze([
@@ -75,12 +78,21 @@ let pointerUpHandler = null;
 let pointerDownInPane = false;
 let deferredFlushTimer = null;
 let activeCliMenuCleanup = null;
+let activeRelayController = null;
 
 function cleanupCliMenu() {
   if (typeof activeCliMenuCleanup === 'function') {
     const fn = activeCliMenuCleanup;
     activeCliMenuCleanup = null;
     fn();
+  }
+}
+
+function cleanupRelayPane() {
+  if (activeRelayController) {
+    const ctrl = activeRelayController;
+    activeRelayController = null;
+    ctrl.dispose?.();
   }
 }
 
@@ -115,6 +127,7 @@ function unbindFocusOutGuard() {
 
 function resetConnectRenderCache() {
   cleanupCliMenu();
+  cleanupRelayPane();
   lastConnectTab = null;
   lastPaneFingerprint = null;
   pendingConnectRepaint = false;
@@ -232,6 +245,9 @@ function armFocusOutGuard(pane) {
 }
 
 function computeConnectFingerprint(tab, st) {
+  if (tab === 'relay') {
+    return 'relay';
+  }
   if (tab === 'proxy') {
     return JSON.stringify({
       tab,
@@ -3422,6 +3438,926 @@ function renderAnalyticsPane(paneEl, st) {
   paneEl.appendChild(diagCard);
 }
 
+// ------------------------------------------------------------------ Mobile Relay Tab
+
+function svgToBase64DataUrl(svgText) {
+  const raw = String(svgText || '');
+  if (typeof TextEncoder === 'function' && typeof btoa === 'function') {
+    const bytes = new TextEncoder().encode(raw);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return `data:image/svg+xml;base64,${btoa(bin)}`;
+  }
+  if (typeof Buffer !== 'undefined') {
+    return `data:image/svg+xml;base64,${Buffer.from(raw, 'utf8').toString('base64')}`;
+  }
+  return `data:image/svg+xml;base64,${btoa(raw)}`;
+}
+
+function formatRelayTimestamp(ts) {
+  if (!ts) {
+    return 'Never';
+  }
+  try {
+    return new Date(Number(ts)).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch {
+    return String(ts);
+  }
+}
+
+function validateMobileRelayPort(rawValue) {
+  const raw = String(rawValue ?? '').trim();
+  if (!/^\d+$/.test(raw)) {
+    return {
+      valid: false,
+      port: null,
+      error: 'LAN port must be a whole number between 1024 and 65535.'
+    };
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+    return {
+      valid: false,
+      port: null,
+      error: 'LAN port must be a whole number between 1024 and 65535.'
+    };
+  }
+  return { valid: true, port: n, error: '' };
+}
+
+function isLoopbackRelayTarget(url, bindHost) {
+  const host = String(bindHost || '').trim().toLowerCase();
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]') {
+    return true;
+  }
+  try {
+    const parsed = new URL(String(url || ''));
+    const h = parsed.hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function openMobilePairModal({ relayStatus, onPaired }) {
+  let pairResult = null;
+  const lanReady = Boolean(relayStatus?.lanRunning);
+  const workerReady = Boolean(relayStatus?.workerConfigured && relayStatus?.enabled);
+  const defaultMode = lanReady ? 'lan' : workerReady ? 'worker' : 'lan';
+
+  openFormModal({
+    title: 'Pair Mobile Device',
+    size: 'md',
+    submitLabel: 'Generate QR',
+    submittingLabel: 'Generating...',
+    onOpenChange: overlayHook,
+    renderContent: (body, _close, ctx) => {
+      body.innerHTML = `
+        <div class="mobile-relay-pair-form" id="mobilePairFormStep">
+          <div class="field-hint">
+            Generates an E2EE AES-256-GCM pairing QR code. Keys stay in your local vault and the URL fragment.
+          </div>
+          <div class="field-row">
+            <div class="field-group">
+              <label class="field-label" for="mobilePairLabelInput">Device Label</label>
+              <input class="field-input" id="mobilePairLabelInput" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. Pixel 9" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="mobilePairModeSelect">Connection Mode</label>
+              <select class="field-select rj-select" id="mobilePairModeSelect">
+                <option value="lan"${lanReady ? '' : ' disabled'}>LAN / Tailscale${lanReady ? '' : ' (start relay first)'}</option>
+                <option value="worker"${workerReady ? '' : ' disabled'}>Self-Hosted Worker${workerReady ? '' : ' (configure URL first)'}</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="mobile-relay-qr-stage" id="mobilePairQrStage" hidden>
+          <div class="notice-banner" id="mobilePairLoopbackWarning" role="alert" hidden>
+            Loopback only (this machine): phones cannot reach 127.0.0.1. Switch Bind Interface to a LAN or Tailscale address to pair from a phone.
+          </div>
+          <div class="mobile-relay-qr-frame">
+            <img class="mobile-relay-qr-img" id="mobileRelayQrImg" alt="Mobile companion pairing QR code" width="220" height="220" />
+          </div>
+          <div class="mobile-relay-qr-meta" id="mobilePairQrMeta"></div>
+          <div class="mobile-relay-qr-actions">
+            <button type="button" class="btn btn--accent-soft btn--sm" id="mobileRelayCopyLinkBtn">${ICONS.copy} Copy Link</button>
+          </div>
+          <div class="field-hint" id="mobilePairQrHint">
+            Scan this code on your phone or open the copied link. Keep the link private; the fragment contains your E2EE key and is never sent to any server.
+          </div>
+        </div>
+      `;
+      const modeSel = body.querySelector('#mobilePairModeSelect');
+      if (modeSel) {
+        modeSel.value = defaultMode;
+      }
+      CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
+      const copyBtn = body.querySelector('#mobileRelayCopyLinkBtn');
+      copyBtn.addEventListener('click', async () => {
+        if (!pairResult?.url || ctx.isClosed()) {
+          return;
+        }
+        await copyText(pairResult.url, 'Pairing link copied to clipboard.');
+      });
+    },
+    onSubmit: async (body, _close, ctx) => {
+      const label = body.querySelector('#mobilePairLabelInput').value.trim() || 'Mobile Device';
+      const mode = body.querySelector('#mobilePairModeSelect').value === 'worker' ? 'worker' : 'lan';
+      if (mode === 'lan' && !lanReady) {
+        throw new Error('Start the Mobile Companion Relay before creating a LAN pairing.');
+      }
+      if (mode === 'worker' && !workerReady) {
+        throw new Error('Enable the relay and configure a self-hosted HTTPS Worker URL first.');
+      }
+      const res = await mobileRelayApi.pair({ label, mode });
+      if (!res || !res.svg || !res.url) {
+        throw new Error('Desktop backend did not return a pairing QR code.');
+      }
+      pairResult = res;
+      const formStep = body.querySelector('#mobilePairFormStep');
+      const qrStage = body.querySelector('#mobilePairQrStage');
+      const qrImg = body.querySelector('#mobileRelayQrImg');
+      const qrMeta = body.querySelector('#mobilePairQrMeta');
+      const loopbackWarn = body.querySelector('#mobilePairLoopbackWarning');
+      const qrHint = body.querySelector('#mobilePairQrHint');
+      const isLoopback =
+        res.mode !== 'worker' && isLoopbackRelayTarget(res.url, relayStatus?.bindHost);
+      if (formStep) {
+        formStep.hidden = true;
+      }
+      if (qrStage) {
+        qrStage.hidden = false;
+      }
+      if (qrImg) {
+        qrImg.setAttribute('src', svgToBase64DataUrl(res.svg));
+      }
+      if (qrMeta) {
+        const modeText = res.mode === 'worker' ? 'Self-Hosted Worker' : 'LAN / Tailscale';
+        qrMeta.textContent = `${res.label || label} - ${modeText}`;
+      }
+      if (loopbackWarn) {
+        loopbackWarn.hidden = !isLoopback;
+      }
+      if (qrHint) {
+        qrHint.textContent = isLoopback
+          ? 'Open the copied link on this machine for local testing. Keep the link private; the fragment contains your E2EE key.'
+          : 'Scan this code on your phone or open the copied link. Keep the link private; the fragment contains your E2EE key and is never sent to any server.';
+      }
+      ctx.setSubmitVisible(false);
+      ctx.cancelBtn.textContent = 'Done';
+      if (typeof onPaired === 'function') {
+        await onPaired(res);
+      }
+      return false;
+    }
+  });
+}
+
+function renderRelayPane(paneEl) {
+  cleanupRelayPane();
+  paneEl.innerHTML = '';
+
+  let isDisposed = false;
+  let mobileRelayState = defaultMobileRelayStatus();
+  let mobileRelayInterfaces = [];
+  let mobileRelayPairings = [];
+  let mobileRelayLoading = true;
+  let workerDraftDirty = false;
+  let workerExpandedManually = false;
+  let relayOpQueue = Promise.resolve();
+
+  const enqueueRelayOp = (fn) => {
+    const next = relayOpQueue.then(fn, fn);
+    relayOpQueue = next.catch(() => undefined);
+    return next;
+  };
+
+  // --- Main Mobile Relay Card
+  const card = document.createElement('section');
+  card.className = 'connect-card';
+  card.id = 'mobileRelayCard';
+
+  const head = document.createElement('div');
+  head.className = 'connect-card-head';
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'connect-card-title-wrap';
+  const title = document.createElement('h3');
+  title.className = 'connect-card-title';
+  title.textContent = 'Mobile Companion Relay';
+  const statusBadge = document.createElement('span');
+  statusBadge.className = 'badge';
+  statusBadge.id = 'mobileRelayStatusBadge';
+  statusBadge.textContent = 'Loading...';
+  appendAll(titleWrap, title, statusBadge);
+
+  const headActions = document.createElement('div');
+  headActions.className = 'connect-card-actions';
+  const pairBtn = document.createElement('button');
+  pairBtn.type = 'button';
+  pairBtn.className = 'btn btn--accent-soft btn--sm';
+  pairBtn.id = 'mobileRelayPairBtn';
+  pairBtn.disabled = true;
+  pairBtn.innerHTML = `${ICONS.link} Pair Device`;
+
+  const enableLabel = document.createElement('label');
+  enableLabel.className = 'connect-switch-label';
+  const enableText = document.createElement('span');
+  enableText.id = 'mobileRelayEnableText';
+  enableText.textContent = 'Off';
+  const enableSwitch = makeSwitchControl('mobileRelayEnabled', false, {
+    ariaLabel: 'Enable Mobile Companion Relay',
+    disabled: true
+  });
+  const enableChk = enableSwitch.input;
+  appendAll(enableLabel, enableText, enableSwitch.wrap);
+  appendAll(headActions, pairBtn, enableLabel);
+  appendAll(head, titleWrap, headActions);
+  card.appendChild(head);
+
+  const statusDesc = document.createElement('p');
+  statusDesc.className = 'field-hint';
+  statusDesc.id = 'mobileRelayStatusDesc';
+  statusDesc.textContent = 'Loading Mobile Companion status...';
+  card.appendChild(statusDesc);
+
+  const rows = document.createElement('div');
+  rows.className = 'connect-rows';
+
+  // --- Combined LAN Listener row (280px Bind Interface + 112px/32px numeric LAN Port, no stepper)
+  const listenerRow = document.createElement('div');
+  listenerRow.className = 'rc-settings-row';
+  const listenerCopy = document.createElement('div');
+  listenerCopy.className = 'rc-toggle-copy';
+  const listenerTitle = document.createElement('label');
+  listenerTitle.className = 'rc-toggle-title';
+  listenerTitle.setAttribute('for', 'mobileRelayInterfaceSelect');
+  listenerTitle.textContent = 'LAN Listener';
+  const listenerDesc = document.createElement('span');
+  listenerDesc.className = 'rc-toggle-desc';
+  listenerDesc.textContent = 'Serves /m/ and E2EE /rpc on a single interface.';
+  appendAll(listenerCopy, listenerTitle, listenerDesc);
+
+  const listenerControls = document.createElement('div');
+  listenerControls.className = 'mobile-relay-listener-controls';
+
+  const ifaceWrap = document.createElement('div');
+  ifaceWrap.className = 'mobile-relay-control-280';
+  const ifaceSel = createSelect(
+    'mobileRelayInterfaceSelect',
+    [{ value: '127.0.0.1', label: '127.0.0.1 (Loopback - Local only)' }],
+    '127.0.0.1',
+    'Bind interface'
+  );
+  ifaceSel.disabled = true;
+  ifaceWrap.appendChild(ifaceSel);
+
+  const portInput = makePortInput('mobileRelayPortInput', 18422, true);
+  portInput.setAttribute('aria-label', 'LAN port');
+  portInput.setAttribute('aria-describedby', 'mobileRelayPortError');
+
+  const portApplyBtn = document.createElement('button');
+  portApplyBtn.type = 'button';
+  portApplyBtn.id = 'mobileRelayPortApplyBtn';
+  portApplyBtn.className = 'btn btn--sm';
+  portApplyBtn.disabled = true;
+  portApplyBtn.textContent = 'Apply';
+
+  appendAll(listenerControls, ifaceWrap, portInput, portApplyBtn);
+  appendAll(listenerRow, listenerCopy, listenerControls);
+
+  const portErrRow = document.createElement('div');
+  portErrRow.className = 'rc-settings-row rc-settings-row-stack';
+  portErrRow.id = 'mobileRelayPortErrorRow';
+  portErrRow.hidden = true;
+  const portErrEl = document.createElement('div');
+  portErrEl.className = 'field-error';
+  portErrEl.id = 'mobileRelayPortError';
+  portErrEl.setAttribute('role', 'alert');
+  portErrEl.hidden = true;
+  portErrRow.appendChild(portErrEl);
+
+  // --- Collapsible Worker URL row (collapsed when off / unconfigured)
+  const workerRow = document.createElement('div');
+  workerRow.className = 'rc-settings-row rc-settings-row-stack';
+
+  const workerHead = document.createElement('div');
+  workerHead.className = 'mobile-relay-worker-toggle-row';
+  const workerToggleBtn = document.createElement('button');
+  workerToggleBtn.type = 'button';
+  workerToggleBtn.className = 'mobile-relay-worker-toggle';
+  workerToggleBtn.id = 'mobileRelayWorkerToggleBtn';
+  workerToggleBtn.disabled = true;
+  workerToggleBtn.setAttribute('aria-expanded', 'false');
+  workerToggleBtn.setAttribute('aria-controls', 'mobileRelayWorkerPanel');
+  const workerChevron = document.createElement('span');
+  workerChevron.className = 'mobile-relay-worker-chevron';
+  workerChevron.innerHTML = ICONS.chevronDown;
+  const workerToggleText = document.createElement('span');
+  workerToggleText.textContent = 'Self-Hosted Worker (Off-LAN)';
+  appendAll(workerToggleBtn, workerChevron, workerToggleText);
+
+  const workerMetaBadge = document.createElement('span');
+  workerMetaBadge.className = 'badge';
+  workerMetaBadge.id = 'mobileRelayWorkerStateBadge';
+  workerMetaBadge.textContent = 'Optional';
+  appendAll(workerHead, workerToggleBtn, workerMetaBadge);
+
+  const workerPanel = document.createElement('div');
+  workerPanel.className = 'mobile-relay-worker-panel';
+  workerPanel.id = 'mobileRelayWorkerPanel';
+  workerPanel.hidden = true;
+
+  const workerDesc = document.createElement('span');
+  workerDesc.className = 'rc-toggle-desc';
+  workerDesc.textContent = 'Optional Cloudflare Worker URL for off-LAN access.';
+
+  const workerInputRow = document.createElement('div');
+  workerInputRow.className = 'mobile-relay-worker-row';
+  const workerInput = document.createElement('input');
+  workerInput.className = 'field-input';
+  workerInput.id = 'mobileRelayWorkerUrlInput';
+  workerInput.type = 'text';
+  workerInput.autocomplete = 'off';
+  workerInput.spellcheck = false;
+  workerInput.placeholder = 'https://your-relay.workers.dev';
+  workerInput.disabled = true;
+  workerInput.setAttribute('aria-label', 'Self-Hosted Worker URL');
+  workerInput.setAttribute('aria-describedby', 'mobileRelayWorkerHint');
+
+  const testBtn = document.createElement('button');
+  testBtn.type = 'button';
+  testBtn.className = 'btn btn--sm';
+  testBtn.id = 'mobileRelayTestWorkerBtn';
+  testBtn.disabled = true;
+  testBtn.innerHTML = `${ICONS.activity} Test`;
+
+  const saveWorkerBtn = document.createElement('button');
+  saveWorkerBtn.type = 'button';
+  saveWorkerBtn.className = 'btn btn--sm';
+  saveWorkerBtn.id = 'mobileRelaySaveWorkerBtn';
+  saveWorkerBtn.disabled = true;
+  saveWorkerBtn.innerHTML = `${ICONS.check} Apply`;
+
+  appendAll(workerInputRow, workerInput, testBtn, saveWorkerBtn);
+
+  const workerHint = document.createElement('div');
+  workerHint.className = 'field-hint';
+  workerHint.id = 'mobileRelayWorkerHint';
+  workerHint.hidden = true;
+
+  appendAll(workerPanel, workerDesc, workerInputRow, workerHint);
+  appendAll(workerRow, workerHead, workerPanel);
+
+  appendAll(rows, listenerRow, portErrRow, workerRow);
+  card.appendChild(rows);
+  paneEl.appendChild(card);
+
+  // --- Paired Devices Card
+  const pairCard = document.createElement('section');
+  pairCard.className = 'connect-card';
+  const pairHead = document.createElement('div');
+  pairHead.className = 'connect-card-head mobile-relay-pairings-head';
+  const pairTitle = document.createElement('h3');
+  pairTitle.className = 'connect-card-title';
+  pairTitle.textContent = 'Paired Devices';
+  const pairingsMeta = document.createElement('span');
+  pairingsMeta.className = 'rc-toggle-desc';
+  pairingsMeta.id = 'mobileRelayPairingsMeta';
+  pairingsMeta.textContent = 'Loading...';
+  appendAll(pairHead, pairTitle, pairingsMeta);
+
+  const pairingsList = document.createElement('div');
+  pairingsList.className = 'profile-list';
+  pairingsList.id = 'mobileRelayPairingsList';
+  const loadingMsg = document.createElement('div');
+  loadingMsg.className = 'field-hint';
+  loadingMsg.textContent = 'Loading paired devices...';
+  pairingsList.appendChild(loadingMsg);
+
+  appendAll(pairCard, pairHead, pairingsList);
+  paneEl.appendChild(pairCard);
+
+  CustomSelect.initAll(card, { overlay: true, onOpenChange: overlayHook });
+
+  const setPortError = (message) => {
+    if (message) {
+      portInput.setAttribute('aria-invalid', 'true');
+      portErrEl.textContent = message;
+      portErrEl.hidden = false;
+      portErrRow.hidden = false;
+    } else {
+      portInput.removeAttribute('aria-invalid');
+      portErrEl.textContent = '';
+      portErrEl.hidden = true;
+      portErrRow.hidden = true;
+    }
+  };
+
+  const setWorkerHint = (kind, message) => {
+    if (!message) {
+      workerHint.hidden = true;
+      workerHint.textContent = '';
+      workerHint.className = 'field-hint';
+      workerHint.removeAttribute('role');
+      return;
+    }
+    workerHint.hidden = false;
+    workerHint.textContent = message;
+    if (kind === 'error') {
+      workerHint.className = 'field-error';
+      workerHint.setAttribute('role', 'alert');
+      workerInput.setAttribute('aria-invalid', 'true');
+    } else if (kind === 'ok') {
+      workerHint.className = 'field-hint mobile-relay-worker-ok';
+      workerHint.removeAttribute('role');
+      workerInput.removeAttribute('aria-invalid');
+    } else {
+      workerHint.className = 'field-hint';
+      workerHint.removeAttribute('role');
+      workerInput.removeAttribute('aria-invalid');
+    }
+  };
+
+  const syncWorkerCollapse = () => {
+    const shouldExpand =
+      workerExpandedManually ||
+      Boolean(mobileRelayState.workerConfigured) ||
+      Boolean(mobileRelayState.workerError) ||
+      workerDraftDirty;
+    workerPanel.hidden = !shouldExpand;
+    workerToggleBtn.setAttribute('aria-expanded', shouldExpand ? 'true' : 'false');
+    if (mobileRelayState.workerError) {
+      workerMetaBadge.className = 'badge badge--err';
+      workerMetaBadge.textContent = 'Error';
+    } else if (mobileRelayState.workerConnected) {
+      workerMetaBadge.className = 'badge badge--ok';
+      workerMetaBadge.textContent = 'Connected';
+    } else if (mobileRelayState.workerConfigured) {
+      workerMetaBadge.className = 'badge badge--ok';
+      workerMetaBadge.textContent = 'Configured';
+    } else {
+      workerMetaBadge.className = 'badge';
+      workerMetaBadge.textContent = 'Optional';
+    }
+  };
+
+  const syncControlDisabledState = () => {
+    const locked = mobileRelayLoading;
+    enableChk.disabled = locked || Boolean(enableChk._saving);
+    enableSwitch.wrap.classList.toggle('disabled', enableChk.disabled);
+    ifaceSel.disabled = locked;
+    CustomSelect.refresh(ifaceSel);
+    portInput.disabled = locked;
+    portApplyBtn.disabled = locked;
+    workerToggleBtn.disabled = locked;
+    workerInput.disabled = locked;
+    testBtn.disabled = locked || Boolean(testBtn._busy);
+    saveWorkerBtn.disabled = locked;
+
+    const canPair =
+      !locked &&
+      Boolean(
+        mobileRelayState.enabled &&
+          (mobileRelayState.lanRunning ||
+            mobileRelayState.workerConfigured ||
+            mobileRelayState.workerConnected)
+      );
+    pairBtn.disabled = !canPair;
+    if (locked) {
+      pairBtn.setAttribute('title', 'Loading Mobile Relay status...');
+    } else if (!canPair) {
+      pairBtn.setAttribute('title', 'Enable Mobile Companion Relay to pair a device.');
+    } else {
+      pairBtn.removeAttribute('title');
+    }
+  };
+
+  const renderMobileRelayInterfaces = (ifaces, selectedAddr) => {
+    const list =
+      Array.isArray(ifaces) && ifaces.length > 0
+        ? ifaces
+        : [
+            {
+              address: '127.0.0.1',
+              name: 'Loopback',
+              kind: 'loopback',
+              label: '127.0.0.1 (Loopback - Local only)'
+            }
+          ];
+    const hasSelected = list.some((i) => i.address === selectedAddr);
+    const finalList =
+      selectedAddr && !hasSelected
+        ? [{ address: selectedAddr, name: 'Saved', kind: 'lan', label: selectedAddr }, ...list]
+        : list;
+    ifaceSel.innerHTML = '';
+    for (const item of finalList) {
+      const opt = document.createElement('option');
+      opt.value = item.address;
+      opt.textContent = item.label || `${item.address} (${item.name || item.kind || 'LAN'})`;
+      ifaceSel.appendChild(opt);
+    }
+    ifaceSel.value = selectedAddr || finalList[0].address;
+    CustomSelect.refresh(ifaceSel);
+  };
+
+  const renderMobileRelayPairings = (pairings) => {
+    if (mobileRelayLoading) {
+      pairingsMeta.textContent = 'Loading...';
+      return;
+    }
+    const rowsList = Array.isArray(pairings) ? pairings : [];
+    const activeCount = rowsList.filter((p) => !p.revokedAt).length;
+    pairingsMeta.textContent = `${activeCount} active`;
+    pairingsList.innerHTML = '';
+    if (rowsList.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'field-hint';
+      empty.textContent = 'No paired devices yet.';
+      pairingsList.appendChild(empty);
+      return;
+    }
+    for (const p of rowsList) {
+      const isRevoked = Boolean(p.revokedAt);
+      const row = document.createElement('div');
+      row.className = isRevoked ? 'profile-row mobile-relay-pairing-revoked' : 'profile-row';
+      row.setAttribute('data-pairing-id', p.id);
+
+      const info = document.createElement('div');
+      info.className = 'profile-row-info';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'profile-row-name';
+      nameEl.textContent = p.label || p.id;
+      const metaEl = document.createElement('div');
+      metaEl.className = 'profile-row-meta';
+      const seenLabel = isRevoked
+        ? `Revoked ${formatRelayTimestamp(p.revokedAt)}`
+        : p.lastSeenAt
+          ? `Last seen ${formatRelayTimestamp(p.lastSeenAt)}`
+          : 'Never used';
+      metaEl.textContent = `Created ${formatRelayTimestamp(p.createdAt)} - ${seenLabel}`;
+      appendAll(info, nameEl, metaEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'profile-row-actions';
+      const modeBadge = document.createElement('span');
+      modeBadge.className = isRevoked ? 'badge' : p.mode === 'worker' ? 'badge badge--ok' : 'badge';
+      modeBadge.textContent = isRevoked ? 'Revoked' : p.mode === 'worker' ? 'Worker' : 'LAN';
+      actions.appendChild(modeBadge);
+
+      if (!isRevoked) {
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'btn btn--danger-quiet btn--sm';
+        revBtn.setAttribute('data-revoke-pairing', p.id);
+        revBtn.textContent = 'Revoke';
+        revBtn.addEventListener('click', () => {
+          const isWorkerPairing = p.mode === 'worker';
+          const deviceName = p.label || p.id;
+          openConfirmModal({
+            title: 'Revoke Paired Device',
+            body: isWorkerPairing
+              ? `Revoke "${deviceName}"? This disconnects the device and rotates the Worker room ID and host token. Other Worker-paired devices must be re-paired.`
+              : `Revoke "${deviceName}"? This device will lose access immediately and must be re-paired to reconnect.`,
+            confirmLabel: 'Revoke',
+            danger: true,
+            onOpenChange: overlayHook,
+            onConfirm: async () => {
+              const res = await enqueueRelayOp(() =>
+                mobileRelayApi.revoke({ pairingId: p.id })
+              );
+              showToast(
+                res?.roomRotated
+                  ? `Revoked "${deviceName}". Worker room rotated; re-pair other Worker devices.`
+                  : `Revoked pairing "${deviceName}".`,
+                'warn'
+              );
+              await refreshMobileRelay();
+            }
+          });
+        });
+        actions.appendChild(revBtn);
+      }
+
+      appendAll(row, info, actions);
+      pairingsList.appendChild(row);
+    }
+  };
+
+  const applyMobileRelayStatus = (nextStatus, { syncInputs = true } = {}) => {
+    mobileRelayState = { ...defaultMobileRelayStatus(), ...(nextStatus || {}) };
+    if (!enableChk._saving) {
+      enableChk.checked = Boolean(mobileRelayState.enabled);
+    }
+    enableText.textContent = mobileRelayState.enabled ? 'Active' : 'Off';
+
+    if (mobileRelayState.lanError || mobileRelayState.workerError) {
+      statusBadge.className = 'badge badge--err';
+      statusBadge.textContent = 'Error';
+    } else if (mobileRelayState.lanRunning && mobileRelayState.workerConnected) {
+      statusBadge.className = 'badge badge--ok';
+      statusBadge.textContent = `LAN + Worker (${mobileRelayState.workerPeers || 0})`;
+    } else if (mobileRelayState.lanRunning) {
+      statusBadge.className = 'badge badge--ok';
+      statusBadge.textContent = 'LAN Listening';
+    } else if (mobileRelayState.workerConnected) {
+      statusBadge.className = 'badge badge--ok';
+      statusBadge.textContent = `Worker (${mobileRelayState.workerPeers || 0})`;
+    } else if (mobileRelayState.enabled) {
+      statusBadge.className = 'badge badge--warn';
+      statusBadge.textContent = 'Starting...';
+    } else {
+      statusBadge.className = 'badge';
+      statusBadge.textContent = 'Off';
+    }
+
+    if (mobileRelayState.lanError) {
+      statusDesc.textContent = `LAN error: ${mobileRelayState.lanError}`;
+    } else if (mobileRelayState.workerError) {
+      statusDesc.textContent = `Worker error: ${mobileRelayState.workerError}`;
+    } else if (mobileRelayState.lanRunning) {
+      const extra = mobileRelayState.workerConfigured
+        ? mobileRelayState.workerConnected
+          ? ' | Worker connected'
+          : ' | Worker connecting...'
+        : '';
+      statusDesc.textContent = `Listening on ${mobileRelayState.lanUrl || `${mobileRelayState.bindHost}:${mobileRelayState.port}`}${extra}`;
+    } else if (mobileRelayState.enabled) {
+      statusDesc.textContent = 'Starting relay...';
+    } else {
+      statusDesc.textContent = 'Disabled. Off by default.';
+    }
+
+    if (syncInputs) {
+      renderMobileRelayInterfaces(mobileRelayInterfaces, mobileRelayState.bindHost);
+      if (document.activeElement !== portInput) {
+        portInput.value = String(mobileRelayState.port || 18422);
+        setPortError('');
+      }
+      if (document.activeElement !== workerInput && !workerDraftDirty) {
+        workerInput.value = String(mobileRelayState.workerBaseUrl || '');
+      }
+    }
+
+    syncWorkerCollapse();
+    syncControlDisabledState();
+  };
+
+  const refreshMobileRelay = async () => {
+    try {
+      const [stRelay, ifaces, pairings] = await Promise.all([
+        mobileRelayApi.status(),
+        mobileRelayApi.interfaces(),
+        mobileRelayApi.listPairings()
+      ]);
+      if (isDisposed) return;
+      mobileRelayLoading = false;
+      mobileRelayInterfaces = Array.isArray(ifaces) ? ifaces : [];
+      mobileRelayPairings = Array.isArray(pairings) ? pairings : [];
+      applyMobileRelayStatus(stRelay, { syncInputs: true });
+      renderMobileRelayPairings(mobileRelayPairings);
+    } catch {
+      if (isDisposed) return;
+      mobileRelayLoading = false;
+      applyMobileRelayStatus(mobileRelayState, { syncInputs: true });
+      renderMobileRelayPairings(mobileRelayPairings);
+    }
+  };
+
+  const saveMobileRelayConfig = (patch, successMessage, { isWorker = false } = {}) =>
+    enqueueRelayOp(async () => {
+      try {
+        const updated = await mobileRelayApi.configure(patch);
+        if (isDisposed) return;
+        if (isWorker) {
+          workerDraftDirty = false;
+          workerInput.removeAttribute('aria-invalid');
+          if (patch.workerBaseUrl) {
+            setWorkerHint('ok', successMessage || 'Worker URL saved.');
+          } else {
+            setWorkerHint('', '');
+          }
+        }
+        applyMobileRelayStatus(updated, { syncInputs: true });
+        if (successMessage) {
+          showToast(successMessage, 'ok');
+        }
+      } catch (err) {
+        if (isDisposed) return;
+        const msg = formatIpcError(err, 'Failed to update Mobile Companion settings.');
+        if (isWorker) {
+          workerDraftDirty = true;
+          workerExpandedManually = true;
+          setWorkerHint('error', msg);
+          syncWorkerCollapse();
+        }
+        showToast(msg, 'err');
+      }
+    });
+
+  const submitPort = () => {
+    const check = validateMobileRelayPort(portInput.value);
+    if (!check.valid) {
+      setPortError(check.error);
+      return;
+    }
+    setPortError('');
+    portInput.value = String(check.port);
+    void saveMobileRelayConfig(
+      { port: check.port },
+      `Mobile Companion port set to ${check.port}.`
+    );
+  };
+
+  enableChk.addEventListener('change', () => {
+    const wantEnabled = Boolean(enableChk.checked);
+    if (wantEnabled) {
+      const check = validateMobileRelayPort(portInput.value);
+      if (!check.valid) {
+        enableChk.checked = false;
+        setPortError(check.error);
+        return;
+      }
+      setPortError('');
+    }
+    enableChk._saving = true;
+    syncControlDisabledState();
+    void enqueueRelayOp(async () => {
+      try {
+        let updated;
+        if (wantEnabled) {
+          const check = validateMobileRelayPort(portInput.value);
+          if (!check.valid) {
+            enableChk.checked = false;
+            setPortError(check.error);
+            return;
+          }
+          const bindHost = ifaceSel.value || mobileRelayState.bindHost || '127.0.0.1';
+          await mobileRelayApi.configure({ bindHost, port: check.port, enabled: true });
+          updated = await mobileRelayApi.start();
+          if (updated?.lanError) {
+            showToast(`Mobile Companion error: ${updated.lanError}`, 'err');
+          } else {
+            showToast('Mobile Companion relay started.', 'ok');
+          }
+        } else {
+          updated = await mobileRelayApi.stop();
+          showToast('Mobile Companion relay stopped.', 'warn');
+        }
+        if (!isDisposed) {
+          applyMobileRelayStatus(updated, { syncInputs: true });
+        }
+      } catch (err) {
+        if (!isDisposed) {
+          enableChk.checked = !wantEnabled;
+          showToast(formatIpcError(err, 'Failed to toggle Mobile Companion relay.'), 'err');
+        }
+      } finally {
+        enableChk._saving = false;
+        if (!isDisposed) {
+          syncControlDisabledState();
+        }
+      }
+    });
+  });
+
+  ifaceSel.addEventListener('change', () => {
+    void saveMobileRelayConfig({ bindHost: ifaceSel.value }, 'Bind interface updated.');
+  });
+
+  portInput.addEventListener('input', () => {
+    if (portInput.getAttribute('aria-invalid') === 'true') {
+      const check = validateMobileRelayPort(portInput.value);
+      if (check.valid) {
+        setPortError('');
+      }
+    }
+  });
+
+  portInput.addEventListener('change', () => {
+    submitPort();
+  });
+
+  portInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault?.();
+      submitPort();
+    }
+  });
+
+  portApplyBtn.addEventListener('click', () => {
+    submitPort();
+  });
+
+  workerToggleBtn.addEventListener('click', () => {
+    const currentlyHidden = workerPanel.hidden;
+    workerExpandedManually = currentlyHidden;
+    workerPanel.hidden = !currentlyHidden;
+    workerToggleBtn.setAttribute('aria-expanded', currentlyHidden ? 'true' : 'false');
+  });
+
+  workerInput.addEventListener('input', () => {
+    const draft = String(workerInput.value || '').trim();
+    workerDraftDirty = draft !== String(mobileRelayState.workerBaseUrl || '').trim();
+    workerInput.removeAttribute('aria-invalid');
+    if (!workerHint.hidden) {
+      setWorkerHint('', '');
+    }
+  });
+
+  saveWorkerBtn.addEventListener('click', () => {
+    const url = String(workerInput.value || '').trim();
+    void saveMobileRelayConfig(
+      { workerBaseUrl: url },
+      url ? 'Worker URL saved.' : 'Worker URL cleared (LAN-only).',
+      { isWorker: true }
+    );
+  });
+
+  testBtn.addEventListener('click', async () => {
+    const url = String(workerInput.value || '').trim();
+    if (!url) {
+      setWorkerHint('error', 'Enter an HTTPS Worker URL before testing.');
+      showToast('Enter an HTTPS Worker URL before testing.', 'warn');
+      return;
+    }
+    testBtn._busy = true;
+    syncControlDisabledState();
+    setWorkerHint('', 'Testing worker /health endpoint...');
+    try {
+      const res = await mobileRelayApi.testWorker({ url });
+      if (isDisposed) return;
+      if (res?.ok) {
+        const msg = `Worker healthy (${res.latencyMs ?? 0} ms) - ${res.normalizedUrl || url}`;
+        setWorkerHint('ok', msg);
+        showToast(msg, 'ok');
+      } else {
+        const msg = res?.detail || 'Worker health check failed.';
+        setWorkerHint('error', msg);
+        showToast(msg, 'err');
+      }
+    } catch (err) {
+      if (isDisposed) return;
+      const msg = formatIpcError(err, 'Worker health check failed.');
+      setWorkerHint('error', msg);
+      showToast(msg, 'err');
+    } finally {
+      testBtn._busy = false;
+      if (!isDisposed) {
+        syncControlDisabledState();
+      }
+    }
+  });
+
+  pairBtn.addEventListener('click', () => {
+    if (pairBtn.disabled) return;
+    openMobilePairModal({
+      relayStatus: mobileRelayState,
+      onPaired: async () => {
+        await refreshMobileRelay();
+      }
+    });
+  });
+
+  const unsubMobileRelay = mobileRelayApi.onChanged((payload) => {
+    if (isDisposed) return;
+    if (payload && typeof payload === 'object' && 'enabled' in payload) {
+      mobileRelayLoading = false;
+      applyMobileRelayStatus(payload, { syncInputs: false });
+      void mobileRelayApi
+        .listPairings()
+        .then((list) => {
+          if (!isDisposed) {
+            mobileRelayPairings = Array.isArray(list) ? list : [];
+            renderMobileRelayPairings(mobileRelayPairings);
+          }
+        })
+        .catch(() => undefined);
+    } else {
+      void refreshMobileRelay();
+    }
+  });
+
+  activeRelayController = {
+    host: paneEl,
+    dispose: () => {
+      isDisposed = true;
+      if (typeof unsubMobileRelay === 'function') {
+        unsubMobileRelay();
+      }
+      CustomSelect.destroyAll(paneEl);
+    }
+  };
+
+  void refreshMobileRelay();
+}
+
 // ------------------------------------------------------------------ Page Shell
 
 export function patchConnectLive(st = getState(), { force = false, ignoreFocus = false } = {}) {
@@ -3435,6 +4371,18 @@ export function patchConnectLive(st = getState(), { force = false, ignoreFocus =
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
   }
+  if (tab === 'relay') {
+    if (!force && activeRelayController && activeRelayController.host === pane) {
+      return true;
+    }
+    pendingConnectRepaint = false;
+    unbindFocusOutGuard();
+    lastConnectTab = tab;
+    lastPaneFingerprint = 'relay';
+    renderRelayPane(pane);
+    return true;
+  }
+  cleanupRelayPane();
   const fp = computeConnectFingerprint(tab, st);
   if (!force && tab === lastConnectTab && fp === lastPaneFingerprint && pane.childNodes.length > 0) {
     return true;
@@ -3535,17 +4483,19 @@ export function renderConnectPage(container, initialState = getState()) {
       setState({ connectTab: tab.id });
       patchConnectLive(getState());
       triggerTabEnterAnim(pane);
-      void refreshConnectState({
-        api: tab.id === 'api',
-        museCode: tab.id === 'proxy',
-        usage: tab.id === 'analytics',
-        studio: tab.id === 'analytics',
-        requests: tab.id === 'api'
-      }).then(() => {
-        if (getState().route === 'connect' && getState().overlayCount === 0) {
-          patchConnectLive(getState());
-        }
-      });
+      if (tab.id !== 'relay') {
+        void refreshConnectState({
+          api: tab.id === 'api',
+          museCode: tab.id === 'proxy',
+          usage: tab.id === 'analytics',
+          studio: tab.id === 'analytics',
+          requests: tab.id === 'api'
+        }).then(() => {
+          if (getState().route === 'connect' && getState().overlayCount === 0) {
+            patchConnectLive(getState());
+          }
+        });
+      }
     });
     tabsWrap.appendChild(btn);
   }

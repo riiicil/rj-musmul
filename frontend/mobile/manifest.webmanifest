@@ -1,7 +1,7 @@
 {
-  "name": "RJ Musmul Companion",
+  "name": "Musmul Companion",
   "short_name": "Musmul",
-  "description": "End-to-end encrypted mobile companion for RJ Musmul",
+  "description": "End-to-end encrypted mobile companion for Musmul",
   "start_url": "./",
   "display": "standalone",
   "background_color": "#07080a",
@@ -9,7 +9,7 @@
   "icons": [
     {
       "src": "./icon.png",
-      "sizes": "512x512",
+      "sizes": "256x256",
       "type": "image/png",
       "purpose": "any maskable"
     }

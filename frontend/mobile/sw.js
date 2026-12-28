@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rjmm-mobile-v1';
+const CACHE_NAME = 'rjmm-mobile-v2';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -7,7 +7,9 @@ const SHELL_ASSETS = [
   './aes_gcm.js',
   './styles.css',
   './manifest.webmanifest',
-  './icon.png'
+  './icon.png',
+  './fonts/inter-var.woff2',
+  './fonts/jetbrains-mono-var.woff2'
 ];
 
 self.addEventListener('install', (event) => {

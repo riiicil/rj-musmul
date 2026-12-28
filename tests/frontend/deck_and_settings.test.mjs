@@ -421,6 +421,9 @@ test('Settings page renders tabbed preferences, auto-save, network profiles, bac
 
   assert.ok(doc.getElementById('settingsProfileList').textContent.includes('SG Proton'));
   assert.equal(doc.getElementById('diagDb').textContent, 'WAL / v2');
+  // Phase 4.4 P4M-05: Mobile Companion card moved cleanly to Connect -> Mobile Relay
+  assert.equal(doc.getElementById('mobileRelayCard'), null);
+  assert.equal(doc.getElementById('mobileRelayEnabled'), null);
 
   // Privacy tab: Custom Timezone & Custom Language start disabled in auto mode
   doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });

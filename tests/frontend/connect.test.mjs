@@ -1168,3 +1168,279 @@ test('3.5 P3U-06, P3U-07, P3U-08: SVG chart math/30d ticks/B suffix/no-<title>, 
   await slowP;
   assert.equal(getState().connectApiRequests[0]?.route, '/fresh', 'Stale recentRequests must be rejected by slice seq');
 });
+
+test('Phase 4.4 P4M-03/04/05/06: Connect Mobile Relay tab loading state, LAN Listener, collapsible Worker, inline validation, serialized saves, loopback QR warning, confirm revoke with Worker rotation, and AA CSS', async () => {
+  const { doc } = setupConnectEnv();
+  const calls = {
+    configure: [],
+    start: 0,
+    stop: 0,
+    pair: [],
+    revoke: [],
+    testWorker: []
+  };
+
+  let resolveInitialStatus;
+  let initialStatusPending = true;
+  let relayState = {
+    enabled: false,
+    bindHost: '127.0.0.1',
+    port: 18422,
+    workerBaseUrl: '',
+    roomId: 'room_12345678901234567890',
+    lanRunning: false,
+    lanUrl: null,
+    lanError: null,
+    workerConfigured: false,
+    workerConnected: false,
+    workerPeers: 0,
+    workerError: null,
+    activePairingCount: 2
+  };
+  let pairings = [
+    {
+      id: 'p-lan',
+      label: 'Desk Pixel',
+      mode: 'lan',
+      createdAt: 1735390000000,
+      lastSeenAt: 1735390100000,
+      revokedAt: null
+    },
+    {
+      id: 'p-wrk',
+      label: 'Travel iPhone',
+      mode: 'worker',
+      createdAt: 1735390200000,
+      lastSeenAt: null,
+      revokedAt: null
+    }
+  ];
+  const interfaces = [
+    { address: '127.0.0.1', name: 'lo', kind: 'loopback', label: '127.0.0.1 (Loopback - Local only)' },
+    { address: '192.168.1.50', name: 'Wi-Fi', kind: 'lan', label: '192.168.1.50 (Wi-Fi - LAN)' }
+  ];
+  const sampleSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21"><rect width="21" height="21" fill="#fff"/></svg>';
+  let releaseSlowSave;
+  let saveCount = 0;
+
+  globalThis.rjMusmul.mobileRelay = {
+    status: () => {
+      if (initialStatusPending) {
+        initialStatusPending = false;
+        return new Promise((r) => {
+          resolveInitialStatus = () => r({ ...relayState });
+        });
+      }
+      return Promise.resolve({ ...relayState });
+    },
+    interfaces: async () => [...interfaces],
+    listPairings: async () => pairings.map((p) => ({ ...p })),
+    configure: async (patch) => {
+      calls.configure.push(patch);
+      saveCount += 1;
+      if (patch.workerBaseUrl === 'http://insecure.example.com') {
+        throw new Error('Worker URL must use HTTPS.');
+      }
+      if (patch.port === 19001 && releaseSlowSave === undefined) {
+        await new Promise((r) => {
+          releaseSlowSave = r;
+        });
+      }
+      relayState = {
+        ...relayState,
+        ...patch,
+        workerConfigured: Boolean(
+          patch.workerBaseUrl !== undefined ? patch.workerBaseUrl : relayState.workerBaseUrl
+        )
+      };
+      return { ...relayState };
+    },
+    start: async () => {
+      calls.start += 1;
+      relayState = {
+        ...relayState,
+        enabled: true,
+        lanRunning: true,
+        lanUrl: `http://${relayState.bindHost}:${relayState.port}/m/`
+      };
+      return { ...relayState };
+    },
+    stop: async () => {
+      calls.stop += 1;
+      relayState = { ...relayState, enabled: false, lanRunning: false, lanUrl: null };
+      return { ...relayState };
+    },
+    pair: async ({ label, mode }) => {
+      calls.pair.push({ label, mode });
+      const url =
+        mode === 'worker'
+          ? 'https://my-relay.workers.dev/m/#relay=wss%3A%2F%2Fmy-relay.workers.dev&room=room_12345678901234567890&k=testkey'
+          : `http://${relayState.bindHost}:${relayState.port}/m/#t=testtoken1234567890&k=testkey`;
+      return { pairingId: 'p-new', label, mode, url, svg: sampleSvg, createdAt: Date.now() };
+    },
+    revoke: async ({ pairingId }) => {
+      calls.revoke.push(pairingId);
+      const target = pairings.find((p) => p.id === pairingId);
+      pairings = pairings.map((p) => (p.id === pairingId ? { ...p, revokedAt: Date.now() } : p));
+      return { ok: true, pairingId, roomRotated: target?.mode === 'worker' };
+    },
+    testWorker: async ({ url }) => {
+      calls.testWorker.push(url);
+      if (url.includes('good')) {
+        return { ok: true, normalizedUrl: url, latencyMs: 31, detail: 'OK' };
+      }
+      return { ok: false, detail: 'Health check failed (HTTP 502).' };
+    },
+    onChanged: () => () => {}
+  };
+
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P4M-05: 4 Connect tabs in order
+  const tabLabels = doc
+    .querySelectorAll('.connect-topbar [data-connect-tab] span')
+    .map((el) => el.textContent);
+  assert.deepEqual(tabLabels, ['Agent API', 'Muse Code Proxy', 'Usage Analytics', 'Mobile Relay']);
+
+  // Click Mobile Relay tab -> explicit Loading state while status() is pending
+  doc.getElementById('connectTab_relay').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Loading...');
+  assert.equal(doc.getElementById('mobileRelayEnabled').disabled, true);
+  assert.equal(doc.getElementById('mobileRelayPairBtn').disabled, true);
+  assert.ok(doc.getElementById('mobileRelayPairingsList').textContent.includes('Loading paired devices'));
+
+  // Resolve initial load
+  resolveInitialStatus();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Off');
+  assert.equal(doc.getElementById('mobileRelayEnabled').disabled, false);
+  // P4M-03: Pair Device button gated disabled when Relay is OFF
+  assert.equal(doc.getElementById('mobileRelayPairBtn').disabled, true);
+  // P4M-05: compact numeric port (no stepper) + collapsed Worker panel when off/unconfigured
+  const portInp = doc.getElementById('mobileRelayPortInput');
+  assert.equal(portInp.getAttribute('type'), 'text');
+  assert.equal(portInp.getAttribute('data-stepper'), null);
+  assert.ok(portInp.classList.contains('connect-port-input'));
+  assert.equal(doc.getElementById('mobileRelayWorkerPanel').hidden, true);
+  assert.equal(doc.getElementById('mobileRelayWorkerToggleBtn').getAttribute('aria-expanded'), 'false');
+  // P4M-03: pairing rows trim duplicate "LAN - " prefix
+  const lanMeta = doc.querySelector('[data-pairing-id="p-lan"] .profile-row-meta').textContent;
+  assert.equal(lanMeta.startsWith('LAN - '), false, `Unexpected duplicate LAN prefix: ${lanMeta}`);
+  assert.ok(lanMeta.startsWith('Created '));
+
+  // P4M-04: invalid LAN port shows inline .field-error + aria-invalid without clamping or calling configure
+  const cfgBeforeInvalidPort = calls.configure.length;
+  portInp.value = '80';
+  doc.getElementById('mobileRelayPortApplyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls.configure.length, cfgBeforeInvalidPort);
+  assert.equal(portInp.getAttribute('aria-invalid'), 'true');
+  const portErr = doc.getElementById('mobileRelayPortError');
+  assert.equal(portErr.hidden, false);
+  assert.ok(portErr.classList.contains('field-error'));
+  // Restore valid port
+  portInp.value = '18422';
+  portInp.dispatchEvent({ type: 'input' });
+  assert.equal(portInp.getAttribute('aria-invalid'), null);
+  assert.equal(portErr.hidden, true);
+
+  // P4M-04: expand Worker panel, healthy Test -> invalid URL Apply preserves draft, clears stale green hint, uses .field-error
+  doc.getElementById('mobileRelayWorkerToggleBtn').dispatchEvent({ type: 'click' });
+  assert.equal(doc.getElementById('mobileRelayWorkerPanel').hidden, false);
+  const workerInp = doc.getElementById('mobileRelayWorkerUrlInput');
+  const workerHint = doc.getElementById('mobileRelayWorkerHint');
+  workerInp.value = 'https://good-relay.workers.dev';
+  workerInp.dispatchEvent({ type: 'input' });
+  doc.getElementById('mobileRelayTestWorkerBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(workerHint.textContent.includes('31 ms'));
+  assert.ok(workerHint.classList.contains('mobile-relay-worker-ok'));
+
+  // Test error uses .field-error
+  workerInp.value = 'https://bad-relay.workers.dev';
+  workerInp.dispatchEvent({ type: 'input' });
+  doc.getElementById('mobileRelayTestWorkerBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(workerHint.classList.contains('field-error'));
+  assert.equal(workerHint.getAttribute('role'), 'alert');
+
+  // Re-run good Test, then change to insecure URL without firing input -> Apply must clear stale green hint & preserve draft
+  workerInp.value = 'https://good-relay.workers.dev';
+  doc.getElementById('mobileRelayTestWorkerBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  workerInp.value = 'http://insecure.example.com';
+  doc.getElementById('mobileRelaySaveWorkerBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(workerInp.value, 'http://insecure.example.com', 'Invalid Apply must preserve draft');
+  assert.equal(workerInp.getAttribute('aria-invalid'), 'true');
+  assert.ok(workerHint.classList.contains('field-error'));
+  assert.equal(workerHint.classList.contains('mobile-relay-worker-ok'), false);
+  assert.ok(workerHint.textContent.includes('HTTPS'));
+
+  // P4M-04: Enable toggle must NOT save the un-applied draft workerBaseUrl
+  const enableChk = doc.getElementById('mobileRelayEnabled');
+  enableChk.click();
+  await new Promise((r) => setTimeout(r, 25));
+  const enableCfg = calls.configure[calls.configure.length - 1];
+  assert.equal('workerBaseUrl' in enableCfg, false, 'Enable toggle must not save un-applied draft Worker URL');
+  assert.equal(calls.start, 1);
+  assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'LAN Listening');
+  assert.equal(doc.getElementById('mobileRelayPairBtn').disabled, false);
+
+  // P4M-04: Rapid port saves serialize instead of dropping while busy
+  const beforeRapid = calls.configure.length;
+  portInp.value = '19001';
+  doc.getElementById('mobileRelayPortApplyBtn').dispatchEvent({ type: 'click' });
+  portInp.value = '19002';
+  doc.getElementById('mobileRelayPortApplyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls.configure.length, beforeRapid + 1, 'Second save should queue behind first');
+  releaseSlowSave();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(calls.configure.length, beforeRapid + 2, 'Queued second save must not be dropped');
+  assert.equal(calls.configure[calls.configure.length - 1].port, 19002);
+
+  // P4M-03: Pair modal clears default label, defers QR img src, shows loopback warning on 127.0.0.1
+  doc.getElementById('mobileRelayPairBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const labelInp = doc.getElementById('mobilePairLabelInput');
+  assert.equal(labelInp.value, '', 'Device label should not pre-fill My Phone');
+  assert.equal(labelInp.getAttribute('placeholder'), 'e.g. Pixel 9');
+  const qrImgBefore = doc.getElementById('mobileRelayQrImg');
+  assert.equal(qrImgBefore.getAttribute('src'), null, 'QR img must not have empty src before SVG ready');
+  doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(doc.getElementById('mobileRelayQrImg').getAttribute('src').startsWith('data:image/svg+xml;base64,'));
+  const loopWarn = doc.getElementById('mobilePairLoopbackWarning');
+  assert.equal(loopWarn.hidden, false);
+  assert.ok(loopWarn.textContent.includes('Loopback only (this machine)'));
+  assert.equal(doc.getElementById('mobilePairQrHint').textContent.includes('Scan this code on your phone'), false);
+  doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // P4M-04: Revoke Worker pairing opens confirm modal noting room rotation & re-pairing
+  doc.querySelector('[data-revoke-pairing="p-wrk"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls.revoke.length, 0, 'Revoke must require confirm modal');
+  const modalBodyText = doc.querySelector('.rc-modal-body').textContent;
+  assert.ok(modalBodyText.includes('rotates the Worker room ID'));
+  assert.ok(modalBodyText.includes('re-paired'));
+  doc.querySelector('[data-action="confirm"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(calls.revoke, ['p-wrk']);
+  assert.ok(doc.getElementById('toastRegion').textContent.includes('Worker room rotated'));
+
+  // P4M-03 & P4M-06 CSS checks: #mobilePairFormStep gap: 12px and .mobile-relay-pairing-revoked no opacity: 0.62
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  assert.match(pagesCss, /#mobilePairFormStep[\s\S]*?gap:\s*12px;/);
+  const revokedRule = pagesCss.match(/\.mobile-relay-pairing-revoked\s*\{[^}]*\}/);
+  assert.ok(revokedRule, 'Expected .mobile-relay-pairing-revoked rule');
+  assert.equal(revokedRule[0].includes('opacity:'), false, 'Revoked row must not lower container opacity');
+});

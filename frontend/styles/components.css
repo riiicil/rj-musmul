@@ -481,6 +481,17 @@
     box-shadow: var(--rc-focus-halo);
   }
 
+  .field-input[aria-invalid="true"],
+  .field-textarea[aria-invalid="true"] {
+    border-color: var(--status-red-border);
+  }
+
+  .field-input[aria-invalid="true"]:focus,
+  .field-textarea[aria-invalid="true"]:focus {
+    border-color: var(--status-red);
+    box-shadow: 0 0 0 3px var(--status-red-soft);
+  }
+
   .field-row {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

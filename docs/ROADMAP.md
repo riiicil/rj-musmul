@@ -230,7 +230,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] Resolved all 6 Sub-Phase `4.1` audit findings (Direct Chat `createChatJob` detail-object ID extraction, `job:<id>` -> `conversationId` promotion, existing-conversation `accountPref` binding, `@mention` boundary + longest-alias matching, live candidate refresh on route/deck/provider events, and backend `redactSensitiveText` PEM/JWT parity).
 - [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`: `0` native emoji across `174` files, `VERSION_OK 0.1.0-dev.0`, Electron `tsc` + `esbuild` build, `241/241` core tests incl. `9` `mobile_relay.test.mjs`, `43/43` frontend tests incl. `4` `mobile_relay.test.mjs`) + live headless Electron CDP & LAN loopback smoke (`--remote-debugging-port=9238`, `1280x800` & `960x720`, `0` errors/overflow, `exitCode: 0` in `226ms`, `0` stray processes) -> awaiting `[OWNER CHECKPOINT 4]` before Phase 5.
 
-#### Sub-Phase 4.3 — `fix(core): isolate chat origins and harden mobile relay security` *(pending)* `[COMPLETE]`
+#### Sub-Phase 4.3 — `fix(core): isolate chat origins and harden mobile relay security` (`f6b53fa`) `[COMPLETE]`
 - [x] `P4B-01`: Tag job origins (`studio | direct_chat | group_chat | workforce`), filter Direct Chat & Studio Queue strictly, protect Direct Chat from `clearFinishedJobs`, and decouple Direct Chat thread queries from Studio's 100-row queue window.
 - [x] `P4B-02`: Call `stopLanServer()` before setting `lanError` in `mobileRelay.ts` so invalid bind host error is preserved.
 - [x] `P4B-03`: Add `"/"` to `run_worker_first`, emit strict CSP from `worker.js`, restrict `#host=` allowlist in `transport.js`, validate `/ws` `Origin`, and add optional `RELAY_SECRET` gate.
@@ -242,14 +242,14 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - [x] `P4B-09`: Split chained Mermaid edges (`A --> B --> C`) sequentially in `mermaid_lite.js`.
 - [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`, `0` emoji / `176` files, `VERSION_OK 0.1.0-dev.0`, `tsc` + `esbuild` `64070` bytes, `249/249` core, `46/46` frontend).
 
-#### Sub-Phase 4.4 — `fix(mobile): eliminate pwa polling wipe and polish mobile relay ux` `[PLANNED]`
-- [ ] `P4M-01`: Mount Mobile PWA chrome & composer once and patch only status/list/thread DOM regions on 3s polling.
-- [ ] `P4M-02`: Attach `hashchange` listener in `frontend/mobile/app.js` to re-run `consumeUrlPairing()` and scrub `location.hash`.
-- [ ] `P4M-03`: Add loopback QR warning, gate Pair Device & LAN option when Relay is OFF, add form gap, defer QR `src`, clear default device name, and trim duplicate `LAN - ` prefix.
-- [ ] `P4M-04`: Wrap `Revoke` in confirm modal, validate port inline with `.field-error` + `aria-invalid`, preserve draft/clear stale hint on `Apply`, style `Test` errors, serialize saves, and add loading state.
-- [ ] `P4M-05`: Surface `Mobile Relay` as a dedicated tab in Connect, combine `Bind Interface` + compact `LAN Port` on one row, collapse Worker URL behind toggle when off, and trim repetitive copy.
-- [ ] `P4M-06`: Pending/running assistant labels, `>=44px` tap targets, focus/a11y fixes, manifest icon dimensions, offline fonts, `"Musmul"` branding, remove raw enums/duplicate Ping, add `Re-pair` CTA, and WCAG AA revoked opacity.
-- [ ] Gate: `scripts/check.ps1` (`[CHECK_OK]`, `0` emoji, Mobile PWA & Relay tests).
+#### Sub-Phase 4.4 — `fix(mobile): eliminate pwa polling wipe and polish mobile relay ux` *(pending)* `[COMPLETE]`
+- [x] `P4M-01`: Mount Mobile PWA chrome & composer once and patch only status/list/thread DOM regions on 3s polling.
+- [x] `P4M-02`: Attach `hashchange` listener in `frontend/mobile/app.js` to re-run `consumeUrlPairing()` and scrub `location.hash`.
+- [x] `P4M-03`: Add loopback QR warning, gate Pair Device & LAN option when Relay is OFF, add form gap, defer QR `src`, clear default device name, and trim duplicate `LAN - ` prefix.
+- [x] `P4M-04`: Wrap `Revoke` in confirm modal (noting Worker room rotation), validate port inline with `.field-error` + `aria-invalid`, preserve draft/clear stale hint on `Apply`, style `Test` errors, serialize saves, and add loading state.
+- [x] `P4M-05`: Surface `Mobile Relay` as a dedicated tab in Connect (removing Settings card), combine `Bind Interface` + compact `LAN Port` on one row, collapse Worker URL behind toggle when off, and trim repetitive copy.
+- [x] `P4M-06`: Pending/running assistant labels, `>=44px` tap targets, focus/a11y fixes, manifest icon dimensions (`256x256`), offline `.woff2` fonts (Worker allowlist + `sw.js` v2, unused `favicon.ico` removed), `"Musmul"` branding, remove raw enums/duplicate Ping, add `Re-pair` CTA, and WCAG AA revoked opacity.
+- [x] Gate: `scripts/check.ps1` (`[CHECK_OK]`, `0` emoji / `176` files, `VERSION_OK 0.1.0-dev.0`, `tsc` + `esbuild` `64070` bytes, `249/249` core, `48/48` frontend).
 
 #### Sub-Phase 4.5 — `fix(ui): polish groupchat modals, portals, a11y, and spatial layout` `[PLANNED]`
 - [ ] `P4U-01`: Fix `New Group Chat` modal focus scroll & visible inline `.field-error`, compact templates/fields, sync `maxlength` + duplicate warning.

@@ -1,10 +1,12 @@
 /**
- * RJ Musmul Mobile Companion PWA (zero-build vanilla ES module).
+ * Musmul Mobile Companion PWA (zero-build vanilla ES module).
  *
  * - Consumes pairing URL fragment (#t=...&k=... or #relay=...&room=...&k=...),
  *   persists to localStorage, and scrubs the fragment with history.replaceState.
+ * - Listens for hashchange to handle same-origin /m/#... navigation.
+ * - Mounts shell & composer ONCE and patches only status/list/thread DOM regions
+ *   in place so 3s polling never drops keyboard focus or resets scroll position.
  * - Registers sw.js ONLY when window.isSecureContext is true.
- * - Polls every 3s in LAN mode and uses persistent WebSocket in Worker mode.
  * - Strictly English-only, zero native emoji (inline Lucide SVGs only).
  */
 
@@ -18,6 +20,7 @@ import {
 } from './transport.js';
 
 const LAN_POLL_INTERVAL_MS = 3000;
+const NEAR_BOTTOM_PX = 72;
 
 const ICONS = {
   activity: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>`,
@@ -29,6 +32,67 @@ const ICONS = {
   arrowLeft: `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>`,
   send: `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>`
 };
+
+const ROUTE_PHASE_LABELS = {
+  off: 'Off',
+  blocked: 'Blocked',
+  connecting: 'Connecting',
+  connected: 'Connected',
+  reconnecting: 'Reconnecting',
+  degraded: 'Degraded',
+  error: 'Error'
+};
+
+const ROUTE_MODE_LABELS = {
+  global_vpn: 'Global VPN',
+  account_proxy: 'Account Proxy',
+  direct: 'Direct',
+  blocked: 'Blocked',
+  none: 'Unassigned'
+};
+
+const CHAT_MODE_LABELS = {
+  parallel: 'Parallel',
+  sequential: 'Sequential',
+  commander: 'Commander',
+  a2a_relay: 'A2A Relay',
+  debate: 'Debate'
+};
+
+export function formatEnumLabel(value, labelMap) {
+  const raw = String(value ?? '').trim();
+  if (!raw) {
+    return '-';
+  }
+  const key = raw.toLowerCase();
+  if (labelMap && Object.prototype.hasOwnProperty.call(labelMap, key)) {
+    return labelMap[key];
+  }
+  return raw
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+}
+
+export function isAuthFailureError(message) {
+  if (!message) {
+    return false;
+  }
+  return /\b401\b|revoked|unauthorized|re-pair|invalid pairing/i.test(String(message));
+}
+
+export function resolvePendingMessageText(msg, chatRunning = false) {
+  if (!msg || msg.content || msg.errorMessage || msg.role === 'user') {
+    return '';
+  }
+  const status = String(msg.status || '').toLowerCase();
+  if (status === 'queued' || status === 'pending') {
+    return 'Queued...';
+  }
+  if (status === 'running' || status === 'streaming' || status === 'thinking' || chatRunning) {
+    return 'Thinking...';
+  }
+  return '';
+}
 
 const appState = {
   config: null,
@@ -52,8 +116,53 @@ const appState = {
     cryptoBackend: null,
     error: null
   },
-  pollTimer: null
+  pollTimer: null,
+  forceScrollBottom: false
 };
+
+const dom = {
+  root: null,
+  mountedMode: null,
+  headerActions: null,
+  connPill: null,
+  banner: null,
+  bannerText: null,
+  bannerRepairBtn: null,
+  pairInput: null,
+  pairErrEl: null,
+  main: null,
+  statusSection: null,
+  statusKvList: null,
+  accountsSection: null,
+  accountsTitle: null,
+  accountsList: null,
+  chatsListSection: null,
+  chatsTitle: null,
+  chatsList: null,
+  threadSection: null,
+  threadTitle: null,
+  threadRunningBadge: null,
+  threadEl: null,
+  renderedChatId: null,
+  renderedMessageCount: 0,
+  composer: null,
+  composerInput: null,
+  composerSendBtn: null,
+  navBtns: {}
+};
+
+let hashListenerBound = false;
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) {
+    node.className = className;
+  }
+  if (text !== undefined) {
+    node.textContent = String(text);
+  }
+  return node;
+}
 
 function registerServiceWorkerIfSecure() {
   if (
@@ -110,6 +219,758 @@ function startPollingIfNeeded() {
   }
 }
 
+function createHeader(showActions) {
+  const header = el('header', 'm-header');
+  const brand = el('div', 'm-brand');
+  const icon = document.createElement('img');
+  icon.src = './icon.png';
+  icon.alt = '';
+  icon.setAttribute('width', '24');
+  icon.setAttribute('height', '24');
+  icon.className = 'm-brand-icon';
+  brand.appendChild(icon);
+  brand.appendChild(el('h1', 'm-brand-title', 'Musmul'));
+  header.appendChild(brand);
+
+  if (showActions) {
+    const actions = el('div', 'm-header-actions');
+    const pill = el('span', 'm-conn-pill');
+    pill.id = 'mConnPill';
+    actions.appendChild(pill);
+
+    const refreshBtn = el('button', 'm-btn m-btn--icon');
+    refreshBtn.type = 'button';
+    refreshBtn.id = 'mRefreshBtn';
+    refreshBtn.title = 'Refresh';
+    refreshBtn.setAttribute('aria-label', 'Refresh');
+    refreshBtn.innerHTML = ICONS.reload;
+    refreshBtn.addEventListener('click', () => void refreshActiveView({ silent: false }));
+    actions.appendChild(refreshBtn);
+
+    const discBtn = el('button', 'm-btn m-btn--icon m-btn--danger');
+    discBtn.type = 'button';
+    discBtn.id = 'mDisconnectBtn';
+    discBtn.title = 'Disconnect';
+    discBtn.setAttribute('aria-label', 'Disconnect');
+    discBtn.innerHTML = ICONS.unlink;
+    discBtn.addEventListener('click', disconnectCompanion);
+    actions.appendChild(discBtn);
+    header.appendChild(actions);
+
+    dom.headerActions = actions;
+    dom.connPill = pill;
+  } else {
+    dom.headerActions = null;
+    dom.connPill = null;
+  }
+
+  return header;
+}
+
+function createErrorBanner() {
+  const banner = el('div', 'm-banner');
+  banner.id = 'mErrorBanner';
+  banner.setAttribute('role', 'alert');
+  banner.setAttribute('aria-live', 'assertive');
+  banner.hidden = true;
+
+  const text = el('span', 'm-banner-text');
+  text.id = 'mErrorBannerText';
+  banner.appendChild(text);
+
+  const repairBtn = el('button', 'm-banner-btn', 'Re-pair');
+  repairBtn.type = 'button';
+  repairBtn.id = 'mRepairBtn';
+  repairBtn.hidden = true;
+  repairBtn.addEventListener('click', disconnectCompanion);
+  banner.appendChild(repairBtn);
+
+  dom.banner = banner;
+  dom.bannerText = text;
+  dom.bannerRepairBtn = repairBtn;
+  return banner;
+}
+
+function mountPairingShell(root) {
+  root.innerHTML = '';
+  root.appendChild(createHeader(false));
+  root.appendChild(createErrorBanner());
+
+  const main = el('main', 'm-main');
+  const wrap = el('div', 'm-pair-wrap');
+  const card = el('section', 'm-card');
+
+  const head = el('div', 'm-card-head');
+  const title = el('h2', 'm-card-title');
+  title.innerHTML = `${ICONS.lock} Pair with Musmul`;
+  head.appendChild(title);
+  card.appendChild(head);
+
+  card.appendChild(
+    el(
+      'p',
+      'm-muted',
+      'Scan the QR code from Desktop Connect -> Mobile Relay, or paste a pairing link below. Your AES-256-GCM key stays strictly on this device.'
+    )
+  );
+
+  const label = el('label', 'm-field-label', 'Pairing Link');
+  label.setAttribute('for', 'mPairInput');
+  card.appendChild(label);
+
+  const textarea = el('textarea', 'm-textarea');
+  textarea.id = 'mPairInput';
+  textarea.placeholder = 'Paste LAN (#t=...&k=...) or Worker (#relay=...&room=...&k=...) link';
+  textarea.setAttribute('autocomplete', 'off');
+  textarea.setAttribute('spellcheck', 'false');
+  card.appendChild(textarea);
+
+  const errEl = el('div', 'm-msg-err');
+  errEl.id = 'mPairError';
+  errEl.setAttribute('role', 'alert');
+  errEl.hidden = true;
+  card.appendChild(errEl);
+
+  const actions = el('div', 'm-actions-row');
+  const connectBtn = el('button', 'm-btn m-btn--primary', 'Connect');
+  connectBtn.type = 'button';
+  connectBtn.id = 'mPairConnectBtn';
+  connectBtn.addEventListener('click', () => {
+    const parsed = parsePairingFragment(textarea.value, window.location.origin);
+    if (!parsed) {
+      appState.pairError = 'Invalid pairing link or missing 32-byte E2EE key.';
+      patchView();
+      return;
+    }
+    appState.pairError = '';
+    saveConnection(parsed);
+    void connectWithConfig(parsed);
+  });
+  actions.appendChild(connectBtn);
+  card.appendChild(actions);
+
+  wrap.appendChild(card);
+  main.appendChild(wrap);
+  root.appendChild(main);
+
+  dom.root = root;
+  dom.mountedMode = 'pairing';
+  dom.main = main;
+  dom.pairInput = textarea;
+  dom.pairErrEl = errEl;
+  dom.composer = null;
+  dom.composerInput = null;
+  dom.composerSendBtn = null;
+  dom.renderedChatId = null;
+  dom.renderedMessageCount = 0;
+}
+
+function mountAppShell(root) {
+  root.innerHTML = '';
+  root.appendChild(createHeader(true));
+  root.appendChild(createErrorBanner());
+
+  const main = el('main', 'm-main');
+  main.id = 'mMain';
+
+  // Status section (header Refresh button covers ping + refresh; no duplicate Ping button)
+  const statusSection = el('section', 'm-section');
+  statusSection.id = 'mStatusSection';
+  const statusCard = el('div', 'm-card');
+  const statusHead = el('div', 'm-card-head');
+  const statusTitle = el('h2', 'm-card-title');
+  statusTitle.innerHTML = `${ICONS.activity} Desktop Status`;
+  statusHead.appendChild(statusTitle);
+  statusCard.appendChild(statusHead);
+  const statusKvList = el('div', 'm-kv-list');
+  statusKvList.id = 'mStatusKvList';
+  statusCard.appendChild(statusKvList);
+  statusSection.appendChild(statusCard);
+  main.appendChild(statusSection);
+
+  // Accounts section
+  const accountsSection = el('section', 'm-section');
+  accountsSection.id = 'mAccountsSection';
+  const accCard = el('div', 'm-card');
+  const accHead = el('div', 'm-card-head');
+  const accTitle = el('h2', 'm-card-title');
+  const accTitleText = el('span', '', 'Accounts (0)');
+  accTitle.innerHTML = `${ICONS.users} `;
+  accTitle.appendChild(accTitleText);
+  accHead.appendChild(accTitle);
+  accCard.appendChild(accHead);
+  const accountsList = el('div', 'm-list');
+  accountsList.id = 'mAccountsList';
+  accCard.appendChild(accountsList);
+  accountsSection.appendChild(accCard);
+  main.appendChild(accountsSection);
+
+  // Group Chat list section
+  const chatsListSection = el('section', 'm-section');
+  chatsListSection.id = 'mChatsListSection';
+  const chatsCard = el('div', 'm-card');
+  const chatsHead = el('div', 'm-card-head');
+  const chatsTitle = el('h2', 'm-card-title');
+  const chatsTitleText = el('span', '', 'Group Chats (0)');
+  chatsTitle.innerHTML = `${ICONS.message} `;
+  chatsTitle.appendChild(chatsTitleText);
+  chatsHead.appendChild(chatsTitle);
+  chatsCard.appendChild(chatsHead);
+  const chatsList = el('div', 'm-list');
+  chatsList.id = 'mChatsList';
+  chatsCard.appendChild(chatsList);
+  chatsListSection.appendChild(chatsCard);
+  main.appendChild(chatsListSection);
+
+  // Active Group Chat thread section
+  const threadSection = el('section', 'm-section m-section--thread');
+  threadSection.id = 'mThreadSection';
+  const topCard = el('div', 'm-card');
+  const topHead = el('div', 'm-card-head');
+  const backBtn = el('button', 'm-btn');
+  backBtn.type = 'button';
+  backBtn.id = 'mThreadBackBtn';
+  backBtn.innerHTML = `${ICONS.arrowLeft} Back`;
+  backBtn.addEventListener('click', () => {
+    appState.activeChatId = null;
+    appState.activeChatDetail = null;
+    appState.forceScrollBottom = false;
+    patchView();
+    void refreshActiveView({ silent: false });
+  });
+  topHead.appendChild(backBtn);
+  const threadTitle = el('h2', 'm-card-title', 'Conversation');
+  threadTitle.id = 'mThreadTitle';
+  topHead.appendChild(threadTitle);
+  const threadRunningBadge = el('span', 'm-badge m-badge--warn', 'Running');
+  threadRunningBadge.id = 'mThreadRunningBadge';
+  threadRunningBadge.hidden = true;
+  topHead.appendChild(threadRunningBadge);
+  topCard.appendChild(topHead);
+  threadSection.appendChild(topCard);
+
+  const threadEl = el('div', 'm-thread');
+  threadEl.id = 'mThreadMessages';
+  threadSection.appendChild(threadEl);
+  main.appendChild(threadSection);
+
+  root.appendChild(main);
+
+  // Persistent composer mounted once outside the scroll container
+  const composer = el('div', 'm-composer');
+  composer.id = 'mComposer';
+  composer.hidden = true;
+
+  const composerLabel = el('label', 'm-sr-only', 'Message');
+  composerLabel.setAttribute('for', 'mComposerInput');
+  composer.appendChild(composerLabel);
+
+  const composerInput = el('textarea', 'm-composer-input');
+  composerInput.id = 'mComposerInput';
+  composerInput.rows = 1;
+  composerInput.placeholder = 'Send a prompt to this group chat...';
+  composerInput.value = appState.draftText;
+  composerInput.addEventListener('input', () => {
+    appState.draftText = composerInput.value;
+  });
+  composerInput.addEventListener('keydown', (evt) => {
+    if (evt.key === 'Enter' && !evt.shiftKey) {
+      evt.preventDefault();
+      void sendGroupChatMessage();
+    }
+  });
+
+  const composerSendBtn = el('button', 'm-btn m-btn--primary');
+  composerSendBtn.type = 'button';
+  composerSendBtn.id = 'mComposerSendBtn';
+  composerSendBtn.innerHTML = `${ICONS.send} <span>Send</span>`;
+  composerSendBtn.addEventListener('click', () => void sendGroupChatMessage());
+
+  composer.appendChild(composerInput);
+  composer.appendChild(composerSendBtn);
+  root.appendChild(composer);
+
+  // Persistent bottom navigation
+  const nav = el('nav', 'm-nav');
+  nav.setAttribute('aria-label', 'Companion Navigation');
+  const tabs = [
+    { id: 'status', label: 'Status', icon: ICONS.activity },
+    { id: 'accounts', label: 'Accounts', icon: ICONS.users },
+    { id: 'chats', label: 'Group Chat', icon: ICONS.message }
+  ];
+  const navBtns = {};
+  for (const t of tabs) {
+    const btn = el('button', 'm-nav-btn');
+    btn.type = 'button';
+    btn.setAttribute('data-nav-tab', t.id);
+    btn.innerHTML = `${t.icon}<span>${t.label}</span>`;
+    btn.addEventListener('click', () => {
+      if (appState.tab === t.id && !appState.activeChatId) {
+        return;
+      }
+      appState.tab = t.id;
+      if (t.id !== 'chats') {
+        appState.activeChatId = null;
+        appState.activeChatDetail = null;
+      }
+      patchView();
+      void refreshActiveView({ silent: false });
+    });
+    nav.appendChild(btn);
+    navBtns[t.id] = btn;
+  }
+  root.appendChild(nav);
+
+  dom.root = root;
+  dom.mountedMode = 'app';
+  dom.main = main;
+  dom.statusSection = statusSection;
+  dom.statusKvList = statusKvList;
+  dom.accountsSection = accountsSection;
+  dom.accountsTitle = accTitleText;
+  dom.accountsList = accountsList;
+  dom.chatsListSection = chatsListSection;
+  dom.chatsTitle = chatsTitleText;
+  dom.chatsList = chatsList;
+  dom.threadSection = threadSection;
+  dom.threadTitle = threadTitle;
+  dom.threadRunningBadge = threadRunningBadge;
+  dom.threadEl = threadEl;
+  dom.renderedChatId = null;
+  dom.renderedMessageCount = 0;
+  dom.composer = composer;
+  dom.composerInput = composerInput;
+  dom.composerSendBtn = composerSendBtn;
+  dom.navBtns = navBtns;
+}
+
+function ensureShellMounted() {
+  const root = document.getElementById('app');
+  if (!root) {
+    return false;
+  }
+  const desiredMode = appState.config ? 'app' : 'pairing';
+  if (dom.root !== root || dom.mountedMode !== desiredMode) {
+    if (desiredMode === 'app') {
+      mountAppShell(root);
+    } else {
+      mountPairingShell(root);
+    }
+  }
+  return true;
+}
+
+function renderHeaderAndBanner() {
+  const pill = dom.connPill;
+  if (pill && appState.config) {
+    pill.innerHTML = '';
+    const dot = el(
+      'span',
+      appState.transportStatus.connected && appState.transportStatus.hostOnline
+        ? 'm-dot m-dot--ok'
+        : appState.transportStatus.connected
+          ? 'm-dot m-dot--warn'
+          : 'm-dot m-dot--err'
+    );
+    const modeLabel = appState.config.mode === 'worker' ? 'Worker' : 'LAN';
+    const stateLabel =
+      appState.transportStatus.connected && appState.transportStatus.hostOnline
+        ? appState.transportStatus.latencyMs
+          ? `${modeLabel} ${appState.transportStatus.latencyMs}ms`
+          : `${modeLabel} Online`
+        : appState.transportStatus.connected
+          ? `${modeLabel} Host Offline`
+          : `${modeLabel} Offline`;
+    pill.appendChild(dot);
+    pill.appendChild(el('span', '', stateLabel));
+  }
+
+  const banner = dom.banner;
+  if (banner && dom.bannerText && dom.bannerRepairBtn) {
+    const errText = appState.transportStatus.error || '';
+    if (errText) {
+      banner.hidden = false;
+      dom.bannerText.textContent = errText;
+      dom.bannerRepairBtn.hidden = !isAuthFailureError(errText);
+    } else {
+      banner.hidden = true;
+      dom.bannerText.textContent = '';
+      dom.bannerRepairBtn.hidden = true;
+    }
+  }
+}
+
+function patchStatusSection() {
+  if (!dom.statusKvList) {
+    return;
+  }
+  const s = appState.statusData;
+  const route = s?.route || {};
+  const rows = [
+    ['Version', s?.version ? `v${s.version}` : appState.loading ? 'Loading...' : '-'],
+    ['Accounts', s?.accountCount !== undefined ? String(s.accountCount) : '-'],
+    [
+      'Global Route',
+      route.label
+        ? `${route.label}${route.countryHint ? ` (${route.countryHint})` : ''}`
+        : '-'
+    ],
+    ['Route Phase', formatEnumLabel(route.phase, ROUTE_PHASE_LABELS)],
+    ['Exit IP', route.exitIp || '-'],
+    ['Mode', appState.config?.mode === 'worker' ? 'Self-Hosted Worker (WS)' : 'LAN / Tailscale (HTTP)'],
+    [
+      'Cipher Backend',
+      appState.transportStatus.cryptoBackend === 'webcrypto'
+        ? 'WebCrypto AES-256-GCM'
+        : 'Pure-JS AES-256-GCM'
+    ]
+  ];
+
+  const list = dom.statusKvList;
+  const existingRows = list.children;
+  if (existingRows.length !== rows.length) {
+    list.innerHTML = '';
+    for (const [k, v] of rows) {
+      const row = el('div', 'm-kv-row');
+      row.appendChild(el('span', 'm-kv-key', k));
+      row.appendChild(el('span', 'm-kv-val m-mono', v));
+      list.appendChild(row);
+    }
+    return;
+  }
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const [k, v] = rows[i];
+    const row = existingRows[i];
+    const cells = row.children;
+    if (cells[0] && cells[0].textContent !== k) {
+      cells[0].textContent = k;
+    }
+    if (cells[1] && cells[1].textContent !== v) {
+      cells[1].textContent = v;
+    }
+  }
+}
+
+function patchAccountsSection() {
+  if (!dom.accountsList || !dom.accountsTitle) {
+    return;
+  }
+  dom.accountsTitle.textContent = `Accounts (${appState.accounts.length})`;
+  const list = dom.accountsList;
+  list.innerHTML = '';
+
+  if (appState.accounts.length === 0) {
+    list.appendChild(
+      el('div', 'm-muted', appState.loading ? 'Loading accounts...' : 'No accounts reported.')
+    );
+    return;
+  }
+
+  for (const acc of appState.accounts) {
+    const row = el('div', 'm-row');
+    const info = el('div', 'm-row-main');
+    info.appendChild(el('div', 'm-row-title', acc.name || acc.id));
+    info.appendChild(
+      el('div', 'm-row-meta', `Route: ${formatEnumLabel(acc.routeMode || 'global_vpn', ROUTE_MODE_LABELS)}`)
+    );
+    row.appendChild(info);
+
+    const badge = el(
+      'span',
+      acc.sleeping
+        ? 'm-badge'
+        : acc.routeOpen
+          ? 'm-badge m-badge--ok'
+          : 'm-badge m-badge--err',
+      acc.sleeping ? 'Sleeping' : acc.routeOpen ? 'Open' : 'Blocked'
+    );
+    row.appendChild(badge);
+    list.appendChild(row);
+  }
+}
+
+function patchChatsListSection() {
+  if (!dom.chatsList || !dom.chatsTitle) {
+    return;
+  }
+  dom.chatsTitle.textContent = `Group Chats (${appState.chats.length})`;
+  const list = dom.chatsList;
+  list.innerHTML = '';
+
+  if (appState.chats.length === 0) {
+    list.appendChild(
+      el(
+        'div',
+        'm-muted',
+        appState.loading
+          ? 'Loading group chats...'
+          : 'No group chats yet. Create one in desktop Musmul.'
+      )
+    );
+    return;
+  }
+
+  for (const chat of appState.chats) {
+    const btn = el('button', 'm-row m-row--clickable');
+    btn.type = 'button';
+    const info = el('div', 'm-row-main');
+    info.appendChild(el('div', 'm-row-title', chat.name || chat.id));
+    info.appendChild(
+      el(
+        'div',
+        'm-row-meta',
+        `${formatEnumLabel(chat.mode || 'parallel', CHAT_MODE_LABELS)} | ${chat.memberCount ?? 0} members | ${chat.messageCount ?? 0} msgs`
+      )
+    );
+    btn.appendChild(info);
+
+    if (chat.running) {
+      btn.appendChild(el('span', 'm-badge m-badge--warn', 'Running'));
+    } else {
+      btn.appendChild(el('span', 'm-badge', formatTime(chat.lastMessageAt)));
+    }
+    btn.addEventListener('click', () => {
+      appState.activeChatId = chat.id;
+      appState.activeChatDetail = null;
+      appState.forceScrollBottom = true;
+      patchView();
+      void refreshActiveView({ silent: false });
+    });
+    list.appendChild(btn);
+  }
+}
+
+function updateMessageBubble(bubble, msg, chatRunning) {
+  const wantClass = msg.role === 'user' ? 'm-msg m-msg--user' : 'm-msg';
+  if (bubble.className !== wantClass) {
+    bubble.className = wantClass;
+  }
+
+  let head = bubble.querySelector('.m-msg-head');
+  if (!head) {
+    head = el('div', 'm-msg-head');
+    head.appendChild(el('span', 'm-msg-sender'));
+    head.appendChild(el('span', 'm-mono'));
+    bubble.appendChild(head);
+  }
+  const senderText = msg.senderAlias || msg.role || 'Assistant';
+  if (head.children[0].textContent !== senderText) {
+    head.children[0].textContent = senderText;
+  }
+  const timeText = formatTime(msg.createdAt);
+  if (head.children[1].textContent !== timeText) {
+    head.children[1].textContent = timeText;
+  }
+
+  let body = bubble.querySelector('.m-msg-body');
+  const pendingText = resolvePendingMessageText(msg, chatRunning);
+  const status = String(msg.status || '').toLowerCase();
+  const displayErr =
+    msg.errorMessage ||
+    (!msg.content && msg.role !== 'user' && (status === 'failed' || status === 'error')
+      ? 'No response received.'
+      : '');
+
+  if (msg.content) {
+    if (!body) {
+      body = el('div', 'm-msg-body');
+      bubble.appendChild(body);
+    }
+    body.className = 'm-msg-body';
+    if (body.textContent !== msg.content) {
+      body.textContent = msg.content;
+    }
+  } else if (pendingText) {
+    if (!body) {
+      body = el('div', 'm-msg-body m-msg-pending');
+      bubble.appendChild(body);
+    }
+    body.className = 'm-msg-body m-msg-pending';
+    if (body.textContent !== pendingText) {
+      body.textContent = pendingText;
+    }
+  } else if (body) {
+    body.remove();
+  }
+
+  let errEl = bubble.querySelector('.m-msg-err');
+  if (displayErr) {
+    if (!errEl) {
+      errEl = el('div', 'm-msg-err');
+      errEl.setAttribute('role', 'alert');
+      bubble.appendChild(errEl);
+    }
+    if (errEl.textContent !== displayErr) {
+      errEl.textContent = displayErr;
+    }
+  } else if (errEl) {
+    errEl.remove();
+  }
+}
+
+function patchThreadSection() {
+  if (!dom.threadEl || !dom.threadTitle || !dom.threadRunningBadge || !dom.main) {
+    return;
+  }
+  const detail = appState.activeChatDetail;
+  const chatRunning = Boolean(detail?.running);
+  const titleText = detail?.name || 'Conversation';
+  if (dom.threadTitle.textContent !== titleText) {
+    dom.threadTitle.textContent = titleText;
+  }
+  dom.threadRunningBadge.hidden = !chatRunning;
+
+  const thread = dom.threadEl;
+  const messages = Array.isArray(detail?.messages) ? detail.messages : [];
+  const main = dom.main;
+  const chatChanged = dom.renderedChatId !== appState.activeChatId;
+  const prevCount = chatChanged ? 0 : dom.renderedMessageCount;
+  const clientH = Number(main.clientHeight) || 0;
+  const wasNearBottom =
+    clientH > 0 && main.scrollHeight - main.scrollTop - clientH <= NEAR_BOTTOM_PX;
+
+  if (chatChanged) {
+    thread.innerHTML = '';
+    dom.renderedChatId = appState.activeChatId;
+    dom.renderedMessageCount = 0;
+  }
+
+  if (messages.length === 0) {
+    const emptyText = appState.loading ? 'Loading messages...' : 'No messages yet.';
+    const existingEmpty = thread.querySelector('.m-thread-empty');
+    if (existingEmpty && thread.children.length === 1) {
+      if (existingEmpty.textContent !== emptyText) {
+        existingEmpty.textContent = emptyText;
+      }
+    } else {
+      thread.innerHTML = '';
+      const emptyEl = el('div', 'm-muted m-thread-empty', emptyText);
+      thread.appendChild(emptyEl);
+    }
+    dom.renderedMessageCount = 0;
+    return;
+  }
+
+  const existingEmpty = thread.querySelector('.m-thread-empty');
+  if (existingEmpty) {
+    existingEmpty.remove();
+  }
+
+  const existingById = new Map();
+  for (const child of Array.from(thread.children)) {
+    const key = child.getAttribute('data-msg-id');
+    if (key) {
+      existingById.set(key, child);
+    }
+  }
+
+  const nextIds = new Set();
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    const key = msg.id ? String(msg.id) : `seq-${msg.seq ?? i}`;
+    nextIds.add(key);
+    let bubble = existingById.get(key);
+    if (!bubble) {
+      bubble = el('article', 'm-msg');
+      bubble.setAttribute('data-msg-id', key);
+      thread.appendChild(bubble);
+    }
+    updateMessageBubble(bubble, msg, chatRunning);
+  }
+
+  for (const [key, node] of existingById.entries()) {
+    if (!nextIds.has(key)) {
+      node.remove();
+    }
+  }
+
+  dom.renderedMessageCount = messages.length;
+
+  const shouldScroll =
+    appState.forceScrollBottom || (wasNearBottom && messages.length > prevCount);
+  if (shouldScroll) {
+    main.scrollTop = main.scrollHeight;
+  }
+  appState.forceScrollBottom = false;
+}
+
+function patchComposer() {
+  if (!dom.composer || !dom.composerInput || !dom.composerSendBtn) {
+    return;
+  }
+  const showComposer = appState.tab === 'chats' && Boolean(appState.activeChatId);
+  dom.composer.hidden = !showComposer;
+  dom.composerInput.disabled = appState.sending;
+  dom.composerSendBtn.disabled = appState.sending;
+  const labelSpan = dom.composerSendBtn.querySelector('span');
+  const nextLabel = appState.sending ? 'Sending...' : 'Send';
+  if (labelSpan && labelSpan.textContent !== nextLabel) {
+    labelSpan.textContent = nextLabel;
+  }
+}
+
+function patchNav() {
+  for (const [id, btn] of Object.entries(dom.navBtns)) {
+    const active = appState.tab === id;
+    btn.classList.toggle('is-active', active);
+    if (active) {
+      btn.setAttribute('aria-current', 'page');
+    } else {
+      btn.removeAttribute('aria-current');
+    }
+  }
+}
+
+function patchView() {
+  if (!ensureShellMounted()) {
+    return;
+  }
+  renderHeaderAndBanner();
+
+  if (!appState.config) {
+    if (dom.pairErrEl) {
+      if (appState.pairError) {
+        dom.pairErrEl.hidden = false;
+        dom.pairErrEl.textContent = appState.pairError;
+      } else {
+        dom.pairErrEl.hidden = true;
+        dom.pairErrEl.textContent = '';
+      }
+    }
+    return;
+  }
+
+  const inChats = appState.tab === 'chats';
+  const inThread = inChats && Boolean(appState.activeChatId);
+
+  if (dom.statusSection) {
+    dom.statusSection.hidden = appState.tab !== 'status';
+  }
+  if (dom.accountsSection) {
+    dom.accountsSection.hidden = appState.tab !== 'accounts';
+  }
+  if (dom.chatsListSection) {
+    dom.chatsListSection.hidden = !inChats || inThread;
+  }
+  if (dom.threadSection) {
+    dom.threadSection.hidden = !inThread;
+  }
+
+  if (appState.tab === 'status') {
+    patchStatusSection();
+  } else if (appState.tab === 'accounts') {
+    patchAccountsSection();
+  } else if (inThread) {
+    patchThreadSection();
+  } else {
+    patchChatsListSection();
+  }
+
+  patchComposer();
+  patchNav();
+}
+
 async function connectWithConfig(cfg) {
   if (appState.client) {
     appState.client.destroy();
@@ -122,6 +983,7 @@ async function connectWithConfig(cfg) {
   appState.chats = [];
   appState.activeChatId = null;
   appState.activeChatDetail = null;
+  appState.forceScrollBottom = false;
 
   const client = new MobileRelayClient(cfg, {
     onStatusChange: (nextStatus) => {
@@ -134,7 +996,7 @@ async function connectWithConfig(cfg) {
     }
   });
   appState.client = client;
-  render();
+  patchView();
   await client.connect();
   startPollingIfNeeded();
   await refreshActiveView({ silent: false });
@@ -153,6 +1015,9 @@ function disconnectCompanion() {
   appState.chats = [];
   appState.activeChatId = null;
   appState.activeChatDetail = null;
+  appState.draftText = '';
+  appState.pairError = '';
+  appState.forceScrollBottom = false;
   appState.transportStatus = {
     mode: null,
     connected: false,
@@ -161,7 +1026,7 @@ function disconnectCompanion() {
     cryptoBackend: null,
     error: null
   };
-  render();
+  patchView();
 }
 
 async function refreshActiveView({ silent = false } = {}) {
@@ -170,7 +1035,7 @@ async function refreshActiveView({ silent = false } = {}) {
   }
   if (!silent) {
     appState.loading = true;
-    render();
+    patchView();
   }
   try {
     if (appState.tab === 'status') {
@@ -204,7 +1069,7 @@ async function refreshActiveView({ silent = false } = {}) {
     };
   } finally {
     appState.loading = false;
-    render();
+    patchView();
   }
 }
 
@@ -212,7 +1077,7 @@ async function sendGroupChatMessage() {
   if (!appState.client || !appState.activeChatId || appState.sending) {
     return;
   }
-  const text = appState.draftText.trim();
+  const text = (dom.composerInput ? dom.composerInput.value : appState.draftText).trim();
   if (!text) {
     return;
   }
@@ -225,438 +1090,67 @@ async function sendGroupChatMessage() {
     return;
   }
   appState.sending = true;
-  render();
+  patchComposer();
   try {
     await appState.client.rpc('groupChat.send', {
       chatId: appState.activeChatId,
       text
     });
     appState.draftText = '';
+    if (dom.composerInput) {
+      dom.composerInput.value = '';
+    }
+    appState.forceScrollBottom = true;
     await refreshActiveView({ silent: true });
   } catch (err) {
     appState.transportStatus = {
       ...appState.transportStatus,
       error: err instanceof Error ? err.message : 'Failed to send message.'
     };
-    render();
+    renderHeaderAndBanner();
   } finally {
     appState.sending = false;
-    render();
+    patchComposer();
   }
 }
 
-function el(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) {
-    node.className = className;
+export async function handleHashChange() {
+  const loc = typeof window !== 'undefined' ? window.location : null;
+  if (!loc || !loc.hash || loc.hash.length < 2) {
+    return null;
   }
-  if (text !== undefined) {
-    node.textContent = String(text);
+  const rawHash = loc.hash;
+  const parsed = consumeUrlPairing();
+  if (parsed) {
+    await connectWithConfig(parsed);
+    return parsed;
   }
-  return node;
-}
-
-function renderHeaderAndBanner() {
-  const pill = document.getElementById('mConnPill');
-  const banner = document.getElementById('mErrorBanner');
-  if (pill && appState.config) {
-    pill.innerHTML = '';
-    const dot = el(
-      'span',
-      appState.transportStatus.connected && appState.transportStatus.hostOnline
-        ? 'm-dot m-dot--ok'
-        : appState.transportStatus.connected
-          ? 'm-dot m-dot--warn'
-          : 'm-dot m-dot--err'
-    );
-    const modeLabel = appState.config.mode === 'worker' ? 'Worker' : 'LAN';
-    const stateLabel =
-      appState.transportStatus.connected && appState.transportStatus.hostOnline
-        ? appState.transportStatus.latencyMs
-          ? `${modeLabel} ${appState.transportStatus.latencyMs}ms`
-          : `${modeLabel} Online`
-        : appState.transportStatus.connected
-          ? `${modeLabel} Host Offline`
-          : `${modeLabel} Offline`;
-    pill.appendChild(dot);
-    pill.appendChild(el('span', '', stateLabel));
-  }
-  if (banner) {
-    if (appState.transportStatus.error) {
-      banner.hidden = false;
-      banner.textContent = appState.transportStatus.error;
+  if (/(?:^|[#&])(t|k|relay|room)=/i.test(rawHash)) {
+    const msg = 'Invalid pairing link or missing 32-byte E2EE key.';
+    if (appState.config) {
+      appState.transportStatus = { ...appState.transportStatus, error: msg };
     } else {
-      banner.hidden = true;
-      banner.textContent = '';
+      appState.pairError = msg;
     }
+    patchView();
   }
-}
-
-function renderPairingScreen(root) {
-  const main = el('main', 'm-main');
-  const wrap = el('div', 'm-pair-wrap');
-
-  const card = el('section', 'm-card');
-  const head = el('div', 'm-card-head');
-  const title = el('h1', 'm-card-title');
-  title.innerHTML = `${ICONS.lock} Pair with RJ Musmul`;
-  head.appendChild(title);
-  card.appendChild(head);
-
-  card.appendChild(
-    el(
-      'p',
-      'm-muted',
-      'Scan the QR code from Desktop Settings -> Mobile Companion, or paste a pairing link below. Your AES-256-GCM key stays strictly on this device.'
-    )
-  );
-
-  const textarea = el('textarea', 'm-textarea');
-  textarea.id = 'mPairInput';
-  textarea.placeholder = 'Paste LAN (#t=...&k=...) or Worker (#relay=...&room=...&k=...) link';
-  textarea.setAttribute('autocomplete', 'off');
-  textarea.setAttribute('spellcheck', 'false');
-  card.appendChild(textarea);
-
-  if (appState.pairError) {
-    card.appendChild(el('div', 'm-msg-err', appState.pairError));
-  }
-
-  const actions = el('div', 'm-actions-row');
-  const connectBtn = el('button', 'm-btn m-btn--primary', 'Connect');
-  connectBtn.type = 'button';
-  connectBtn.id = 'mPairConnectBtn';
-  connectBtn.addEventListener('click', () => {
-    const parsed = parsePairingFragment(textarea.value, window.location.origin);
-    if (!parsed) {
-      appState.pairError = 'Invalid pairing link or missing 32-byte E2EE key.';
-      render();
-      return;
-    }
-    saveConnection(parsed);
-    void connectWithConfig(parsed);
-  });
-  actions.appendChild(connectBtn);
-  card.appendChild(actions);
-
-  wrap.appendChild(card);
-  main.appendChild(wrap);
-  root.appendChild(main);
-}
-
-function renderStatusTab(main) {
-  const card = el('section', 'm-card');
-  const head = el('div', 'm-card-head');
-  const title = el('h2', 'm-card-title');
-  title.innerHTML = `${ICONS.activity} Desktop Status`;
-  head.appendChild(title);
-
-  const pingBtn = el('button', 'm-btn m-btn--accent-soft', 'Ping');
-  pingBtn.type = 'button';
-  pingBtn.addEventListener('click', () => void refreshActiveView({ silent: false }));
-  head.appendChild(pingBtn);
-  card.appendChild(head);
-
-  const s = appState.statusData;
-  const route = s?.route || {};
-  const list = el('div', 'm-kv-list');
-  const rows = [
-    ['Version', s?.version ? `v${s.version}` : appState.loading ? 'Loading...' : '-'],
-    ['Accounts', s?.accountCount !== undefined ? String(s.accountCount) : '-'],
-    [
-      'Global Route',
-      route.label
-        ? `${route.label}${route.countryHint ? ` (${route.countryHint})` : ''}`
-        : '-'
-    ],
-    ['Route Phase', route.phase || '-'],
-    ['Exit IP', route.exitIp || '-'],
-    ['Mode', appState.config?.mode === 'worker' ? 'Self-Hosted Worker (WS)' : 'LAN / Tailscale (HTTP)'],
-    [
-      'Cipher Backend',
-      appState.transportStatus.cryptoBackend === 'webcrypto'
-        ? 'WebCrypto AES-256-GCM'
-        : 'Pure-JS AES-256-GCM'
-    ]
-  ];
-  for (const [k, v] of rows) {
-    const row = el('div', 'm-kv-row');
-    row.appendChild(el('span', 'm-kv-key', k));
-    row.appendChild(el('span', 'm-kv-val m-mono', v));
-    list.appendChild(row);
-  }
-  card.appendChild(list);
-  main.appendChild(card);
-}
-
-function renderAccountsTab(main) {
-  const card = el('section', 'm-card');
-  const head = el('div', 'm-card-head');
-  const title = el('h2', 'm-card-title');
-  title.innerHTML = `${ICONS.users} Accounts (${appState.accounts.length})`;
-  head.appendChild(title);
-  card.appendChild(head);
-
-  if (appState.accounts.length === 0) {
-    card.appendChild(
-      el('div', 'm-muted', appState.loading ? 'Loading accounts...' : 'No accounts reported.')
-    );
-    main.appendChild(card);
-    return;
-  }
-
-  const list = el('div', 'm-list');
-  for (const acc of appState.accounts) {
-    const row = el('div', 'm-row');
-    const info = el('div', 'm-row-main');
-    info.appendChild(el('div', 'm-row-title', acc.name || acc.id));
-    info.appendChild(el('div', 'm-row-meta m-mono', `Route: ${acc.routeMode || 'global_vpn'}`));
-    row.appendChild(info);
-
-    const badge = el(
-      'span',
-      acc.sleeping
-        ? 'm-badge'
-        : acc.routeOpen
-          ? 'm-badge m-badge--ok'
-          : 'm-badge m-badge--err',
-      acc.sleeping ? 'Sleeping' : acc.routeOpen ? 'Open' : 'Blocked'
-    );
-    row.appendChild(badge);
-    list.appendChild(row);
-  }
-  card.appendChild(list);
-  main.appendChild(card);
-}
-
-function renderChatsTab(main, root) {
-  if (!appState.activeChatId) {
-    const card = el('section', 'm-card');
-    const head = el('div', 'm-card-head');
-    const title = el('h2', 'm-card-title');
-    title.innerHTML = `${ICONS.message} Group Chats (${appState.chats.length})`;
-    head.appendChild(title);
-    card.appendChild(head);
-
-    if (appState.chats.length === 0) {
-      card.appendChild(
-        el(
-          'div',
-          'm-muted',
-          appState.loading
-            ? 'Loading group chats...'
-            : 'No group chats yet. Create one in desktop RJ Musmul.'
-        )
-      );
-      main.appendChild(card);
-      return;
-    }
-
-    const list = el('div', 'm-list');
-    for (const chat of appState.chats) {
-      const btn = el('button', 'm-row m-row--clickable');
-      btn.type = 'button';
-      const info = el('div', 'm-row-main');
-      info.appendChild(el('div', 'm-row-title', chat.name || chat.id));
-      info.appendChild(
-        el(
-          'div',
-          'm-row-meta',
-          `${chat.mode || 'parallel'} · ${chat.memberCount ?? 0} members · ${chat.messageCount ?? 0} msgs`
-        )
-      );
-      btn.appendChild(info);
-
-      if (chat.running) {
-        btn.appendChild(el('span', 'm-badge m-badge--warn', 'Running'));
-      } else {
-        btn.appendChild(el('span', 'm-badge', formatTime(chat.lastMessageAt)));
-      }
-      btn.addEventListener('click', () => {
-        appState.activeChatId = chat.id;
-        appState.activeChatDetail = null;
-        void refreshActiveView({ silent: false });
-      });
-      list.appendChild(btn);
-    }
-    card.appendChild(list);
-    main.appendChild(card);
-    return;
-  }
-
-  // Active thread view
-  const detail = appState.activeChatDetail;
-  const topCard = el('section', 'm-card');
-  const head = el('div', 'm-card-head');
-  const backBtn = el('button', 'm-btn');
-  backBtn.type = 'button';
-  backBtn.innerHTML = `${ICONS.arrowLeft} Back`;
-  backBtn.addEventListener('click', () => {
-    appState.activeChatId = null;
-    appState.activeChatDetail = null;
-    void refreshActiveView({ silent: false });
-  });
-  head.appendChild(backBtn);
-  head.appendChild(el('span', 'm-card-title', detail?.name || 'Conversation'));
-  if (detail?.running) {
-    head.appendChild(el('span', 'm-badge m-badge--warn', 'Running'));
-  }
-  topCard.appendChild(head);
-  main.appendChild(topCard);
-
-  const thread = el('div', 'm-thread');
-  const messages = Array.isArray(detail?.messages) ? detail.messages : [];
-  if (messages.length === 0) {
-    thread.appendChild(
-      el('div', 'm-muted', appState.loading ? 'Loading messages...' : 'No messages yet.')
-    );
-  } else {
-    for (const m of messages) {
-      const bubble = el('article', m.role === 'user' ? 'm-msg m-msg--user' : 'm-msg');
-      const mHead = el('div', 'm-msg-head');
-      mHead.appendChild(el('span', 'm-msg-sender', m.senderAlias || m.role || 'Assistant'));
-      mHead.appendChild(el('span', 'm-mono', formatTime(m.createdAt)));
-      bubble.appendChild(mHead);
-      if (m.content) {
-        bubble.appendChild(el('div', 'm-msg-body', m.content));
-      }
-      if (m.errorMessage) {
-        bubble.appendChild(el('div', 'm-msg-err', m.errorMessage));
-      }
-      thread.appendChild(bubble);
-    }
-  }
-  main.appendChild(thread);
-
-  // Composer pinned above bottom nav
-  const composer = el('div', 'm-composer');
-  const input = el('textarea', 'm-composer-input');
-  input.rows = 1;
-  input.placeholder = 'Send a prompt to this group chat...';
-  input.value = appState.draftText;
-  input.disabled = appState.sending;
-  input.addEventListener('input', () => {
-    appState.draftText = input.value;
-  });
-  input.addEventListener('keydown', (evt) => {
-    if (evt.key === 'Enter' && !evt.shiftKey) {
-      evt.preventDefault();
-      void sendGroupChatMessage();
-    }
-  });
-  const sendBtn = el('button', 'm-btn m-btn--primary');
-  sendBtn.type = 'button';
-  sendBtn.disabled = appState.sending;
-  sendBtn.innerHTML = `${ICONS.send} ${appState.sending ? 'Sending...' : 'Send'}`;
-  sendBtn.addEventListener('click', () => void sendGroupChatMessage());
-  composer.appendChild(input);
-  composer.appendChild(sendBtn);
-  root._composerEl = composer;
-}
-
-function render() {
-  const root = document.getElementById('app');
-  if (!root) {
-    return;
-  }
-  root.innerHTML = '';
-  root._composerEl = null;
-
-  const header = el('header', 'm-header');
-  const brand = el('div', 'm-brand');
-  const icon = document.createElement('img');
-  icon.src = './icon.png';
-  icon.alt = '';
-  icon.className = 'm-brand-icon';
-  brand.appendChild(icon);
-  brand.appendChild(el('span', 'm-brand-title', 'Musmul'));
-  header.appendChild(brand);
-
-  if (appState.config) {
-    const actions = el('div', 'm-header-actions');
-    const pill = el('span', 'm-conn-pill');
-    pill.id = 'mConnPill';
-    actions.appendChild(pill);
-
-    const refreshBtn = el('button', 'm-btn m-btn--icon');
-    refreshBtn.type = 'button';
-    refreshBtn.title = 'Refresh';
-    refreshBtn.setAttribute('aria-label', 'Refresh');
-    refreshBtn.innerHTML = ICONS.reload;
-    refreshBtn.addEventListener('click', () => void refreshActiveView({ silent: false }));
-    actions.appendChild(refreshBtn);
-
-    const discBtn = el('button', 'm-btn m-btn--icon m-btn--danger');
-    discBtn.type = 'button';
-    discBtn.title = 'Disconnect';
-    discBtn.setAttribute('aria-label', 'Disconnect');
-    discBtn.innerHTML = ICONS.unlink;
-    discBtn.addEventListener('click', disconnectCompanion);
-    actions.appendChild(discBtn);
-    header.appendChild(actions);
-  }
-  root.appendChild(header);
-
-  const banner = el('div', 'm-banner');
-  banner.id = 'mErrorBanner';
-  banner.hidden = true;
-  root.appendChild(banner);
-
-  if (!appState.config) {
-    renderPairingScreen(root);
-    return;
-  }
-
-  const main = el('main', 'm-main');
-  if (appState.tab === 'status') {
-    renderStatusTab(main);
-  } else if (appState.tab === 'accounts') {
-    renderAccountsTab(main);
-  } else {
-    renderChatsTab(main, root);
-  }
-  root.appendChild(main);
-
-  if (root._composerEl) {
-    root.appendChild(root._composerEl);
-  }
-
-  const nav = el('nav', 'm-nav');
-  nav.setAttribute('aria-label', 'Companion Navigation');
-  const tabs = [
-    { id: 'status', label: 'Status', icon: ICONS.activity },
-    { id: 'accounts', label: 'Accounts', icon: ICONS.users },
-    { id: 'chats', label: 'Group Chat', icon: ICONS.message }
-  ];
-  for (const t of tabs) {
-    const btn = el('button', appState.tab === t.id ? 'm-nav-btn is-active' : 'm-nav-btn');
-    btn.type = 'button';
-    btn.innerHTML = `${t.icon}<span>${t.label}</span>`;
-    btn.addEventListener('click', () => {
-      if (appState.tab === t.id && !appState.activeChatId) {
-        return;
-      }
-      appState.tab = t.id;
-      if (t.id !== 'chats') {
-        appState.activeChatId = null;
-      }
-      void refreshActiveView({ silent: false });
-    });
-    nav.appendChild(btn);
-  }
-  root.appendChild(nav);
-
-  renderHeaderAndBanner();
+  return null;
 }
 
 export async function bootMobileApp() {
   registerServiceWorkerIfSecure();
+  if (!hashListenerBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    hashListenerBound = true;
+    window.addEventListener('hashchange', () => {
+      void handleHashChange();
+    });
+  }
   const fromUrl = consumeUrlPairing();
   const cfg = fromUrl || loadSavedConnection();
   if (cfg) {
     await connectWithConfig(cfg);
   } else {
-    render();
+    patchView();
   }
 }
 

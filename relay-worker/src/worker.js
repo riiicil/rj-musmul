@@ -111,7 +111,8 @@ const ALLOWED_PWA_FILES = new Set([
   '/manifest.webmanifest',
   '/sw.js',
   '/icon.png',
-  '/favicon.ico'
+  '/fonts/inter-var.woff2',
+  '/fonts/jetbrains-mono-var.woff2'
 ]);
 
 function hasUnsafePath(rawUrl, pathname) {

@@ -512,15 +512,341 @@ test('Cloudflare Worker RelayRoom enforces SHA-256 host auth, subprotocol echo, 
   }
 });
 
-// ------------------------------------------------------------------ Desktop Settings Mobile Companion UI tests
+// ------------------------------------------------------------------ Phase 4.4 Mobile Companion PWA tests
 
-test('Settings Mobile Companion card renders off-by-default controls, CustomSelect, Pair QR modal with overlay guard, and Revoke', async () => {
+test('P4M-01, P4M-02, P4M-06: Mobile PWA mounts shell/composer once, handles hashchange, renders pending states, a11y, fonts, manifest, and 401 Re-pair', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevTimers = {
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval
+  };
+
+  // Static checks: manifest matches icon.png (256x256), offline fonts, sw precache, index.html noscript, favicon removed
+  const mobileDir = path.resolve('frontend/mobile');
+  const iconBuf = fs.readFileSync(path.join(mobileDir, 'icon.png'));
+  const iconW = iconBuf.readUInt32BE(16);
+  const iconH = iconBuf.readUInt32BE(20);
+  const manifest = JSON.parse(fs.readFileSync(path.join(mobileDir, 'manifest.webmanifest'), 'utf8'));
+  assert.equal(manifest.name, 'Musmul Companion');
+  assert.equal(manifest.short_name, 'Musmul');
+  assert.equal(manifest.icons[0].sizes, `${iconW}x${iconH}`);
+
+  assert.equal(fs.existsSync(path.join(mobileDir, 'favicon.ico')), false);
+  assert.equal(fs.existsSync(path.join(mobileDir, 'fonts', 'inter-var.woff2')), true);
+  assert.equal(fs.existsSync(path.join(mobileDir, 'fonts', 'jetbrains-mono-var.woff2')), true);
+
+  const indexHtml = fs.readFileSync(path.join(mobileDir, 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('<noscript>'));
+  assert.equal(indexHtml.includes('favicon.ico'), false);
+
+  const stylesCss = fs.readFileSync(path.join(mobileDir, 'styles.css'), 'utf8');
+  assert.ok(stylesCss.includes("font-family: 'Inter'"));
+  assert.ok(stylesCss.includes("url('./fonts/inter-var.woff2')"));
+  assert.ok(stylesCss.includes("font-family: 'JetBrains Mono'"));
+  assert.ok(stylesCss.includes("url('./fonts/jetbrains-mono-var.woff2')"));
+  assert.ok(stylesCss.includes('0 0 0 3px rgba(7, 145, 131, 0.22)'));
+  assert.match(stylesCss, /\.m-btn\s*\{[^}]*min-height:\s*44px/);
+  assert.match(stylesCss, /\.m-btn--icon\s*\{[^}]*min-width:\s*44px/);
+  assert.match(stylesCss, /\.m-composer-input\s*\{[^}]*min-height:\s*44px/);
+
+  const swJs = fs.readFileSync(path.join(mobileDir, 'sw.js'), 'utf8');
+  assert.ok(swJs.includes('./fonts/inter-var.woff2'));
+  assert.ok(swJs.includes('./fonts/jetbrains-mono-var.woff2'));
+
+  // Worker allows serving bundled fonts
+  const fontFetches = [];
+  const envFonts = {
+    ASSETS: {
+      fetch: async (req) => {
+        fontFetches.push(new URL(req.url).pathname);
+        return new Response('woff2', { status: 200 });
+      }
+    }
+  };
+  const interRes = await workerDefault.fetch(
+    new Request('https://relay.example.workers.dev/m/fonts/inter-var.woff2'),
+    envFonts
+  );
+  assert.equal(interRes.status, 200);
+  const jbRes = await workerDefault.fetch(
+    new Request('https://relay.example.workers.dev/m/fonts/jetbrains-mono-var.woff2'),
+    envFonts
+  );
+  assert.equal(jbRes.status, 200);
+  assert.deepEqual(fontFetches, ['/fonts/inter-var.woff2', '/fonts/jetbrains-mono-var.woff2']);
+
+  // Live DOM-shim test for P4M-01, P4M-02, and P4M-06
+  const doc = new ShimDocument();
+  doc.body.innerHTML = `<div id="app"></div>`;
+
+  const storageMap = new Map();
+  const fakeStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k)
+  };
+
+  const intervals = [];
+  const winListeners = new Map();
+  const replacedUrls = [];
+  const key = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+  const rawKey = base64UrlToBytes(key);
+  const token = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+  const locationObj = {
+    origin: 'http://192.168.1.44:18422',
+    pathname: '/m/',
+    search: '',
+    hash: '',
+    get href() {
+      return `${this.origin}${this.pathname}${this.search}${this.hash}`;
+    }
+  };
+
+  let fail401 = false;
+  let msgList = [
+    {
+      id: 'm1',
+      seq: 1,
+      role: 'user',
+      senderAlias: 'You',
+      content: 'Review launch plan',
+      status: 'done',
+      errorMessage: null,
+      createdAt: 1735390000000
+    },
+    {
+      id: 'm2',
+      seq: 2,
+      role: 'assistant',
+      senderAlias: 'Arch',
+      content: '',
+      status: 'queued',
+      errorMessage: null,
+      createdAt: 1735390001000
+    },
+    {
+      id: 'm3',
+      seq: 3,
+      role: 'assistant',
+      senderAlias: 'Ops',
+      content: '',
+      status: 'running',
+      errorMessage: null,
+      createdAt: 1735390002000
+    }
+  ];
+
+  const fakeFetch = async (_url, init) => {
+    if (fail401) {
+      return { ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) };
+    }
+    const reqEnv = JSON.parse(init.body);
+    const plainBytes = nodeDecryptAes256Gcm(
+      rawKey,
+      base64UrlToBytes(reqEnv.iv),
+      base64UrlToBytes(reqEnv.ct),
+      RELAY_AAD_BYTES
+    );
+    const req = JSON.parse(new TextDecoder().decode(plainBytes));
+    let result = {};
+    if (req.method === 'ping') {
+      result = { pong: true, ts: Date.now(), version: '0.1.0-dev.0' };
+    } else if (req.method === 'status') {
+      result = {
+        version: '0.1.0-dev.0',
+        accountCount: 2,
+        route: { phase: 'off', label: 'Blocked', exitIp: null, countryHint: null }
+      };
+    } else if (req.method === 'accounts.list') {
+      result = {
+        accounts: [
+          { id: 'a1', name: 'Alpha', routeMode: 'global_vpn', routeOpen: true, sleeping: false },
+          { id: 'a2', name: 'Beta', routeMode: 'account_proxy', routeOpen: false, sleeping: false }
+        ]
+      };
+    } else if (req.method === 'groupChat.list') {
+      result = {
+        chats: [
+          {
+            id: 'gc-1',
+            name: 'Ops Room',
+            mode: 'a2a_relay',
+            memberCount: 2,
+            messageCount: msgList.length,
+            running: true,
+            lastMessageAt: 1735390002000
+          }
+        ]
+      };
+    } else if (req.method === 'groupChat.messages') {
+      result = {
+        chatId: 'gc-1',
+        name: 'Ops Room',
+        mode: 'a2a_relay',
+        running: true,
+        messages: msgList
+      };
+    }
+    const resPlain = new TextEncoder().encode(JSON.stringify({ id: req.id, ok: true, result }));
+    const resIv = new Uint8Array(crypto.randomBytes(12));
+    const resCtTag = nodeEncryptAes256Gcm(rawKey, resIv, resPlain, RELAY_AAD_BYTES);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ v: 1, iv: bytesToBase64Url(resIv), ct: bytesToBase64Url(resCtTag) })
+    };
+  };
+
+  globalThis.document = doc;
+  globalThis.localStorage = fakeStorage;
+  globalThis.fetch = fakeFetch;
+  globalThis.setInterval = (fn) => {
+    intervals.push(fn);
+    return intervals.length;
+  };
+  globalThis.clearInterval = () => {};
+  globalThis.window = {
+    isSecureContext: false,
+    location: locationObj,
+    history: {
+      replaceState: (_s, _t, url) => {
+        replacedUrls.push(url);
+        locationObj.hash = '';
+      }
+    },
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => winListeners.get(type)?.delete(fn)
+  };
+
+  try {
+    const appMod = await import('../../frontend/mobile/app.js');
+
+    // Pure helpers
+    assert.equal(appMod.formatEnumLabel('off', { off: 'Off' }), 'Off');
+    assert.equal(appMod.formatEnumLabel('global_vpn', { global_vpn: 'Global VPN' }), 'Global VPN');
+    assert.equal(appMod.formatEnumLabel('a2a_relay', { a2a_relay: 'A2A Relay' }), 'A2A Relay');
+    assert.equal(appMod.isAuthFailureError('Pairing token revoked or invalid. Re-pair from desktop.'), true);
+    assert.equal(appMod.resolvePendingMessageText({ role: 'assistant', status: 'queued', content: '' }), 'Queued...');
+    assert.equal(appMod.resolvePendingMessageText({ role: 'assistant', status: 'running', content: '' }), 'Thinking...');
+
+    // Initial boot shows pairing screen with single h1, label, width/height, Musmul branding
+    await appMod.bootMobileApp();
+    assert.equal(doc.querySelectorAll('h1').length, 1);
+    assert.ok(doc.body.textContent.includes('Pair with Musmul'));
+    assert.equal(doc.body.textContent.includes('RJ Musmul'), false);
+    assert.ok(doc.querySelector('label[for="mPairInput"]'));
+    const brandImg = doc.querySelector('.m-brand-icon');
+    assert.equal(brandImg.getAttribute('width'), '24');
+    assert.equal(brandImg.getAttribute('height'), '24');
+
+    // P4M-02: same-origin hashchange pairs & scrubs location.hash
+    locationObj.hash = `#t=${token}&k=${key}`;
+    for (const fn of winListeners.get('hashchange') || []) {
+      fn({});
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(locationObj.hash, '');
+    assert.equal(replacedUrls[replacedUrls.length - 1], '/m/');
+
+    // Status tab: human enum ("Off"), no duplicate Ping button, aria-current="page"
+    assert.equal(doc.querySelectorAll('h1').length, 1);
+    assert.equal(doc.querySelector('[data-nav-tab="status"]').getAttribute('aria-current'), 'page');
+    assert.equal(doc.body.textContent.includes('Ping'), false);
+    assert.ok(doc.getElementById('mStatusKvList').textContent.includes('Off'));
+
+    // Accounts tab: human labels ("Global VPN", "Account Proxy")
+    doc.querySelector('[data-nav-tab="accounts"]').click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(doc.getElementById('mAccountsList').textContent.includes('Global VPN'));
+    assert.ok(doc.getElementById('mAccountsList').textContent.includes('Account Proxy'));
+    assert.equal(doc.getElementById('mAccountsList').textContent.includes('global_vpn'), false);
+
+    // Group Chat list -> human label "A2A Relay" -> open thread
+    doc.querySelector('[data-nav-tab="chats"]').click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(doc.getElementById('mChatsList').textContent.includes('A2A Relay'));
+    doc.querySelector('.m-row--clickable').click();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Pending assistant bubbles render Queued... / Thinking...
+    const threadText = doc.getElementById('mThreadMessages').textContent;
+    assert.ok(threadText.includes('Queued...'));
+    assert.ok(threadText.includes('Thinking...'));
+
+    // P4M-01: polling preserves composer DOM identity, focus, draft text, and scrollTop
+    const composerBefore = doc.getElementById('mComposerInput');
+    assert.ok(doc.querySelector('label[for="mComposerInput"]'));
+    composerBefore.focus();
+    composerBefore.value = 'Draft mid-typing';
+    composerBefore.dispatchEvent({ type: 'input' });
+    const mainEl = doc.getElementById('mMain');
+    mainEl.scrollHeight = 900;
+    mainEl.clientHeight = 300;
+    mainEl.scrollTop = 140;
+
+    msgList = [
+      ...msgList.slice(0, 2),
+      { ...msgList[2], content: 'Ops update arrived', status: 'done' },
+      {
+        id: 'm4',
+        seq: 4,
+        role: 'assistant',
+        senderAlias: 'Arch',
+        content: 'Follow-up ready',
+        status: 'done',
+        errorMessage: null,
+        createdAt: 1735390003000
+      }
+    ];
+    // Run the registered polling callback
+    intervals[intervals.length - 1]();
+    await new Promise((r) => setTimeout(r, 35));
+
+    const composerAfter = doc.getElementById('mComposerInput');
+    assert.equal(composerAfter, composerBefore, 'Polling must NOT recreate composer input');
+    assert.equal(doc.activeElement, composerBefore, 'Polling must preserve composer focus');
+    assert.equal(composerAfter.value, 'Draft mid-typing', 'Polling must preserve draft text');
+    assert.equal(mainEl.scrollTop, 140, 'Polling must preserve user scrollTop when scrolled up');
+    assert.ok(doc.getElementById('mThreadMessages').textContent.includes('Follow-up ready'));
+    assert.ok(doc.getElementById('mThreadMessages').textContent.includes('Ops update arrived'));
+
+    // P4M-06: 401 reveals Re-pair CTA in role="alert" banner and clicking returns to pairing screen
+    fail401 = true;
+    intervals[intervals.length - 1]();
+    await new Promise((r) => setTimeout(r, 35));
+    const banner = doc.getElementById('mErrorBanner');
+    assert.equal(banner.getAttribute('role'), 'alert');
+    assert.equal(banner.hidden, false);
+    const repairBtn = doc.getElementById('mRepairBtn');
+    assert.equal(repairBtn.hidden, false);
+    repairBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(doc.getElementById('mPairInput'));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.fetch = prevFetch;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.setInterval = prevTimers.setInterval;
+    globalThis.clearInterval = prevTimers.clearInterval;
+  }
+});
+
+// ------------------------------------------------------------------ Desktop Connect Mobile Relay UI tests
+
+test('Connect Mobile Relay tab renders off-by-default controls, CustomSelect, Pair QR modal with overlay guard, and confirmed Revoke', async () => {
   const prevDoc = globalThis.document;
   const prevWin = globalThis.window;
   const prevBridge = globalThis.rjMusmul;
 
   const doc = new ShimDocument();
-  doc.body.innerHTML = `<div id="appViewRoot"></div><div id="toastContainer"></div>`;
+  doc.body.innerHTML = `<div id="appViewRoot"></div><div id="modalRoot" hidden></div><div id="toastContainer"></div>`;
 
   const calls = {
     overlay: [],
@@ -571,37 +897,65 @@ test('Settings Mobile Companion card renders off-by-default controls, CustomSele
       return Boolean(open);
     },
     setRoute: async (r) => r,
-    settings: {
-      get: async () => ({
-        globalHotkey: 'ctrl+alt+v',
-        autoSleepMinutes: 0,
-        autoConnectRoute: false,
-        studioSoundEnabled: false,
-        defaultIsolation: {
-          timezoneMode: 'auto',
-          customTimezone: 'Asia/Singapore',
-          languageMode: 'auto',
-          customLanguage: 'en-SG',
-          geolocation: 'block',
-          blockWebrtc: true
-        },
-        places: [{ timezone: 'Asia/Singapore', language: 'en-SG' }],
-        sidecars: {
-          wireproxy: { available: true, source: 'bundled' },
-          xray: { available: false, source: 'missing' }
+    connect: {
+      getState: async () => ({
+        enabled: false,
+        port: 47821,
+        access: 'local',
+        tunnelMode: 'off',
+        tunnelHostname: '',
+        listening: false,
+        localUrl: null,
+        lanUrls: [],
+        urls: [],
+        error: null,
+        suggestedPort: null,
+        instanceId: 'inst-1',
+        tunnel: { state: 'off', progress: null, url: null, error: null, since: null, attempt: 0, hasToken: false },
+        keys: [],
+        oauth: { clients: [], pending: [] },
+        waitsInFlight: 0
+      }),
+      recentRequests: async () => []
+    },
+    museCode: {
+      getStatus: async () => ({
+        cliInstalled: false,
+        cliPath: null,
+        settingsPath: '',
+        settingsExists: false,
+        hasBackup: false,
+        backupPath: '',
+        activeProviderId: null,
+        currentBaseUrl: '',
+        currentAuth: '',
+        currentModel: '',
+        usingProxy: false,
+        proxy: {
+          enabled: false,
+          running: false,
+          port: 18421,
+          baseUrl: 'http://127.0.0.1:18421/v1',
+          requireLocalAuth: false,
+          hasLocalToken: false,
+          forceProviderModel: false,
+          activeProviderId: null,
+          activeProviderName: null,
+          activeModel: '',
+          requestsHandled: 0,
+          lastError: null
         }
       }),
-      update: async (p) => p
+      listProviders: async () => [],
+      listPresets: async () => []
     },
-    deck: {
-      getSnapshot: async () => ({
-        accounts: [],
-        profiles: [],
-        routeGlobal: { phase: 'off', label: 'Blocked' }
-      })
+    usage: {
+      getSummary: async () => ({ range: '7d', totals: {} }),
+      getDaily: async () => [],
+      getModels: async () => []
     },
-    network: {
-      listProfiles: async () => []
+    studio: {
+      getSnapshot: async () => ({ jobs: [], profiles: [] })
     },
     mobileRelay: {
       status: async () => ({ ...relayStatus }),
@@ -661,7 +1015,7 @@ test('Settings Mobile Companion card renders off-by-default controls, CustomSele
         pairings = pairings.map((p) =>
           p.id === pairingId ? { ...p, revokedAt: Date.now() } : p
         );
-        return { ok: true, pairingId };
+        return { ok: true, pairingId, roomRotated: false };
       },
       testWorker: async ({ url }) => {
         calls.testWorker.push(url);
@@ -696,61 +1050,68 @@ test('Settings Mobile Companion card renders off-by-default controls, CustomSele
 
   try {
     const { getState, setState } = await import('../../frontend/state.js');
-    const { renderSettingsPage } = await import('../../frontend/pages/settings.js');
+    const { renderConnectPage } = await import('../../frontend/pages/connect.js');
 
     setState({
-      route: 'settings',
-      settingsTab: 'network',
+      route: 'connect',
+      connectTab: 'relay',
       overlayCount: 0,
-      status: { version: '0.1.0-dev.0', platform: 'win32', dbMode: 'WAL', dbSchemaVersion: 8, vault: { level: 'os', backend: 'dpapi', entryCount: 1 } },
-      deckSnapshot: { accounts: [], profiles: [], routeGlobal: { phase: 'off', label: 'Blocked' } }
+      status: { version: '0.1.0-dev.0', platform: 'win32', dbMode: 'WAL', dbSchemaVersion: 9, vault: { level: 'os', backend: 'dpapi', entryCount: 1 } }
     });
 
     const root = doc.getElementById('appViewRoot');
-    const cleanup = renderSettingsPage(root);
-    await new Promise((r) => setTimeout(r, 20));
+    const cleanup = renderConnectPage(root);
+    await new Promise((r) => setTimeout(r, 30));
 
-    // Off by default, Worker URL empty, port 18422, fresh-boot bindHost:'' populates all interfaces & selects top-ranked LAN interface
+    // Tab present & active; off by default, Pair gated disabled when OFF, Worker panel collapsed
+    assert.ok(doc.getElementById('connectTab_relay'));
     const enableChk = doc.getElementById('mobileRelayEnabled');
     assert.equal(enableChk.checked, false);
+    assert.equal(doc.getElementById('mobileRelayPairBtn').disabled, true);
     assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Off');
     assert.equal(doc.getElementById('mobileRelayPortInput').value, '18422');
+    assert.equal(doc.getElementById('mobileRelayWorkerPanel').hidden, true);
     assert.equal(doc.getElementById('mobileRelayWorkerUrlInput').value, '');
     const ifaceSel = doc.getElementById('mobileRelayInterfaceSelect');
     assert.equal(ifaceSel.options.length, 3);
     assert.equal(ifaceSel.value, '192.168.1.50');
     assert.ok(doc.getElementById('mobileRelayPairingsList').textContent.includes('Existing Pixel'));
 
-    // Toggle ON -> configure with top-ranked LAN interface + start
+    // Toggle ON -> configure with top-ranked LAN interface + start -> Pair button enabled
     enableChk.click();
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 30));
     assert.equal(calls.start, 1);
     assert.equal(calls.configure[0].bindHost, '192.168.1.50');
     assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'LAN Listening');
+    assert.equal(doc.getElementById('mobileRelayPairBtn').disabled, false);
 
     // Change interface via CustomSelect -> configure({ bindHost })
     ifaceSel.value = '100.88.1.2';
     ifaceSel.dispatchEvent({ type: 'change' });
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 20));
     assert.ok(calls.configure.some((c) => c.bindHost === '100.88.1.2'));
 
-    // Test Worker URL
+    // Expand Worker panel & Test Worker URL
+    doc.getElementById('mobileRelayWorkerToggleBtn').click();
+    assert.equal(doc.getElementById('mobileRelayWorkerPanel').hidden, false);
     doc.getElementById('mobileRelayWorkerUrlInput').value = 'https://my-relay.workers.dev';
     doc.getElementById('mobileRelayTestWorkerBtn').click();
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(calls.testWorker, ['https://my-relay.workers.dev']);
     assert.ok(doc.getElementById('mobileRelayWorkerHint').textContent.includes('42 ms'));
 
     // Open Pair modal -> overlay guard increments overlayCount & notifies setOverlayOpen -> submit -> renders <img src="data:image/svg+xml;base64,..."> -> close -> overlayCount returns to 0
     const overlayBefore = calls.overlay.length;
     doc.getElementById('mobileRelayPairBtn').click();
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 20));
     assert.equal(getState().overlayCount, 1);
     assert.equal(calls.overlay[overlayBefore], true);
+    assert.equal(doc.getElementById('mobilePairLabelInput').value, '');
+    assert.equal(doc.getElementById('mobileRelayQrImg').getAttribute('src'), null);
 
     doc.getElementById('mobilePairLabelInput').value = 'Work iPhone';
     doc.querySelector('[data-action="submit"]').click();
-    await new Promise((r) => setTimeout(r, 25));
+    await new Promise((r) => setTimeout(r, 30));
 
     assert.equal(calls.pair.length, 1);
     assert.deepEqual(calls.pair[0], { label: 'Work iPhone', mode: 'lan' });
@@ -763,23 +1124,28 @@ test('Settings Mobile Companion card renders off-by-default controls, CustomSele
     assert.ok(doc.getElementById('mobileRelayCopyLinkBtn'));
 
     doc.querySelector('[data-action="cancel"]').click();
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 20));
     assert.equal(getState().overlayCount, 0);
     assert.ok(calls.overlay.length > overlayBefore + 1);
 
-    // Pairings list updated with Work iPhone; click Revoke on pair-1
+    // Pairings list updated with Work iPhone; click Revoke on pair-1 -> confirm modal -> confirm
     assert.ok(doc.getElementById('mobileRelayPairingsList').textContent.includes('Work iPhone'));
     const revokeBtn = doc.querySelector('[data-revoke-pairing="pair-1"]');
     assert.ok(revokeBtn);
     revokeBtn.click();
     await new Promise((r) => setTimeout(r, 20));
+    assert.equal(calls.revoke.length, 0, 'Revoke must require confirmation');
+    const confirmBtn = doc.querySelector('[data-action="confirm"]');
+    assert.ok(confirmBtn, 'Revoke must open confirm modal');
+    confirmBtn.click();
+    await new Promise((r) => setTimeout(r, 25));
     assert.deepEqual(calls.revoke, ['pair-1']);
     assert.equal(doc.querySelector('[data-revoke-pairing="pair-1"]'), null);
     assert.ok(doc.querySelector('[data-pairing-id="pair-1"]').textContent.includes('Revoked'));
 
     // Toggle OFF -> stop
     enableChk.click();
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 25));
     assert.equal(calls.stop, 1);
     assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Off');
 
