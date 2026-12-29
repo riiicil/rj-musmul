@@ -1829,7 +1829,8 @@ function renderHeader(root, st) {
     }
     if (Number(snap.counts?.review || 0) > 0) {
       badges.push({
-        cls: 'badge badge--err tabular-nums',
+        kind: 'review',
+        cls: 'badge badge--err tabular-nums studio-topbar-review-badge',
         text: `Review: ${snap.counts.review}`
       });
     }
@@ -1840,9 +1841,16 @@ function renderHeader(root, st) {
       for (const b of badges) {
         const pill = document.createElement('span');
         pill.className = b.cls;
+        if (b.kind === 'review') {
+          pill.setAttribute('data-studio-warning', 'review');
+        }
         pill.textContent = b.text;
         warnings.appendChild(pill);
       }
+      warnings.classList.toggle(
+        'has-only-review',
+        badges.length > 0 && badges.every((b) => b.kind === 'review')
+      );
       warnings.hidden = badges.length === 0;
     }
   }
@@ -2439,7 +2447,7 @@ function renderComposerPane(pane, st) {
     grid.appendChild(left);
     grid.appendChild(right);
     pane.appendChild(grid);
-    CustomSelect.initAll(left, { onOpenChange: overlayHook });
+    CustomSelect.initAll(left, { onOpenChange: overlayHook, overlay: true });
     syncComposerControls();
     syncAutoAlert(left);
     syncStudioSubmitState(left);
@@ -3977,9 +3985,16 @@ function patchAssetCard(card, asset) {
   if (!acts) return;
   acts.innerHTML = '';
 
+  const primaryActs = document.createElement('div');
+  primaryActs.className = 'studio-asset-actions-primary';
+  const iconActs = document.createElement('div');
+  iconActs.className = 'studio-asset-actions-icons';
+
   const favBtn = document.createElement('button');
   favBtn.type = 'button';
-  favBtn.className = asset.favorite ? 'btn btn--ghost btn--icon is-active' : 'btn btn--ghost btn--icon';
+  favBtn.className = asset.favorite
+    ? 'btn btn--icon studio-asset-icon-btn is-active'
+    : 'btn btn--icon studio-asset-icon-btn';
   favBtn.title = asset.favorite ? 'Unfavorite' : 'Favorite';
   favBtn.setAttribute('aria-label', asset.favorite ? 'Unfavorite' : 'Favorite');
   favBtn.innerHTML = ICONS.star;
@@ -3991,12 +4006,12 @@ function patchAssetCard(card, asset) {
       showToast(formatIpcError(err), 'err');
     }
   });
-  acts.appendChild(favBtn);
+  iconActs.appendChild(favBtn);
 
   if (asset.kind === 'image' || asset.kind === 'video') {
     const refBtn = document.createElement('button');
     refBtn.type = 'button';
-    refBtn.className = 'btn btn--ghost btn--sm';
+    refBtn.className = 'btn btn--sm';
     refBtn.textContent = 'Ref';
     refBtn.title = 'Use as reference';
     refBtn.setAttribute('aria-label', 'Use as reference');
@@ -4016,20 +4031,20 @@ function patchAssetCard(card, asset) {
         showToast(formatIpcError(err), 'err');
       }
     });
-    acts.appendChild(refBtn);
+    primaryActs.appendChild(refBtn);
   }
   if (asset.kind === 'video') {
     const extBtn = document.createElement('button');
     extBtn.type = 'button';
-    extBtn.className = 'btn btn--ghost btn--sm';
+    extBtn.className = 'btn btn--sm';
     extBtn.textContent = 'Extend';
     extBtn.addEventListener('click', () => void openExtendVideoModal(asset));
-    acts.appendChild(extBtn);
+    primaryActs.appendChild(extBtn);
   }
   if (asset.kind === 'file' && TEXT_PREVIEW_EXT.test(asset.filename || asset.path || '')) {
     const prevBtn = document.createElement('button');
     prevBtn.type = 'button';
-    prevBtn.className = 'btn btn--ghost btn--sm';
+    prevBtn.className = 'btn btn--sm';
     prevBtn.textContent = 'Preview';
     prevBtn.addEventListener('click', async () => {
       try {
@@ -4044,12 +4059,12 @@ function patchAssetCard(card, asset) {
         showToast(formatIpcError(err), 'err');
       }
     });
-    acts.appendChild(prevBtn);
+    primaryActs.appendChild(prevBtn);
   }
 
   const openBtn = document.createElement('button');
   openBtn.type = 'button';
-  openBtn.className = 'btn btn--ghost btn--icon';
+  openBtn.className = 'btn btn--icon studio-asset-icon-btn';
   openBtn.title = 'Open File';
   openBtn.setAttribute('aria-label', 'Open File');
   openBtn.innerHTML = ICONS.externalLink;
@@ -4058,7 +4073,7 @@ function patchAssetCard(card, asset) {
   });
   const revBtn = document.createElement('button');
   revBtn.type = 'button';
-  revBtn.className = 'btn btn--ghost btn--icon';
+  revBtn.className = 'btn btn--icon studio-asset-icon-btn';
   revBtn.title = 'Reveal in Folder';
   revBtn.setAttribute('aria-label', 'Reveal in Folder');
   revBtn.innerHTML = ICONS.folderOpen;
@@ -4073,7 +4088,7 @@ function patchAssetCard(card, asset) {
   });
   const trashBtn = document.createElement('button');
   trashBtn.type = 'button';
-  trashBtn.className = 'btn btn--ghost btn--icon';
+  trashBtn.className = 'btn btn--icon studio-asset-icon-btn';
   trashBtn.title = 'Move to Trash';
   trashBtn.setAttribute('aria-label', 'Move to Trash');
   trashBtn.innerHTML = ICONS.trash;
@@ -4092,9 +4107,13 @@ function patchAssetCard(card, asset) {
     });
   });
 
-  acts.appendChild(openBtn);
-  acts.appendChild(revBtn);
-  acts.appendChild(trashBtn);
+  iconActs.appendChild(openBtn);
+  iconActs.appendChild(revBtn);
+  iconActs.appendChild(trashBtn);
+  if (primaryActs.childNodes.length > 0) {
+    acts.appendChild(primaryActs);
+  }
+  acts.appendChild(iconActs);
 }
 
 function renderLibraryGrid(grid, st) {

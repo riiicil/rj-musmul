@@ -2,7 +2,7 @@
 
 *Last Updated: 2026-12-29*  
 *Active Branch: `task/packaging-hardening-release`*  
-*Current Milestone: Phase 5 — Packaging, Hardening & `0.1.0` Release (`Sub-Phase 5.1` `d208803` `[COMPLETE]`, `Sub-Phase 5.2` `[COMPLETE]`, branched from `dev` at Phase 4 merge `137a143`; `5.3`–`5.4` `[PLANNED]` before `[OWNER CHECKPOINT 5]`)*
+*Current Milestone: Phase 5 — Packaging, Hardening & `0.1.0` Release (`Sub-Phase 5.1` `d208803` `[COMPLETE]`, `Sub-Phase 5.2` `628f2fb` `[COMPLETE]`, `Sub-Phase 5.3` `[COMPLETE]`, branched from `dev` at Phase 4 merge `137a143`; `5.4` `[PLANNED]` before `[OWNER CHECKPOINT 5]`)*
 
 ---
 
@@ -13,7 +13,7 @@
 - **Phase 2 — UI Polish & Race Hardening (`2.0a`–`2.0d`, `2.1`), HUD/Sync/Launchers (`2.2`), Direct Muse Gateway, AI Workforce & Studio (`2.3`–`2.8`), Post-`2.8` Workbench Sync, Checkpoint 2 Remediation & Studio UX Polish (`4a04a38`)**: `[COMPLETE]` (merged to `dev` at `2e4c50c`)
 - **Phase 3 — Agent API, Muse Code Proxy & Analytics**: `[COMPLETE]` (`Sub-Phase 3.1` `17b4e68` `[COMPLETE]`; `Sub-Phase 3.2` `416533f` `[COMPLETE]`; `Sub-Phase 3.3` `ac40b29` `[COMPLETE]`; `Sub-Phase 3.4` `f5a0bc6` `[COMPLETE]`; `Sub-Phase 3.5` `944562d` `[COMPLETE]`; `Sub-Phase 3.6` `e8a900c` `[COMPLETE]`; `Sub-Phase 3.7` `8034c57` `[COMPLETE]`; merged to `dev` at `0e9f401`)
 - **Phase 4 — Gateway-Backed Group Chat & Mobile Relay**: `[COMPLETE]` (`Sub-Phase 4.1` `684af44` `[COMPLETE]`; `Sub-Phase 4.2` `7ad3569` `[COMPLETE]`; `Sub-Phase 4.3` `f6b53fa` `[COMPLETE]`; `Sub-Phase 4.4` `d83e093` `[COMPLETE]`; `Sub-Phase 4.5` `314248a` `[COMPLETE]`; `Sub-Phase 4.6` `5329c99` `[COMPLETE]`; E2E Audit Remediation & Upstream Sync Batches 1-4 `87c286d` `[COMPLETE]`; Supabase Room (formerly 4.3) `[DEFERRED -> 0.2.x+]`; merged to `dev` at `137a143`)
-- **Phase 5 — Packaging, Hardening & `0.1.0` Release**: `[IN_PROGRESS]` (`Sub-Phase 5.1` `d208803` `[COMPLETE]`; `Sub-Phase 5.2` `[COMPLETE]` on `task/packaging-hardening-release`; `5.3`–`5.4` `[PLANNED]` before `[OWNER CHECKPOINT 5]`)
+- **Phase 5 — Packaging, Hardening & `0.1.0` Release**: `[IN_PROGRESS]` (`Sub-Phase 5.1` `d208803` `[COMPLETE]`; `Sub-Phase 5.2` `628f2fb` `[COMPLETE]`; `Sub-Phase 5.3` `[COMPLETE]` on `task/packaging-hardening-release`; `5.4` `[PLANNED]` before `[OWNER CHECKPOINT 5]`)
 
 ---
 
@@ -24,7 +24,7 @@
 | `main` | Not created yet | Reserved for stable releases only (`v0.1.0`+) |
 | `dev` | Integration | Receives `--no-ff` merges of completed phase branches (`Phase 0` at `2239304`, `Phase 1` at `a3ccb72`, `2.0a`–`2.0d` at `954f488`, `Phase 2` at `2e4c50c`, `Phase 3` at `0e9f401`, `Phase 4` at `137a143`) |
 | `task/group-chat-mobile-relay` | Merged | Phase 4 feature branch (`4.1` `684af44` .. `4.6` `5329c99`, Batches 1-4 `87c286d`, merged to `dev` at `137a143`) |
-| `task/packaging-hardening-release` | Active | Phase 5 release hardening, packaging, licensing, a11y, post-5.1 remediation & `0.1.0` release prep (`Sub-Phase 5.1` `d208803` `[COMPLETE]`; `Sub-Phase 5.2` `[COMPLETE]`; `5.3`–`5.4` `[PLANNED]`) |
+| `task/packaging-hardening-release` | Active | Phase 5 release hardening, packaging, licensing, a11y, post-5.1 remediation & `0.1.0` release prep (`Sub-Phase 5.1` `d208803` `[COMPLETE]`; `Sub-Phase 5.2` `628f2fb` `[COMPLETE]`; `Sub-Phase 5.3` `[COMPLETE]`; `5.4` `[PLANNED]`) |
 
 ---
 
@@ -70,7 +70,9 @@
 
 ## 6. Testing & Build Verification Status
 
-- **`scripts/check.ps1` (Sub-Phase `5.2`, exit `0`, `19s`)**: `[CHECK_OK]` — `[EMOJI_OK]` (`183` files, `0` native emoji), `[VERSION_OK]` `0.1.0`, Electron `tsc -p tsconfig.json` + `esbuild` (`gatewayPage.iife.js`, `65,875` B), **`347/347` core tests** (incl. `daily_logger.test.mjs`, `tray_and_session.test.mjs`, expanded `paths.test.mjs` & `group_chat.test.mjs`), **`69/69` frontend tests**, `0` em-dashes in `frontend/`, `preload-muse.ts` untouched, and `[FUSES_OK]` on `dist/win-unpacked/RJ Musmul.exe`.
+- **`scripts/check.ps1` (Sub-Phase `5.3`, exit `0`, `30s`)**: `[CHECK_OK]` — `[EMOJI_OK]` (`183` files, `0` native emoji), `[VERSION_OK]` `0.1.0`, Electron `tsc -p tsconfig.json` + `esbuild` (`gatewayPage.iife.js`, `65,875` B), **`347/347` core tests**, **`71/71` frontend tests**, `0` em-dashes in `frontend/`, `preload-muse.ts` untouched, and `[FUSES_OK]` on `dist/win-unpacked/RJ Musmul.exe`.
+- **Live Headless Electron CDP Verification (Sub-Phase `5.3`, `1280x800` & `960x720`, isolated temp `RJ_MUSMUL_DATA_DIR`, cleaned up)**: `[PASS]` — `0` horizontal overflow across all 6 routes (`deck`, `workforce`, `studio`, `connect`, `groupchat`, `settings`); `#studioAccountSelect` opens unclipped (`is-viewport-overlay`, `trigger=298.28px`, `dd=298.27px`, `rightOverflow=-0.01px` at `1280x800`, `inViewport: true` at `960x720`); `#connectApiAccessSelect` matches trigger width exactly (`240px` / `196px`, `rightOverflow=0px`); `#deckSearchInput` & `#wfSearchInput` compute `outlineStyle: "none"` on focus; `#connectApiPortInput` computes `"JetBrains Mono"`; `.rj-stepper-btn` subtle fill/dividers/`:disabled` `opacity: 0.42`; `#isoCustomLang` disabled `opacity: 0.78`; `SSH Tunnel` modal `scrollHeight=483 === clientHeight=483` (`0` vertical scroll) at `960x720`; `consoleErrors=0`, `pageErrors=0`, `exitCode=0`, `orphanSidecars=0`.
+- **`scripts/check.ps1` (Sub-Phase `5.2` `628f2fb`, exit `0`, `19s`)**: `[CHECK_OK]` — `[EMOJI_OK]` (`183` files, `0` native emoji), `[VERSION_OK]` `0.1.0`, Electron `tsc -p tsconfig.json` + `esbuild` (`gatewayPage.iife.js`, `65,875` B), **`347/347` core tests** (incl. `daily_logger.test.mjs`, `tray_and_session.test.mjs`, expanded `paths.test.mjs` & `group_chat.test.mjs`), **`69/69` frontend tests**, `0` em-dashes in `frontend/`, `preload-muse.ts` untouched, and `[FUSES_OK]` on `dist/win-unpacked/RJ Musmul.exe`.
 - **`scripts/build.ps1` (Sub-Phase `5.1` `d208803`, exit `0`, `3m7s`)**: `[BUILD_OK]` — Verified `wireproxy.exe` SHA-256 (`b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f`); `[CHECK_OK]` (`[EMOJI_OK]` `180` files / `0` native emoji, `[VERSION_OK]` `0.1.0`, Electron `tsc` + `esbuild` `65875` B, `339/339` core tests incl. `8/8` `packaging.test.mjs`, `69/69` frontend tests, `0` em-dashes in `frontend/`, `preload-muse.ts` untouched); `electron-builder` `26.18.0` built `dist/rj-musmul-installer.exe` (`126,767,241` B, SHA-256 `d21dc2495322934213ff33c70b0c374d90bff8608f2f2629dfc96b5a49573640`), `dist/RJ Musmul-Portable-0.1.0-x64.exe` (`115,454,042` B, SHA-256 `e9b2eb1c674945e69624525b90bcbd4b67e230997eee5d471086660ad68b6c67`), `dist/SHA256SUMS.txt` (`189` B), and `dist/win-unpacked/RJ Musmul.exe` (`250,973,184` B) bundling `resources/tools/wireproxy.exe` (`10,666,496` B), `resources/THIRD_PARTY_LICENSES.md` (`42,127` B), `resources/LICENSE` (`1,064` B), and refreshed `resources/icons/{app.ico,app.png}`.
 - **`scripts/verify_electron_fuses.mjs` (`U-04` packaged build)**: `[FUSES_OK]` — `exe=dist/win-unpacked/RJ Musmul.exe version=1 RunAsNode=false EnableCookieEncryption=true EnableNodeOptionsEnvironmentVariable=false EnableNodeCliInspectArguments=false EnableEmbeddedAsarIntegrityValidation=true OnlyLoadAppFromAsar=true GrantFileProtocolExtraPrivileges=false`.
 - **`scripts/cdp_smoke.mjs --exe "dist/win-unpacked/RJ Musmul.exe"` (`U-04` `[VERIFIED LIVE]`, exit `0`, `28s`)**: `[CDP_SMOKE_OK]` — Session 1 `v=0.1.0 db=WAL(v9) vault=os/dpapi entries=3` (dummy WG private key confirmed absent from encrypted `vault.json`), Sessions 2 & 3 persisted profile `9319e47f-177a-4295-a310-a3759003a798` + `vault=os entries=3`, `0` console/page errors, `0` orphans.
@@ -111,4 +113,4 @@
 
 ## 7. Immediate Next Step
 
-- **Sub-Phase `5.3` -> `5.4` -> `[OWNER CHECKPOINT 5]` -> `dev` -> `main` (`v0.1.0`):** Execute post-`5.1` UI/CSS/modal fixes (`5.3`: `A1`–`A5`, `B1`–`B4`, `A8`–`A10` with live CDP checks) and UX/About/Auto-Connect/final `0.1.0` rebuild (`5.4`: `2.3`, `2.4` UI, `2.5` `About` tab, `A6`/`A7`/`A11`–`A13`, `B5`–`B13`, `C3`–`C7`, `scripts/build.ps1`, packaged `cdp_smoke.mjs`) on `task/packaging-hardening-release` before `[OWNER CHECKPOINT 5]`.
+- **Sub-Phase `5.4` -> `[OWNER CHECKPOINT 5]` -> `dev` -> `main` (`v0.1.0`):** Execute post-`5.1` UX/About/Auto-Connect/final `0.1.0` rebuild (`5.4`: `2.3`, `2.4` UI, `2.5` `About` tab, `A6`/`A7`/`A11`–`A13`, `B5`–`B13`, `C3`–`C7`, `scripts/build.ps1`, packaged `cdp_smoke.mjs`) on `task/packaging-hardening-release` before `[OWNER CHECKPOINT 5]`.

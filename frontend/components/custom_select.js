@@ -6,7 +6,7 @@
  */
 import { ICONS } from './icons.js';
 
-const AUTO_OVERLAY_SELECTOR = '.rc-modal, .rc-modal-body, .studio-pagination-dock, .rc-ac-pagination, .rc-settings-scroll';
+const AUTO_OVERLAY_SELECTOR = '.rc-modal, .rc-modal-body, .studio-composer-card, .studio-pagination-dock, .rc-ac-pagination, .rc-settings-scroll';
 const VIEWPORT_MARGIN = 8;
 const MAX_DROPDOWN_HEIGHT = 220;
 const MIN_DROPDOWN_HEIGHT = 96;
@@ -161,6 +161,7 @@ function clearDropdownInlineStyles(instance) {
       dropdown.style.bottom = '';
       dropdown.style.left = '';
       dropdown.style.right = '';
+      dropdown.style.width = '';
       dropdown.style.minWidth = '';
       dropdown.style.maxWidth = '';
       dropdown.style.maxHeight = '';
@@ -707,39 +708,58 @@ export class CustomSelect {
         const ddWidth = ddRect && Number(ddRect.width) > 0
           ? Number(ddRect.width)
           : Number(dropdown.offsetWidth) || 0;
-        const shouldAlignRight =
-          instance.align === 'right' ||
-          (instance.align !== 'left' &&
-            ddWidth > 0 &&
-            Number(rect.left) + ddWidth > viewportWidth - VIEWPORT_MARGIN &&
-            Number(rect.right) >= ddWidth + VIEWPORT_MARGIN);
+        const triggerWidth = Number(rect.width) || 0;
+        const triggerRight = Number.isFinite(Number(rect.right)) && Number(rect.right) > Number(rect.left)
+          ? Number(rect.right)
+          : Number(rect.left) + triggerWidth;
+        const isCompactTrigger = triggerWidth > 0 && triggerWidth < 120;
+        const maxViewportWidth = Math.max(80, viewportWidth - VIEWPORT_MARGIN * 2);
+
+        let shouldAlignRight = instance.align === 'right';
+        if (isOverlay && isCompactTrigger) {
+          const compactMaxW = Math.min(maxViewportWidth, Math.max(triggerWidth, 320));
+          const compactDesiredW = Math.min(compactMaxW, Math.max(triggerWidth, ddWidth));
+          shouldAlignRight =
+            shouldAlignRight ||
+            (instance.align !== 'left' &&
+              compactDesiredW > 0 &&
+              Number(rect.left) + compactDesiredW > viewportWidth - VIEWPORT_MARGIN &&
+              triggerRight >= compactDesiredW + VIEWPORT_MARGIN);
+        }
 
         dropdown.classList.toggle('align-right', shouldAlignRight);
 
         if (isOverlay) {
-          const triggerWidth = Number(rect.width) || 0;
-          const maxW = Math.max(
-            120,
-            Math.min(viewportWidth - VIEWPORT_MARGIN * 2, Math.max(triggerWidth, 340))
-          );
-          const desiredWidth = Math.min(
-            maxW,
-            Math.max(triggerWidth, Math.min(ddWidth, 320))
-          );
+          const maxW = isCompactTrigger
+            ? Math.min(maxViewportWidth, Math.max(triggerWidth, 320))
+            : (triggerWidth > 0
+              ? Math.min(maxViewportWidth, triggerWidth)
+              : Math.min(maxViewportWidth, 320));
+          const desiredWidth = isCompactTrigger
+            ? Math.min(maxW, Math.ceil(Math.max(triggerWidth, ddWidth)))
+            : (triggerWidth > 0 ? maxW : Math.min(maxW, ddWidth));
           const rawLeft = shouldAlignRight
-            ? Number(rect.right) - desiredWidth
+            ? triggerRight - desiredWidth
             : Number(rect.left);
           const clampedLeft = Math.max(
             VIEWPORT_MARGIN,
             Math.min(rawLeft, Math.max(VIEWPORT_MARGIN, viewportWidth - desiredWidth - VIEWPORT_MARGIN))
           );
 
-          dropdown.style.left = `${Math.round(clampedLeft)}px`;
+          dropdown.style.left = isCompactTrigger
+            ? `${Math.round(clampedLeft)}px`
+            : `${Math.round(clampedLeft * 100) / 100}px`;
           dropdown.style.right = 'auto';
-          if (desiredWidth > 0) {
-            dropdown.style.minWidth = `${Math.round(desiredWidth)}px`;
+          if (isCompactTrigger) {
+            dropdown.style.width = `${Math.round(desiredWidth)}px`;
+            dropdown.style.minWidth = `${Math.round(triggerWidth)}px`;
+            dropdown.style.maxWidth = `${Math.round(maxW)}px`;
+          } else if (desiredWidth > 0) {
+            const exactW = `${Math.round(desiredWidth * 100) / 100}px`;
+            dropdown.style.width = exactW;
+            dropdown.style.minWidth = exactW;
+            dropdown.style.maxWidth = exactW;
           }
-          dropdown.style.maxWidth = `${Math.round(maxW)}px`;
 
           if (shouldDropup) {
             const clampedBottom = Math.max(

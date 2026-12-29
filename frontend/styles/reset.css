@@ -133,16 +133,18 @@
     background: var(--border-strong);
   }
 
+  svg {
+    display: block;
+    flex-shrink: 0;
+  }
+}
+
+@layer utilities {
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
 
   .mono {
     font-family: var(--font-mono);
-  }
-
-  svg {
-    display: block;
-    flex-shrink: 0;
   }
 }

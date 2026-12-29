@@ -2606,3 +2606,100 @@ test('Phase 5.1 Tier A/B Studio & Workforce: sr-only h1, btn--accent-soft batch 
     globalThis.rjMusmul.studio.queryJobs = origQueryJobs;
   }
 });
+
+test('Sub-Phase 5.3 A2/B2/B3/B4: Studio overlay select, framed Library video actions, Review badge class, and responsive Workforce task rows', async () => {
+  const { doc } = setupDom();
+  const { setState, getState } = await import('../../frontend/state.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { renderStudioPage, patchStudioLive } = await import('../../frontend/pages/studio.js');
+  const { renderWorkforcePage, patchWorkforceLive } = await import('../../frontend/pages/workforce.js');
+  const stage = doc.getElementById('pageStage');
+
+  // Studio: A2 overlay select, B4 Review warning pill classes, B2 framed Library video actions
+  setState({
+    studioTab: 'composer',
+    studioSnapshot: {
+      diskState: 'ok',
+      compat: 'ok',
+      counts: { unfinished: 1, running: 0, review: 1, failed: 0, completed: 1, assets: 1 },
+      jobs: [],
+      batches: [],
+      chains: []
+    },
+    studioAssets: {
+      items: [
+        {
+          id: 'vid_1',
+          kind: 'video',
+          filename: 'clip.mp4',
+          prompt: 'ocean waves',
+          width: 1280,
+          height: 720,
+          durationMs: 5000,
+          bytes: 204800,
+          favorite: true,
+          missing: false
+        }
+      ],
+      total: 1
+    }
+  });
+  const cleanupStudio = renderStudioPage(stage);
+  await flush();
+
+  const accSel = doc.getElementById('studioAccountSelect');
+  assert.ok(accSel, 'Expected #studioAccountSelect');
+  const accInst = CustomSelect.instances.get(accSel);
+  assert.ok(accInst && accInst.overlay === true, 'Expected #studioAccountSelect to enable overlay: true');
+
+  const warnings = stage.querySelector('.studio-topbar-warnings');
+  assert.ok(warnings, 'Expected .studio-topbar-warnings');
+  assert.equal(warnings.classList.contains('has-only-review'), true);
+  assert.ok(warnings.querySelector('.studio-topbar-review-badge[data-studio-warning="review"]'));
+
+  setState({ studioTab: 'library' });
+  patchStudioLive(getState());
+  await flush();
+
+  const acts = stage.querySelector('.studio-asset-actions');
+  assert.ok(acts, 'Expected .studio-asset-actions');
+  const primaryGroup = acts.querySelector('.studio-asset-actions-primary');
+  const iconGroup = acts.querySelector('.studio-asset-actions-icons');
+  assert.ok(primaryGroup && iconGroup, 'Expected primary and icon action groups');
+  const primaryBtns = primaryGroup.querySelectorAll('button');
+  assert.equal(primaryBtns.length, 2, 'Expected Ref and Extend buttons on video card');
+  assert.equal(primaryBtns[0].textContent, 'Ref');
+  assert.equal(primaryBtns[0].classList.contains('btn--ghost'), false);
+  assert.equal(primaryBtns[0].classList.contains('btn--sm'), true);
+  assert.equal(primaryBtns[1].textContent, 'Extend');
+  assert.equal(primaryBtns[1].classList.contains('btn--ghost'), false);
+  assert.equal(primaryBtns[1].classList.contains('btn--sm'), true);
+  const iconBtns = iconGroup.querySelectorAll('button.studio-asset-icon-btn');
+  assert.equal(iconBtns.length, 4, 'Expected star, open, reveal, and trash icon buttons');
+  assert.equal(iconBtns[0].classList.contains('is-active'), true);
+  cleanupStudio?.();
+
+  // Workforce: B3 structured 2-line task row DOM + CSS invariants
+  stage.innerHTML = '';
+  const cleanupWf = renderWorkforcePage(stage);
+  await flush();
+  patchWorkforceLive(getState());
+  await flush();
+  const taskRow = stage.querySelector('.wf-task-row');
+  assert.ok(taskRow, 'Expected at least one .wf-task-row');
+  assert.ok(taskRow.querySelector('.wf-task-row-main .wf-task-code'));
+  assert.ok(taskRow.querySelector('.wf-task-row-main .wf-task-title'));
+  assert.ok(taskRow.querySelector('.wf-task-row-meta .badge'));
+  assert.ok(taskRow.querySelector('.wf-task-row-meta .wf-task-time'));
+  cleanupWf?.();
+
+  const customSelectSrc = fs.readFileSync(path.resolve('frontend/components/custom_select.js'), 'utf8');
+  assert.ok(customSelectSrc.includes('.studio-composer-card'));
+
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  assert.ok(/\.studio-library-grid\s*\{[\s\S]*?minmax\(240px,\s*1fr\)/.test(pagesCss));
+  assert.ok(/\.wf-task-code\s*\{[\s\S]*?white-space:\s*nowrap;[\s\S]*?flex-shrink:\s*0;/.test(pagesCss));
+  assert.ok(pagesCss.includes('@media (max-width: 1040px)'));
+  assert.ok(pagesCss.includes('.studio-topbar-review-badge'));
+  assert.ok(pagesCss.includes('.studio-topbar-warnings.has-only-review'));
+});

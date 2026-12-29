@@ -1334,6 +1334,41 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
   });
 }
 
+function formatAutoApproveLogTime(ts) {
+  const raw = Number(ts);
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return '';
+  }
+  const ms = raw < 1e12 ? raw * 1000 : raw;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) {
+    return '';
+  }
+  const pad = (n) => String(n).padStart(2, '0');
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  if (sameDay) {
+    return time;
+  }
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
+}
+
+function formatAutoApproveTokenLabel(raw) {
+  const s = String(raw || '').trim();
+  if (!s) {
+    return '';
+  }
+  return s
+    .split('-')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
 function openDecisionInboxModal(snapshotInput) {
   const outerSnap = getState().deckSnapshot || snapshotInput || {};
   const activeId = outerSnap.activeAccountId || null;
@@ -1592,7 +1627,17 @@ function openDecisionInboxModal(snapshotInput) {
           }
         }
 
-        const logsKey = JSON.stringify(logs.length);
+        const logsKey = JSON.stringify(
+          logs.map((e) => [
+            e?.ts ?? 0,
+            e?.accountId ?? '',
+            e?.site ?? '',
+            e?.category ?? '',
+            e?.chat ?? '',
+            e?.summary ?? '',
+            e?.matchedBy ?? ''
+          ])
+        );
         if (logsRegion._lastKey !== logsKey) {
           logsRegion._lastKey = logsKey;
           logsRegion.innerHTML = '';
@@ -1634,6 +1679,76 @@ function openDecisionInboxModal(snapshotInput) {
             noLog.className = 'field-hint';
             noLog.textContent = 'No auto-approved clicks recorded.';
             logsRegion.appendChild(noLog);
+          } else {
+            const accountNames = new Map(
+              (snap.accounts || []).map((a) => [a.id, a.name || a.id])
+            );
+            const listEl = document.createElement('div');
+            listEl.className = 'inbox-log-list';
+            for (const entry of logs.slice().reverse()) {
+              const row = document.createElement('div');
+              row.className = 'inbox-log-row';
+
+              const top = document.createElement('div');
+              top.className = 'inbox-log-top';
+
+              const accName = entry?.accountId
+                ? accountNames.get(entry.accountId) || entry.accountId
+                : '';
+              const target = document.createElement('span');
+              target.className = 'inbox-log-target';
+              target.textContent =
+                entry?.site || entry?.chat || accName || 'Auto-approved action';
+              top.appendChild(target);
+
+              const badges = document.createElement('div');
+              badges.className = 'inbox-log-badges';
+              if (entry?.matchedBy) {
+                const ruleBadge = document.createElement('span');
+                ruleBadge.className = 'badge badge--accent';
+                ruleBadge.textContent = formatAutoApproveTokenLabel(entry.matchedBy);
+                badges.appendChild(ruleBadge);
+              }
+              if (entry?.category) {
+                const catBadge = document.createElement('span');
+                catBadge.className = 'badge';
+                catBadge.textContent = formatAutoApproveTokenLabel(entry.category);
+                badges.appendChild(catBadge);
+              }
+              const timeStr = formatAutoApproveLogTime(entry?.ts);
+              if (timeStr) {
+                const timeEl = document.createElement('span');
+                timeEl.className = 'inbox-log-time tabular-nums';
+                timeEl.textContent = timeStr;
+                badges.appendChild(timeEl);
+              }
+              top.appendChild(badges);
+              row.appendChild(top);
+
+              if (entry?.summary) {
+                const sumEl = document.createElement('div');
+                sumEl.className = 'inbox-log-summary';
+                sumEl.textContent = entry.summary;
+                row.appendChild(sumEl);
+              }
+
+              const metaParts = [];
+              if (accName && accName !== target.textContent) {
+                metaParts.push(accName);
+              }
+              if (entry?.chat && entry.chat !== target.textContent) {
+                metaParts.push(entry.chat);
+              }
+              if (metaParts.length > 0) {
+                const metaEl = document.createElement('div');
+                metaEl.className = 'inbox-log-meta';
+                metaEl.textContent = metaParts.join(' · ');
+                row.appendChild(metaEl);
+              }
+
+              listEl.appendChild(row);
+            }
+            logsRegion.appendChild(listEl);
           }
         }
       };
@@ -1674,6 +1789,27 @@ function openDecisionInboxModal(snapshotInput) {
         }
       : undefined
   });
+
+  if (typeof document !== 'undefined') {
+    const active = document.activeElement;
+    if (active && active.id === 'inboxClearLogsBtn') {
+      const modalPanel = active.closest?.('.rc-modal');
+      const safeTarget =
+        modalPanel?.querySelector?.('[data-action="cancel"]') ||
+        modalPanel?.querySelector?.('.rc-modal-close') ||
+        modalPanel;
+      if (safeTarget) {
+        if (safeTarget === modalPanel && !safeTarget.hasAttribute?.('tabindex')) {
+          safeTarget.setAttribute?.('tabindex', '-1');
+        }
+        try {
+          safeTarget.focus?.({ preventScroll: true });
+        } catch {
+          safeTarget.focus?.();
+        }
+      }
+    }
+  }
 }
 
 function patchAccountRowElement(row, account, globalPhase, folders, profiles) {

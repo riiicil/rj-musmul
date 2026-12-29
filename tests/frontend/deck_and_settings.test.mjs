@@ -1178,7 +1178,7 @@ test('2.1 UI polish: calibrated CTA tokens, read-only drawer card, split empty s
   assert.ok(compCss.includes('.rc-modal-footer--split'));
   assert.ok(pagesCss.includes('margin-left: 11px;'));
   assert.ok(pagesCss.includes('border-left: 1px solid var(--rc-border-subtle);'));
-  assert.ok(pagesCss.includes('box-shadow: inset 2px 0 0 var(--accent-bright);'));
+  assert.ok(pagesCss.includes('.deck-account-row.is-active::before'));
   assert.ok(pagesCss.includes('opacity: 0.85;'));
   assert.equal(doc.getElementById('deckAddAccountBtn').classList.contains('btn--accent-soft'), true);
 
@@ -2573,7 +2573,7 @@ test('Phase 4.6 M-08/M-11/M-29/M-30/M-41/M-43: stacked modal Tab trap, openFormM
   const pagesCss2 = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
   assert.ok(compCss2.includes('.field-input:disabled'));
   assert.ok(compCss2.includes('.field-textarea:disabled'));
-  assert.ok(compCss2.includes('min-width: 252px;'));
+  assert.ok(compCss2.includes('min-width: 224px;'));
   assert.ok(compCss2.includes('white-space: nowrap;'));
   assert.ok(pagesCss2.includes('.studio-prompt-header'));
   assert.ok(pagesCss2.includes('grid-template-columns: minmax(0, 1fr) 110px;'));
@@ -2834,4 +2834,130 @@ test('Phase 5.1 Tier A/B Deck & Settings: sr-only h1, shared switches, Create Pr
   assert.equal(setTabNet.getAttribute('aria-controls'), 'settingsPane_network');
   assert.equal(doc.getElementById('settingsPane_network').getAttribute('aria-labelledby'), 'settingsTab_network');
   cleanupSettings?.();
+});
+
+test('Sub-Phase 5.3 B1/A3/A4/A5/A9: Decision Inbox renders auto-approve log rows safely without focusing Clear Logs, and CSS invariants hold', async () => {
+  const { doc } = setupDom();
+  const { renderDeckPage } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const stage = doc.getElementById('pageStage');
+
+  const cleanupDeck = renderDeckPage(stage);
+  const baseSnap = getState().deckSnapshot;
+  const olderTs = 1_735_400_000;
+  const newerTs = 1_735_400_120;
+
+  setState({
+    deckSnapshot: {
+      ...baseSnap,
+      activeAccountId: null,
+      pendingDecisions: [],
+      autoApproveLogs: [
+        {
+          ts: olderTs,
+          accountId: 'a1',
+          site: 'docs.example.com',
+          category: 'open-site',
+          chat: '/thread/one',
+          summary: 'Allowed docs navigation',
+          matchedBy: 'site'
+        },
+        {
+          ts: newerTs,
+          accountId: 'a2',
+          site: 'cdn.example.org',
+          category: 'download',
+          chat: '/thread/two',
+          summary: 'Allowed asset download',
+          matchedBy: 'smart'
+        }
+      ]
+    }
+  });
+
+  doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
+  const clearBtn = doc.getElementById('inboxClearLogsBtn');
+  assert.ok(clearBtn, 'Expected Clear Logs button when logs exist');
+  assert.notEqual(
+    doc.activeElement,
+    clearBtn,
+    'Decision Inbox must not auto-focus destructive Clear Logs button'
+  );
+
+  const logRows = doc.querySelectorAll('#inboxLogsRegion .inbox-log-row');
+  assert.equal(logRows.length, 2, 'Expected both auto-approve log entries rendered');
+  assert.equal(logRows[0].querySelector('.inbox-log-target')?.textContent, 'cdn.example.org');
+  assert.ok(logRows[0].textContent.includes('Smart'));
+  assert.ok(logRows[0].textContent.includes('Download'));
+  assert.ok(logRows[0].textContent.includes('Allowed asset download'));
+  assert.ok(logRows[0].textContent.includes('@designer'));
+  assert.ok(logRows[0].textContent.includes('/thread/two'));
+  assert.ok(logRows[0].querySelector('.inbox-log-time')?.textContent.length > 0);
+  assert.equal(logRows[1].querySelector('.inbox-log-target')?.textContent, 'docs.example.com');
+  assert.ok(logRows[1].textContent.includes('Open Site'));
+
+  // Updating entry content at the same logs.length must refresh rendered rows.
+  setState({
+    deckSnapshot: {
+      ...baseSnap,
+      activeAccountId: null,
+      pendingDecisions: [],
+      autoApproveLogs: [
+        {
+          ts: olderTs + 10,
+          accountId: 'a1',
+          site: 'docs.example.com',
+          category: 'open-site',
+          chat: '/thread/one',
+          summary: 'Updated log entry summary',
+          matchedBy: 'category'
+        },
+        {
+          ts: newerTs + 10,
+          accountId: 'a2',
+          site: 'news.example.net',
+          category: 'open-site',
+          chat: '/thread/three',
+          summary: 'Allowed news check',
+          matchedBy: 'all'
+        }
+      ]
+    }
+  });
+  const updatedRows = doc.querySelectorAll('#inboxLogsRegion .inbox-log-row');
+  assert.equal(updatedRows[0].querySelector('.inbox-log-target')?.textContent, 'news.example.net');
+  assert.ok(updatedRows[1].textContent.includes('Updated log entry summary'));
+
+  closeAllModals({ immediate: true });
+  setState({ deckSnapshot: baseSnap });
+  cleanupDeck?.();
+
+  // CSS invariants: A3, A4, A5, A9
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  const compCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  const resetCss = fs.readFileSync(path.resolve('frontend/styles/reset.css'), 'utf8');
+
+  for (const sel of ['.deck-search-input:focus-visible', '.wf-composer-title:focus-visible', '.wf-composer-input:focus-visible']) {
+    const idx = pagesCss.indexOf(sel);
+    assert.ok(idx >= 0, `Expected ${sel} rule`);
+    const block = pagesCss.slice(idx, pagesCss.indexOf('}', idx) + 1);
+    assert.ok(block.includes('outline: none;'), `${sel} must use outline: none`);
+    assert.equal(block.includes('outline: 2px solid var(--accent-bright)'), false, `${sel} must not use harsh cyan outline`);
+  }
+
+  for (const sel of ['.deck-account-row.is-active', '.wf-emp-row.is-active', '.wf-task-row.is-active']) {
+    const idx = pagesCss.indexOf(`${sel} {`);
+    assert.ok(idx >= 0, `Expected ${sel} rule`);
+    const block = pagesCss.slice(idx, pagesCss.indexOf('}', idx) + 1);
+    assert.equal(block.includes('box-shadow: inset 2px 0 0'), false, `${sel} must not use curved inset box-shadow`);
+    assert.ok(pagesCss.includes(`${sel}::before`), `Expected ${sel}::before vertical bar`);
+  }
+
+  assert.ok(/\.connect-cli-menu\s*\{[\s\S]*?min-width:\s*176px;[\s\S]*?width:\s*max-content;/.test(pagesCss));
+  assert.ok(/\.rj-action-menu-item:focus-visible\s*\{[\s\S]*?outline:\s*none;/.test(compCss));
+  const utilIdx = resetCss.indexOf('@layer utilities');
+  assert.ok(utilIdx >= 0, 'Expected @layer utilities in reset.css');
+  assert.ok(resetCss.indexOf('.mono {', utilIdx) > utilIdx, 'Expected .mono inside @layer utilities');
+  assert.ok(resetCss.indexOf('.tabular-nums {', utilIdx) > utilIdx, 'Expected .tabular-nums inside @layer utilities');
 });

@@ -612,7 +612,7 @@ function openSshProfileModal() {
             <label class="field-label" for="sshKey">Private Key PEM (optional if ssh-agent used)</label>
             <button type="button" class="btn btn--sm" id="sshPickKeyBtn">${ICONS.file} Load Key File</button>
           </div>
-          <textarea class="field-textarea field-textarea--code" id="sshKey" autocomplete="off" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+          <textarea class="field-textarea field-textarea--code field-textarea--compact" id="sshKey" rows="5" autocomplete="off" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
         </div>
       `;
       initSteppers(body);

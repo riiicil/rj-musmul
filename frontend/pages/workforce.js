@@ -1439,6 +1439,9 @@ function renderTaskList(container, st) {
     row.setAttribute('role', 'button');
     row.setAttribute('tabindex', '0');
 
+    const mainGroup = document.createElement('div');
+    mainGroup.className = 'wf-task-row-main';
+
     const code = document.createElement('span');
     code.className = 'wf-task-code tabular-nums';
     code.textContent = task.code;
@@ -1446,6 +1449,12 @@ function renderTaskList(container, st) {
     const title = document.createElement('span');
     title.className = 'wf-task-title';
     title.textContent = task.title;
+
+    mainGroup.appendChild(code);
+    mainGroup.appendChild(title);
+
+    const metaGroup = document.createElement('div');
+    metaGroup.className = 'wf-task-row-meta';
 
     const badge = document.createElement('span');
     badge.className = meta.badge;
@@ -1455,10 +1464,11 @@ function renderTaskList(container, st) {
     time.className = 'wf-task-time tabular-nums';
     time.textContent = formatRelativeTime(task.updatedAt);
 
-    row.appendChild(code);
-    row.appendChild(title);
-    row.appendChild(badge);
-    row.appendChild(time);
+    metaGroup.appendChild(badge);
+    metaGroup.appendChild(time);
+
+    row.appendChild(mainGroup);
+    row.appendChild(metaGroup);
 
     const open = () => {
       void loadSelectedTaskDetail(task.code);
