@@ -183,9 +183,11 @@ test('RadarTracker handles transitions, streaming heartbeat, 30-min stuck floor,
   assert.deepEqual(tracker.view('a1', 100000), { status: 'unknown', since: null });
 });
 
-test('buildRadarInitScript carries detection, host gate, and hidden-tab throttling contracts', () => {
+test('buildRadarInitScript carries detection, host gate, top-frame+https guard, and hidden-tab throttling contracts', () => {
   const prod = buildRadarInitScript(false);
   assert.ok(prod.includes(RADAR_SIGNAL_PREFIX));
+  assert.ok(prod.includes('window.top !== window.self'));
+  assert.ok(prod.includes("location.protocol !== 'https:'"));
   assert.ok(prod.includes('waiting-approval'));
   assert.ok(prod.includes('working-quiet'));
   assert.ok(prod.includes('muse.ai'));
@@ -195,7 +197,38 @@ test('buildRadarInitScript carries detection, host gate, and hidden-tab throttli
   assert.ok(prod.includes('scanNow - lastScanAt < minScanGap'));
   assert.ok(!prod.includes('if (document.hidden) return;'));
   assert.ok(prod.includes('setInterval(scan, 2000)'));
+  assert.ok(prod.includes('usageDialogCandidates'));
+  assert.ok(prod.includes('lastUsageScanAt'));
 
   const smoke = buildRadarInitScript(true);
   assert.ok(smoke.includes('127.0.0.1'));
+});
+
+test('UP-04: RadarTracker tracks hasUnreadReply on inactive busy -> done/idle transitions and clears on view/forget', () => {
+  const tracker = new RadarTracker();
+
+  // Active account finishing work must NOT set unread reply.
+  assert.equal(tracker.hasUnreadReply('a1'), false);
+  tracker.apply('a1', { kind: 'working' }, 10, { active: true });
+  tracker.apply('a1', { kind: 'done' }, 20, { active: true });
+  assert.equal(tracker.hasUnreadReply('a1'), false);
+
+  // Inactive account finishing work sets unread reply, surviving subsequent idle ticks.
+  tracker.apply('a2', { kind: 'working' }, 10, { active: false });
+  assert.equal(tracker.hasUnreadReply('a2'), false);
+  assert.equal(tracker.apply('a2', { kind: 'done' }, 20, { active: false }), true);
+  assert.equal(tracker.hasUnreadReply('a2'), true);
+  tracker.apply('a2', { kind: 'idle' }, 25, { active: false });
+  assert.equal(tracker.hasUnreadReply('a2'), true);
+
+  // Selecting / marking viewed clears unread reply even when status already returned to idle.
+  assert.equal(tracker.markViewed('a2', 30), true);
+  assert.equal(tracker.hasUnreadReply('a2'), false);
+
+  // Direct working -> idle on inactive account also flags unread reply.
+  tracker.apply('a3', { kind: 'working' }, 10, { active: false });
+  tracker.apply('a3', { kind: 'idle' }, 20, { active: false });
+  assert.equal(tracker.hasUnreadReply('a3'), true);
+  tracker.forget('a3');
+  assert.equal(tracker.hasUnreadReply('a3'), false);
 });

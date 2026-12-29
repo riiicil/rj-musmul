@@ -78,7 +78,7 @@ function httpCall(port, { method = 'POST', path: reqPath = '/mcp', headers = {},
   });
 }
 
-async function createMcpHarness() {
+async function createMcpHarness({ accounts = null } = {}) {
   FakeHttpChannel.sessions.clear();
   FakeHttpChannel.workspace.clear();
   FakeHttpChannel.museFs.clear();
@@ -94,16 +94,17 @@ async function createMcpHarness() {
     refsDir: path.join(dir, 'refs')
   });
   const leases = new AccountLeaseCoordinator();
-  const accountList = [
-    {
-      id: 'acc-1',
-      alias: 'Alpha',
-      state: 'ready',
-      quotaBlocked: false,
-      lastActiveAt: 0,
-      maxConcurrent: 10
-    }
-  ];
+  const accountList =
+    accounts ?? [
+      {
+        id: 'acc-1',
+        alias: 'Alpha',
+        state: 'ready',
+        quotaBlocked: false,
+        lastActiveAt: 0,
+        maxConcurrent: 10
+      }
+    ];
   const channels = new Map();
   const channelFor = (id) => {
     let ch = channels.get(id);
@@ -766,4 +767,22 @@ test('M-58: MCP tools/call charges rate-limit bucket BEFORE scope, validation, a
   assert.equal(v2.json.result.isError, false);
   assert.equal(v3.status, 429);
   assert.deepEqual(taken, ['read', 'read', 'read']);
+});
+
+test('P2-01: MCP muse_generate returns warnings when no Muse account is available', async () => {
+  const h = await createMcpHarness({ accounts: [] });
+  try {
+    const res = await h.modernRpc(h.genToken, 'tools/call', {
+      name: 'muse_generate',
+      arguments: { kind: 'image', prompt: 'Queued with zero accounts via MCP' }
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.result.isError, false);
+    assert.equal(res.json.result.structuredContent.jobs.length, 1);
+    assert.deepEqual(res.json.result.structuredContent.warnings, [
+      'No ready Muse account is currently available to execute this job.'
+    ]);
+  } finally {
+    await h.close();
+  }
 });

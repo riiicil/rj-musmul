@@ -21,6 +21,8 @@ import {
 
 const LAN_POLL_INTERVAL_MS = 3000;
 const NEAR_BOTTOM_PX = 72;
+const ACTIVE_TAB_STORAGE_KEY = 'rjmm:mobileActiveTab';
+const VALID_MOBILE_TABS = new Set(['status', 'accounts', 'chats']);
 
 const ICONS = {
   activity: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>`,
@@ -51,13 +53,52 @@ const ROUTE_MODE_LABELS = {
   none: 'Unassigned'
 };
 
-const CHAT_MODE_LABELS = {
+export const CHAT_MODE_LABELS = {
   parallel: 'Parallel',
-  sequential: 'Sequential',
   commander: 'Commander',
-  a2a_relay: 'A2A Relay',
-  debate: 'Debate'
+  review: 'Review Pipeline',
+  a2a_relay: 'A2A Relay'
 };
+
+export function loadSavedActiveTab(storage) {
+  try {
+    const store = storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (!store || typeof store.getItem !== 'function') {
+      return 'status';
+    }
+    const raw = String(store.getItem(ACTIVE_TAB_STORAGE_KEY) || '').trim();
+    return VALID_MOBILE_TABS.has(raw) ? raw : 'status';
+  } catch {
+    return 'status';
+  }
+}
+
+export function saveActiveTab(tab, storage) {
+  if (!VALID_MOBILE_TABS.has(tab)) {
+    return;
+  }
+  try {
+    const store = storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (!store || typeof store.setItem !== 'function') {
+      return;
+    }
+    store.setItem(ACTIVE_TAB_STORAGE_KEY, tab);
+  } catch {
+    // Ignore storage quota or access restrictions.
+  }
+}
+
+export function formatRoutePhaseLabel(route) {
+  if (!route) {
+    return '-';
+  }
+  const rawPhase = String(route.phase ?? '').trim().toLowerCase();
+  const rawLabel = String(route.label ?? '').trim().toLowerCase();
+  if (rawPhase === 'off' && rawLabel === 'blocked') {
+    return 'Idle (Blocked)';
+  }
+  return formatEnumLabel(route.phase, ROUTE_PHASE_LABELS);
+}
 
 export function formatEnumLabel(value, labelMap) {
   const raw = String(value ?? '').trim();
@@ -248,11 +289,11 @@ function createHeader(showActions) {
     refreshBtn.addEventListener('click', () => void refreshActiveView({ silent: false }));
     actions.appendChild(refreshBtn);
 
-    const discBtn = el('button', 'm-btn m-btn--icon m-btn--danger');
+    const discBtn = el('button', 'm-btn m-btn--icon m-btn--danger m-btn--disconnect');
     discBtn.type = 'button';
     discBtn.id = 'mDisconnectBtn';
-    discBtn.title = 'Disconnect';
-    discBtn.setAttribute('aria-label', 'Disconnect');
+    discBtn.title = 'Disconnect & forget pairing';
+    discBtn.setAttribute('aria-label', 'Disconnect & forget pairing');
     discBtn.innerHTML = ICONS.unlink;
     discBtn.addEventListener('click', disconnectCompanion);
     actions.appendChild(discBtn);
@@ -514,6 +555,7 @@ function mountAppShell(root) {
         return;
       }
       appState.tab = t.id;
+      saveActiveTab(t.id);
       if (t.id !== 'chats') {
         appState.activeChatId = null;
         appState.activeChatDetail = null;
@@ -621,7 +663,7 @@ function patchStatusSection() {
         ? `${route.label}${route.countryHint ? ` (${route.countryHint})` : ''}`
         : '-'
     ],
-    ['Route Phase', formatEnumLabel(route.phase, ROUTE_PHASE_LABELS)],
+    ['Route Phase', formatRoutePhaseLabel(route)],
     ['Exit IP', route.exitIp || '-'],
     ['Mode', appState.config?.mode === 'worker' ? 'Self-Hosted Worker (WS)' : 'LAN / Tailscale (HTTP)'],
     [
@@ -768,7 +810,11 @@ function createChatRow(chatId) {
   btn.setAttribute('data-chat-id', chatId);
   const info = el('div', 'm-row-main');
   info.appendChild(el('div', 'm-row-title'));
-  info.appendChild(el('div', 'm-row-meta'));
+  const meta = el('div', 'm-row-meta m-chat-meta');
+  meta.appendChild(el('span', 'm-chat-meta-mode'));
+  meta.appendChild(el('span', 'm-chat-meta-item'));
+  meta.appendChild(el('span', 'm-chat-meta-item'));
+  info.appendChild(meta);
   btn.appendChild(info);
   btn.appendChild(el('span', 'm-badge'));
   btn.addEventListener('click', () => {
@@ -796,12 +842,26 @@ function updateChatRow(btn, chat) {
   if (titleEl && titleEl.textContent !== nextTitle) {
     titleEl.textContent = nextTitle;
   }
-  const nextMeta = `${formatEnumLabel(chat.mode || 'parallel', CHAT_MODE_LABELS)} | ${chat.memberCount ?? 0} members | ${chat.messageCount ?? 0} msgs`;
-  if (metaEl && metaEl.textContent !== nextMeta) {
-    metaEl.textContent = nextMeta;
+  const modeLabel = formatEnumLabel(chat.mode || 'parallel', CHAT_MODE_LABELS);
+  const memberCount = Number(chat.memberCount ?? 0);
+  const messageCount = Number(chat.messageCount ?? 0);
+  const memberLabel = `${memberCount} ${memberCount === 1 ? 'member' : 'members'}`;
+  const msgLabel = `${messageCount} ${messageCount === 1 ? 'msg' : 'msgs'}`;
+  if (metaEl && metaEl.children.length === 3) {
+    if (metaEl.children[0].textContent !== modeLabel) {
+      metaEl.children[0].textContent = modeLabel;
+    }
+    if (metaEl.children[1].textContent !== memberLabel) {
+      metaEl.children[1].textContent = memberLabel;
+    }
+    if (metaEl.children[2].textContent !== msgLabel) {
+      metaEl.children[2].textContent = msgLabel;
+    }
   }
+  const timeLabel = chat.lastMessageAt ? formatTime(chat.lastMessageAt) : '';
+  const validTime = timeLabel && timeLabel !== '-' ? timeLabel : '';
   const nextBadgeClass = chat.running ? 'm-badge m-badge--warn' : 'm-badge';
-  const nextBadgeText = chat.running ? 'Running' : formatTime(chat.lastMessageAt);
+  const nextBadgeText = chat.running ? 'Running' : validTime;
   if (badgeEl) {
     if (badgeEl.className !== nextBadgeClass) {
       badgeEl.className = nextBadgeClass;
@@ -809,6 +869,7 @@ function updateChatRow(btn, chat) {
     if (badgeEl.textContent !== nextBadgeText) {
       badgeEl.textContent = nextBadgeText;
     }
+    badgeEl.hidden = !nextBadgeText;
   }
 }
 
@@ -1312,6 +1373,7 @@ export async function bootMobileApp() {
       void handleHashChange();
     });
   }
+  appState.tab = loadSavedActiveTab();
   const fromUrl = consumeUrlPairing();
   const cfg = fromUrl || loadSavedConnection();
   if (cfg) {

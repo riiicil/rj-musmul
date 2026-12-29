@@ -375,6 +375,32 @@ body {
   color: var(--text-muted);
 }
 
+.m-chat-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 2px;
+}
+
+.m-chat-meta-mode {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-card);
+  color: var(--text-body);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.m-chat-meta-item {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
 .m-badge {
   display: inline-flex;
   align-items: center;
@@ -461,6 +487,10 @@ body {
   background: var(--status-err-soft);
   border-color: rgba(255, 97, 97, 0.35);
   color: var(--status-err);
+}
+
+.m-btn--disconnect {
+  margin-left: 6px;
 }
 
 .m-btn:disabled {

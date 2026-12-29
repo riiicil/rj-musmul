@@ -21,7 +21,9 @@ import {
 import {
   commitSliceIfCurrent,
   getState,
+  loadUiPref,
   nextSliceSeq,
+  saveUiPref,
   setState
 } from '../state.js';
 
@@ -341,9 +343,26 @@ function formatTimeShort(ts) {
   }
 }
 
+const PRESET_DISPLAY_NAMES = Object.freeze({
+  openrouter: 'OpenRouter',
+  openai: 'OpenAI',
+  deepseek: 'DeepSeek',
+  groq: 'Groq',
+  ollama: 'Ollama',
+  gemini: 'Gemini',
+  claude: 'Claude',
+  anthropic: 'Anthropic',
+  lmstudio: 'LM Studio',
+  together: 'Together AI',
+  mistral: 'Mistral',
+  custom: 'Custom'
+});
+
 function formatTitleCase(value, fallback = 'Off') {
   const str = String(value ?? '').trim();
   if (!str) return fallback;
+  const known = PRESET_DISPLAY_NAMES[str.toLowerCase()];
+  if (known) return known;
   return str.charAt(0).toUpperCase() + str.slice(1).toLowerCase();
 }
 
@@ -771,9 +790,6 @@ function openCreateApiKeyModal() {
     submittingLabel: 'Creating…',
     onOpenChange: overlayHook,
     renderContent: (body) => {
-      const formGrid = document.createElement('div');
-      formGrid.className = 'field-row';
-
       const nameRow = document.createElement('div');
       nameRow.className = 'field-group';
       const nameLbl = document.createElement('label');
@@ -802,14 +818,12 @@ function openCreateApiKeyModal() {
       );
       appendAll(scopeRow, scopeLbl, scopeSelect);
 
-      appendAll(formGrid, nameRow, scopeRow);
-
       const scopeHint = document.createElement('p');
       scopeHint.className = 'field-hint';
       scopeHint.textContent =
         'read: inspect status/library; generate: run Studio jobs; staff: manage AI employees and tasks.';
 
-      appendAll(body, formGrid, scopeHint);
+      appendAll(body, nameRow, scopeRow, scopeHint);
       CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
     },
     onSubmit: async (_body, close, ctx) => {
@@ -914,7 +928,12 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
   let apiKeyInput = null;
   let clearKeyCheckbox = null;
   let modelSelect = null;
+  let modelSelectWrap = null;
+  let modelLbl = null;
   let chatOnlyCheck = null;
+  let chatOnlyLabel = null;
+  let customModelCheck = null;
+  let modelFilterRow = null;
   let modelCountHint = null;
   let fetchBtn = null;
   let fetchBadge = null;
@@ -924,6 +943,11 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
     ? [...existing.availableModels]
     : [];
   let modelMetaMap = normalizeModelMetaMap(existing?.modelMeta);
+  const initialModelId = String(existing?.model ?? matchedPreset.defaultModel ?? '').trim();
+  let useCustomModel =
+    fetchedModels.length > 0 &&
+    initialModelId !== '' &&
+    !fetchedModels.includes(initialModelId);
   let hasFetchedModels = false;
   let fetchedLatencyMs = null;
   let fetchedBaseUrl = '';
@@ -1050,13 +1074,13 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       syncAuthKeyVisibility();
       authModeSelect.addEventListener('change', syncAuthKeyVisibility);
 
-      // --- Unified Model Picker + Live Fetch Models + Custom Fallback
+      // --- Unified Model Picker + Live Fetch Models + Custom Model Toggle
       const modelGroup = document.createElement('div');
       modelGroup.className = 'field-group';
 
       const modelHead = document.createElement('div');
       modelHead.className = 'connect-model-head';
-      const modelLbl = document.createElement('label');
+      modelLbl = document.createElement('label');
       modelLbl.className = 'field-label';
       modelLbl.setAttribute('for', 'mcProvModelInput');
       modelLbl.textContent = 'Default Model';
@@ -1088,6 +1112,8 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       const pickerStack = document.createElement('div');
       pickerStack.className = 'connect-model-picker-stack';
 
+      modelSelectWrap = document.createElement('div');
+      modelSelectWrap.id = 'mcProvModelSelectWrap';
       modelSelect = createSelect(
         'mcProvModelSelect',
         [{ value: '', label: 'Click Fetch Models to load catalog…' }],
@@ -1095,26 +1121,8 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
         'Fetched provider models'
       );
       modelSelect.setAttribute('data-searchable', 'true');
-      pickerStack.appendChild(modelSelect);
-
-      const filterRow = document.createElement('div');
-      filterRow.className = 'connect-model-filter-row';
-      const chatOnlyLabel = document.createElement('label');
-      chatOnlyLabel.className = 'connect-inline-check';
-      chatOnlyCheck = document.createElement('input');
-      chatOnlyCheck.type = 'checkbox';
-      chatOnlyCheck.id = 'mcProvChatOnlyCheck';
-      chatOnlyCheck.className = 'rj-checkbox';
-      chatOnlyCheck.checked = true;
-      const chatOnlyTxt = document.createElement('span');
-      chatOnlyTxt.textContent = 'Chat models only';
-      appendAll(chatOnlyLabel, chatOnlyCheck, chatOnlyTxt);
-
-      modelCountHint = document.createElement('span');
-      modelCountHint.id = 'mcProvModelCountHint';
-      modelCountHint.className = 'field-hint';
-      appendAll(filterRow, chatOnlyLabel, modelCountHint);
-      pickerStack.appendChild(filterRow);
+      modelSelectWrap.appendChild(modelSelect);
+      pickerStack.appendChild(modelSelectWrap);
 
       modelInput = document.createElement('input');
       modelInput.id = 'mcProvModelInput';
@@ -1124,17 +1132,79 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       modelInput.placeholder = 'anthropic/claude-sonnet-5.6 or custom model ID';
       pickerStack.appendChild(modelInput);
 
+      modelFilterRow = document.createElement('div');
+      modelFilterRow.className = 'connect-model-filter-row';
+      const filterToggles = document.createElement('div');
+      filterToggles.className = 'connect-model-head-actions';
+
+      chatOnlyLabel = document.createElement('label');
+      chatOnlyLabel.className = 'connect-inline-check';
+      chatOnlyCheck = document.createElement('input');
+      chatOnlyCheck.type = 'checkbox';
+      chatOnlyCheck.id = 'mcProvChatOnlyCheck';
+      chatOnlyCheck.className = 'rj-checkbox';
+      chatOnlyCheck.checked = !(
+        fetchedModels.length > 0 &&
+        !useCustomModel &&
+        initialModelId !== '' &&
+        !isChatModelId(initialModelId, modelMetaMap.get(initialModelId))
+      );
+      const chatOnlyTxt = document.createElement('span');
+      chatOnlyTxt.textContent = 'Chat models only';
+      appendAll(chatOnlyLabel, chatOnlyCheck, chatOnlyTxt);
+
+      const customModelLabel = document.createElement('label');
+      customModelLabel.className = 'connect-inline-check';
+      customModelCheck = document.createElement('input');
+      customModelCheck.type = 'checkbox';
+      customModelCheck.id = 'mcProvCustomModelCheck';
+      customModelCheck.className = 'rj-checkbox';
+      customModelCheck.checked = useCustomModel;
+      const customModelTxt = document.createElement('span');
+      customModelTxt.textContent = 'Custom model ID';
+      appendAll(customModelLabel, customModelCheck, customModelTxt);
+
+      appendAll(filterToggles, chatOnlyLabel, customModelLabel);
+
+      modelCountHint = document.createElement('span');
+      modelCountHint.id = 'mcProvModelCountHint';
+      modelCountHint.className = 'field-hint';
+      appendAll(modelFilterRow, filterToggles, modelCountHint);
+      pickerStack.appendChild(modelFilterRow);
+
       modelGroup.appendChild(pickerStack);
       body.appendChild(modelGroup);
 
       const rebuildModelPicker = ({ refreshCustomSelect = true } = {}) => {
+        const hasCatalog = fetchedModels.length > 0;
+        const showCustomInput = !hasCatalog || useCustomModel;
         const chatOnly = Boolean(chatOnlyCheck?.checked);
         const filtered = chatOnly
           ? fetchedModels.filter((m) => isChatModelId(m, modelMetaMap.get(m)))
           : fetchedModels;
 
+        if (customModelCheck) {
+          customModelCheck.checked = useCustomModel;
+        }
+        if (modelLbl) {
+          modelLbl.setAttribute('for', showCustomInput ? 'mcProvModelInput' : 'mcProvModelSelect');
+          modelLbl.textContent = hasCatalog && useCustomModel ? 'Custom Model ID' : 'Default Model';
+        }
+        if (modelSelectWrap) {
+          modelSelectWrap.hidden = showCustomInput;
+        }
+        if (modelInput) {
+          modelInput.hidden = !showCustomInput;
+        }
+        if (chatOnlyLabel) {
+          chatOnlyLabel.hidden = showCustomInput;
+        }
+        if (modelFilterRow) {
+          modelFilterRow.hidden = !hasCatalog;
+        }
+
         modelSelect.innerHTML = '';
-        if (fetchedModels.length === 0) {
+        if (!hasCatalog) {
           const emptyOpt = document.createElement('option');
           emptyOpt.value = '';
           emptyOpt.textContent = 'Click Fetch Models to load catalog…';
@@ -1144,7 +1214,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
           modelSelect.value = '';
           modelSelect.disabled = true;
           if (modelCountHint) {
-            modelCountHint.textContent = 'Pick a fetched model or type any custom model ID below.';
+            modelCountHint.textContent = '';
           }
         } else {
           modelSelect.disabled = false;
@@ -1174,9 +1244,11 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
           }
           modelSelect.value = hasMatch ? currentTyped : '';
           if (modelCountHint) {
-            modelCountHint.textContent = chatOnly
-              ? `Showing ${filtered.length} of ${fetchedModels.length} models`
-              : `Showing all ${fetchedModels.length} models`;
+            modelCountHint.textContent = showCustomInput
+              ? 'Using custom model ID.'
+              : chatOnly
+                ? `Showing ${filtered.length} of ${fetchedModels.length} models`
+                : `Showing all ${fetchedModels.length} models`;
           }
         }
 
@@ -1188,13 +1260,21 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       rebuildModelPicker({ refreshCustomSelect: false });
 
       modelSelect.addEventListener('change', () => {
-        if (modelSelect.value && modelInput) {
+        if (modelInput) {
           modelInput.value = modelSelect.value;
         }
       });
 
       chatOnlyCheck.addEventListener('change', () => {
         rebuildModelPicker({ refreshCustomSelect: true });
+      });
+
+      customModelCheck.addEventListener('change', () => {
+        useCustomModel = Boolean(customModelCheck.checked);
+        rebuildModelPicker({ refreshCustomSelect: true });
+        if (useCustomModel) {
+          modelInput?.focus?.();
+        }
       });
 
       modelInput.addEventListener('input', () => {
@@ -1236,6 +1316,20 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
                 : null;
             fetchedModels = Array.isArray(res.models) ? res.models : [];
             modelMetaMap = normalizeModelMetaMap(res.modelMeta);
+            const currentTyped = String(modelInput?.value || '').trim();
+            useCustomModel =
+              fetchedModels.length > 0 &&
+              currentTyped !== '' &&
+              !fetchedModels.includes(currentTyped);
+            if (
+              fetchedModels.length > 0 &&
+              !useCustomModel &&
+              currentTyped !== '' &&
+              !isChatModelId(currentTyped, modelMetaMap.get(currentTyped)) &&
+              chatOnlyCheck
+            ) {
+              chatOnlyCheck.checked = false;
+            }
             fetchBadge.hidden = false;
             fetchBadge.className = 'badge badge--ok';
             const latPart = fetchedLatencyMs !== null ? ` | ${fetchedLatencyMs}ms` : '';
@@ -1284,6 +1378,10 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
           fetchedBaseUrl = '';
           fetchedModels = [];
           modelMetaMap = new Map();
+          useCustomModel = false;
+          if (chatOnlyCheck) {
+            chatOnlyCheck.checked = true;
+          }
           if (fetchBadge) {
             fetchBadge.hidden = true;
             fetchBadge.textContent = '';
@@ -1299,12 +1397,16 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
     },
     onSubmit: async () => {
+      const effectiveModel =
+        fetchedModels.length > 0 && !useCustomModel
+          ? String(modelSelect?.value || '').trim()
+          : String(modelInput?.value || '').trim();
       const payload = {
         id: existing?.id,
         name: String(nameInput?.value || '').trim(),
         preset: presetSelect?.value || 'custom',
         baseUrl: String(baseUrlInput?.value || '').trim(),
-        model: String(modelInput?.value || '').trim(),
+        model: effectiveModel,
         authMode: authModeSelect?.value || 'bearer',
         apiKey: String(apiKeyInput?.value || '').trim() || undefined,
         clearApiKey: Boolean(clearKeyCheckbox?.checked)
@@ -2555,9 +2657,12 @@ function renderProxyPane(paneEl, st) {
   )}</span>`;
   const modelItem = document.createElement('div');
   modelItem.className = 'connect-diag-item';
+  const modelSourceHint = !mc.cliInstalled
+    ? '<span class="connect-diag-sub" title="Read from ~/.config/muse/settings.json">~/.config/muse/settings.json</span>'
+    : '';
   modelItem.innerHTML = `<span class="connect-diag-label">Active Model</span><span class="connect-diag-val mono">${escapeHtml(
     mc.currentModel || 'Default'
-  )}</span>`;
+  )}</span>${modelSourceHint}`;
   const reqsItem = document.createElement('div');
   reqsItem.className = 'connect-diag-item';
   reqsItem.innerHTML = `<span class="connect-diag-label">Proxy Requests</span><span class="connect-diag-val mono tabular-nums">${formatNumber(
@@ -2566,14 +2671,15 @@ function renderProxyPane(paneEl, st) {
   appendAll(metaStrip, cliItem, modelItem, reqsItem);
   proxyCard.appendChild(metaStrip);
 
-  // Deduplicated Active Endpoint row with inline Copy icon button
+  // Deduplicated endpoint row with inline Copy icon button (muted when proxy is stopped)
+  const proxyActive = Boolean(proxy.running || proxy.enabled);
   const activeEndpoint =
     mc.currentBaseUrl || (proxy.enabled ? proxy.baseUrl : null) || 'Official Muse';
   const endpointRow = document.createElement('div');
-  endpointRow.className = 'connect-endpoint-row';
+  endpointRow.className = proxyActive ? 'connect-endpoint-row' : 'connect-endpoint-row is-stopped';
   const epLbl = document.createElement('span');
   epLbl.className = 'connect-endpoint-label';
-  epLbl.textContent = 'Active Endpoint';
+  epLbl.textContent = proxyActive ? 'Active Endpoint' : 'Configured Endpoint';
   const epCode = document.createElement('code');
   epCode.id = 'connectMcActiveEndpoint';
   epCode.className = 'connect-endpoint-url mono';
@@ -2582,12 +2688,13 @@ function renderProxyPane(paneEl, st) {
   copyEpBtn.type = 'button';
   copyEpBtn.id = 'connectMcCopyEndpointBtn';
   copyEpBtn.className = 'btn btn--sm btn--icon';
-  copyEpBtn.setAttribute('title', 'Copy Active Endpoint');
-  copyEpBtn.setAttribute('aria-label', 'Copy Active Endpoint');
+  const copyLabel = proxyActive ? 'Copy Active Endpoint' : 'Copy Configured Endpoint';
+  copyEpBtn.setAttribute('title', copyLabel);
+  copyEpBtn.setAttribute('aria-label', copyLabel);
   copyEpBtn.innerHTML = ICONS.copy;
   copyEpBtn.disabled = !/^https?:\/\//i.test(activeEndpoint);
   copyEpBtn.addEventListener('click', () =>
-    void copyText(activeEndpoint, 'Active endpoint copied.')
+    void copyText(activeEndpoint, proxyActive ? 'Active endpoint copied.' : 'Configured endpoint copied.')
   );
   appendAll(endpointRow, epLbl, epCode, copyEpBtn);
   proxyCard.appendChild(endpointRow);
@@ -3260,29 +3367,37 @@ function renderAnalyticsPane(paneEl, st) {
     }
   });
 
+  const resetWrap = document.createElement('span');
+  resetWrap.className = 'connect-usage-reset-wrap';
   const resetBtn = document.createElement('button');
   resetBtn.type = 'button';
   resetBtn.id = 'connectUsageResetBtn';
   resetBtn.className = 'btn btn--sm btn--danger-quiet';
   resetBtn.textContent = 'Reset';
   resetBtn.addEventListener('click', () => openUsageResetModal());
+  resetWrap.appendChild(resetBtn);
 
-  appendAll(actions, csvBtn, jsonBtn, resetBtn);
+  appendAll(actions, csvBtn, jsonBtn, resetWrap);
   appendAll(toolbar, segGroup, actions);
   paneEl.appendChild(toolbar);
 
   // --- KPI Cards (4-up)
+  const museTotalTurns = Number(summary.museTotalTurns || 0);
+  const museQuotaDelta = Number(summary.museTotalQuotaDeltaPercent || 0);
+  const byokTotalReqs = Number(summary.byokTotalRequests || 0);
   const exactPct =
-    summary.byokTotalRequests > 0
-      ? Math.round((summary.byokExactRequests / summary.byokTotalRequests) * 100)
+    byokTotalReqs > 0
+      ? Math.round((summary.byokExactRequests / byokTotalReqs) * 100)
       : 0;
   const kpiGrid = document.createElement('div');
   kpiGrid.className = 'connect-kpi-grid';
   const kpis = [
     {
       label: 'Muse Turns',
-      value: formatNumber(summary.museTotalTurns),
-      sub: `Quota delta: +${formatNumber(summary.museTotalQuotaDeltaPercent)}%`
+      value: formatNumber(museTotalTurns),
+      sub: museTotalTurns > 0 || museQuotaDelta > 0
+        ? `Quota delta: +${formatNumber(museQuotaDelta)}%`
+        : '-'
     },
     {
       label: 'Muse Est. Tokens',
@@ -3291,8 +3406,8 @@ function renderAnalyticsPane(paneEl, st) {
     },
     {
       label: 'BYOK Requests',
-      value: formatNumber(summary.byokTotalRequests),
-      sub: `${exactPct}% exact provider usage`
+      value: formatNumber(byokTotalReqs),
+      sub: byokTotalReqs > 0 ? `${exactPct}% exact provider usage` : '-'
     },
     {
       label: 'BYOK Total Tokens',
@@ -3482,6 +3597,8 @@ function renderAnalyticsPane(paneEl, st) {
             ? 'status-dot--ok'
             : 'status-dot--idle';
 
+  const wpMissing = Boolean(wpInfo && !wpInfo.available);
+  const xrMissing = Boolean(xrInfo && !xrInfo.available);
   diagCard.innerHTML = `
     <div class="connect-card-head">
       <div class="connect-card-title-wrap">
@@ -3508,12 +3625,12 @@ function renderAnalyticsPane(paneEl, st) {
       </div>
     </div>
     <div class="connect-sidecars-strip" id="connectSidecarsStrip">
-      <span class="connect-sidecar-item">
+      <span class="${wpMissing ? 'badge badge--warn rc-sidecar-pill' : 'connect-sidecar-item'}">
         <span class="status-dot ${wpDot}" aria-hidden="true"></span>
         <span class="connect-sidecar-name">wireproxy</span>
         <span class="connect-sidecar-val" id="connectDiagWireproxy">${escapeHtml(wpVal)}</span>
       </span>
-      <span class="connect-sidecar-item">
+      <span class="${xrMissing ? 'badge badge--warn rc-sidecar-pill' : 'connect-sidecar-item'}">
         <span class="status-dot ${xrDot}" aria-hidden="true"></span>
         <span class="connect-sidecar-name">xray</span>
         <span class="connect-sidecar-val" id="connectDiagXray">${escapeHtml(xrVal)}</span>
@@ -3610,6 +3727,9 @@ function openMobilePairModal({ relayStatus, onPaired }) {
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
       body.innerHTML = `
+        <div class="notice-banner" id="mobilePairLoopbackWarning" role="alert" hidden>
+          Loopback only (this machine): 127.0.0.1 cannot be reached by phones on Wi-Fi. Pick a LAN or Tailscale interface in LAN Listener to pair from a phone.
+        </div>
         <div class="mobile-relay-pair-form" id="mobilePairFormStep">
           <div class="field-hint">
             Generates an E2EE AES-256-GCM pairing QR code. Keys stay in your local vault and the URL fragment.
@@ -3629,9 +3749,6 @@ function openMobilePairModal({ relayStatus, onPaired }) {
           </div>
         </div>
         <div class="mobile-relay-qr-stage" id="mobilePairQrStage" hidden>
-          <div class="notice-banner" id="mobilePairLoopbackWarning" role="alert" hidden>
-            Loopback only (this machine): phones cannot reach 127.0.0.1. Switch Bind Interface to a LAN or Tailscale address to pair from a phone.
-          </div>
           <div class="mobile-relay-qr-frame">
             <img class="mobile-relay-qr-img" id="mobileRelayQrImg" alt="Mobile companion pairing QR code" width="220" height="220" />
           </div>
@@ -3645,9 +3762,20 @@ function openMobilePairModal({ relayStatus, onPaired }) {
         </div>
       `;
       const modeSel = body.querySelector('#mobilePairModeSelect');
+      const loopbackWarn = body.querySelector('#mobilePairLoopbackWarning');
+      const syncLoopbackWarning = () => {
+        if (!loopbackWarn) {
+          return;
+        }
+        const selectedMode = modeSel?.value === 'worker' ? 'worker' : 'lan';
+        const isLoopback = isLoopbackRelayTarget(relayStatus?.lanUrl, relayStatus?.bindHost);
+        loopbackWarn.hidden = !(selectedMode === 'lan' && isLoopback);
+      };
       if (modeSel) {
         modeSel.value = defaultMode;
+        modeSel.addEventListener('change', syncLoopbackWarning);
       }
+      syncLoopbackWarning();
       CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
       const copyBtn = body.querySelector('#mobileRelayCopyLinkBtn');
       copyBtn.addEventListener('click', async () => {
@@ -3719,8 +3847,12 @@ function renderRelayPane(paneEl) {
   let mobileRelayInterfaces = [];
   let mobileRelayPairings = [];
   let mobileRelayLoading = true;
+  const WORKER_OPEN_STORAGE_KEY = 'rjmm:connectWorkerOpen';
   let workerDraftDirty = false;
-  let workerExpandedManually = false;
+  let workerTempExpanded = false;
+  let workerOpenPref = loadUiPref(WORKER_OPEN_STORAGE_KEY, null, (raw) =>
+    raw === '1' || raw === '0' ? raw : null
+  );
   let relayOpQueue = Promise.resolve();
 
   const enqueueRelayOp = (fn) => {
@@ -4052,12 +4184,18 @@ function renderRelayPane(paneEl) {
   };
 
   const syncWorkerCollapse = () => {
-    const shouldExpand =
-      workerExpandedManually ||
+    const hasConfigured =
       Boolean(mobileRelayState.workerConfigured) ||
-      Boolean(mobileRelayState.workerSecretConfigured) ||
+      Boolean(mobileRelayState.workerSecretConfigured);
+    const shouldExpand =
+      workerTempExpanded ||
       Boolean(mobileRelayState.workerError) ||
-      workerDraftDirty;
+      workerDraftDirty ||
+      (workerOpenPref === '1'
+        ? true
+        : workerOpenPref === '0'
+          ? false
+          : hasConfigured);
     workerPanel.hidden = !shouldExpand;
     workerToggleBtn.setAttribute('aria-expanded', shouldExpand ? 'true' : 'false');
     if (mobileRelayState.workerError) {
@@ -4231,7 +4369,7 @@ function renderRelayPane(paneEl) {
     if (!enableChk._saving) {
       enableChk.checked = Boolean(mobileRelayState.enabled);
     }
-    enableText.textContent = mobileRelayState.enabled ? 'Active' : 'Off';
+    enableText.textContent = mobileRelayState.enabled ? 'Enabled' : 'Disabled';
 
     if (mobileRelayState.lanError || mobileRelayState.workerError) {
       statusBadge.className = 'badge badge--err';
@@ -4267,7 +4405,7 @@ function renderRelayPane(paneEl) {
     } else if (mobileRelayState.enabled) {
       statusDesc.textContent = 'Starting relay...';
     } else {
-      statusDesc.textContent = 'Disabled. Off by default.';
+      statusDesc.textContent = 'Relay stopped. Enable to accept paired devices.';
     }
 
     if (syncInputs) {
@@ -4341,12 +4479,12 @@ function renderRelayPane(paneEl) {
         const msg = formatIpcError(err, 'Failed to update Mobile Companion settings.');
         if (isWorker) {
           workerDraftDirty = true;
-          workerExpandedManually = true;
+          workerTempExpanded = true;
           setWorkerHint('error', msg);
           syncWorkerCollapse();
         }
         if (isWorkerSecret) {
-          workerExpandedManually = true;
+          workerTempExpanded = true;
           setSecretHint('error', msg);
           syncWorkerCollapse();
         }
@@ -4373,7 +4511,7 @@ function renderRelayPane(paneEl) {
     if (wantEnabled) {
       if (workerDraftDirty) {
         enableChk.checked = false;
-        workerExpandedManually = true;
+        workerTempExpanded = true;
         setWorkerHint('error', 'Apply or clear Worker URL before enabling.');
         syncWorkerCollapse();
         showToast('Apply or clear Worker URL before enabling.', 'warn');
@@ -4395,7 +4533,7 @@ function renderRelayPane(paneEl) {
         if (wantEnabled) {
           if (workerDraftDirty) {
             enableChk.checked = false;
-            workerExpandedManually = true;
+            workerTempExpanded = true;
             setWorkerHint('error', 'Apply or clear Worker URL before enabling.');
             syncWorkerCollapse();
             showToast('Apply or clear Worker URL before enabling.', 'warn');
@@ -4463,7 +4601,9 @@ function renderRelayPane(paneEl) {
 
   workerToggleBtn.addEventListener('click', () => {
     const currentlyHidden = workerPanel.hidden;
-    workerExpandedManually = currentlyHidden;
+    workerTempExpanded = false;
+    workerOpenPref = currentlyHidden ? '1' : '0';
+    saveUiPref(WORKER_OPEN_STORAGE_KEY, workerOpenPref);
     workerPanel.hidden = !currentlyHidden;
     workerToggleBtn.setAttribute('aria-expanded', currentlyHidden ? 'true' : 'false');
   });

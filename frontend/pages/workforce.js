@@ -1975,9 +1975,9 @@ function renderMainHeader(headerEl, emp) {
 
   if (isUnbound) {
     const accPill = document.createElement('span');
-    accPill.className = 'badge badge--warn wf-topbar-badge';
+    accPill.className = 'wf-topbar-meta';
     accPill.id = 'wfHeaderAccount';
-    accPill.textContent = 'Unbound';
+    accPill.textContent = 'No account attached';
     right.appendChild(accPill);
   }
 
@@ -2055,7 +2055,7 @@ function renderMainHeader(headerEl, emp) {
   optBtn.type = 'button';
   optBtn.className = 'btn btn--icon';
   optBtn.id = 'wfOptionsBtn';
-  optBtn.title = `Employee options for ${emp.name}`;
+  optBtn.title = `Employee options for ${emp.name} (rename, delete, account)`;
   optBtn.setAttribute('aria-label', `Employee options for ${emp.name}`);
   optBtn.innerHTML = ICONS.sliders;
   optBtn.addEventListener('click', () => openEmployeeOptionsModal(emp));
@@ -2064,6 +2064,34 @@ function renderMainHeader(headerEl, emp) {
   right.appendChild(swapBtn);
   right.appendChild(expBtn);
   right.appendChild(optBtn);
+}
+
+function syncAssignTaskState(tasksWrap, emp) {
+  if (!tasksWrap) return;
+  const assignBtn = tasksWrap.querySelector('#wfAssignTaskBtn');
+  if (!assignBtn) return;
+  if (assignBtn.dataset?.submitting === '1') {
+    assignBtn.disabled = true;
+    return;
+  }
+  const promptEl = tasksWrap.querySelector('#wfTaskPrompt');
+  const isUnbound = !emp?.accountId;
+  const hasBrief = String(promptEl?.value || '').trim().length > 0;
+  if (!isUnbound && hasBrief) {
+    assignBtn.disabled = false;
+    assignBtn.removeAttribute('title');
+    assignBtn.removeAttribute('data-tooltip-disabled');
+    return;
+  }
+  assignBtn.disabled = true;
+  assignBtn.setAttribute('data-tooltip-disabled', 'true');
+  if (isUnbound && !hasBrief) {
+    assignBtn.title = 'Attach an account and enter a task brief first.';
+  } else if (isUnbound) {
+    assignBtn.title = 'Attach an account first.';
+  } else {
+    assignBtn.title = 'Enter a task brief to assign.';
+  }
 }
 
 function renderActiveTabContent(root, emp, detail, st) {
@@ -2113,10 +2141,11 @@ function renderActiveTabContent(root, emp, detail, st) {
       const autoLabel = document.createElement('label');
       autoLabel.className = 'wf-auto-toggle';
       autoLabel.setAttribute('for', 'wfTaskAutonomous');
+      autoLabel.title = 'Lets the employee complete up to 6 follow-up steps automatically without waiting for approval.';
       const { wrap: autoSwitchWrap, input: autoCheck } = makeSwitchControl(
         'wfTaskAutonomous',
         false,
-        { ariaLabel: 'Autonomous (max 6)' }
+        { ariaLabel: 'Autonomous (max 6 follow-up steps)' }
       );
       const autoText = document.createElement('span');
       autoText.textContent = 'Autonomous (max 6)';
@@ -2151,6 +2180,7 @@ function renderActiveTabContent(root, emp, detail, st) {
           showToast('Enter a task prompt.', 'warn');
           return;
         }
+        assignBtn.dataset.submitting = '1';
         assignBtn.disabled = true;
         try {
           const created = await workforceApi.assignTask({
@@ -2167,12 +2197,24 @@ function renderActiveTabContent(root, emp, detail, st) {
         } catch (err) {
           showToast(formatIpcError(err), 'err');
         } finally {
-          assignBtn.disabled = false;
+          assignBtn.dataset.submitting = '';
+          const curEmp =
+            (getState().workforceEmployees || []).find(
+              (e) => e.id === getState().workforceSelectedEmployeeId
+            ) || emp;
+          syncAssignTaskState(tasksWrap, curEmp);
         }
       };
 
       assignBtn.addEventListener('click', () => {
         void submitAssignTask();
+      });
+      promptInput.addEventListener('input', () => {
+        const curEmp =
+          (getState().workforceEmployees || []).find(
+            (e) => e.id === getState().workforceSelectedEmployeeId
+          ) || emp;
+        syncAssignTaskState(tasksWrap, curEmp);
       });
       promptInput.addEventListener('keydown', (e) => {
         if (e.isComposing || e.keyCode === 229) return;
@@ -2195,6 +2237,7 @@ function renderActiveTabContent(root, emp, detail, st) {
       promptEl.placeholder = `Brief ${emp.name}`;
       promptEl.setAttribute('aria-label', `Task prompt for ${emp.name}`);
     }
+    syncAssignTaskState(tasksWrap, emp);
     renderTaskList(tasksWrap.querySelector('#wfTaskList'), st);
     renderTaskDetailPanel(tasksWrap.querySelector('#wfTaskDetail'), st.workforceTaskDetail);
     return;

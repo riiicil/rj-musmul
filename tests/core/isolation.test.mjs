@@ -237,16 +237,20 @@ test('M-14: isolation bootstrap ignores poisoned localStorage and blocks page mu
   assert.throws(() => new fakeWindow.RTCPeerConnection(), /WebRTC is blocked/);
 });
 
-test('M-55: preload-muse.ts IN_APP_HOSTS matches network/isolation.ts 1:1 (all 15 hosts) and has no localStorage override', () => {
+test('M-55: preload-muse.ts IN_APP_HOSTS matches network/isolation.ts 1:1 (all 16 hosts incl. metaaiusercontent.com) and has no localStorage override', () => {
   const preloadSrcPath = path.resolve(process.cwd(), 'electron/src/preload-muse.ts');
   const preloadSrc = fs.readFileSync(preloadSrcPath, 'utf8');
   assert.ok(!preloadSrc.includes('localStorage'), 'preload-muse.ts must not read or write localStorage');
   assert.ok(preloadSrc.includes('Object.freeze'), 'preload-muse.ts must freeze isolation config');
+  assert.ok(preloadSrc.includes('window.top === window.self'), 'preload-muse.ts must guard top frame for keydown and external links');
+  assert.ok(!preloadSrc.includes('ipcRenderer'), 'preload-muse.ts must never contain ipcRenderer string');
+  assert.ok(!preloadSrc.includes('contextBridge'), 'preload-muse.ts must never contain contextBridge string');
 
   const match = /const IN_APP_HOSTS\s*=\s*\[([\s\S]*?)\];/.exec(preloadSrc);
   assert.ok(match, 'IN_APP_HOSTS array must be defined in preload-muse.ts');
   const hosts = Array.from(match[1].matchAll(/'([^']+)'/g), (m) => m[1]);
-  assert.equal(hosts.length, 15);
+  assert.equal(hosts.length, 16);
+  assert.ok(hosts.includes('metaaiusercontent.com'));
   assert.deepEqual(hosts, [...IN_APP_HOSTS]);
 });
 
@@ -329,6 +333,9 @@ test('navigationOutcome, externalTarget, and signal parsing prevent leaks and fo
   assert.equal(parseSwitchSignal('https://muse.ai' + SWITCH_SIGNAL_PREFIX + '99'), null);
 
   const extScript = buildExternalLinkInitScript();
+  assert.ok(extScript.includes('window.top !== window.self'));
+  assert.ok(extScript.includes("location.protocol !== 'https:'"));
+  assert.ok(extScript.includes('metaaiusercontent.com'));
   assert.ok(extScript.includes('event.isTrusted'));
   assert.ok(extScript.includes('userActivation'));
   assert.ok(extScript.includes("hasAttribute('download')"));

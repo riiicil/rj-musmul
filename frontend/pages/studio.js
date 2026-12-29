@@ -803,6 +803,34 @@ function syncAutoAlert(scope) {
   alertEl.hidden = !shouldShow;
 }
 
+function syncStudioSubmitState(scope) {
+  if (!scope) return;
+  const genBtn = scope.querySelector('#studioGenerateBtn');
+  if (!genBtn) return;
+  if (genBtn.dataset?.submitting === '1') {
+    genBtn.disabled = true;
+    return;
+  }
+  const promptEl = scope.querySelector('#studioPromptInput');
+  const hasReady = countReadyAccounts() > 0;
+  const hasPrompt = String(promptEl?.value || '').trim().length > 0;
+  if (hasReady && hasPrompt) {
+    genBtn.disabled = false;
+    genBtn.removeAttribute('title');
+    genBtn.removeAttribute('data-tooltip-disabled');
+    return;
+  }
+  genBtn.disabled = true;
+  genBtn.setAttribute('data-tooltip-disabled', 'true');
+  if (!hasReady && !hasPrompt) {
+    genBtn.title = 'Connect a ready Muse account and enter a prompt first.';
+  } else if (!hasReady) {
+    genBtn.title = 'Connect a ready Muse account first.';
+  } else {
+    genBtn.title = 'Enter a prompt to queue.';
+  }
+}
+
 function reconcileKeyedChildren(container, nodes) {
   let cursor = 0;
   for (const node of nodes) {
@@ -1070,8 +1098,9 @@ function openMediaPreviewModal(asset) {
         video.controls = true;
         video.src = mediaUrl;
         video.setAttribute('controls', '');
-        stage.appendChild(video);
-        ctx.onClose(() => {
+
+        let fallbackShown = false;
+        const cleanupVideo = () => {
           try {
             video.pause?.();
             video.removeAttribute?.('src');
@@ -1079,6 +1108,75 @@ function openMediaPreviewModal(asset) {
           } catch {
             // Ignore cleanup errors in headless DOM shims
           }
+        };
+        const showVideoFallback = () => {
+          if (fallbackShown) return;
+          fallbackShown = true;
+          video.removeEventListener?.('error', showVideoFallback);
+          cleanupVideo();
+          stage.innerHTML = '';
+
+          const fallback = document.createElement('div');
+          fallback.className = 'studio-empty-card studio-lightbox-fallback';
+
+          const icon = document.createElement('span');
+          icon.className = 'studio-empty-icon';
+          icon.innerHTML = ICONS.video;
+
+          const title = document.createElement('div');
+          title.className = 'studio-empty-title';
+          title.textContent = 'Built-in player cannot decode this video';
+
+          const desc = document.createElement('div');
+          desc.className = 'studio-empty-desc';
+          desc.textContent =
+            'The bundled Chromium player does not include the codec for this video file. Open it in your default media player instead.';
+
+          const actions = document.createElement('div');
+          actions.className = 'studio-lightbox-fallback-actions';
+          actions.style.display = 'flex';
+          actions.style.gap = '8px';
+          actions.style.marginTop = '8px';
+          actions.style.justifyContent = 'center';
+
+          const extBtn = document.createElement('button');
+          extBtn.type = 'button';
+          extBtn.className = 'btn btn--primary btn--sm';
+          extBtn.innerHTML = `${ICONS.externalLink}<span>Open External</span>`;
+          extBtn.addEventListener('click', () => {
+            void studioApi.openAssetFile(asset.id).catch((err) => showToast(formatIpcError(err), 'err'));
+          });
+          actions.appendChild(extBtn);
+
+          if (typeof studioApi.openAssetFolder === 'function') {
+            const folderBtn = document.createElement('button');
+            folderBtn.type = 'button';
+            folderBtn.className = 'btn btn--sm';
+            folderBtn.innerHTML = `${ICONS.folderOpen}<span>Show in Folder</span>`;
+            folderBtn.addEventListener('click', () => {
+              try {
+                void Promise.resolve(studioApi.openAssetFolder(asset.id)).catch((err) =>
+                  showToast(formatIpcError(err), 'err')
+                );
+              } catch (err) {
+                showToast(formatIpcError(err), 'err');
+              }
+            });
+            actions.appendChild(folderBtn);
+          }
+
+          fallback.appendChild(icon);
+          fallback.appendChild(title);
+          fallback.appendChild(desc);
+          fallback.appendChild(actions);
+          stage.appendChild(fallback);
+        };
+
+        video.addEventListener?.('error', showVideoFallback);
+        stage.appendChild(video);
+        ctx.onClose(() => {
+          video.removeEventListener?.('error', showVideoFallback);
+          if (!fallbackShown) cleanupVideo();
         });
       } else {
         const img = document.createElement('img');
@@ -1904,7 +2002,7 @@ function renderComposerPane(pane, st) {
     autoAlertIcon.innerHTML = ICONS.alertTriangle;
     const autoAlertText = document.createElement('span');
     autoAlertText.className = 'studio-inline-alert-text';
-    autoAlertText.textContent = '0 ready accounts for Auto rotation — connect a VPN/proxy or pick an account.';
+    autoAlertText.textContent = '0 ready accounts for Auto rotation: connect a VPN/proxy or pick an account.';
     const autoAlertBtn = document.createElement('button');
     autoAlertBtn.type = 'button';
     autoAlertBtn.id = 'studioAutoAlertDeckBtn';
@@ -1928,11 +2026,13 @@ function renderComposerPane(pane, st) {
     imgBtn.className = 'rj-segment-btn';
     imgBtn.setAttribute('data-studio-kind', 'image');
     imgBtn.textContent = 'Image 2';
+    imgBtn.title = 'Image generation (Muse Image 2 model)';
     const vidBtn = document.createElement('button');
     vidBtn.type = 'button';
     vidBtn.className = 'rj-segment-btn';
     vidBtn.setAttribute('data-studio-kind', 'video');
     vidBtn.textContent = 'Video 2';
+    vidBtn.title = 'Video generation (Muse Video 2 model)';
     kindSeg.appendChild(imgBtn);
     kindSeg.appendChild(vidBtn);
 
@@ -1959,12 +2059,22 @@ function renderComposerPane(pane, st) {
     promptEl.id = 'studioPromptInput';
     promptEl.className = 'field-textarea studio-prompt-input studio-textarea-fixed';
     promptEl.placeholder = 'Describe the image or video to generate';
-    const counter = document.createElement('div');
+    const promptGroup = document.createElement('div');
+    promptGroup.className = 'field-group';
+    const promptHeader = document.createElement('div');
+    promptHeader.className = 'studio-prompt-header';
+    const promptLabel = document.createElement('label');
+    promptLabel.className = 'field-label';
+    promptLabel.setAttribute('for', 'studioPromptInput');
+    promptLabel.textContent = 'Prompt';
+    const counter = document.createElement('span');
     counter.id = 'studioPromptCounter';
     counter.className = 'field-hint tabular-nums studio-counter';
     counter.textContent = '0 / 4000';
-    const promptGroup = makeFieldGroup('Prompt', promptEl, 'studioPromptInput');
-    promptGroup.appendChild(counter);
+    promptHeader.appendChild(promptLabel);
+    promptHeader.appendChild(counter);
+    promptGroup.appendChild(promptHeader);
+    promptGroup.appendChild(promptEl);
     left.appendChild(promptGroup);
 
     const refPanel = document.createElement('div');
@@ -2087,6 +2197,7 @@ function renderComposerPane(pane, st) {
     };
 
     const submitComposer = async () => {
+      if (genBtn.disabled) return;
       const cur = getState();
       const prompt = promptEl.value.trim();
       if (!prompt) {
@@ -2100,6 +2211,7 @@ function renderComposerPane(pane, st) {
         showToast('Add at least one reference file for reference mode.', 'warn');
         return;
       }
+      genBtn.dataset.submitting = '1';
       genBtn.disabled = true;
       try {
         const ids = await studioApi.createJobs({
@@ -2117,12 +2229,14 @@ function renderComposerPane(pane, st) {
       } catch (err) {
         showToast(formatIpcError(err), 'err');
       } finally {
-        genBtn.disabled = false;
+        genBtn.dataset.submitting = '';
+        syncStudioSubmitState(left);
       }
     };
 
     promptEl.addEventListener('input', () => {
       counter.textContent = `${promptEl.value.length} / 4000`;
+      syncStudioSubmitState(left);
     });
     promptEl.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -2294,6 +2408,7 @@ function renderComposerPane(pane, st) {
     CustomSelect.initAll(left, { onOpenChange: overlayHook });
     syncComposerControls();
     syncAutoAlert(left);
+    syncStudioSubmitState(left);
   } else {
     const k = st.studioComposerKind || 'image';
     const m = st.studioComposerMode || 'text';
@@ -2316,6 +2431,7 @@ function renderComposerPane(pane, st) {
       CustomSelect.refresh(accSel);
     }
     syncAutoAlert(grid);
+    syncStudioSubmitState(grid);
   }
 
   renderComposerRefs(
@@ -2491,6 +2607,7 @@ function buildJobMenuEntries(job) {
   if (
     (job.state === 'failed' || job.state === 'cancelled') &&
     job.errorClass !== 'CONTENT_REFUSED' &&
+    job.errorClass !== 'REGION_UNAVAILABLE' &&
     !isTaskTurnJob(job)
   ) {
     entries.push({
@@ -2844,7 +2961,7 @@ function renderBatchChildJobs(card, b) {
     const msg = entry.loading && !entry.loaded
       ? 'Loading batch jobs...'
       : b.state === 'draft'
-        ? 'Draft batch — click Start to enqueue jobs.'
+        ? 'Draft batch. Click Start to enqueue jobs.'
         : 'No jobs in this batch.';
     if (jobsEl._emptyMsg !== msg || jobsEl.childNodes.length === 0) {
       jobsEl._emptyMsg = msg;
@@ -3822,7 +3939,9 @@ function patchAssetCard(card, asset) {
     const refBtn = document.createElement('button');
     refBtn.type = 'button';
     refBtn.className = 'btn btn--ghost btn--sm';
-    refBtn.textContent = 'Use as Ref';
+    refBtn.textContent = 'Ref';
+    refBtn.title = 'Use as reference';
+    refBtn.setAttribute('aria-label', 'Use as reference');
     refBtn.addEventListener('click', async () => {
       try {
         const ref = await studioApi.referenceFromAsset(asset.id);

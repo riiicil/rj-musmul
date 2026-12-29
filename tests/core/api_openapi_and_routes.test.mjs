@@ -100,7 +100,8 @@ async function createApiHarness({
   now = () => Date.now(),
   failDelayMs = 0,
   staff = null,
-  policyOverride = null
+  policyOverride = null,
+  accounts = null
 } = {}) {
   FakeHttpChannel.sessions.clear();
   FakeHttpChannel.workspace.clear();
@@ -116,16 +117,17 @@ async function createApiHarness({
   });
   const leases = new AccountLeaseCoordinator();
   const trashedPaths = [];
-  const accountList = [
-    {
-      id: 'acc-1',
-      alias: 'Alpha',
-      state: 'ready',
-      quotaBlocked: false,
-      lastActiveAt: 0,
-      maxConcurrent: 10
-    }
-  ];
+  const accountList =
+    accounts ?? [
+      {
+        id: 'acc-1',
+        alias: 'Alpha',
+        state: 'ready',
+        quotaBlocked: false,
+        lastActiveAt: 0,
+        maxConcurrent: 10
+      }
+    ];
 
   const studio = new StudioCoordinator({
     store: studioStore,
@@ -1180,6 +1182,29 @@ test('M-20: per-IP authfail bucket checked before sleep, global failed-auth cap,
     } finally {
       await hPipe.close();
     }
+  } finally {
+    await h.close();
+  }
+});
+
+test('P2-01: POST /v1/jobs (202) includes warnings when zero Muse accounts exist', async () => {
+  const h = await createApiHarness({ accounts: [] });
+  try {
+    const { token } = h.issueKey('ZeroAcc', 'generate');
+    const res = await rawRequest(h.port, {
+      method: 'POST',
+      path: '/v1/jobs',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: { kind: 'image', prompt: 'Queued with zero accounts' }
+    });
+    assert.equal(res.status, 202);
+    assert.equal(res.json.jobs.length, 1);
+    assert.deepEqual(res.json.warnings, [
+      'No ready Muse account is currently available to execute this job.'
+    ]);
   } finally {
     await h.close();
   }

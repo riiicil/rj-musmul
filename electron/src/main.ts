@@ -12,6 +12,7 @@ import {
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { ApiController, type ApiConfigPatch } from './api/controller';
 import type { ApiAccountSummary } from './api/service';
 import type { ApiScope } from './api/types';
@@ -51,9 +52,11 @@ import {
 } from './addons/mobileRelay';
 import { runBoundedTeardown } from './lifecycle/teardown';
 import {
+  AUTO_APPROVE_MODES,
   AutoApproveStore,
   DecisionInbox,
   type AutoApproveConfig,
+  type AutoApproveMode,
   type TrustKind
 } from './deck/autoapprove';
 import {
@@ -1370,6 +1373,7 @@ function buildDeckSnapshot() {
     const radar = radarTracker?.view(row.id, nowSecs) ?? { status: 'unknown', since: null };
     const isOpen = hybridRouter ? hybridRouter.isAccountRouteOpen(row.id, mode) : false;
     const isViewAwake = deckManager ? deckManager.hasView(row.id) : false;
+    const autoCfg = autoApproveStore ? autoApproveStore.getConfig(row.id) : null;
     return {
       id: row.id,
       name: row.name,
@@ -1384,6 +1388,9 @@ function buildDeckSnapshot() {
       routeOpen: isOpen,
       radarStatus: radar.status,
       radarSince: radar.since,
+      hasUnreadReply: radarTracker ? radarTracker.hasUnreadReply(row.id) : false,
+      autoApproveEnabled: Boolean(autoCfg?.enabled),
+      autoApproveMode: (autoCfg?.mode ?? 'trusted') as AutoApproveMode,
       weeklyUsedPct: row.weekly_used_pct,
       additionalMillions: row.additional_millions,
       lastUrl: row.last_url,
@@ -1477,6 +1484,71 @@ const SAFE_MEDIA_MIME: Record<string, string> = {
   '.mov': 'video/quicktime'
 };
 
+export type ParsedByteRange =
+  | { kind: 'none' }
+  | { kind: 'satisfiable'; start: number; end: number }
+  | { kind: 'unsatisfiable' };
+
+export function parseHttpByteRange(
+  rangeHeader: string | null | undefined,
+  totalSize: number
+): ParsedByteRange {
+  if (!rangeHeader) {
+    return { kind: 'none' };
+  }
+  const trimmed = rangeHeader.trim();
+  if (!trimmed) {
+    return { kind: 'none' };
+  }
+  const eqIdx = trimmed.indexOf('=');
+  if (eqIdx <= 0) {
+    return { kind: 'unsatisfiable' };
+  }
+  const unit = trimmed.slice(0, eqIdx).trim().toLowerCase();
+  if (unit !== 'bytes') {
+    return { kind: 'none' };
+  }
+  const spec = trimmed.slice(eqIdx + 1).trim();
+  if (!spec) {
+    return { kind: 'unsatisfiable' };
+  }
+  // Ignore multi-range requests and fall back to full 200 response per RFC 9110.
+  if (spec.includes(',')) {
+    return { kind: 'none' };
+  }
+  if (!Number.isInteger(totalSize) || totalSize <= 0) {
+    return { kind: 'unsatisfiable' };
+  }
+  const match = spec.match(/^(\d*)-(\d*)$/);
+  if (!match) {
+    return { kind: 'unsatisfiable' };
+  }
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) {
+    return { kind: 'unsatisfiable' };
+  }
+  if (!startStr) {
+    const suffixLen = Number(endStr);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) {
+      return { kind: 'unsatisfiable' };
+    }
+    const start = Math.max(0, totalSize - suffixLen);
+    return { kind: 'satisfiable', start, end: totalSize - 1 };
+  }
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
+    return { kind: 'unsatisfiable' };
+  }
+  if (!endStr) {
+    return { kind: 'satisfiable', start, end: totalSize - 1 };
+  }
+  const rawEnd = Number(endStr);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) {
+    return { kind: 'unsatisfiable' };
+  }
+  return { kind: 'satisfiable', start, end: Math.min(rawEnd, totalSize - 1) };
+}
+
 function registerAppProtocol(frontendRoot: string): void {
   const normalizedRoot = path.resolve(frontendRoot);
   protocol.handle(APP_PROTOCOL_SCHEME, async (request) => {
@@ -1529,18 +1601,59 @@ function registerAppProtocol(frontendRoot: string): void {
         if (!mediaMime) {
           return new Response('Forbidden', { status: 403 });
         }
-        if (!fs.existsSync(resolvedFile) || !fs.statSync(resolvedFile).isFile()) {
+        let fileStat: fs.Stats;
+        try {
+          fileStat = fs.statSync(resolvedFile);
+        } catch {
           return new Response('Not Found', { status: 404 });
         }
-        const body = fs.readFileSync(resolvedFile);
-        return new Response(body, {
-          status: 200,
-          headers: {
-            'Content-Type': mediaMime,
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff'
+        if (!fileStat.isFile()) {
+          return new Response('Not Found', { status: 404 });
+        }
+        const totalSize = fileStat.size;
+        const baseHeaders: Record<string, string> = {
+          'Content-Type': mediaMime,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff'
+        };
+        const method = (request.method || 'GET').toUpperCase();
+        const range = parseHttpByteRange(request.headers.get('range'), totalSize);
+        if (range.kind === 'unsatisfiable') {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              ...baseHeaders,
+              'Content-Range': `bytes */${totalSize}`
+            }
+          });
+        }
+        if (range.kind === 'satisfiable') {
+          const { start, end } = range;
+          const headers = {
+            ...baseHeaders,
+            'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+            'Content-Length': String(end - start + 1)
+          };
+          if (method === 'HEAD') {
+            return new Response(null, { status: 206, headers });
           }
-        });
+          const stream = Readable.toWeb(
+            fs.createReadStream(resolvedFile, { start, end })
+          ) as unknown as ReadableStream<Uint8Array>;
+          return new Response(stream, { status: 206, headers });
+        }
+        const headers = {
+          ...baseHeaders,
+          'Content-Length': String(totalSize)
+        };
+        if (method === 'HEAD' || totalSize === 0) {
+          return new Response(null, { status: 200, headers });
+        }
+        const stream = Readable.toWeb(
+          fs.createReadStream(resolvedFile)
+        ) as unknown as ReadableStream<Uint8Array>;
+        return new Response(stream, { status: 200, headers });
       }
       const rawPath = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
       const safeRelative = rawPath.replace(/^\/+/, '');
@@ -1934,6 +2047,7 @@ function registerIpcHandlers(): void {
           routeOpen: isRowRouteOpen(row),
           wake: false
         });
+        radarTracker?.markViewed(id, Math.floor(Date.now() / 1000));
         emitDeckChanged('account-selected');
         return buildDeckSnapshot();
       }
@@ -2239,6 +2353,25 @@ function registerIpcHandlers(): void {
   });
 
   // Auto-approve & Decision Inbox
+  const applyAutoApproveUpdate = (id: string, saved: AutoApproveConfig) => {
+    deckManager?.updateAutoApprove(id, saved.enabled);
+    const row = database
+      ?.prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
+      .get(id) as { id: string; sleeping: number; route_mode: string } | undefined;
+    const mode = (row && VALID_ROUTE_MODES.has(row.route_mode)
+      ? row.route_mode
+      : 'global_vpn') as AccountRouteMode;
+    const gatesOpen = Boolean(
+      row && !row.sleeping && hybridRouter?.isAccountRouteOpen(id, mode)
+    );
+    const promoted = decisionInbox?.reevaluatePending(id, saved, gatesOpen) ?? [];
+    for (const item of promoted) {
+      deckManager?.evalInAccount(id, item.script);
+    }
+    emitDeckChanged('auto-approve-updated');
+    return saved;
+  };
+
   handleTrustedIpc('autoApprove:getConfig', (_event, accountId: string) => {
     if (!autoApproveStore) {
       throw new Error('Storage is not ready.');
@@ -2246,6 +2379,43 @@ function registerIpcHandlers(): void {
     const id = requireNonEmptyString(accountId, 'Account ID');
     return autoApproveStore.getConfig(id);
   });
+  handleTrustedIpc('autoApprove:getState', (_event, accountId: string) => {
+    if (!autoApproveStore) {
+      throw new Error('Storage is not ready.');
+    }
+    const id = requireNonEmptyString(accountId, 'Account ID');
+    const cfg = autoApproveStore.getConfig(id);
+    return {
+      ...cfg,
+      pending: decisionInbox ? decisionInbox.listPending(id) : []
+    };
+  });
+  handleTrustedIpc(
+    'autoApprove:setEnabled',
+    (
+      _event,
+      accountId: string,
+      enabled: boolean,
+      acknowledgedWarning?: boolean,
+      mode?: string
+    ) => {
+      if (!autoApproveStore || !decisionInbox || !database) {
+        throw new Error('Storage is not ready.');
+      }
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const cleanMode =
+        mode !== undefined && mode !== null && mode !== ''
+          ? requireOneOf(mode, AUTO_APPROVE_MODES, 'Auto-approve mode')
+          : undefined;
+      const saved = autoApproveStore.setEnabled(
+        id,
+        Boolean(enabled),
+        Boolean(acknowledgedWarning),
+        cleanMode
+      );
+      return applyAutoApproveUpdate(id, saved);
+    }
+  );
   handleTrustedIpc(
     'autoApprove:saveConfig',
     (_event, accountId: string, config: AutoApproveConfig) => {
@@ -2255,22 +2425,7 @@ function registerIpcHandlers(): void {
       const id = requireNonEmptyString(accountId, 'Account ID');
       const cfgObj = requirePlainObject(config, 'Auto-approve config') as unknown as AutoApproveConfig;
       const saved = autoApproveStore.saveConfig(id, cfgObj);
-      deckManager?.updateAutoApprove(id, saved.enabled);
-      const row = database
-        .prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
-        .get(id) as { id: string; sleeping: number; route_mode: string } | undefined;
-      const mode = (row && VALID_ROUTE_MODES.has(row.route_mode)
-        ? row.route_mode
-        : 'global_vpn') as AccountRouteMode;
-      const gatesOpen = Boolean(
-        row && !row.sleeping && hybridRouter?.isAccountRouteOpen(id, mode)
-      );
-      const promoted = decisionInbox.reevaluatePending(id, saved, gatesOpen);
-      for (const item of promoted) {
-        deckManager?.evalInAccount(id, item.script);
-      }
-      emitDeckChanged('auto-approve-updated');
-      return saved;
+      return applyAutoApproveUpdate(id, saved);
     }
   );
   handleTrustedIpc(
@@ -3813,6 +3968,7 @@ function registerIpcHandlers(): void {
       const rawJson = fs.readFileSync(sourcePath, 'utf8');
       const payload = decryptBackup(rawJson, password);
 
+      await mobileRelayService?.stop();
       await stopWorkforceServices();
       accountLeases?.abortAll('backup-import');
       gatewayManager?.disposeAll();
@@ -4178,12 +4334,28 @@ app.whenReady().then(async () => {
       }
       emitDeckChanged('render-process-gone');
     },
+    canGrantMusePagePermission: (accountId) => {
+      if (!database) {
+        return false;
+      }
+      const row = database
+        .prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
+        .get(accountId) as { id: string; sleeping: number; route_mode: string } | undefined;
+      if (!row || row.sleeping) {
+        return false;
+      }
+      const mode = (VALID_ROUTE_MODES.has(row.route_mode)
+        ? row.route_mode
+        : 'global_vpn') as AccountRouteMode;
+      return Boolean(hybridRouter?.isAccountRouteOpen(accountId, mode));
+    },
     onRadarSignal: (accountId, signal) => {
       if (!radarTracker) {
         return;
       }
       const nowSecs = Math.floor(Date.now() / 1000);
-      radarTracker.apply(accountId, signal, nowSecs);
+      const isActive = deckManager?.getActiveAccountId() === accountId;
+      radarTracker.apply(accountId, signal, nowSecs, { active: isActive });
       if (signal.kind === 'usage' && database) {
         const usage = radarTracker.usage(accountId);
         database

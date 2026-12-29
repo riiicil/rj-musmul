@@ -941,9 +941,6 @@ export async function importBackupToDb(
     }>;
     const preservedLocalSettings: Record<string, string> = {};
     for (const row of existingSettings) {
-      if (row.key === 'mobile_relay_room_id') {
-        continue;
-      }
       if (isLocalPreservedSettingKey(row.key)) {
         preservedLocalSettings[row.key] =
           row.key === 'mobile_relay_enabled' ? '0' : row.value;

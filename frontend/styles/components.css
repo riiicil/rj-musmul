@@ -505,6 +505,13 @@
     box-shadow: 0 0 0 3px var(--status-red-soft);
   }
 
+  .field-input:disabled,
+  .field-textarea:disabled {
+    opacity: 0.55;
+    color: var(--text-muted);
+    cursor: not-allowed;
+  }
+
   .field-row {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -811,7 +818,7 @@
     box-shadow: none;
   }
 
-  /* CustomSelect (.rj-select-*) — z-index tier: 80 in-page, 220 in modals */
+  /* CustomSelect (.rj-select-*) - z-index tier: 80 in-page, 220 in modals */
   .rj-select-wrapper {
     position: relative;
     width: 100%;
@@ -1123,7 +1130,7 @@
     margin: 0;
   }
 
-  /* Structured Modal & Drawer Shell — z-index tier: 200 */
+  /* Structured Modal & Drawer Shell - z-index tier: 200 */
   .rc-modal-backdrop {
     position: fixed;
     inset: 0;
@@ -1299,7 +1306,7 @@
     gap: 8px;
   }
 
-  /* Action Menu (.rj-action-menu) — z-index tier: 80 */
+  /* Action Menu (.rj-action-menu) - z-index tier: 80 */
   .rj-action-menu-wrap {
     position: relative;
     display: inline-flex;
@@ -1318,7 +1325,7 @@
     position: absolute;
     top: calc(100% + 4px);
     right: 0;
-    min-width: 196px;
+    min-width: 252px;
     padding: 4px;
     border-radius: var(--radius-md);
     background: var(--bg-elevated);
@@ -1343,6 +1350,7 @@
     font-weight: 500;
     color: var(--text-secondary);
     text-align: left;
+    white-space: nowrap;
     cursor: pointer;
     transition: background-color 110ms ease, color 110ms ease;
   }
@@ -1497,7 +1505,7 @@
     white-space: nowrap;
   }
 
-  /* Tooltip Portal (.rc-tooltip) — z-index tier: 320 */
+  /* Tooltip Portal (.rc-tooltip) - z-index tier: 320 */
   .rc-tooltip {
     position: fixed;
     z-index: 320;
@@ -1521,7 +1529,7 @@
     opacity: 1;
   }
 
-  /* Toasts — z-index tier: 300 */
+  /* Toasts - z-index tier: 300 */
   .toast-region {
     position: fixed;
     right: 16px;

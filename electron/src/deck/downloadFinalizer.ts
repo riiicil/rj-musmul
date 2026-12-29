@@ -104,8 +104,77 @@ export function sanitizeDownloadName(raw: string): string {
   return stem;
 }
 
+const DATA_URL_MIME_EXT: Readonly<Record<string, string>> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'image/avif': 'avif',
+  'image/bmp': 'bmp',
+  'image/x-icon': 'ico',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/wav': 'wav',
+  'audio/ogg': 'ogg',
+  'audio/flac': 'flac',
+  'audio/mp4': 'm4a',
+  'application/pdf': 'pdf',
+  'application/json': 'json',
+  'application/zip': 'zip',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+  'text/csv': 'csv',
+  'text/html': 'html'
+};
+
+export function extractDataUrlExtension(rawUrl: string): string | null {
+  if (!rawUrl || !rawUrl.startsWith('data:')) {
+    return null;
+  }
+  const comma = rawUrl.indexOf(',');
+  if (comma <= 5) {
+    return null;
+  }
+  const meta = rawUrl.slice(5, comma).toLowerCase();
+  const mime = meta.split(';')[0]?.trim() ?? '';
+  return DATA_URL_MIME_EXT[mime] ?? null;
+}
+
+export function isDirWritable(dir: string): boolean {
+  const probe = path.join(dir, `.rjmm-probe-${process.pid}-${Date.now()}`);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(probe, 'wx');
+    fs.closeSync(fd);
+    fd = null;
+    fs.unlinkSync(probe);
+    return true;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EEXIST';
+  }
+}
+
 function isGenericStem(stem: string): boolean {
-  const trimmed = stem.toLowerCase().replace(/[0-9_\- ()]+$/, '');
+  const lower = stem.toLowerCase();
+  const base = lower.replace(/[0-9_\- ()]+$/, '');
+  const suffix = lower.slice(base.length);
+  const trimmed =
+    !suffix || suffix.startsWith('_') || suffix.startsWith('-') || suffix.startsWith(' ') || suffix.startsWith('(')
+      ? base
+      : lower;
   return GENERIC_STEMS.has(trimmed);
 }
 
@@ -147,6 +216,9 @@ export function extractUrlFilename(rawUrl: string): string | null {
   try {
     url = new URL(rawUrl);
   } catch {
+    return null;
+  }
+  if (url.protocol === 'data:' || url.protocol === 'blob:') {
     return null;
   }
   const queryKeys = new Set(['filename', 'file_name', 'name', 'download', 'response-content-disposition']);
@@ -374,6 +446,16 @@ export function computeFinalName(current: string, kind: SniffedKind | null, time
   const { stem, ext } = splitDownloadName(current);
   const stemMeaningful = meaningfulFilename(current) !== null;
   if (kind) {
+    // Text sniffing is a guess: notes.txt starting with "[TODO]" is not JSON,
+    // and HTML/SVG inside a .txt must never be renamed to a scriptable extension.
+    if (
+      (kind.ext === 'json' || kind.ext === 'html' || kind.ext === 'svg') &&
+      stemMeaningful &&
+      ext !== null &&
+      ext !== 'bin'
+    ) {
+      return null;
+    }
     const extOk = ext !== null && (ext === kind.ext || kind.aliases.includes(ext));
     if (stemMeaningful && extOk) {
       return null;
@@ -437,17 +519,61 @@ function reserveUniquePlaceholder(dir: string, name: string): string | null {
   return null;
 }
 
+interface RequestedDownload {
+  url: string;
+  destination: string;
+  atMs: number;
+}
+
 export class DownloadFinalizer {
   private readonly reserved = new Set<string>();
+  private readonly requested: RequestedDownload[] = [];
+
+  recentDestination(url: string, nowMs: number = Date.now()): string | null {
+    for (let i = this.requested.length - 1; i >= 0; i -= 1) {
+      const entry = this.requested[i];
+      if (entry.url === url && nowMs - entry.atMs < 750) {
+        return entry.destination;
+      }
+    }
+    return null;
+  }
+
+  noteRequested(url: string, destination: string, nowMs: number = Date.now()): void {
+    const cutoff = nowMs - 3_600_000;
+    for (let i = this.requested.length - 1; i >= 0; i -= 1) {
+      if (this.requested[i].atMs < cutoff) {
+        this.requested.splice(i, 1);
+      }
+    }
+    this.requested.push({ url, destination, atMs: nowMs });
+  }
+
+  takeFinished(url: string, filePath?: string | null): string | null {
+    let idx = -1;
+    if (filePath) {
+      const resolved = path.resolve(filePath);
+      idx = this.requested.findIndex((r) => path.resolve(r.destination) === resolved);
+    }
+    if (idx === -1) {
+      idx = this.requested.findIndex((r) => r.url === url);
+    }
+    if (idx === -1) {
+      return null;
+    }
+    const [removed] = this.requested.splice(idx, 1);
+    return removed.destination;
+  }
 
   reserveDestination(dir: string, url: string, suggested?: string | null): string {
+    const dataExt = extractDataUrlExtension(url);
     const name =
       (suggested ? meaningfulFilename(suggested) : null) ??
       (() => {
         const fromUrl = extractUrlFilename(url);
         return fromUrl ? meaningfulFilename(fromUrl) : null;
       })() ??
-      'download.bin';
+      (dataExt ? `download.${dataExt}` : 'download.bin');
 
     const { stem, ext } = splitDownloadName(name);
     const suffix = ext ? `.${ext}` : '';
@@ -530,20 +656,40 @@ export class DownloadFinalizer {
     onEvent?: (event: DownloadEvent) => void
   ): void {
     sess.on('will-download', (_event, item) => {
-      fs.mkdirSync(downloadDir, { recursive: true });
       const url = item.getURL();
+      const existing = this.recentDestination(url);
+      if (existing) {
+        item.setSavePath(existing);
+        return;
+      }
+      let targetDir = downloadDir;
+      try {
+        fs.mkdirSync(targetDir, { recursive: true });
+        if (!isDirWritable(targetDir)) {
+          throw new Error('Download directory is not writable.');
+        }
+      } catch {
+        targetDir = path.join(process.cwd(), 'downloads');
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
       const suggested = item.getFilename();
-      const destPath = this.reserveDestination(downloadDir, url, suggested);
+      const destPath = this.reserveDestination(targetDir, url, suggested);
+      this.noteRequested(url, destPath);
       item.setSavePath(destPath);
 
       item.once('done', (_doneEvent, state) => {
-        this.releaseDestination(destPath);
+        const recorded = this.takeFinished(url, destPath) ?? destPath;
+        this.releaseDestination(recorded);
         if (state === 'completed') {
-          const finalPath = this.finalizeFile(destPath);
-          onEvent?.({ url, state: 'completed', path: finalPath });
+          if (fs.existsSync(recorded) && fs.statSync(recorded).isFile()) {
+            const finalPath = this.finalizeFile(recorded);
+            onEvent?.({ url, state: 'completed', path: finalPath });
+          } else {
+            onEvent?.({ url, state: 'interrupted', path: recorded });
+          }
         } else {
-          this.discardPartial(destPath);
-          onEvent?.({ url, state: state === 'cancelled' ? 'cancelled' : 'interrupted', path: destPath });
+          this.discardPartial(recorded);
+          onEvent?.({ url, state: state === 'cancelled' ? 'cancelled' : 'interrupted', path: recorded });
         }
       });
     });

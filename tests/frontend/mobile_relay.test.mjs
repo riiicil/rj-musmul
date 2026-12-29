@@ -910,11 +910,11 @@ test('P4M-01, P4M-02, P4M-06: Mobile PWA mounts shell/composer once, handles has
     assert.equal(locationObj.hash, '');
     assert.equal(replacedUrls[replacedUrls.length - 1], '/m/');
 
-    // Status tab: human enum ("Off"), no duplicate Ping button, aria-current="page"
+    // Status tab: clarified Blocked/Off phase ("Idle (Blocked)"), no duplicate Ping button, aria-current="page"
     assert.equal(doc.querySelectorAll('h1').length, 1);
     assert.equal(doc.querySelector('[data-nav-tab="status"]').getAttribute('aria-current'), 'page');
     assert.equal(doc.body.textContent.includes('Ping'), false);
-    assert.ok(doc.getElementById('mStatusKvList').textContent.includes('Off'));
+    assert.ok(doc.getElementById('mStatusKvList').textContent.includes('Idle (Blocked)'));
 
     // Accounts tab: human labels ("Global VPN", "Account Proxy")
     doc.querySelector('[data-nav-tab="accounts"]').click();
@@ -1609,5 +1609,211 @@ test('Connect Mobile Relay tab renders off-by-default controls, CustomSelect, Pa
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
     globalThis.rjMusmul = prevBridge;
+  }
+});
+
+test('Batch 3 Mobile PWA: active tab persistence, CHAT_MODE_LABELS parity, and P3-07 polish', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevTimers = {
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval
+  };
+
+  const doc = new ShimDocument();
+  doc.body.innerHTML = `<div id="app"></div>`;
+
+  const storageMap = new Map();
+  const fakeStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k)
+  };
+
+  const key = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+  const rawKey = base64UrlToBytes(key);
+  const token = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+  const locationObj = {
+    origin: 'http://192.168.1.44:18422',
+    pathname: '/m/',
+    search: '',
+    hash: `#t=${token}&k=${key}`,
+    get href() {
+      return `${this.origin}${this.pathname}${this.search}${this.hash}`;
+    }
+  };
+
+  const encryptResp = (id, result) => {
+    const resPlain = new TextEncoder().encode(JSON.stringify({ id, ok: true, result }));
+    const resIv = new Uint8Array(crypto.randomBytes(12));
+    const resCtTag = nodeEncryptAes256Gcm(rawKey, resIv, resPlain, RELAY_AAD_BYTES);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ v: 1, iv: bytesToBase64Url(resIv), ct: bytesToBase64Url(resCtTag) })
+    };
+  };
+
+  const fakeFetch = async (_url, init) => {
+    const reqEnv = JSON.parse(init.body);
+    const plainBytes = nodeDecryptAes256Gcm(
+      rawKey,
+      base64UrlToBytes(reqEnv.iv),
+      base64UrlToBytes(reqEnv.ct),
+      RELAY_AAD_BYTES
+    );
+    const req = JSON.parse(new TextDecoder().decode(plainBytes));
+    if (req.method === 'ping') {
+      return encryptResp(req.id, { pong: true, ts: Date.now(), version: '0.1.0-dev.0' });
+    }
+    if (req.method === 'status') {
+      return encryptResp(req.id, {
+        version: '0.1.0-dev.0',
+        accountCount: 1,
+        route: { phase: 'off', label: 'Blocked', exitIp: null, countryHint: null }
+      });
+    }
+    if (req.method === 'accounts.list') {
+      return encryptResp(req.id, {
+        accounts: [{ id: 'a1', name: 'Solo', routeMode: 'global_vpn', routeOpen: false, sleeping: false }]
+      });
+    }
+    if (req.method === 'groupChat.list') {
+      return encryptResp(req.id, {
+        chats: [
+          {
+            id: 'gc-idle',
+            name: 'Review Room',
+            mode: 'review',
+            memberCount: 1,
+            messageCount: 1,
+            running: false,
+            lastMessageAt: null
+          },
+          {
+            id: 'gc-plural',
+            name: 'Command Room',
+            mode: 'commander',
+            memberCount: 3,
+            messageCount: 4,
+            running: false,
+            lastMessageAt: 1735390005000
+          }
+        ]
+      });
+    }
+    return encryptResp(req.id, {});
+  };
+
+  globalThis.document = doc;
+  globalThis.localStorage = fakeStorage;
+  globalThis.fetch = fakeFetch;
+  globalThis.setInterval = () => 1;
+  globalThis.clearInterval = () => {};
+  globalThis.window = {
+    isSecureContext: false,
+    location: locationObj,
+    history: {
+      replaceState: () => {
+        locationObj.hash = '';
+      }
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+
+  try {
+    const appMod = await import('../../frontend/mobile/app.js');
+
+    // P2-13: exact CHAT_MODE_LABELS parity with Desktop/Backend (no dead sequential/debate keys)
+    assert.deepEqual(appMod.CHAT_MODE_LABELS, {
+      parallel: 'Parallel',
+      commander: 'Commander',
+      review: 'Review Pipeline',
+      a2a_relay: 'A2A Relay'
+    });
+    assert.equal('sequential' in appMod.CHAT_MODE_LABELS, false);
+    assert.equal('debate' in appMod.CHAT_MODE_LABELS, false);
+
+    // P3-07: formatRoutePhaseLabel clarifies off+blocked without falsely flagging connected/off-other
+    assert.equal(appMod.formatRoutePhaseLabel({ phase: 'off', label: 'Blocked' }), 'Idle (Blocked)');
+    assert.equal(appMod.formatRoutePhaseLabel({ phase: 'off', label: 'JP-01' }), 'Off');
+    assert.equal(appMod.formatRoutePhaseLabel({ phase: 'connected', label: 'JP-01' }), 'Connected');
+    assert.equal(appMod.formatRoutePhaseLabel(null), '-');
+
+    // Active tab persistence helpers handle invalid values & throwing storage safely
+    assert.equal(appMod.loadSavedActiveTab(fakeStorage), 'status');
+    appMod.saveActiveTab('accounts', fakeStorage);
+    assert.equal(fakeStorage.getItem('rjmm:mobileActiveTab'), 'accounts');
+    assert.equal(appMod.loadSavedActiveTab(fakeStorage), 'accounts');
+    appMod.saveActiveTab('bogus', fakeStorage);
+    assert.equal(appMod.loadSavedActiveTab(fakeStorage), 'accounts');
+    fakeStorage.setItem('rjmm:mobileActiveTab', 'invalid');
+    assert.equal(appMod.loadSavedActiveTab(fakeStorage), 'status');
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error('blocked');
+      },
+      setItem: () => {
+        throw new Error('blocked');
+      }
+    };
+    assert.equal(appMod.loadSavedActiveTab(throwingStorage), 'status');
+    assert.doesNotThrow(() => appMod.saveActiveTab('chats', throwingStorage));
+
+    // Persist 'chats' and verify reload (bootMobileApp) opens Group Chat tab directly
+    appMod.saveActiveTab('chats', fakeStorage);
+    await appMod.bootMobileApp();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(doc.querySelector('[data-nav-tab="chats"]').getAttribute('aria-current'), 'page');
+    assert.equal(doc.getElementById('mChatsListSection').hidden, false);
+    assert.equal(doc.getElementById('mStatusSection').hidden, true);
+
+    // P3-07: disconnect button aria-label/title + spacing class
+    const discBtn = doc.getElementById('mDisconnectBtn');
+    assert.equal(discBtn.getAttribute('aria-label'), 'Disconnect & forget pairing');
+    assert.equal(discBtn.title, 'Disconnect & forget pairing');
+    assert.equal(discBtn.classList.contains('m-btn--disconnect'), true);
+    const stylesCss = fs.readFileSync(path.resolve('frontend/mobile/styles.css'), 'utf8');
+    assert.match(stylesCss, /\.m-btn--disconnect\s*\{[^}]*margin-left:\s*6px/);
+    assert.match(stylesCss, /\.m-chat-meta\s*\{[^}]*display:\s*flex/);
+
+    // P3-07 + P2-13: separated spans, singular/plural, Review Pipeline label, hidden idle bare '-' badge
+    const idleRow = doc.querySelector('[data-chat-id="gc-idle"]');
+    assert.ok(idleRow);
+    const idleMeta = idleRow.querySelector('.m-chat-meta');
+    assert.equal(idleMeta.children.length, 3);
+    assert.equal(idleMeta.children[0].textContent, 'Review Pipeline');
+    assert.equal(idleMeta.children[1].textContent, '1 member');
+    assert.equal(idleMeta.children[2].textContent, '1 msg');
+    assert.equal(idleRow.textContent.includes('|'), false);
+    const idleBadge = idleRow.querySelector('.m-badge');
+    assert.equal(idleBadge.hidden, true);
+    assert.equal(idleBadge.textContent, '');
+
+    const pluralRow = doc.querySelector('[data-chat-id="gc-plural"]');
+    assert.ok(pluralRow);
+    const pluralMeta = pluralRow.querySelector('.m-chat-meta');
+    assert.equal(pluralMeta.children[0].textContent, 'Commander');
+    assert.equal(pluralMeta.children[1].textContent, '3 members');
+    assert.equal(pluralMeta.children[2].textContent, '4 msgs');
+    assert.equal(pluralRow.querySelector('.m-badge').hidden, false);
+
+    // Switching tabs persists to localStorage
+    doc.querySelector('[data-nav-tab="accounts"]').click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(fakeStorage.getItem('rjmm:mobileActiveTab'), 'accounts');
+
+    // Clean disconnect
+    discBtn.click();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.fetch = prevFetch;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.setInterval = prevTimers.setInterval;
+    globalThis.clearInterval = prevTimers.clearInterval;
   }
 });

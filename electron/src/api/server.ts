@@ -736,7 +736,11 @@ export class ApiServer {
             if (res.destroyed) return;
             res.setHeader('Location', `/v1/jobs/${created.jobs[0].id}`);
             if (created.replayed) res.setHeader('Idempotent-Replayed', 'true');
-            return this.sendJson(res, 202, { jobs: created.jobs });
+            const payload =
+              created.warnings && created.warnings.length > 0
+                ? { jobs: created.jobs, warnings: created.warnings }
+                : { jobs: created.jobs };
+            return this.sendJson(res, 202, payload);
           } finally {
             gone.dispose();
           }

@@ -579,13 +579,21 @@ test('3.6 M36-01: Provider modal Fetch Models, searchable CustomSelect, Chat mod
 
   const fetchBtn = doc.getElementById('mcProvFetchModelsBtn');
   const modelSel = doc.getElementById('mcProvModelSelect');
+  const modelSelWrap = doc.getElementById('mcProvModelSelectWrap');
   const chatOnlyChk = doc.getElementById('mcProvChatOnlyCheck');
+  const customModelChk = doc.getElementById('mcProvCustomModelCheck');
   const modelInp = doc.getElementById('mcProvModelInput');
   const fetchBadge = doc.getElementById('mcProvFetchBadge');
+  const modelLbl = doc.querySelector('.connect-model-head .field-label');
 
-  assert.ok(fetchBtn && modelSel && chatOnlyChk && modelInp && fetchBadge);
+  assert.ok(fetchBtn && modelSel && modelSelWrap && chatOnlyChk && customModelChk && modelInp && fetchBadge);
   assert.equal(modelSel.getAttribute('data-searchable'), 'true');
   assert.equal(chatOnlyChk.checked, true);
+  // Before fetching catalog: single labeled text input, dropdown hidden
+  assert.equal(modelInp.hidden, false);
+  assert.equal(modelSelWrap.hidden, true);
+  assert.equal(modelLbl.getAttribute('for'), 'mcProvModelInput');
+  assert.equal(modelLbl.textContent, 'Default Model');
 
   const modelInst = CustomSelect.instances.get(modelSel);
   assert.ok(modelInst, 'Expected CustomSelect instance on #mcProvModelSelect');
@@ -607,6 +615,12 @@ test('3.6 M36-01: Provider modal Fetch Models, searchable CustomSelect, Chat mod
   assert.equal(fetchBadge.hidden, false);
   assert.ok(fetchBadge.textContent.includes('6 models'));
   assert.ok(fetchBadge.textContent.includes('88ms'));
+  // P2-03: After fetching catalog, only labeled dropdown is shown (no duplicate unlabeled input)
+  assert.equal(customModelChk.checked, false);
+  assert.equal(modelSelWrap.hidden, false);
+  assert.equal(modelInp.hidden, true);
+  assert.equal(modelLbl.getAttribute('for'), 'mcProvModelSelect');
+  assert.equal(modelLbl.textContent, 'Default Model');
 
   // With 'Chat models only' checked, non-chat IDs and meta.mode='embedding' are filtered out
   const chatValues = Array.from(modelSel.options).map((o) => o.value).filter(Boolean);
@@ -621,10 +635,18 @@ test('3.6 M36-01: Provider modal Fetch Models, searchable CustomSelect, Chat mod
   assert.ok(allValues.includes('openai/text-embedding-3-large'));
   assert.ok(allValues.includes('custom/meta-embed'));
 
-  // Selecting from searchable CustomSelect updates custom fallback input
+  // Selecting from searchable CustomSelect updates underlying model input
   modelSel.value = 'openai/gpt-5.4';
   modelSel.dispatchEvent({ type: 'change' });
   assert.equal(modelInp.value, 'openai/gpt-5.4');
+
+  // P2-03: Toggle 'Custom model ID' -> reveals labeled input and hides dropdown
+  customModelChk.checked = true;
+  customModelChk.dispatchEvent({ type: 'change' });
+  assert.equal(modelInp.hidden, false);
+  assert.equal(modelSelWrap.hidden, true);
+  assert.equal(modelLbl.getAttribute('for'), 'mcProvModelInput');
+  assert.equal(modelLbl.textContent, 'Custom Model ID');
 
   // Free-text custom model ID still allowed and saved with fetched availableModels, lastLatencyMs, and modelMeta
   modelInp.value = 'custom/my-finetuned-model';
@@ -641,6 +663,50 @@ test('3.6 M36-01: Provider modal Fetch Models, searchable CustomSelect, Chat mod
   assert.equal(savedPayload.availableModels.length, 6);
   assert.equal(savedPayload.modelMeta?.['anthropic/claude-sonnet-5.6']?.mode, 'chat');
   assert.equal(savedPayload.modelMeta?.['custom/meta-embed']?.mode, 'embedding');
+});
+
+test('P1-01: Fetch Models shows error badge and toast (never Connected) when testProvider returns ok: false', async () => {
+  const { doc } = setupConnectEnv();
+  const origTest = globalThis.window.rjMusmul.museCode.testProvider;
+  globalThis.window.rjMusmul.museCode.testProvider = async () => ({
+    ok: false,
+    statusCode: null,
+    latencyMs: 0,
+    modelCount: 0,
+    models: [],
+    message: 'API key is required for Bearer authentication.'
+  });
+  try {
+    const { bootstrapApp } = await import('../../frontend/app.js');
+    const { navigateTo } = await import('../../frontend/router.js');
+    await bootstrapApp();
+    navigateTo('connect');
+    await new Promise((r) => setTimeout(r, 25));
+
+    doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 25));
+
+    doc.querySelector('[data-preset-kind="openrouter"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const fetchBtn = doc.getElementById('mcProvFetchModelsBtn');
+    const fetchBadge = doc.getElementById('mcProvFetchBadge');
+    const modelSel = doc.getElementById('mcProvModelSelect');
+
+    fetchBtn.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(fetchBadge.hidden, false);
+    assert.equal(fetchBadge.className, 'badge badge--err');
+    assert.equal(fetchBadge.textContent, 'Failed');
+    assert.equal(modelSel.disabled, true);
+
+    const toastText = doc.body.textContent;
+    assert.ok(toastText.includes('API key is required for Bearer authentication.'));
+    assert.equal(toastText.includes('Connected ('), false);
+  } finally {
+    globalThis.window.rjMusmul.museCode.testProvider = origTest;
+  }
 });
 
 test('Connect page Usage Analytics tab: 7d/24h SVG trend chart, CSV/JSON export, reset modal, studioSnapshot fetch & diskState paused/warn/ok mapping (C36-03)', async () => {
@@ -1430,12 +1496,18 @@ test('Phase 4.4 P4M-03/04/05/06: Connect Mobile Relay tab loading state, LAN Lis
   assert.equal(calls.configure.length, beforeRapid + 2, 'Queued second save must not be dropped');
   assert.equal(calls.configure[calls.configure.length - 1].port, 19002);
 
-  // P4M-03: Pair modal clears default label, defers QR img src, shows loopback warning on 127.0.0.1
+  // P4M-03 & P1-08: Pair modal clears default label, defers QR img src, and shows loopback warning BEFORE clicking Generate QR
   doc.getElementById('mobileRelayPairBtn').dispatchEvent({ type: 'click' });
   await new Promise((r) => setTimeout(r, 15));
   const labelInp = doc.getElementById('mobilePairLabelInput');
   assert.equal(labelInp.value, '', 'Device label should not pre-fill My Phone');
   assert.equal(labelInp.getAttribute('placeholder'), 'e.g. Pixel 9');
+  const loopWarnBefore = doc.getElementById('mobilePairLoopbackWarning');
+  assert.ok(loopWarnBefore, 'Expected #mobilePairLoopbackWarning before Generate QR');
+  assert.equal(loopWarnBefore.hidden, false, 'Loopback warning must be visible BEFORE clicking Generate QR');
+  assert.ok(loopWarnBefore.textContent.includes('Loopback only (this machine)'));
+  assert.ok(loopWarnBefore.textContent.includes('127.0.0.1'));
+  assert.ok(loopWarnBefore.textContent.includes('LAN Listener'));
   const qrImgBefore = doc.getElementById('mobileRelayQrImg');
   assert.equal(qrImgBefore.getAttribute('src'), null, 'QR img must not have empty src before SVG ready');
   doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
@@ -1655,4 +1727,269 @@ test('Phase 4.6 M-23/M-32/M-33/M-34/M-35/M-63: Relay Secret Apply/Clear, Clear T
   assert.equal(relayConfigCalls[relayConfigCalls.length - 1].workerSecret, '');
   assert.equal(secretBadge.textContent, 'Not set');
   assert.equal(clearSecretBtn.disabled, true);
+});
+
+test('Batch 2 P2-06, P2-03 & P1-08: Create API Key stacks vertically, Edit Provider preserves custom model ID, and Pair warning tracks mode/host', async () => {
+  const { doc, providers } = setupConnectEnv();
+  providers.push({
+    id: 'p-custom',
+    name: 'Custom Model Provider',
+    preset: 'openrouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'vendor/custom-model-v1',
+    authMode: 'bearer',
+    hasApiKey: true,
+    maskedApiKey: '****1111',
+    lastLatencyMs: 95,
+    availableModels: ['anthropic/claude-sonnet-5.6', 'openai/gpt-5.4'],
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000
+  });
+
+  const relayStatus = {
+    enabled: true,
+    bindHost: '127.0.0.1',
+    port: 18422,
+    lanRunning: true,
+    lanUrl: 'http://127.0.0.1:18422/m/',
+    lanError: null,
+    workerBaseUrl: 'https://relay.example.workers.dev',
+    workerConfigured: true,
+    workerSecretConfigured: true,
+    workerConnected: true,
+    workerPeers: 0,
+    workerError: null,
+    activePairings: 0,
+    revokedPairings: 0
+  };
+  globalThis.rjMusmul.mobileRelay = {
+    status: async () => ({ ...relayStatus }),
+    interfaces: async () => [
+      { address: '127.0.0.1', name: 'Loopback', kind: 'loopback', label: '127.0.0.1' },
+      { address: '192.168.1.40', name: 'Wi-Fi', kind: 'lan', label: '192.168.1.40' }
+    ],
+    listPairings: async () => [],
+    configure: async (p) => ({ ...relayStatus, ...p }),
+    start: async () => ({ ...relayStatus }),
+    stop: async () => ({ ...relayStatus }),
+    testWorker: async () => ({ ok: true, latencyMs: 12 }),
+    pair: async () => ({}),
+    revoke: async () => ({ ok: true, roomRotated: false }),
+    onChanged: () => () => {}
+  };
+
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { setState } = await import('../../frontend/state.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 25));
+
+  // P2-06: Create API Key stacks Key Name and Scope vertically (no .field-row 2-col split)
+  doc.getElementById('connectCreateKeyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const modalBody = doc.querySelector('.rc-modal-body');
+  assert.equal(modalBody.querySelector('.field-row'), null, 'Create API Key must stack vertically without .field-row');
+  const keyNameGroup = doc.getElementById('connectKeyNameInput').parentNode;
+  const scopeSelectEl = doc.getElementById('connectKeyScopeSelect');
+  assert.equal(keyNameGroup.className, 'field-group');
+  assert.ok(scopeSelectEl.closest('.field-group'));
+  assert.equal(keyNameGroup.parentNode, modalBody);
+  assert.equal(scopeSelectEl.closest('.field-group').parentNode, modalBody);
+  closeAllModals({ immediate: true });
+
+  // P2-03: Edit Provider with cached catalog + existing custom model starts in Custom Model ID mode
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  const editCustomBtn = doc
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('aria-label') === 'Edit Custom Model Provider');
+  assert.ok(editCustomBtn);
+  editCustomBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(doc.getElementById('mcProvCustomModelCheck').checked, true);
+  assert.equal(doc.getElementById('mcProvModelInput').hidden, false);
+  assert.equal(doc.getElementById('mcProvModelInput').value, 'vendor/custom-model-v1');
+  assert.equal(doc.getElementById('mcProvModelSelectWrap').hidden, true);
+  assert.equal(doc.querySelector('.connect-model-head .field-label').textContent, 'Custom Model ID');
+  assert.equal(doc.querySelector('.connect-model-filter-row').hidden, false);
+  closeAllModals({ immediate: true });
+
+  // P2-03: Preset switch in Add Provider resets catalog & hides filter row
+  doc.getElementById('connectMcAddProviderBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  doc.getElementById('mcProvFetchModelsBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(doc.getElementById('mcProvModelSelectWrap').hidden, false);
+  assert.equal(doc.getElementById('mcProvModelInput').hidden, true);
+  assert.equal(doc.querySelector('.connect-model-filter-row').hidden, false);
+  const presetSel = doc.getElementById('mcProvPresetSelect');
+  presetSel.value = 'deepseek';
+  presetSel.dispatchEvent({ type: 'change' });
+  assert.equal(doc.getElementById('mcProvModelSelectWrap').hidden, true);
+  assert.equal(doc.getElementById('mcProvModelInput').hidden, false);
+  assert.equal(doc.querySelector('.connect-model-filter-row').hidden, true);
+  assert.equal(doc.querySelector('.connect-model-head .field-label').textContent, 'Default Model');
+  closeAllModals({ immediate: true });
+
+  // P1-08: Pair modal shows loopback warning on LAN mode before Generate QR, hides on Worker mode
+  doc.getElementById('connectTab_relay').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 30));
+  doc.getElementById('mobileRelayPairBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  const modeSel = doc.getElementById('mobilePairModeSelect');
+  const warn = doc.getElementById('mobilePairLoopbackWarning');
+  assert.equal(modeSel.value, 'lan');
+  assert.equal(warn.hidden, false);
+  modeSel.value = 'worker';
+  modeSel.dispatchEvent({ type: 'change' });
+  assert.equal(warn.hidden, true, 'Loopback warning must hide when Self-Hosted Worker mode is selected');
+  modeSel.value = 'lan';
+  modeSel.dispatchEvent({ type: 'change' });
+  assert.equal(warn.hidden, false);
+  closeAllModals({ immediate: true });
+
+  // Non-loopback LAN bind hides warning before Generate QR
+  relayStatus.bindHost = '192.168.1.40';
+  relayStatus.lanUrl = 'http://192.168.1.40:18422/m/';
+  doc.getElementById('connectTab_api').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  doc.getElementById('connectTab_relay').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 30));
+  doc.getElementById('mobileRelayPairBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(doc.getElementById('mobilePairLoopbackWarning').hidden, true);
+  closeAllModals({ immediate: true });
+});
+
+test('Batch 3 P2-07/P2-11/P2-12/P3-03: worker collapse persistence, stopped endpoint label, empty usage dash, OpenRouter casing, and Active Model hint', async () => {
+  const prevStorage = globalThis.localStorage;
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); }
+  };
+
+  try {
+    const { doc } = setupConnectEnv();
+    const origMcStatus = globalThis.rjMusmul.museCode.getStatus;
+    const origUsageSummary = globalThis.rjMusmul.usage.getSummary;
+    globalThis.rjMusmul.museCode.getStatus = async () => {
+      const base = await origMcStatus();
+      return {
+        ...base,
+        cliInstalled: false,
+        cliPath: null,
+        configPath: '/home/u/.config/muse/settings.json',
+        currentModel: 'anthropic/claude-sonnet-5.6',
+        currentBaseUrl: 'https://openrouter.ai/api/v1',
+        proxy: {
+          ...base.proxy,
+          enabled: false,
+          running: false
+        }
+      };
+    };
+    globalThis.rjMusmul.usage.getSummary = async () => {
+      const base = await origUsageSummary();
+      return {
+        ...base,
+        museTotalTurns: 0,
+        museTotalQuotaDeltaPercent: 0,
+        museEstimatedInputTokens: 0,
+        museEstimatedOutputTokens: 0,
+        museEstimatedTotalTokens: 0,
+        byokTotalRequests: 0,
+        byokExactRequests: 0,
+        byokInputTokens: 0,
+        byokOutputTokens: 0,
+        byokTotalTokens: 0,
+        museRows: [],
+        byokRows: [],
+        hourlySeries: [],
+        dailySeries: []
+      };
+    };
+
+    const relayStatus = {
+      enabled: false,
+      bindHost: '127.0.0.1',
+      port: 18422,
+      lanRunning: false,
+      lanUrl: null,
+      lanError: null,
+      workerBaseUrl: 'https://relay.example.workers.dev',
+      workerConfigured: true,
+      workerSecretConfigured: true,
+      workerConnected: false,
+      workerPeers: 0,
+      workerError: null,
+      activePairings: 0,
+      revokedPairings: 0
+    };
+    globalThis.rjMusmul.mobileRelay = {
+      status: async () => ({ ...relayStatus }),
+      interfaces: async () => [{ address: '127.0.0.1', name: 'Loopback', kind: 'loopback', label: '127.0.0.1' }],
+      listPairings: async () => [],
+      configure: async () => ({ ...relayStatus }),
+      start: async () => ({ ...relayStatus, enabled: true }),
+      stop: async () => ({ ...relayStatus, enabled: false }),
+      testWorker: async () => ({ ok: true, latencyMs: 12 }),
+      pair: async () => ({}),
+      revoke: async () => ({ ok: true, roomRotated: false }),
+      onChanged: () => () => {}
+    };
+
+    const { bootstrapApp } = await import('../../frontend/app.js');
+    const { navigateTo } = await import('../../frontend/router.js');
+    const { setState } = await import('../../frontend/state.js');
+
+    setState({ connectTab: 'proxy' });
+    await bootstrapApp();
+    navigateTo('connect');
+    await new Promise((r) => setTimeout(r, 30));
+
+    // P2-11: stopped proxy shows muted Configured Endpoint
+    const epRow = doc.querySelector('.connect-endpoint-row');
+    assert.ok(epRow.classList.contains('is-stopped'));
+    assert.equal(epRow.querySelector('.connect-endpoint-label').textContent, 'Configured Endpoint');
+
+    // P2-12: OpenRouter preset badge casing + Active Model source hint when CLI not detected
+    assert.ok(doc.body.textContent.includes('OpenRouter'));
+    assert.equal(doc.body.textContent.includes('Openrouter'), false);
+    assert.ok(doc.querySelector('.connect-diag-sub').textContent.includes('~/.config/muse/settings.json'));
+
+    // P2-11: Usage Analytics clean dash when counts are 0 + separated Reset button
+    doc.getElementById('connectTab_analytics').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 30));
+    const kpiSubs = doc.querySelectorAll('.connect-kpi-sub').map((el) => el.textContent);
+    assert.equal(kpiSubs[0], '-');
+    assert.equal(kpiSubs[2], '-');
+    assert.ok(doc.querySelector('.connect-usage-reset-wrap #connectUsageResetBtn'));
+
+    // P2-07: User manually collapses configured Worker accordion -> persisted across live tab re-enter
+    doc.getElementById('connectTab_relay').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(doc.getElementById('mobileRelayWorkerPanel').hidden, false);
+    doc.getElementById('mobileRelayWorkerToggleBtn').dispatchEvent({ type: 'click' });
+    assert.equal(store.get('rjmm:connectWorkerOpen'), '0');
+    assert.equal(doc.getElementById('mobileRelayWorkerPanel').hidden, true);
+
+    // Re-enter Relay tab -> stays collapsed despite workerConfigured: true
+    doc.getElementById('connectTab_api').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    doc.getElementById('connectTab_relay').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(doc.getElementById('mobileRelayWorkerPanel').hidden, true);
+
+    // P2-11: Mobile Relay disabled state does not repeat "Off" across all 3 controls
+    assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Off');
+    assert.equal(doc.getElementById('mobileRelayStatusDesc').textContent.includes('Off'), false);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
 });

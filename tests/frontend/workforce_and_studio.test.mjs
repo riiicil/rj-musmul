@@ -702,6 +702,7 @@ test('Workforce page renders employees, guards dirty markdown on push, edits ski
   assert.deepEqual(calls.replyTask, [{ code: 'V-0001', message: 'Make them punchier' }]);
 
   doc.getElementById('wfTaskPrompt').value = 'Draft launch thread';
+  doc.getElementById('wfTaskPrompt').dispatchEvent({ type: 'input' });
   doc.getElementById('wfTaskAutonomous').checked = true;
   doc.getElementById('wfAssignTaskBtn').dispatchEvent({ type: 'click' });
   await flush();
@@ -798,6 +799,7 @@ test('Studio page handles 4 tabs, composer + merged queue actions, batches, chai
   await flush();
   assert.ok(doc.getElementById('studioRefList').textContent.includes('style.png'));
   doc.getElementById('studioPromptInput').value = 'Animate neon microphone';
+  doc.getElementById('studioPromptInput').dispatchEvent({ type: 'input' });
   doc.getElementById('studioGenerateBtn').dispatchEvent({ type: 'click' });
   await flush();
   assert.equal(calls.createJobs.length, 1);
@@ -890,7 +892,7 @@ test('Studio page handles 4 tabs, composer + merged queue actions, batches, chai
   // Switch back to library and test Use as Ref -> Composer handoff
   doc.querySelector('[data-studio-tab="library"]').dispatchEvent({ type: 'click' });
   await flush();
-  doc.querySelector('[data-studio-asset-id="ast-img-1"]').querySelectorAll('button').find((b) => b.textContent === 'Use as Ref').dispatchEvent({ type: 'click' });
+  doc.querySelector('[data-studio-asset-id="ast-img-1"]').querySelectorAll('button').find((b) => b.textContent === 'Ref').dispatchEvent({ type: 'click' });
   await flush();
   assert.equal(getState().studioTab, 'composer');
   assert.equal(getState().studioComposerMode, 'reference');
@@ -1221,7 +1223,8 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     await flush();
     const unboundRow = doc.querySelector('[data-wf-emp-id="em_unbound"]');
     assert.ok(unboundRow.querySelector('.badge--warn').textContent.includes('Unbound'));
-    assert.ok(doc.getElementById('wfHeader').querySelector('.badge--warn').textContent.includes('Unbound'));
+    assert.equal(doc.getElementById('wfHeaderAccount').textContent, 'No account attached');
+    assert.equal(doc.getElementById('wfHeader').querySelector('.badge--warn'), null);
     assert.equal(doc.getElementById('wfHeader').hasAttribute('title'), false);
     const syncBtn = doc.getElementById('wfSyncBtn');
     assert.equal(syncBtn.disabled, true);
@@ -1435,6 +1438,7 @@ test('2.9 Workforce & Studio polish: slim .wf-topbar, unified .wf-composer Ctrl+
 
   const taskPrompt = doc.getElementById('wfTaskPrompt');
   taskPrompt.value = 'Write 3 launch bullets';
+  taskPrompt.dispatchEvent({ type: 'input' });
   taskPrompt.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, shiftKey: false, isComposing: false, preventDefault() {} });
   await flush();
   assert.equal(calls.assignTask.length, 1);
@@ -2328,4 +2332,177 @@ test('Phase 4.6 M-01/M-24/M-41/M-45: Studio hides Delete on workforce jobs, Clea
   doc.querySelector('[data-studio-tab="library"]').dispatchEvent({ type: 'click' });
   await flush();
   assert.ok(doc.getElementById('studioLibrarySearch').getAttribute('aria-label'));
+});
+
+test('P1-09: Studio Lightbox replaces video element with codec fallback panel on error event', async () => {
+  const { doc } = setupDom();
+  const openedFiles = [];
+  const openedFolders = [];
+  const origOpenFile = globalThis.rjMusmul.studio.openAssetFile;
+  const origOpenFolder = globalThis.rjMusmul.studio.openAssetFolder;
+  globalThis.rjMusmul.studio.openAssetFile = async (id) => {
+    openedFiles.push(id);
+    return true;
+  };
+  globalThis.rjMusmul.studio.openAssetFolder = (id) => {
+    openedFolders.push(id);
+    return true;
+  };
+  try {
+    const { bootstrapApp } = await import('../../frontend/app.js');
+    const { navigateTo } = await import('../../frontend/router.js');
+    const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+
+    await bootstrapApp();
+    await navigateTo('studio');
+    await flush();
+
+    doc.querySelector('[data-studio-tab="library"]').dispatchEvent({ type: 'click' });
+    await flush();
+
+    const vidCard = doc.querySelector('[data-studio-asset-id="ast-vid-1"]');
+    assert.ok(vidCard, 'Expected seeded video asset ast-vid-1 in Library');
+    const thumb = vidCard.querySelector('.studio-asset-thumb');
+    assert.ok(thumb);
+    thumb.dispatchEvent({ type: 'click', target: thumb });
+    await flush();
+
+    const videoEl = doc.querySelector('.studio-lightbox-video');
+    assert.ok(videoEl, 'Expected <video> inside Lightbox before codec error');
+
+    // Simulate Electron stock Chromium H.264/AAC MEDIA_ELEMENT_ERROR (code === 4)
+    videoEl.error = { code: 4, message: 'MEDIA_ELEMENT_ERROR: Format error' };
+    videoEl.dispatchEvent({ type: 'error' });
+    await flush();
+
+    assert.equal(doc.querySelector('.studio-lightbox-video'), null);
+    const fallback = doc.querySelector('.studio-lightbox-fallback');
+    assert.ok(fallback, 'Expected codec fallback panel after video error');
+    assert.match(fallback.textContent, /cannot decode this video/i);
+
+    const buttons = Array.from(fallback.querySelectorAll('button'));
+    const openExtBtn = buttons.find((b) => b.textContent.includes('Open External'));
+    const showFolderBtn = buttons.find((b) => b.textContent.includes('Show in Folder'));
+    assert.ok(openExtBtn, 'Expected prominent Open External button in fallback panel');
+    assert.ok(showFolderBtn, 'Expected Show in Folder button in fallback panel');
+
+    openExtBtn.dispatchEvent({ type: 'click' });
+    showFolderBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    assert.deepEqual(openedFiles, ['ast-vid-1']);
+    assert.deepEqual(openedFolders, ['ast-vid-1']);
+
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.rjMusmul.studio.openAssetFile = origOpenFile;
+    globalThis.rjMusmul.studio.openAssetFolder = origOpenFolder;
+  }
+});
+
+test('Batch 2 P1-07 & P2-04: Studio and Workforce submit preconditions disable reactively with tooltips, and Studio counter anchors in .studio-prompt-header', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+  const { patchStudioLive } = await import('../../frontend/pages/studio.js');
+  const { patchWorkforceLive } = await import('../../frontend/pages/workforce.js');
+
+  await bootstrapApp();
+  await flush();
+
+  // --- Studio P2-04 & P1-07 ---
+  setState({ studioTab: 'composer' });
+  navigateTo('studio');
+  await flush();
+
+  const counterEl = doc.getElementById('studioPromptCounter');
+  const promptHeader = counterEl?.parentNode;
+  assert.ok(promptHeader && promptHeader.classList.contains('studio-prompt-header'), 'Counter must sit inside .studio-prompt-header');
+  const promptLabel = promptHeader.querySelector('label[for="studioPromptInput"]');
+  assert.ok(promptLabel && promptLabel.textContent === 'Prompt');
+
+  const genBtn = doc.getElementById('studioGenerateBtn');
+  const promptInp = doc.getElementById('studioPromptInput');
+  // Ready accounts > 0, empty prompt -> disabled
+  assert.equal(genBtn.disabled, true);
+  assert.equal(genBtn.getAttribute('data-tooltip-disabled'), 'true');
+  assert.equal(genBtn.title, 'Enter a prompt to queue.');
+
+  // Ready accounts > 0, non-empty prompt -> enabled
+  promptInp.value = 'Obsidian desk lamp';
+  promptInp.dispatchEvent({ type: 'input' });
+  assert.equal(genBtn.disabled, false);
+  assert.equal(genBtn.getAttribute('data-tooltip-disabled'), null);
+  assert.equal(counterEl.textContent, '18 / 4000');
+
+  // Whitespace-only prompt -> disabled
+  promptInp.value = '   ';
+  promptInp.dispatchEvent({ type: 'input' });
+  assert.equal(genBtn.disabled, true);
+  assert.equal(genBtn.title, 'Enter a prompt to queue.');
+
+  // Live snapshot drops ready accounts to 0 with empty prompt -> combined tooltip
+  const savedDeck = getState().deckSnapshot;
+  setState({
+    deckSnapshot: {
+      ...savedDeck,
+      accounts: savedDeck.accounts.map((a) => ({ ...a, routeOpen: false }))
+    }
+  });
+  patchStudioLive(getState());
+  assert.equal(genBtn.disabled, true);
+  assert.equal(genBtn.getAttribute('data-tooltip-disabled'), 'true');
+  assert.equal(genBtn.title, 'Connect a ready Muse account and enter a prompt first.');
+
+  // Ready accounts === 0 with prompt -> account tooltip
+  promptInp.value = 'Neon mic';
+  promptInp.dispatchEvent({ type: 'input' });
+  assert.equal(genBtn.disabled, true);
+  assert.equal(genBtn.title, 'Connect a ready Muse account first.');
+
+  // Restore ready account -> re-enables reactively on live snapshot
+  setState({ deckSnapshot: savedDeck });
+  patchStudioLive(getState());
+  assert.equal(genBtn.disabled, false);
+
+  // --- Workforce P1-07 ---
+  setState({ workforceSelectedEmployeeId: 'em_1', workforceTab: 'tasks' });
+  navigateTo('workforce');
+  await flush();
+
+  const assignBtn = doc.getElementById('wfAssignTaskBtn');
+  const briefInp = doc.getElementById('wfTaskPrompt');
+  // Bound employee, empty brief -> disabled
+  assert.equal(assignBtn.disabled, true);
+  assert.equal(assignBtn.getAttribute('data-tooltip-disabled'), 'true');
+  assert.equal(assignBtn.title, 'Enter a task brief to assign.');
+
+  // Bound employee, non-empty brief -> enabled
+  briefInp.value = 'Draft Q1 brief';
+  briefInp.dispatchEvent({ type: 'input' });
+  assert.equal(assignBtn.disabled, false);
+  assert.equal(assignBtn.getAttribute('data-tooltip-disabled'), null);
+
+  // Employee becomes Unbound with brief still typed -> disabled
+  const savedEmployees = getState().workforceEmployees;
+  setState({
+    workforceEmployees: savedEmployees.map((e) => ({ ...e, accountId: null, accountAlias: null, status: 'needs_account' }))
+  });
+  patchWorkforceLive(getState());
+  assert.equal(assignBtn.disabled, true);
+  assert.equal(assignBtn.getAttribute('data-tooltip-disabled'), 'true');
+  assert.equal(assignBtn.title, 'Attach an account first.');
+
+  // Unbound employee, empty brief -> combined tooltip
+  briefInp.value = '  ';
+  briefInp.dispatchEvent({ type: 'input' });
+  assert.equal(assignBtn.disabled, true);
+  assert.equal(assignBtn.title, 'Attach an account and enter a task brief first.');
+
+  // Re-attach account via live snapshot + enter brief -> enabled
+  setState({ workforceEmployees: savedEmployees });
+  patchWorkforceLive(getState());
+  briefInp.value = 'Resume task';
+  briefInp.dispatchEvent({ type: 'input' });
+  assert.equal(assignBtn.disabled, false);
 });

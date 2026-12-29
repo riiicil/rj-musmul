@@ -237,6 +237,19 @@ export const organizeApi = {
 export const autoApproveApi = {
   getConfig: (accountId) => getBridge()?.autoApprove?.getConfig(accountId),
   saveConfig: (accountId, config) => getBridge()?.autoApprove?.saveConfig(accountId, config),
+  setEnabled: (accountId, enabled, acknowledgedWarning, mode) =>
+    mode !== undefined
+      ? getBridge()?.autoApprove?.setEnabled?.(
+          accountId,
+          Boolean(enabled),
+          Boolean(acknowledgedWarning),
+          mode
+        )
+      : getBridge()?.autoApprove?.setEnabled?.(
+          accountId,
+          Boolean(enabled),
+          Boolean(acknowledgedWarning)
+        ),
   addTrust: (accountId, kind, value) => getBridge()?.autoApprove?.addTrust(accountId, kind, value),
   removeTrust: (accountId, kind, value) =>
     getBridge()?.autoApprove?.removeTrust(accountId, kind, value),

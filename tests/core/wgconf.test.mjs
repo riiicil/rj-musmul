@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   WgConfError,
   buildWireproxyConf,
+  isUsableWireproxyDns,
   isValidKey,
   parseEndpoint,
   parseWireguardConf,
@@ -114,10 +115,42 @@ test('buildWireproxyConf binds localhost with single CheckAlive and interval 15'
   const parsed = parseWireguardConf(makeConf('DNS = 10.255.255.1', '', 'example.com:443'));
   const conf = buildWireproxyConf(parsed, 25344);
   assert.ok(conf.includes('BindAddress = 127.0.0.1:25344'));
+  assert.ok(conf.includes('DNS = 10.255.255.1'));
   assert.ok(conf.includes('CheckAlive = 1.1.1.1'));
   assert.ok(conf.includes('CheckAliveInterval = 15'));
   assert.ok(conf.includes('PersistentKeepalive = 25'));
   assert.throws(() => buildWireproxyConf(parsed, 0), WgConfError);
+});
+
+test('UP-02: buildWireproxyConf hardens DNS so wireproxy never falls back to system resolver', () => {
+  assert.equal(isUsableWireproxyDns('1.1.1.1'), true);
+  assert.equal(isUsableWireproxyDns('2606:4700:4700::1111'), true);
+  assert.equal(isUsableWireproxyDns('127.0.0.1'), false);
+  assert.equal(isUsableWireproxyDns('0.0.0.0'), false);
+  assert.equal(isUsableWireproxyDns('::1'), false);
+  assert.equal(isUsableWireproxyDns('::'), false);
+  assert.equal(isUsableWireproxyDns('dns.example.com'), false);
+
+  const noDns = parseWireguardConf(makeConf('', '', 'example.com:443'));
+  assert.ok(buildWireproxyConf(noDns, 25344).includes('DNS = 1.1.1.1'));
+
+  const hostnameAndLoopbackDns = parseWireguardConf(
+    makeConf('DNS = corp.internal, 127.0.0.1, 0.0.0.0', '', 'example.com:443')
+  );
+  assert.ok(buildWireproxyConf(hostnameAndLoopbackDns, 25344).includes('DNS = 1.1.1.1'));
+
+  const mixedDns = parseWireguardConf(
+    makeConf('DNS = corp.internal, 127.0.0.1, 10.2.0.1', '', 'example.com:443')
+  );
+  const mixedOut = buildWireproxyConf(mixedDns, 25344);
+  assert.ok(mixedOut.includes('DNS = 10.2.0.1'));
+  assert.ok(!mixedOut.includes('corp.internal'));
+  assert.ok(!mixedOut.includes('DNS = 127.0.0.1'));
+
+  const v6Only = parseWireguardConf(
+    `[Interface]\nPrivateKey = ${PRIV}\nAddress = fc00::2/128\n[Peer]\nPublicKey = ${PUB}\nAllowedIPs = ::/0\nEndpoint = example.com:443\n`
+  );
+  assert.ok(buildWireproxyConf(v6Only, 25344).includes('DNS = 2606:4700:4700::1111'));
 });
 
 test('sanitizeName strips traversal and control chars and caps length', () => {

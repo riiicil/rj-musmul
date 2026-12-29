@@ -175,13 +175,27 @@ interface TrackerEntry {
 export class RadarTracker {
   private readonly entries = new Map<string, TrackerEntry>();
   private readonly usageMap = new Map<string, AccountUsage>();
+  private readonly unreadReplies = new Set<string>();
 
   usage(accountId: string): AccountUsage {
     const found = this.usageMap.get(accountId);
     return found ? { ...found } : { weeklyUsedPct: null, additionalMillions: null };
   }
 
-  apply(accountId: string, signal: RadarPageSignal, nowSecs: number): boolean {
+  hasUnreadReply(accountId: string): boolean {
+    return this.unreadReplies.has(accountId);
+  }
+
+  clearUnreadReply(accountId: string): boolean {
+    return this.unreadReplies.delete(accountId);
+  }
+
+  apply(
+    accountId: string,
+    signal: RadarPageSignal,
+    nowSecs: number,
+    opts?: { active?: boolean }
+  ): boolean {
     if (signal.kind === 'usage') {
       const prev = this.usage(accountId);
       const next: AccountUsage = {
@@ -207,8 +221,24 @@ export class RadarTracker {
       this.entries.set(accountId, entry);
     }
 
+    const prevStatus = entry.status;
     const next: TrackerEntry['status'] =
       signal.kind === 'working' || signal.kind === 'working-quiet' ? 'working' : signal.kind;
+
+    let unreadChanged = false;
+    if (opts?.active) {
+      if (this.unreadReplies.delete(accountId)) {
+        unreadChanged = true;
+      }
+    } else if (
+      prevStatus === 'working' &&
+      (next === 'done' || next === 'idle')
+    ) {
+      if (!this.unreadReplies.has(accountId)) {
+        this.unreadReplies.add(accountId);
+        unreadChanged = true;
+      }
+    }
 
     if (entry.status !== next) {
       entry.status = next;
@@ -221,7 +251,7 @@ export class RadarTracker {
     }
 
     const after = this.view(accountId, nowSecs);
-    return after.status !== before.status || after.since !== before.since;
+    return unreadChanged || after.status !== before.status || after.since !== before.since;
   }
 
   view(accountId: string, nowSecs: number): AccountRadarView {
@@ -236,9 +266,10 @@ export class RadarTracker {
   }
 
   markViewed(accountId: string, nowSecs: number): boolean {
+    const clearedUnread = this.unreadReplies.delete(accountId);
     const entry = this.entries.get(accountId);
     if (!entry || entry.status !== 'done') {
-      return false;
+      return clearedUnread;
     }
     entry.status = 'idle';
     entry.statusSince = nowSecs;
@@ -249,11 +280,13 @@ export class RadarTracker {
   forget(accountId: string): void {
     this.entries.delete(accountId);
     this.usageMap.delete(accountId);
+    this.unreadReplies.delete(accountId);
   }
 
   clear(): void {
     this.entries.clear();
     this.usageMap.clear();
+    this.unreadReplies.clear();
   }
 
   takeNewlyStuck(nowSecs: number): string[] {
@@ -276,9 +309,15 @@ export function buildRadarInitScript(allowLoopback = false): string {
   const hostGate = allowLoopback
     ? "(host === 'muse.ai' || host.endsWith('.muse.ai') || host === '127.0.0.1' || host === 'localhost')"
     : "(host === 'muse.ai' || host.endsWith('.muse.ai'))";
+  const protoCheck = allowLoopback
+    ? "if (location.protocol !== 'https:' && host !== '127.0.0.1' && host !== 'localhost') return;"
+    : "if (location.protocol !== 'https:') return;";
 
   return `(function () {
+  // Top frame + https only so subframes and Muse Spaces are never navigated.
+  if (window.top !== window.self) return;
   var host = location.hostname.toLowerCase();
+  ${protoCheck}
   if (!${hostGate}) return;
   if (window.__rjMusmulAgentRadar) return;
   window.__rjMusmulAgentRadar = true;
@@ -311,7 +350,7 @@ export function buildRadarInitScript(allowLoopback = false): string {
           if (/(weekly|mingguan|additional tokens|token tambahan|never expires)/i.test(added)) {
             usageTimer = setTimeout(function () {
               usageTimer = null;
-              try { scanUsage(); } catch (e) {}
+              try { scanUsage(true); } catch (e) {}
             }, 300);
             return;
           }
@@ -339,12 +378,17 @@ export function buildRadarInitScript(allowLoopback = false): string {
     var approve = false, deny = false, stop = false;
     var buttons = document.querySelectorAll('button, [role="button"]');
     for (var i = 0; i < buttons.length && i < 400; i++) {
-      if (!visible(buttons[i])) continue;
       var text = label(buttons[i]);
       if (!text || text.length > 40) continue;
-      if (APPROVE.test(text)) approve = true;
-      if (DENY.test(text)) deny = true;
-      if (STOP.test(text)) stop = true;
+      var isApprove = APPROVE.test(text);
+      var isDeny = DENY.test(text);
+      var isStop = STOP.test(text);
+      if (!isApprove && !isDeny && !isStop) continue;
+      if (!visible(buttons[i])) continue;
+      if (isApprove) approve = true;
+      if (isDeny) deny = true;
+      if (isStop) stop = true;
+      if (approve && deny) return 'waiting-approval';
     }
     if (approve && deny) return 'waiting-approval';
     var dialogs = document.querySelectorAll(
@@ -445,26 +489,33 @@ export function buildRadarInitScript(allowLoopback = false): string {
         !/(additional|tambahan|referral|bonus)/i.test(text))];
   }
 
-  function usageCandidates() {
+  function usageDialogCandidates() {
     var out = [];
     var dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
     for (var d = 0; d < dialogs.length && d < 20; d++) {
       var dt = dialogs[d].innerText || '';
       if (dt) out.push([dt.slice(0, 20000), dt.length <= 20000]);
     }
-    var text = (document.body && document.body.innerText) || '';
-    if (text) {
-      out.push(text.length > 40000
-        ? [text.slice(0, 20000) + '\\n' + text.slice(-20000), false]
-        : [text, true]);
-    }
     return out;
   }
 
-  function scanUsage() {
+  function usageBodyCandidate() {
+    var text = (document.body && document.body.innerText) || '';
+    if (!text) return null;
+    return text.length > 40000
+      ? [text.slice(0, 20000) + '\\n' + text.slice(-20000), false]
+      : [text, true];
+  }
+
+  var lastUsageScanAt = 0;
+  function scanUsage(force) {
+    var gateNow = Date.now();
+    if (!force && gateNow - lastUsageScanAt < 10000) return false;
+    lastUsageScanAt = gateNow;
     var best = [null, null];
     var absent = [false, false];
-    var candidates = usageCandidates();
+    var candidates = usageDialogCandidates();
+    var bodyTried = false;
     for (var c = 0; c < candidates.length; c++) {
       var parsed = parseUsage(candidates[c][0], candidates[c][1]);
       if (parsed[0] !== null && parsed[1] !== null) {
@@ -476,6 +527,20 @@ export function buildRadarInitScript(allowLoopback = false): string {
       if (best[1] === null && parsed[1] !== null) best[1] = parsed[1];
       if (parsed[2]) absent[0] = true;
       if (parsed[3]) absent[1] = true;
+      if (c === candidates.length - 1 && !bodyTried &&
+          (best[0] === null || best[1] === null)) {
+        bodyTried = true;
+        var bodyCandidate = usageBodyCandidate();
+        if (bodyCandidate) candidates.push(bodyCandidate);
+      }
+    }
+    if (candidates.length === 0) {
+      var onlyBody = usageBodyCandidate();
+      if (onlyBody) {
+        var bodyParsed = parseUsage(onlyBody[0], onlyBody[1]);
+        best = [bodyParsed[0], bodyParsed[1]];
+        absent = [bodyParsed[2], bodyParsed[3]];
+      }
     }
     if (best[0] === null && best[1] === null) {
       lastUsage = null;

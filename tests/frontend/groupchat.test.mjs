@@ -1272,25 +1272,47 @@ test('4.5 P4U-01/02/03/04: modal focus preventScroll, inline errors, maxlength, 
   assert.equal(nameInp.getAttribute('maxlength'), '80');
   assert.equal(doc.querySelectorAll('.gc-template-card p').length, 0, 'compact chips omit nested <p>');
 
-  // Submit empty name -> inline #gcModalNameError + aria-invalid
-  doc.querySelector('[data-action="submit"]').click();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(doc.getElementById('gcModalNameError').hidden, false);
-  assert.equal(nameInp.getAttribute('aria-invalid'), 'true');
+  // P1-05: Name error & duplicate warning live in dedicated full-width .gc-modal-name-status BELOW .gc-modal-top-row
+  const topRow = doc.querySelector('.gc-modal-top-row');
+  const statusSlot = doc.querySelector('.gc-modal-name-status');
+  assert.ok(topRow && statusSlot, 'expected .gc-modal-top-row and .gc-modal-name-status');
+  assert.equal(topRow.querySelector('#gcModalNameError'), null, '#gcModalNameError must sit outside .gc-modal-top-row');
+  assert.equal(topRow.querySelector('#gcModalNameDupWarn'), null, '#gcModalNameDupWarn must sit outside .gc-modal-top-row');
+  assert.ok(statusSlot.querySelector('#gcModalNameError'));
+  assert.ok(statusSlot.querySelector('#gcModalNameDupWarn'));
 
-  // Duplicate group name warning
+  // P1-07: Submit button is disabled with explanatory title when name is empty or members === 0
+  const submitBtn = doc.querySelector('[data-action="submit"]');
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(submitBtn.getAttribute('data-tooltip-disabled'), 'true');
+  assert.equal(submitBtn.title, 'Add at least one member and enter a group name');
+
+  // Duplicate group name warning (and still disabled while members === 0)
   nameInp.value = 'alpha squad';
   nameInp.dispatchEvent({ type: 'input' });
   assert.equal(doc.getElementById('gcModalNameDupWarn').hidden, false);
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(submitBtn.title, 'Add at least one member');
 
-  // Add OpenAI member -> 3-col class + maxlength 48 + #1 Commander badge--accent
+  // Add OpenAI member -> 3-col class + maxlength 48 + #1 Commander badge--accent + submit enabled
   const candSel = doc.getElementById('gcModalCandidateSelect');
   candSel.value = 'openai:prov-1';
   doc.getElementById('gcModalAddMemberBtn').click();
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(submitBtn.getAttribute('data-tooltip-disabled'), null);
   const openaiFields = doc.querySelector('.gc-modal-member-fields--openai');
   assert.ok(openaiFields, 'OpenAI member uses 3-col class');
   assert.equal(openaiFields.querySelector('[data-member-field="alias"]').getAttribute('maxlength'), '48');
   assert.ok(doc.querySelector('.gc-modal-member-badges .badge--accent'), '#1 Commander uses badge--accent');
+
+  // Clearing name while members > 0 disables submit with specific title
+  nameInp.value = '';
+  nameInp.dispatchEvent({ type: 'input' });
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(submitBtn.title, 'Enter a group name');
+  nameInp.value = 'alpha squad';
+  nameInp.dispatchEvent({ type: 'input' });
+  assert.equal(submitBtn.disabled, false);
 
   // Radiogroup ArrowRight changes mode
   const cmdRadio = doc.querySelector('[data-mode="commander"]');
@@ -1473,15 +1495,37 @@ test('Phase 4.6 M-08/M-27/M-28/M-38/M-39/M-40/M-41/M-61/M-62: Group Chat modal c
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 1, 'In-flight guard must prevent double-stacked New Group modals');
 
-  // M-40: Empty-member submit must NOT set aria-invalid on #gcModalAddMemberBtn; name field has aria-describedby
+  // P1-07 & M-40: Empty-member submit stays disabled with tooltip; never sets aria-invalid on #gcModalAddMemberBtn; name field has aria-describedby
   const nameInp = doc.getElementById('gcModalName');
   assert.ok(String(nameInp.getAttribute('aria-describedby') || '').includes('gcModalNameError'));
   nameInp.value = 'Squad Test';
-  doc.querySelector('[data-action="submit"]').click();
-  await new Promise((r) => setTimeout(r, 20));
+  nameInp.dispatchEvent({ type: 'input' });
+  const submitBtn = doc.querySelector('[data-action="submit"]');
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(submitBtn.title, 'Add at least one member');
   const addBtn = doc.getElementById('gcModalAddMemberBtn');
   assert.equal(addBtn.getAttribute('aria-invalid'), null, 'Never set aria-invalid on #gcModalAddMemberBtn');
-  assert.equal(doc.getElementById('gcModalMembersError').hidden, false);
+
+  // UP-04: Add All Ready adds only ready candidates (providers here, since Muse account is blocked) and Clear empties list
+  const addAllReadyBtn = doc.getElementById('gcModalAddAllReadyBtn');
+  const clearBtn = doc.getElementById('gcModalClearMembersBtn');
+  assert.equal(clearBtn.disabled, true);
+  addAllReadyBtn.click();
+  assert.equal(doc.querySelectorAll('.gc-modal-member-row').length, 1);
+  assert.equal(addAllReadyBtn.disabled, true, 'All ready candidates already added');
+  assert.equal(clearBtn.disabled, false);
+
+  // Preserve member list scrollTop across re-render
+  const membersListEl = doc.getElementById('gcModalMembersList');
+  membersListEl.scrollTop = 140;
+  doc.getElementById('gcModalCandidateSelect').value = 'openai:prov-1';
+  addBtn.click();
+  assert.equal(membersListEl.scrollTop, 140, 'Member list scrollTop must be preserved on add');
+
+  clearBtn.click();
+  assert.equal(doc.querySelectorAll('.gc-modal-member-row').length, 0);
+  assert.equal(clearBtn.disabled, true);
+  assert.equal(submitBtn.disabled, true);
 
   // M-27: Reserved "all" alias, duplicate alias, modelOverride maxlength="160" + counter, and MAX_GROUP_MEMBERS = 24 cap
   const candSel = doc.getElementById('gcModalCandidateSelect');
@@ -1554,6 +1598,12 @@ test('Phase 4.6 M-08/M-27/M-28/M-38/M-39/M-40/M-41/M-61/M-62: Group Chat modal c
     convCallsAfterSelect,
     'Unrelated live patches at same rev must not fire redundant conversationView IPC'
   );
+
+  // P2-08: Empty Group Chat sidebar omits duplicate #gcEmptyCreateBtn while stage retains #gcStageNewGroupBtn
+  setState({ groupChatTab: 'groups', groupChatGroups: [], groupChatSelectedId: null, groupChatDetail: null });
+  patchGroupChatLive(getState());
+  assert.equal(doc.getElementById('gcEmptyCreateBtn'), null, 'Sidebar empty state must not duplicate Create CTA');
+  assert.ok(doc.getElementById('gcStageNewGroupBtn'), 'Main stage empty card retains focal New Group CTA');
 
   cleanup();
 });

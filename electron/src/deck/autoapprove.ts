@@ -15,9 +15,14 @@ export const APPROVE_SIGNAL_PREFIX = '/__rj-musmul-approve/';
 export const TRUST_CAP = 100;
 export const LOG_CAP = 200;
 export const PENDING_CAP = 20;
-export const SUMMARY_CAP = 240;
+export const SUMMARY_CAP = 4000;
+export const LOG_SUMMARY_CAP = 600;
+export const SIGNAL_QUERY_CAP = 65536;
 export const APPROVED_CLICK_TTL_MS = 30_000;
 export const PENDING_STALE_SECS = 30 * 60;
+
+export const AUTO_APPROVE_MODES = ['trusted', 'smart', 'all'] as const;
+export type AutoApproveMode = (typeof AUTO_APPROVE_MODES)[number];
 
 export const CATEGORIES = [
   'open-site',
@@ -27,12 +32,13 @@ export const CATEGORIES = [
   'download',
   'upload',
   'connector',
+  'connector-read',
   'device'
 ] as const;
 
 export type AutoApproveCategory = (typeof CATEGORIES)[number];
 export type TrustKind = 'site' | 'category' | 'chat';
-export type MatchedBy = 'site' | 'category' | 'chat' | 'smart';
+export type MatchedBy = 'site' | 'category' | 'chat' | 'smart' | 'all';
 
 const CATEGORY_RULES: readonly (readonly [AutoApproveCategory, readonly string[]])[] = [
   ['send-email', ['email', 'e-mail', 'surel', 'gmail', 'outlook']],
@@ -85,8 +91,20 @@ export const CHECKOUT_KEYWORDS: readonly string[] = [
   'credit card',
   'debit card',
   'bank transfer',
+  'charge',
+  'charged',
+  'top up',
   'total due',
   'amount due',
+  'transfer funds',
+  'donate',
+  'donation',
+  'donating',
+  'withdraw',
+  'withdrawal',
+  'deposit',
+  'send money',
+  'wire transfer',
   // Indonesian
   'beli',
   'membeli',
@@ -104,20 +122,38 @@ export const CHECKOUT_KEYWORDS: readonly string[] = [
   'transfer uang',
   'transfer dana',
   'kartu kredit',
-  'kartu debit'
+  'kartu debit',
+  'donasi',
+  'sumbangan',
+  'tarik tunai',
+  'setor tunai',
+  'kirim uang',
+  'berlangganan',
+  'berbayar'
 ];
 
 export const DESTRUCTIVE_KEYWORDS: readonly string[] = [
   'delete',
+  'deleting',
   'erase',
   'remove permanently',
+  'remove all',
   'destroy',
   'format',
   'uninstall',
   'revoke',
   'wipe',
   'drop table',
+  'truncate table',
+  'mkfs',
   'terminate',
+  'disconnect',
+  'unlink',
+  'purge',
+  'clear all',
+  'empty trash',
+  'kick',
+  'ban',
   'password',
   'credential',
   'secret key',
@@ -125,10 +161,32 @@ export const DESTRUCTIVE_KEYWORDS: readonly string[] = [
   'hapus permanen',
   'menghapus',
   'hapus semua',
+  'hapus akun',
   'cabut akses',
+  'putuskan koneksi',
   'kata sandi',
   'kredensial',
-  'kunci rahasia'
+  'kunci rahasia',
+  'keluarkan',
+  'blokir',
+  'memblokir'
+];
+
+// Write verbs veto the read-only 'smart' tier (download itself is allowed).
+const SMART_WRITE_VERBS: readonly string[] = [
+  'send', 'sending', 'post', 'posting', 'publish', 'upload', 'uploading', 'share', 'sharing',
+  'create', 'creating', 'update', 'updating', 'edit', 'editing', 'reply', 'replying', 'comment',
+  'commenting', 'invite', 'inviting', 'add', 'adding', 'move', 'moving', 'rename', 'renaming',
+  'archive', 'archiving', 'mark', 'marking', 'star', 'follow', 'following', 'join', 'joining',
+  'connect', 'connecting', 'grant', 'granting', 'authorize', 'authorizing', 'save', 'saving',
+  'write', 'writing', 'compose', 'composing', 'book', 'booking', 'schedule', 'scheduling',
+  'forward', 'forwarding', 'merge', 'merging', 'enable', 'enabling', 'change', 'changing',
+  'cancel', 'canceling', 'cancelling', 'transfer', 'transferring', 'run', 'running', 'execute',
+  'executing', 'submit', 'submitting', 'install', 'installing', 'modify', 'modifying',
+  'reserve', 'reserving', 'disable', 'disabling', 'export', 'exporting', 'unsubscribe', 'unfollow',
+  'kirim', 'mengirim', 'memposting', 'unggah', 'mengunggah', 'bagikan', 'buat', 'ubah',
+  'balas', 'undang', 'tambah', 'pindah', 'simpan', 'tulis', 'hubungkan', 'ikuti', 'gabung',
+  'jadwalkan', 'teruskan', 'aktifkan', 'batalkan', 'jalankan', 'eksekusi', 'matikan', 'ganti'
 ];
 
 const FILE_EXT_TLDS = new Set([
@@ -153,10 +211,12 @@ const CONTROL_CHAR_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f]/g;
 const CHAT_FORBIDDEN_RE = /[\x00-\x1f\x7f-\x9f\s?#]/;
 const CURRENCY_MARKERS = ['rp', 'idr', 'usd', 'eur', 'sgd', '$', '\u20ac', '\u00a3'] as const;
 const CURRENCY_UNITS = ['ribu', 'juta', 'dollar', 'dollars', 'dolar'] as const;
-const VALID_MATCHED_BY = new Set<string>(['site', 'category', 'chat', 'smart']);
+const VALID_MATCHED_BY = new Set<string>(['site', 'category', 'chat', 'smart', 'all']);
+const VALID_MODES = new Set<string>(AUTO_APPROVE_MODES);
 
 export interface AutoApproveConfig {
   enabled: boolean;
+  mode: AutoApproveMode;
   smart: boolean;
   warned: boolean;
   trustedSites: string[];
@@ -168,6 +228,8 @@ export interface CardReport {
   fingerprint: string;
   site: string;
   summary: string;
+  rank?: number;
+  cardKind?: 'pair' | 'connector' | 'browser-use' | 'review-banner';
 }
 
 export type AutoApproveDecision =
@@ -202,9 +264,20 @@ export type AutoApproveSignal =
   | { kind: 'click-missed'; fingerprint: string }
   | { kind: 'gone'; fingerprint: string };
 
+export function normalizeAutoApproveMode(
+  rawMode: unknown,
+  legacySmart?: unknown
+): AutoApproveMode {
+  if (typeof rawMode === 'string' && VALID_MODES.has(rawMode)) {
+    return rawMode as AutoApproveMode;
+  }
+  return legacySmart ? 'smart' : 'trusted';
+}
+
 export function defaultAutoApproveConfig(): AutoApproveConfig {
   return {
     enabled: false,
+    mode: 'trusted',
     smart: false,
     warned: false,
     trustedSites: [],
@@ -312,15 +385,21 @@ export function sanitizeAutoApproveConfig(
   if (!raw || typeof raw !== 'object') {
     return base;
   }
+  const mode: AutoApproveMode = forceOff
+    ? 'trusted'
+    : normalizeAutoApproveMode(raw.mode, raw.smart);
   return {
     enabled: forceOff ? false : Boolean(raw.enabled),
-    smart: forceOff ? false : Boolean(raw.smart),
+    mode,
+    smart: mode === 'smart',
     warned: forceOff ? false : Boolean(raw.warned),
     trustedSites: sanitizeList(raw.trustedSites, sanitizeSite),
     trustedCategories: sanitizeList(raw.trustedCategories, (v) => sanitizeTrustValue('category', v)),
     trustedChats: sanitizeList(raw.trustedChats, sanitizeChat)
   };
 }
+
+const VALID_CARD_KINDS = new Set<string>(['pair', 'connector', 'browser-use', 'review-banner']);
 
 export function sanitizeCardReport(raw: Partial<CardReport>): CardReport | null {
   const fingerprint = String(raw?.fingerprint ?? '');
@@ -339,13 +418,32 @@ export function sanitizeCardReport(raw: Partial<CardReport>): CardReport | null 
   }
   const cleanedSite = sanitizeSite(String(raw?.site ?? ''));
   const site = cleanedSite && summary.toLowerCase().includes(cleanedSite) ? cleanedSite : '';
-  return { fingerprint, site, summary };
+  const out: CardReport = { fingerprint, site, summary };
+  if (typeof raw?.rank === 'number' && Number.isInteger(raw.rank) && raw.rank >= 0 && raw.rank <= 10) {
+    out.rank = raw.rank;
+  }
+  if (typeof raw?.cardKind === 'string' && VALID_CARD_KINDS.has(raw.cardKind)) {
+    out.cardKind = raw.cardKind as CardReport['cardKind'];
+  }
+  return out;
 }
+
+const CONNECTOR_READ_VERBS: readonly string[] = [
+  'read', 'list', 'search', 'find', 'view', 'check', 'get', 'fetch', 'show', 'look up', 'lookup',
+  'baca', 'cari', 'cek', 'lihat', 'tampilkan', 'periksa'
+];
 
 export function categoryFor(text: string, namesSite: boolean): AutoApproveCategory | null {
   const lower = String(text ?? '').toLowerCase();
   for (const [category, keywords] of CATEGORY_RULES) {
     if (keywords.some((kw) => containsWord(lower, kw))) {
+      if (category === 'connector') {
+        const hasRead = CONNECTOR_READ_VERBS.some((kw) => containsWord(lower, kw));
+        const hasWrite = SMART_WRITE_VERBS.some((kw) => containsWord(lower, kw));
+        if (hasRead && !hasWrite) {
+          return 'connector-read';
+        }
+      }
       return category;
     }
   }
@@ -411,6 +509,8 @@ export function decideAutoApprove(
   if (!config.enabled || !gatesOpen) {
     return { kind: 'ignore' };
   }
+  // Hard safety invariant: checkout/payment and destructive cards are NEVER
+  // auto-clicked in ANY mode, including 'all'.
   const checkout = isCheckoutText(card.summary);
   if (checkout || isDestructiveText(card.summary)) {
     return { kind: 'pending', checkout };
@@ -419,7 +519,7 @@ export function decideAutoApprove(
   if (
     card.site.length > 0 &&
     config.trustedSites.includes(card.site) &&
-    (cat === 'open-site' || cat === 'download')
+    (cat === 'open-site' || cat === 'download' || cat === 'connector-read')
   ) {
     return { kind: 'click', matchedBy: 'site' };
   }
@@ -429,8 +529,21 @@ export function decideAutoApprove(
   if (chatPath.length > 0 && config.trustedChats.includes(chatPath)) {
     return { kind: 'click', matchedBy: 'chat' };
   }
-  if (config.smart && (cat === 'open-site' || cat === 'download')) {
-    return { kind: 'click', matchedBy: 'smart' };
+  const mode = normalizeAutoApproveMode(config.mode, config.smart);
+  if (mode === 'smart') {
+    const lower = card.summary.toLowerCase();
+    const hasWriteVerb =
+      SMART_WRITE_VERBS.some((v) => containsWord(lower, v)) ||
+      (cat === 'download' && ['open', 'buka', 'membuka'].some((v) => containsWord(lower, v)));
+    if (
+      !hasWriteVerb &&
+      (cat === 'open-site' || cat === 'download' || cat === 'connector-read')
+    ) {
+      return { kind: 'click', matchedBy: 'smart' };
+    }
+  }
+  if (mode === 'all') {
+    return { kind: 'click', matchedBy: 'all' };
   }
   return { kind: 'pending', checkout: false };
 }
@@ -447,7 +560,7 @@ export function sanitizeLogEntry(raw: Partial<AutoApproveLogEntry>): AutoApprove
       : null;
   const chat = sanitizeChat(String(raw?.chat ?? '')) ?? '';
   const summary = Array.from(String(raw?.summary ?? '').replace(CONTROL_CHAR_GLOBAL_RE, ' '))
-    .slice(0, SUMMARY_CAP)
+    .slice(0, LOG_SUMMARY_CAP)
     .join('');
   const matchedBy =
     typeof raw?.matchedBy === 'string' && VALID_MATCHED_BY.has(raw.matchedBy)
@@ -528,7 +641,7 @@ export function parseApproveSignal(rawUrl: string): AutoApproveSignal | null {
     return null;
   }
   const query = url.search.startsWith('?') ? url.search.slice(1) : '';
-  if (!query || query.length > 4096) {
+  if (!query || query.length > SIGNAL_QUERY_CAP) {
     return null;
   }
   const encoded = query
@@ -569,13 +682,30 @@ function escapeRegexLiteral(text: string): string {
 function buildPageCore(): string {
   const checkoutAlt = CHECKOUT_KEYWORDS.map(escapeRegexLiteral).join('|');
   return `
-  var ALLOW = /^(allow|approve|accept|always allow|allow once|izinkan|setujui|terima|selalu izinkan)\\b/;
-  var DENY = /^(deny|reject|decline|tolak|batalkan)\\b/;
-  var CONTEXT = /(allow|approve|permission|izinkan|setujui|persetujuan)/;
+  var ALLOW_ONCE = /^(allow once|approve once|izinkan sekali|setujui sekali)\\b/;
+  var ALLOW = /^(allow|approve|accept|izinkan|setujui|terima)\\b/;
+  var ALLOW_ALWAYS = /^(always allow|always approve|allow always|approve always|allow for all chats|selalu izinkan|selalu setujui|izinkan selalu)\\b/;
+  var ACTION_ALLOW = /^(send|post|publish|share|reply|comment|create|update|edit|add|invite|join|follow|connect|grant|authorize|read|search|check|view|list|fetch|find|open|download|delete|remove|pay|buy|checkout|confirm|proceed|yes|run|execute|upload|transfer|subscribe|order|book|schedule|use browser|use tool|kirim|posting|publikasikan|bagikan|balas|komentar|buat|ubah|tambah|undang|gabung|ikuti|hubungkan|baca|cari|cek|lihat|tampilkan|buka|unduh|periksa|hapus|bayar|beli|konfirmasi|lanjut|ya|jalankan|unggah|berlangganan|pesan)\\b/;
+  var NAV_ACTION = /^(view|read|open|check|see|show|buka|lihat|baca|cek|periksa|tampilkan)\\b/;
+  var DENY = /^(deny|reject|decline|cancel|not now|skip|dismiss|no|don't|do not|don't use|do not use|keep|tolak|batalkan|batal|lewati|nanti saja|tidak|jangan|pertahankan)\\b/;
+  var CONTEXT = /(allow|approve|permission|use browser|browser use|access this website|visit this site|run tool|tool call|izinkan|setujui|persetujuan)/;
+  var STRONG_CONTEXT = /(needs? (your )?approval|approval required|waiting for (your )?approval|permission|use browser|browser use|tool call|membutuhkan persetujuan|perlu persetujuan|menunggu persetujuan|meminta izin|izin untuk)/;
+  var MARKER = '[data-testid="hatch-inline-approval-card"]';
+  var REVIEW_BANNER_BTN = /^(review|review now)\\b/;
+  var REVIEW_BANNER_CTX = /(needs\\s+review|requires\\s+review|task(?:s)?\\s+need(?:s)?\\s+review)/;
   var CHECKOUT = /(^|[^a-z0-9])(${checkoutAlt})([^a-z0-9]|$)/;
   var CURRENCY = /(^|[^a-z0-9])(rp|idr|usd|eur|sgd|\\$|\\u20ac|\\u00a3)\\s?[0-9]|[0-9]\\s?(ribu|juta|dollars?|dolar)([^a-z0-9]|$)/;
 
+  var scanMemo = null;
+
   function visible(el) {
+    if (scanMemo && scanMemo.visible.has(el)) return scanMemo.visible.get(el);
+    var result = visibleNow(el);
+    if (scanMemo) scanMemo.visible.set(el, result);
+    return result;
+  }
+
+  function visibleNow(el) {
     if (!el || el.disabled) return false;
     if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
     if (!el.getClientRects || !el.getClientRects().length) return false;
@@ -587,9 +717,27 @@ function buildPageCore(): string {
   }
 
   function label(el) {
-    var raw = (el.getAttribute && (el.getAttribute('aria-label') ||
-      el.getAttribute('title'))) || el.innerText || el.textContent || '';
-    return raw.trim().toLowerCase().replace(/\\s+/g, ' ');
+    if (scanMemo && scanMemo.label.has(el)) return scanMemo.label.get(el);
+    var raw = el.innerText || el.textContent ||
+      (el.getAttribute && (el.getAttribute('aria-label') ||
+      el.getAttribute('title'))) || '';
+    var result = raw.trim().toLowerCase().replace(/\\s+/g, ' ');
+    if (scanMemo) scanMemo.label.set(el, result);
+    return result;
+  }
+
+  function buttonsIn(node) {
+    if (scanMemo && scanMemo.buttons.has(node)) return scanMemo.buttons.get(node);
+    var result = node.querySelectorAll('button, [role="button"]');
+    if (scanMemo) scanMemo.buttons.set(node, result);
+    return result;
+  }
+
+  function textOf(node) {
+    if (scanMemo && scanMemo.text.has(node)) return scanMemo.text.get(node);
+    var result = normalize(node.innerText || node.textContent || '');
+    if (scanMemo) scanMemo.text.set(node, result);
+    return result;
   }
 
   function normalize(text) {
@@ -605,7 +753,10 @@ function buildPageCore(): string {
 
   function fingerprint(text) {
     var h1 = 0x811c9dc5, h2 = 0x01000193;
-    var s = text.toLowerCase() + '|' + location.pathname;
+    // Mask clock times only so repeated cards with different numbers stay distinct.
+    var s = text.toLowerCase()
+      .replace(/[0-9]{1,2}:[0-9]{2}(:[0-9]{2})?/g, '#time')
+      + '|' + location.pathname;
     for (var i = 0; i < s.length; i++) {
       var c = s.charCodeAt(i);
       h1 = Math.imul(h1 ^ c, 0x01000193);
@@ -617,6 +768,17 @@ function buildPageCore(): string {
       return out;
     }
     return hex(h1) + hex(h2);
+  }
+
+  var instanceSeq = Math.floor(Math.random() * 1000000);
+  function instanceId(el) {
+    try {
+      if (!el.__rjMusmulAaInstance) {
+        instanceSeq++;
+        el.__rjMusmulAaInstance = instanceSeq;
+      }
+      return el.__rjMusmulAaInstance;
+    } catch (e) { return 0; }
   }
 
   function siteIn(text) {
@@ -641,53 +803,209 @@ function buildPageCore(): string {
     return '';
   }
 
+  function allowRank(text) {
+    if (!text || text.length > 40) return -1;
+    if (ALLOW_ONCE.test(text)) return 0;
+    if (ALLOW_ALWAYS.test(text)) return 3;
+    if (ALLOW.test(text)) return 1;
+    if (/^(details?|more|learn more|detail|selengkapnya)\\b/.test(text)) return -1;
+    if (/^(view|see|show|open|read|check|lihat|buka|baca|cek|periksa|tampilkan)\\s+(details?|more|detail|selengkapnya|all|semua)\\b/.test(text)) {
+      return -1;
+    }
+    if (NAV_ACTION.test(text)) return 4;
+    if (ACTION_ALLOW.test(text)) return 2;
+    return -1;
+  }
+
+  function contextText(cardText, buttons) {
+    var lower = cardText.toLowerCase();
+    for (var i = 0; i < buttons.length; i++) {
+      var lbl = label(buttons[i]);
+      if (!lbl) continue;
+      var at = lower.lastIndexOf(lbl);
+      if (at >= 0) lower = lower.slice(0, at) + ' ' + lower.slice(at + lbl.length);
+    }
+    return lower;
+  }
+
   function findCards() {
-    var buttons = document.querySelectorAll('button, [role="button"]');
+    var prevMemo = scanMemo;
+    scanMemo = (typeof WeakMap === 'function') ? {
+      visible: new WeakMap(), label: new WeakMap(),
+      buttons: new WeakMap(), text: new WeakMap()
+    } : null;
+    try {
+      return findCardsInner();
+    } finally {
+      scanMemo = prevMemo;
+    }
+  }
+
+  function findCardsInner() {
+    var allButtons = document.querySelectorAll('button, [role="button"]');
     var cards = [];
-    var seenContainers = [];
-    for (var i = 0; i < buttons.length && i < 600; i++) {
+    // Long-transcript skip: scan the trailing 600 buttons plus up to 20 marked connector roots.
+    var buttons = [];
+    var seenBtn = (typeof Set === 'function') ? new Set() : null;
+    function pushBtn(b) {
+      if (!b) return;
+      if (seenBtn) { if (seenBtn.has(b)) return; seenBtn.add(b); }
+      else if (buttons.indexOf(b) >= 0) return;
+      buttons.push(b);
+    }
+    try {
+      var roots = allButtons.length > 600
+        ? document.querySelectorAll(MARKER) : [];
+      for (var r = 0; r < roots.length && r < 20; r++) {
+        var rb = buttonsIn(roots[r]);
+        for (var q = 0; q < rb.length; q++) pushBtn(rb[q]);
+      }
+    } catch (e) {}
+    var startAt = Math.max(0, allButtons.length - 600);
+    for (var c = startAt; c < allButtons.length; c++) {
+      pushBtn(allButtons[c]);
+    }
+    var capped = seenBtn;
+    var doneRoots = (typeof Set === 'function') ? new Set() : null;
+    var doneRootList = [];
+    function rootDone(root) {
+      return doneRoots ? doneRoots.has(root) : doneRootList.indexOf(root) >= 0;
+    }
+    function markRootDone(root) {
+      if (doneRoots) doneRoots.add(root);
+      else doneRootList.push(root);
+    }
+
+    for (var i = 0; i < buttons.length; i++) {
       var allowBtn = buttons[i];
-      if (!visible(allowBtn)) continue;
+      if (!allowBtn || allowBtn.disabled) continue;
+      if (allowBtn.getAttribute && allowBtn.getAttribute('aria-disabled') === 'true') continue;
+      var markedRoot = allowBtn.closest ? allowBtn.closest(MARKER) : null;
+      if (markedRoot && rootDone(markedRoot)) continue;
+      if (!markedRoot && allowBtn.closest && allowBtn.closest('[role="log"]')) continue;
       var text = label(allowBtn);
-      if (!text || text.length > 40 || !ALLOW.test(text)) continue;
-      if (allowBtn.closest && allowBtn.closest('[role="log"]')) continue;
-      var node = allowBtn.parentElement;
-      var container = null;
-      var denyBtn = null;
-      for (var depth = 0; node && depth < 10; depth++) {
-        if (node === document.body || node === document.documentElement) break;
-        var inner = node.querySelectorAll('button, [role="button"]');
-        if (inner.length > 8) break;
-        var found = null;
-        for (var j = 0; j < inner.length; j++) {
-          if (inner[j] === allowBtn || !visible(inner[j])) continue;
-          var denyText = label(inner[j]);
-          if (denyText && denyText.length <= 40 && DENY.test(denyText)) {
-            found = inner[j];
-            break;
+      if (!text || text.length > 40) continue;
+
+      // Review-banner approval card (e.g. "1 task needs review" + "Review" button).
+      if (!markedRoot && REVIEW_BANNER_BTN.test(text)) {
+        if (allowBtn.closest && allowBtn.closest('header, nav, footer, pre, code, [contenteditable], form')) {
+          continue;
+        }
+        if (visible(allowBtn)) {
+          var bParent = (allowBtn.parentElement && allowBtn.parentElement.parentElement) || allowBtn.parentElement;
+          var bTxt = bParent ? textOf(bParent) : '';
+          if (bTxt.length >= 10 && bTxt.length <= 400 && REVIEW_BANNER_CTX.test(bTxt.toLowerCase())) {
+            cards.push({
+              container: bParent,
+              allowBtn: allowBtn,
+              rank: 2,
+              cardKind: 'review-banner',
+              text: bTxt,
+              fingerprint: fingerprint(bTxt + '|review-banner') + '-' + instanceId(bParent)
+            });
+            if (cards.length >= 10) break;
+            continue;
           }
         }
-        if (found) {
+      }
+
+      var rank = allowRank(text);
+      if (rank < 0) continue;
+      if (!visible(allowBtn)) continue;
+
+      if (markedRoot) {
+        markRootDone(markedRoot);
+        var rootButtons = buttonsIn(markedRoot);
+        if (rootButtons.length > 32) continue;
+        var bestBtn = null;
+        var bestRank = 99;
+        var denyBtns = [];
+        for (var d = 0; d < rootButtons.length; d++) {
+          var rootBtn = rootButtons[d];
+          if (!rootBtn || rootBtn.disabled) continue;
+          var rootLabel = label(rootBtn);
+          if (!rootLabel || rootLabel.length > 40) continue;
+          if (DENY.test(rootLabel) && visible(rootBtn)) {
+            denyBtns.push(rootBtn);
+          }
+          var rootRank = allowRank(rootLabel);
+          if (rootRank < 0 || rootRank >= bestRank) continue;
+          if (capped && !capped.has(rootBtn)) continue;
+          if (!visible(rootBtn)) continue;
+          bestBtn = rootBtn;
+          bestRank = rootRank;
+        }
+        var rootDenies = 0;
+        for (var e = 0; e < denyBtns.length; e++) {
+          if (denyBtns[e] !== bestBtn) rootDenies++;
+        }
+        if (!bestBtn || rootDenies < 1) continue;
+        var rootDisabled = 0;
+        for (var dd = 0; dd < rootButtons.length; dd++) {
+          if (rootButtons[dd] && rootButtons[dd].disabled) rootDisabled++;
+        }
+        var rootText = textOf(markedRoot);
+        if (rootText.length < 10 || rootText.length > ${SUMMARY_CAP}) continue;
+        cards.push({
+          container: markedRoot,
+          allowBtn: bestBtn,
+          rank: bestRank,
+          cardKind: 'connector',
+          text: rootText,
+          fingerprint: fingerprint(rootText + '|' + rootButtons.length + '|' + rootDenies + '|' + rootDisabled) + '-' + instanceId(markedRoot)
+        });
+        if (cards.length >= 10) break;
+        continue;
+      }
+
+      var node = allowBtn.parentElement;
+      var container = null;
+      var containerButtons = null;
+      var denyCount = 0;
+      for (var depth = 0; node && depth < 10; depth++) {
+        if (node === document.body || node === document.documentElement) break;
+        var inner = buttonsIn(node);
+        if (inner.length > 16) break;
+        var found = 0;
+        for (var j = 0; j < inner.length; j++) {
+          if (inner[j] === allowBtn) continue;
+          var denyText = label(inner[j]);
+          if (denyText && denyText.length <= 40 && DENY.test(denyText) && visible(inner[j])) found++;
+        }
+        if (found > 0) {
           container = node;
-          denyBtn = found;
+          containerButtons = inner;
+          denyCount = found;
           break;
         }
         node = node.parentElement;
       }
-      if (!container || !denyBtn) continue;
-      if (seenContainers.indexOf(container) >= 0) continue;
-      if (container.closest && container.closest('[role="log"]')) continue;
-      var cardText = normalize(container.innerText || container.textContent || '');
-      if (cardText.length < 10 || cardText.length > 4000) continue;
-      if (!CONTEXT.test(cardText.toLowerCase())) continue;
-      seenContainers.push(container);
-      cards.push({
+      if (!container || denyCount !== 1) continue;
+      var cardText = textOf(container);
+      if (cardText.length < 10 || cardText.length > 1200) continue;
+      var lower = contextText(cardText, containerButtons || []);
+      var strong = STRONG_CONTEXT.test(lower);
+      if (!strong && !CONTEXT.test(lower)) continue;
+      if (rank >= 2 && rank !== 3 && !strong) continue;
+      var cardKind = /(use browser|browser use)/.test(lower) ? 'browser-use' : 'pair';
+      var existing = -1;
+      for (var k = 0; k < cards.length; k++) {
+        if (cards[k].container === container) { existing = k; break; }
+      }
+      var entry = {
         container: container,
         allowBtn: allowBtn,
+        rank: rank,
+        cardKind: cardKind,
         text: cardText,
-        fingerprint: fingerprint(cardText)
-      });
-      if (cards.length >= 5) break;
+        fingerprint: fingerprint(cardText + '|' + (containerButtons ? containerButtons.length : 0)) + '-' + instanceId(container)
+      };
+      if (existing >= 0) {
+        if (rank < cards[existing].rank) cards[existing] = entry;
+        continue;
+      }
+      cards.push(entry);
+      if (cards.length >= 10) break;
     }
     return cards;
   }
@@ -700,10 +1018,16 @@ function buildPageCore(): string {
  */
 export function buildAutoApproveInitScript(enabledSeed: boolean, allowLoopback = false): string {
   const loopbackCheck = allowLoopback ? " || host === '127.0.0.1' || host === 'localhost'" : '';
+  const protoCheck = allowLoopback
+    ? "if (location.protocol !== 'https:' && host !== '127.0.0.1' && host !== 'localhost') return;"
+    : "if (location.protocol !== 'https:') return;";
   const seed = enabledSeed ? 'true' : 'false';
   return `(function () {
+  // Top frame + https only so subframes and Muse Spaces are never navigated or blanked.
+  if (window.top !== window.self) return;
   var host = location.hostname.toLowerCase();
   if (!(host === 'muse.ai' || host.endsWith('.muse.ai')${loopbackCheck})) return;
+  ${protoCheck}
   var seed = ${seed};
   try {
     if (localStorage.getItem('__rjMusmulAutoApprove') === null) {
@@ -731,50 +1055,111 @@ ${buildPageCore()}
 
   var lastSentAt = {};
   var present = {};
+  var lastScanAt = 0;
+  var lastFullScanAt = 0;
+  var domDirty = true;
+  var scanning = false;
+  var scanQueued = false;
+  var scheduledTimer = null;
+  var scheduledForce = false;
 
-  function scan() {
+  try {
+    new MutationObserver(function () { domDirty = true; })
+      .observe(document.documentElement, {
+        subtree: true, childList: true, characterData: true
+      });
+  } catch (e) {}
+
+  function scan(force) {
+    if (scanning) { scanQueued = true; return; }
     if (!enabled()) {
       present = {};
+      lastSentAt = {};
+      window.__rjMusmulAutoApproveClicked = {};
       return;
     }
     if (document.readyState !== 'complete') return;
-    var cards;
-    try { cards = findCards(); } catch (e) { return; }
     var now = Date.now();
-    var stillPresent = {};
-    var queue = [];
-    for (var i = 0; i < cards.length; i++) {
-      var card = cards[i];
-      stillPresent[card.fingerprint] = true;
-      if (window.__rjMusmulAutoApproveClicked[card.fingerprint]) continue;
-      var last = lastSentAt[card.fingerprint] || 0;
-      if (now - last < 20000) continue;
-      lastSentAt[card.fingerprint] = now;
-      queue.push(['card', {
-        fingerprint: card.fingerprint,
-        site: siteIn(card.text),
-        summary: card.text.slice(0, ${SUMMARY_CAP})
-      }]);
+    if (!force) {
+      if (document.hidden && now - lastScanAt < 4000) return;
+      if (!domDirty && now - lastFullScanAt < (document.hidden ? 15000 : 6000)) return;
     }
-    for (var fp in present) {
-      if (!stillPresent[fp]) queue.push(['gone', { fingerprint: fp }]);
+    scanning = true;
+    try {
+      var cards;
+      try { cards = findCards(); } catch (e) { return; }
+      lastScanAt = now;
+      lastFullScanAt = now;
+      domDirty = false;
+      var stillPresent = {};
+      var queue = [];
+      for (var i = 0; i < cards.length; i++) {
+        var card = cards[i];
+        stillPresent[card.fingerprint] = true;
+        if (window.__rjMusmulAutoApproveClicked[card.fingerprint]) continue;
+        var last = lastSentAt[card.fingerprint] || 0;
+        if (now - last < 20000) continue;
+        lastSentAt[card.fingerprint] = now;
+        queue.push(['card', {
+          fingerprint: card.fingerprint,
+          site: siteIn(card.text),
+          rank: card.rank,
+          cardKind: card.cardKind || 'pair',
+          summary: card.text.slice(0, ${SUMMARY_CAP})
+        }]);
+      }
+      for (var fp in present) {
+        if (!stillPresent[fp]) {
+          queue.push(['gone', { fingerprint: fp }]);
+          delete window.__rjMusmulAutoApproveClicked[fp];
+          delete lastSentAt[fp];
+        }
+      }
+      present = stillPresent;
+      queue.forEach(function (item, index) {
+        setTimeout(function () { send(item[0], item[1]); }, index * 350);
+      });
+    } finally {
+      scanning = false;
+      if (scanQueued) { scanQueued = false; scheduleScan(true); }
     }
-    present = stillPresent;
-    queue.forEach(function (item, index) {
-      setTimeout(function () { send(item[0], item[1]); }, index * 350);
-    });
   }
 
-  window.__rjMusmulAutoApproveScan = scan;
-  setInterval(scan, 1500);
-  setTimeout(scan, 800);
+  function scheduleScan(force) {
+    if (scheduledTimer !== null) {
+      if (force) scheduledForce = true;
+      return;
+    }
+    scheduledForce = !!force;
+    var run = function () {
+      scheduledTimer = null;
+      var f = scheduledForce;
+      scheduledForce = false;
+      scan(f);
+    };
+    if (typeof requestIdleCallback === 'function') {
+      scheduledTimer = requestIdleCallback(run, { timeout: force ? 300 : 800 });
+    } else {
+      scheduledTimer = setTimeout(run, force ? 0 : 50);
+    }
+  }
+
+  window.__rjMusmulAutoApproveScan = function () { scheduleScan(true); };
+  try {
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { domDirty = true; scheduleScan(true); }
+    });
+  } catch (e) {}
+  setInterval(function () { scheduleScan(false); }, 1500);
+  setTimeout(function () { scheduleScan(true); }, 800);
 })();`;
 }
 
 export function buildAutoApproveUpdateScript(enabled: boolean, allowLoopback = false): string {
   const loopbackCheck = allowLoopback ? " || h === '127.0.0.1' || h === 'localhost'" : '';
   const value = enabled ? '1' : '0';
-  return `try { var h = location.hostname.toLowerCase(); if (h === 'muse.ai' || h.endsWith('.muse.ai')${loopbackCheck}) { localStorage.setItem('__rjMusmulAutoApprove', '${value}'); if (window.__rjMusmulAutoApproveScan) window.__rjMusmulAutoApproveScan(); } } catch (e) {}`;
+  const forget = enabled ? '' : 'window.__rjMusmulAutoApproveClicked = {}; ';
+  return `try { var h = location.hostname.toLowerCase(); if (h === 'muse.ai' || h.endsWith('.muse.ai')${loopbackCheck}) { localStorage.setItem('__rjMusmulAutoApprove', '${value}'); ${forget}if (window.__rjMusmulAutoApproveScan) window.__rjMusmulAutoApproveScan(); } } catch (e) {}`;
 }
 
 export function buildAutoApproveClickScript(
@@ -783,12 +1168,17 @@ export function buildAutoApproveClickScript(
   allowLoopback = false
 ): string {
   const loopbackCheck = allowLoopback ? " || host === '127.0.0.1' || host === 'localhost'" : '';
+  const protoCheck = allowLoopback
+    ? "if (location.protocol !== 'https:' && host !== '127.0.0.1' && host !== 'localhost') return;"
+    : "if (location.protocol !== 'https:') return;";
   const fpJson = JSON.stringify(fingerprint);
   const probeJson = JSON.stringify(Array.from(String(summary ?? '')).slice(0, 120).join(''));
   const destructiveAlt = DESTRUCTIVE_KEYWORDS.map(escapeRegexLiteral).join('|');
   return `(function () {
+  if (window.top !== window.self) return;
   var host = location.hostname.toLowerCase();
   if (!(host === 'muse.ai' || host.endsWith('.muse.ai')${loopbackCheck})) return;
+  ${protoCheck}
   window.__rjMusmulAutoApproveClicked = window.__rjMusmulAutoApproveClicked || {};
 ${buildPageCore()}
   function send(kind, payload) {
@@ -1057,6 +1447,7 @@ interface RuleRow {
   enabled: number;
   smart: number;
   warned: number;
+  mode?: string;
   trusted_sites_json: string;
   trusted_categories_json: string;
   trusted_chats_json: string;
@@ -1082,12 +1473,26 @@ function parseStringArray(raw: string): string[] {
 }
 
 export class AutoApproveStore {
-  constructor(private readonly db: SqliteDatabase) {}
+  constructor(private readonly db: SqliteDatabase) {
+    this.ensureModeColumn();
+  }
+
+  private ensureModeColumn(): void {
+    try {
+      const cols = this.db.prepare('PRAGMA table_info(auto_approve_rules)').all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === 'mode')) {
+        this.db.exec("ALTER TABLE auto_approve_rules ADD COLUMN mode TEXT NOT NULL DEFAULT 'trusted'");
+        this.db.exec("UPDATE auto_approve_rules SET mode='smart' WHERE smart=1 AND mode='trusted'");
+      }
+    } catch {
+      // Leave table untouched if running against a mock DB without PRAGMA support.
+    }
+  }
 
   getConfig(accountId: string): AutoApproveConfig {
     const row = this.db
       .prepare(
-        'SELECT enabled, smart, warned, trusted_sites_json, trusted_categories_json, trusted_chats_json FROM auto_approve_rules WHERE account_id=?'
+        'SELECT enabled, smart, warned, mode, trusted_sites_json, trusted_categories_json, trusted_chats_json FROM auto_approve_rules WHERE account_id=?'
       )
       .get(accountId) as RuleRow | undefined;
     if (!row) {
@@ -1095,12 +1500,39 @@ export class AutoApproveStore {
     }
     return sanitizeAutoApproveConfig({
       enabled: Boolean(row.enabled),
+      mode: normalizeAutoApproveMode(row.mode, row.smart),
       smart: Boolean(row.smart),
       warned: Boolean(row.warned),
       trustedSites: parseStringArray(row.trusted_sites_json),
       trustedCategories: parseStringArray(row.trusted_categories_json),
       trustedChats: parseStringArray(row.trusted_chats_json)
     });
+  }
+
+  setEnabled(
+    accountId: string,
+    enabled: boolean,
+    acknowledgedWarning: boolean,
+    mode?: AutoApproveMode,
+    nowSecs: number = Math.floor(Date.now() / 1000)
+  ): AutoApproveConfig {
+    const current = this.getConfig(accountId);
+    const nextMode = mode !== undefined ? normalizeAutoApproveMode(mode, false) : current.mode;
+    const nextWarned = current.warned || Boolean(acknowledgedWarning);
+    if (enabled && !nextWarned) {
+      throw new Error('Acknowledge the auto-approve warning before enabling it.');
+    }
+    return this.saveConfig(
+      accountId,
+      {
+        ...current,
+        enabled: Boolean(enabled),
+        mode: nextMode,
+        smart: nextMode === 'smart',
+        warned: nextWarned
+      },
+      nowSecs
+    );
   }
 
   saveConfig(
@@ -1115,13 +1547,14 @@ export class AutoApproveStore {
     this.db
       .prepare(
         `INSERT INTO auto_approve_rules(
-          account_id, enabled, smart, warned,
+          account_id, enabled, smart, warned, mode,
           trusted_sites_json, trusted_categories_json, trusted_chats_json, updated_at
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id) DO UPDATE SET
           enabled=excluded.enabled,
           smart=excluded.smart,
           warned=excluded.warned,
+          mode=excluded.mode,
           trusted_sites_json=excluded.trusted_sites_json,
           trusted_categories_json=excluded.trusted_categories_json,
           trusted_chats_json=excluded.trusted_chats_json,
@@ -1132,6 +1565,7 @@ export class AutoApproveStore {
         cleaned.enabled ? 1 : 0,
         cleaned.smart ? 1 : 0,
         cleaned.warned ? 1 : 0,
+        cleaned.mode,
         JSON.stringify(cleaned.trustedSites),
         JSON.stringify(cleaned.trustedCategories),
         JSON.stringify(cleaned.trustedChats),

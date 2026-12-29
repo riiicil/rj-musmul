@@ -80,15 +80,21 @@ function renderSettingsSidecars(sidecarsEl, settingsData) {
   sidecarsEl._lastKey = key;
   sidecarsEl.innerHTML = '';
 
-  const wpEl = document.createElement('span');
-  wpEl.className = wp?.available ? 'rc-sidecar-meta' : 'badge badge--warn';
-  wpEl.textContent = `wireproxy: ${wp?.source || 'missing'}`;
-  sidecarsEl.appendChild(wpEl);
+  const makeSidecarChip = (name, info) => {
+    const el = document.createElement('span');
+    el.className = info?.available ? 'rc-sidecar-meta' : 'badge badge--warn rc-sidecar-pill';
+    const dot = document.createElement('span');
+    dot.className = `status-dot ${info?.available ? 'status-dot--ok' : 'status-dot--warn'}`;
+    dot.setAttribute('aria-hidden', 'true');
+    const txt = document.createElement('span');
+    txt.textContent = `${name}: ${info?.source || 'missing'}`;
+    el.appendChild(dot);
+    el.appendChild(txt);
+    return el;
+  };
 
-  const xrEl = document.createElement('span');
-  xrEl.className = xr?.available ? 'rc-sidecar-meta' : 'badge badge--warn';
-  xrEl.textContent = `xray: ${xr?.source || 'missing'}`;
-  sidecarsEl.appendChild(xrEl);
+  sidecarsEl.appendChild(makeSidecarChip('wireproxy', wp));
+  sidecarsEl.appendChild(makeSidecarChip('xray', xr));
 
   if (!xr?.available) {
     const installBtn = document.createElement('button');
@@ -510,7 +516,7 @@ function openManualProxyModal() {
             </select>
           </div>
         </div>
-        <div class="field-row">
+        <div class="rc-settings-grid-host-port">
           <div class="field-group">
             <label class="field-label" for="mpHost">Host</label>
             <input class="field-input" id="mpHost" type="text" autocomplete="off" spellcheck="false" placeholder="proxy.example.com" />
@@ -530,7 +536,7 @@ function openManualProxyModal() {
             <input class="field-input" id="mpPass" type="password" autocomplete="new-password" />
           </div>
         </div>
-        <div class="field-row">
+        <div class="rc-settings-grid-label-country">
           <div class="field-group">
             <label class="field-label" for="mpFront">Front Proxy Chain (host:port, optional)</label>
             <input class="field-input" id="mpFront" type="text" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:7890" />
@@ -569,7 +575,7 @@ function openSshProfileModal() {
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
       body.innerHTML = `
-        <div class="field-row">
+        <div class="rc-settings-grid-label-country">
           <div class="field-group">
             <label class="field-label" for="sshLabel">Label</label>
             <input class="field-input" id="sshLabel" type="text" autocomplete="off" placeholder="e.g. VPS NL" />
@@ -579,7 +585,7 @@ function openSshProfileModal() {
             <input class="field-input" id="sshCountry" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. NL" />
           </div>
         </div>
-        <div class="field-row">
+        <div class="rc-settings-grid-host-port">
           <div class="field-group">
             <label class="field-label" for="sshHost">Host</label>
             <input class="field-input" id="sshHost" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com" />
@@ -589,15 +595,13 @@ function openSshProfileModal() {
             <input class="field-input" id="sshPort" type="number" data-stepper="true" min="1" max="65535" step="1" value="22" />
           </div>
         </div>
-        <div class="field-row">
-          <div class="field-group">
-            <label class="field-label" for="sshUser">Username</label>
-            <input class="field-input" id="sshUser" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. tunnel" />
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="sshKnownHosts">Pinned known_hosts Entry</label>
-            <input class="field-input" id="sshKnownHosts" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com ssh-ed25519 <pubkey>" />
-          </div>
+        <div class="field-group">
+          <label class="field-label" for="sshUser">Username</label>
+          <input class="field-input" id="sshUser" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. tunnel" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="sshKnownHosts">Pinned known_hosts Entry</label>
+          <input class="field-input" id="sshKnownHosts" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com ssh-ed25519 <pubkey>" />
         </div>
         <div class="field-group">
           <div class="field-label-row">
@@ -799,7 +803,7 @@ export function renderSettingsPage(container, stateInput) {
         <div class="rc-settings-section-head">
           <div>
             <h2 class="rc-settings-section-title">Privacy Isolation Defaults</h2>
-            <p class="rc-settings-section-desc">Applied to isolated Muse partitions. Changes auto-save automatically.</p>
+            <p class="rc-settings-section-desc">Applied to isolated Muse partitions. Changes save automatically.</p>
           </div>
         </div>
 

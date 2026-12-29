@@ -1248,6 +1248,71 @@ function extractChatCompletionText(parsed: Record<string, unknown>): string {
  * Dispatches OpenAI-compatible group-chat turns by referencing an existing Muse Code provider
  * (API key resolved from OS vault at request time; never stored in groupChat tables).
  */
+const NETWORK_ERROR_CODE_LABELS: Record<string, string> = {
+  ECONNREFUSED: 'connection refused',
+  ENOTFOUND: 'host not found (DNS lookup failed)',
+  ECONNRESET: 'connection reset',
+  ETIMEDOUT: 'connection timed out',
+  EAI_AGAIN: 'temporary DNS lookup failure',
+  EHOSTUNREACH: 'host unreachable',
+  ENETUNREACH: 'network unreachable',
+  CERT_HAS_EXPIRED: 'TLS certificate expired',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'TLS certificate verification failed',
+  SELF_SIGNED_CERT_IN_CHAIN: 'TLS certificate verification failed',
+  DEPTH_ZERO_SELF_SIGNED_CERT: 'TLS certificate verification failed',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'TLS certificate hostname mismatch'
+};
+
+function formatTargetEndpoint(targetUrl: string): string {
+  try {
+    const parsed = new URL(targetUrl);
+    return redactSensitiveText(`${parsed.host}${parsed.pathname}`);
+  } catch {
+    return redactSensitiveText(targetUrl.split('?')[0] || 'provider endpoint');
+  }
+}
+
+export function formatProviderNetworkError(err: unknown, targetUrl: string): string {
+  const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const rawMessage = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  const causeObj =
+    errObj?.cause && typeof errObj.cause === 'object'
+      ? (errObj.cause as Record<string, unknown>)
+      : null;
+  const firstAggErr =
+    Array.isArray(causeObj?.errors) &&
+    causeObj.errors.length > 0 &&
+    causeObj.errors[0] &&
+    typeof causeObj.errors[0] === 'object'
+      ? (causeObj.errors[0] as Record<string, unknown>)
+      : null;
+
+  const rawCode =
+    (typeof causeObj?.code === 'string' && causeObj.code) ||
+    (typeof firstAggErr?.code === 'string' && firstAggErr.code) ||
+    (typeof errObj?.code === 'string' && errObj.code) ||
+    '';
+  const causeMsg =
+    (typeof causeObj?.message === 'string' && causeObj.message.trim()) ||
+    (typeof firstAggErr?.message === 'string' && firstAggErr.message.trim()) ||
+    '';
+
+  const isFetchFailed = rawMessage.trim().toLowerCase() === 'fetch failed';
+  const isNetworkFailure = isFetchFailed || Boolean(rawCode) || (err instanceof TypeError && Boolean(causeMsg));
+  if (!isNetworkFailure) {
+    return redactSensitiveText(rawMessage);
+  }
+
+  const endpoint = formatTargetEndpoint(targetUrl);
+  const label = rawCode ? NETWORK_ERROR_CODE_LABELS[rawCode] : '';
+  if (label) {
+    return `Could not reach ${endpoint}: ${label} (${rawCode}).`;
+  }
+  const detail = redactSensitiveText(causeMsg || (isFetchFailed ? 'network request failed' : rawMessage));
+  const codeSuffix = rawCode && !detail.includes(rawCode) ? ` (${rawCode})` : '';
+  return `Could not reach ${endpoint}: ${detail}${codeSuffix}.`;
+}
+
 export function createOpenAiMemberDispatcher(deps: OpenAiDispatcherDeps): MemberDispatcher {
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
   const timeoutMs = deps.timeoutMs ?? OPENAI_TIMEOUT_MS;
@@ -1295,11 +1360,21 @@ export function createOpenAiMemberDispatcher(deps: OpenAiDispatcherDeps): Member
         }
       );
 
+      if (
+        provider.apiKeyResetRequired ||
+        (provider.authMode !== 'none' && !provider.apiKey?.trim())
+      ) {
+        throw new GroupChatError(
+          'Provider API key is missing or must be re-entered after Base URL change.',
+          'unavailable'
+        );
+      }
+
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json'
       };
-      if (provider.authMode !== 'none' && provider.apiKey.trim()) {
+      if (provider.authMode !== 'none') {
         headers.Authorization = `Bearer ${provider.apiKey.trim()}`;
       }
 
@@ -1415,7 +1490,10 @@ export function createOpenAiMemberDispatcher(deps: OpenAiDispatcherDeps): Member
         if (signal.aborted) {
           throw new GroupChatError('Run was cancelled.', 'cancelled');
         }
-        throw err;
+        if (err instanceof GroupChatError) {
+          throw err;
+        }
+        throw new Error(formatProviderNetworkError(err, targetUrl));
       } finally {
         clearTimeout(timer);
         signal.removeEventListener('abort', onOuterAbort);

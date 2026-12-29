@@ -2566,4 +2566,223 @@ test('Phase 4.6 M-08/M-11/M-29/M-30/M-41/M-43: stacked modal Tab trap, openFormM
   } finally {
     globalThis.rjMusmul.settings.update = origUpdateSettings;
   }
+
+  // Batch 2 P1-06 / P2-05 / P2-04 / P2-09: disabled input CSS, action menu nowrap width, Studio prompt header, and proportional SSH/Proxy modal grids
+  const compCss2 = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  const pagesCss2 = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  assert.ok(compCss2.includes('.field-input:disabled'));
+  assert.ok(compCss2.includes('.field-textarea:disabled'));
+  assert.ok(compCss2.includes('min-width: 252px;'));
+  assert.ok(compCss2.includes('white-space: nowrap;'));
+  assert.ok(pagesCss2.includes('.studio-prompt-header'));
+  assert.ok(pagesCss2.includes('grid-template-columns: minmax(0, 1fr) 110px;'));
+  assert.ok(pagesCss2.includes('grid-template-columns: minmax(0, 1fr) 140px;'));
+
+  doc.querySelector('[data-settings-tab="network"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  doc.getElementById('setAddProxyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.querySelector('.rc-settings-grid-host-port #mpHost'));
+  assert.ok(doc.querySelector('.rc-settings-grid-host-port #mpPort'));
+  assert.ok(doc.querySelector('.rc-settings-grid-label-country #mpFront'));
+  assert.ok(doc.querySelector('.rc-settings-grid-label-country #mpCountry'));
+  closeAllModals({ immediate: true });
+
+  doc.getElementById('setAddSshBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.querySelector('.rc-settings-grid-label-country #sshLabel'));
+  assert.ok(doc.querySelector('.rc-settings-grid-label-country #sshCountry'));
+  assert.ok(doc.querySelector('.rc-settings-grid-host-port #sshHost'));
+  assert.ok(doc.querySelector('.rc-settings-grid-host-port #sshPort'));
+  const knownHostsGroup = doc.getElementById('sshKnownHosts').closest('.field-group');
+  assert.equal(knownHostsGroup.parentNode.classList.contains('field-row'), false, 'known_hosts must have its own full-width row');
+  closeAllModals({ immediate: true });
+});
+
+test('Batch 4 UP-01 & UP-04: autoApproveApi.setEnabled mode forwarding, Account Options & Decision Inbox mode selector, unread reply dot, scrollIntoView, and zero frontend em-dashes', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { autoApproveApi } = await import('../../frontend/services/ipc_bridge.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ deckSidebarTab: 'accounts', deckFilter: 'all', deckSearch: '' });
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const setEnabledCalls = [];
+  const saveConfigCalls = [];
+  const getConfigCalls = [];
+  const origSetEnabled = globalThis.rjMusmul.autoApprove.setEnabled;
+  const origSaveConfig = globalThis.rjMusmul.autoApprove.saveConfig;
+  const origGetConfig = globalThis.rjMusmul.autoApprove.getConfig;
+  globalThis.rjMusmul.autoApprove.setEnabled = async (...args) => {
+    setEnabledCalls.push(args);
+    return { enabled: args[1], warned: args[2], mode: args[3] || 'trusted', smart: args[3] === 'smart' };
+  };
+  globalThis.rjMusmul.autoApprove.saveConfig = async (accountId, cfg) => {
+    saveConfigCalls.push({ accountId, cfg });
+    return cfg;
+  };
+  globalThis.rjMusmul.autoApprove.getConfig = async (accountId) => {
+    getConfigCalls.push(accountId);
+    return { enabled: true, warned: true, mode: 'all', smart: false, trustedSites: [], trustedCategories: [], trustedChats: [] };
+  };
+
+  try {
+    // 1. ipc_bridge autoApproveApi.setEnabled forwards optional 4th mode argument
+    await autoApproveApi.setEnabled('a1', true, true, 'smart');
+    await autoApproveApi.setEnabled('a1', false, true);
+    assert.deepEqual(setEnabledCalls, [
+      ['a1', true, true, 'smart'],
+      ['a1', false, true]
+    ]);
+    setEnabledCalls.length = 0;
+
+    // 2. Account Options modal exposes Auto-Approve Mode selector when enabled and enforces warning ack
+    doc.querySelector('[data-account-id="a1"] .deck-row-menu-btn').dispatchEvent({ type: 'click', stopPropagation() {} });
+    doc.querySelector('#deckRowPopover [data-menu-action="options"]').dispatchEvent({ type: 'click', stopPropagation() {} });
+    const aaChk = doc.getElementById('editAccAutoApproveEnabled');
+    const aaGroup = doc.getElementById('editAccAutoApproveModeGroup');
+    const aaMode = doc.getElementById('editAccAutoApproveMode');
+    const aaWarned = doc.getElementById('editAccAutoApproveWarned');
+    assert.ok(aaChk && aaGroup && aaMode && aaWarned);
+    assert.equal(aaGroup.hidden, true);
+    const modeLabels = aaMode.querySelectorAll('option').map((o) => o.textContent.trim());
+    assert.deepEqual(modeLabels, ['Trusted Only', 'Smart (Read-Only)', 'All Non-Destructive']);
+    assert.ok(aaGroup.textContent.includes('Checkout, payment, and destructive actions are always blocked.'));
+
+    aaChk.checked = true;
+    aaChk.dispatchEvent({ type: 'change' });
+    assert.equal(aaGroup.hidden, false);
+    aaMode.value = 'all';
+    aaMode.dispatchEvent({ type: 'change' });
+
+    // Submit without warning ack -> rejected inline
+    doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(setEnabledCalls.length, 0);
+    assert.ok(doc.querySelector('.rc-modal .field-error').textContent.includes('heuristic selector warning'));
+
+    // Check warning ack -> calls setEnabled with 4th mode argument
+    aaWarned.checked = true;
+    aaWarned.dispatchEvent({ type: 'change' });
+    doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(setEnabledCalls, [['a1', true, true, 'all']]);
+    closeAllModals({ immediate: true });
+
+    // Non-active account loads its auto-approve config via getConfig
+    doc.querySelector('[data-account-id="a2"] .deck-row-menu-btn').dispatchEvent({ type: 'click', stopPropagation() {} });
+    doc.querySelector('#deckRowPopover [data-menu-action="options"]').dispatchEvent({ type: 'click', stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(getConfigCalls, ['a2']);
+    assert.equal(doc.getElementById('editAccAutoApproveEnabled').checked, true);
+    assert.equal(doc.getElementById('editAccAutoApproveMode').value, 'all');
+    assert.equal(doc.getElementById('editAccAutoApproveModeGroup').hidden, false);
+    closeAllModals({ immediate: true });
+
+    // 3. Decision Inbox modal exposes Auto-Approve Mode selector when enabled and saves mode + synced smart flag
+    doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
+    const inboxChk = doc.getElementById('aaEnabledChk');
+    const inboxGroup = doc.getElementById('aaModeGroup');
+    const inboxMode = doc.getElementById('aaModeSelect');
+    const inboxWarned = doc.getElementById('aaWarnedChk');
+    assert.ok(inboxChk && inboxGroup && inboxMode && inboxWarned);
+    assert.equal(inboxGroup.hidden, true);
+    assert.deepEqual(
+      inboxMode.querySelectorAll('option').map((o) => o.textContent.trim()),
+      ['Trusted Only', 'Smart (Read-Only)', 'All Non-Destructive']
+    );
+    assert.ok(inboxGroup.textContent.includes('Checkout, payment, and destructive actions are always blocked.'));
+
+    inboxChk.checked = true;
+    inboxChk.dispatchEvent({ type: 'change' });
+    assert.equal(inboxGroup.hidden, false);
+    inboxMode.value = 'smart';
+    inboxMode.dispatchEvent({ type: 'change' });
+    inboxWarned.checked = true;
+    inboxWarned.dispatchEvent({ type: 'change' });
+    doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(saveConfigCalls.length, 1);
+    assert.equal(saveConfigCalls[0].accountId, 'a1');
+    assert.equal(saveConfigCalls[0].cfg.enabled, true);
+    assert.equal(saveConfigCalls[0].cfg.mode, 'smart');
+    assert.equal(saveConfigCalls[0].cfg.smart, true);
+    assert.equal(saveConfigCalls[0].cfg.warned, true);
+    closeAllModals({ immediate: true });
+
+    // 4. UP-04: Unread reply indicator dot on inactive rows only, disappearing when activated, plus scrollIntoView on switch
+    const baseSnap = getState().deckSnapshot;
+    const unreadSnap = {
+      ...baseSnap,
+      activeAccountId: 'a1',
+      accounts: baseSnap.accounts.map((a) =>
+        a.id === 'a1'
+          ? { ...a, active: true, hasUnreadReply: true }
+          : { ...a, active: false, hasUnreadReply: true }
+      )
+    };
+    patchDeckLive(unreadSnap, { ...getState(), deckSnapshot: unreadSnap });
+
+    const activeRow = doc.querySelector('[data-account-id="a1"]');
+    const inactiveRow = doc.querySelector('[data-account-id="a2"]');
+    const activeDot = activeRow.querySelector('[data-role="unread-dot"]');
+    const inactiveDot = inactiveRow.querySelector('[data-role="unread-dot"]');
+    assert.ok(activeDot && inactiveDot);
+    assert.equal(inactiveDot.getAttribute('aria-label'), 'Unread reply');
+    assert.equal(inactiveDot.hidden, false, 'Inactive account with hasUnreadReply must show unread dot');
+    assert.equal(activeDot.hidden, true, 'Active account must hide unread dot');
+    assert.ok(inactiveRow.getAttribute('aria-label').includes('Unread reply'));
+
+    // Switching active account clears dot (when active or hasUnreadReply=false) and calls scrollIntoView({ block: 'nearest' })
+    const scrollCalls = [];
+    inactiveRow.scrollIntoView = (opts) => scrollCalls.push(opts);
+    const switchedSnap = {
+      ...baseSnap,
+      activeAccountId: 'a2',
+      accounts: baseSnap.accounts.map((a) =>
+        a.id === 'a2'
+          ? { ...a, active: true, hasUnreadReply: false }
+          : { ...a, active: false, hasUnreadReply: false }
+      )
+    };
+    patchDeckLive(switchedSnap, { ...getState(), deckSnapshot: switchedSnap });
+    assert.equal(doc.querySelector('[data-account-id="a2"] [data-role="unread-dot"]').hidden, true);
+    assert.deepEqual(scrollCalls, [{ block: 'nearest' }]);
+
+    // 5. Verify zero em-dashes across the entire frontend/ directory and Section 15.4 invariants
+    const walkFiles = (dir) => {
+      const out = [];
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          out.push(...walkFiles(full));
+        } else {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+    const emDashHits = [];
+    for (const file of walkFiles(path.resolve('frontend'))) {
+      if (!/\.(js|mjs|css|html)$/i.test(file)) continue;
+      const content = fs.readFileSync(file, 'utf8');
+      if (content.includes('\u2014')) {
+        emDashHits.push(path.relative(process.cwd(), file));
+      }
+    }
+    assert.deepEqual(emDashHits, [], `Unexpected em-dashes found in frontend/: ${emDashHits.join(', ')}`);
+
+    const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+    assert.ok(/\.studio-row-menu\s*\{[\s\S]*?z-index:\s*310\s*;/.test(pagesCss));
+    assert.ok(pagesCss.includes('.studio-job-row.is-running'));
+    assert.ok(pagesCss.includes('.deck-unread-dot'));
+  } finally {
+    globalThis.rjMusmul.autoApprove.setEnabled = origSetEnabled;
+    globalThis.rjMusmul.autoApprove.saveConfig = origSaveConfig;
+    globalThis.rjMusmul.autoApprove.getConfig = origGetConfig;
+  }
 });

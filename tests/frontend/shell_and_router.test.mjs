@@ -347,3 +347,92 @@ test('tooltip portal stashes/restores title, skips [data-tooltip], and sound chi
   assert.equal(typeof playStudioChime('err'), 'boolean');
   assert.equal(playStudioChime('ok'), false);
 });
+
+test('Batch 3: desktop UI state persistence round-trips safely, rejects invalid values, and keeps searches transient', async () => {
+  const prevStorage = globalThis.localStorage;
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); }
+  };
+
+  try {
+    const {
+      getState,
+      hydrateUiPrefs,
+      loadUiPref,
+      saveUiPref,
+      setState
+    } = await import('../../frontend/state.js');
+
+    setState({
+      deckSidebarTab: 'projects',
+      deckFilter: 'pinned',
+      deckSearch: 'secret-query',
+      workforceSelectedEmployeeId: 'emp-42',
+      workforceTab: 'soul',
+      workforceSearch: 'wf-query',
+      studioTab: 'library',
+      studioQueueFilter: 'failed',
+      studioLibraryFilter: 'videos',
+      studioQueuePageSize: 100,
+      studioLibraryPageSize: 25,
+      studioQueueSearch: 'q-search',
+      studioLibrarySearch: 'l-search',
+      studioComposerKind: 'video',
+      studioComposerMode: 'reference',
+      connectTab: 'relay',
+      connectUsageRange: '30d',
+      connectApiRequestsPageSize: 50,
+      groupChatTab: 'direct',
+      groupChatSelectedId: 'grp-7',
+      directChatAccountPref: 'acc-9',
+      settingsTab: 'backup'
+    });
+
+    // Searches remain transient (never stored)
+    for (const k of store.keys()) {
+      assert.equal(k.toLowerCase().includes('search'), false, `Search key leaked to storage: ${k}`);
+    }
+
+    // Corrupt an enum & numeric pref in storage to confirm validation fallback
+    store.set('rjmm:studioTab', 'queue');
+    store.set('rjmm:deckFilter', 'bogus-filter');
+    store.set('rjmm:connectApiReqPageSize', '999');
+
+    const hydrated = hydrateUiPrefs();
+    assert.equal(hydrated.deckSidebarTab, 'projects');
+    assert.equal(hydrated.deckFilter, 'all');
+    assert.equal(hydrated.workforceSelectedEmployeeId, 'emp-42');
+    assert.equal(hydrated.workforceTab, 'soul');
+    assert.equal(hydrated.studioTab, 'composer');
+    assert.equal(hydrated.studioQueueFilter, 'failed');
+    assert.equal(hydrated.studioLibraryFilter, 'videos');
+    assert.equal(hydrated.studioQueuePageSize, 100);
+    assert.equal(hydrated.studioLibraryPageSize, 25);
+    assert.equal(hydrated.studioComposerKind, 'video');
+    assert.equal(hydrated.studioComposerMode, 'reference');
+    assert.equal(hydrated.connectTab, 'relay');
+    assert.equal(hydrated.connectUsageRange, '30d');
+    assert.equal(hydrated.connectApiRequestsPageSize, 25);
+    assert.equal(hydrated.groupChatTab, 'direct');
+    assert.equal(hydrated.groupChatSelectedId, 'grp-7');
+    assert.equal(hydrated.directChatAccountPref, 'acc-9');
+    assert.equal(hydrated.settingsTab, 'backup');
+
+    assert.equal(getState().workforceSelectedEmployeeId, 'emp-42');
+    assert.equal(getState().groupChatSelectedId, 'grp-7');
+
+    // Guarded helper handles throwing storage safely
+    globalThis.localStorage = {
+      getItem: () => { throw new Error('blocked'); },
+      setItem: () => { throw new Error('quota'); },
+      removeItem: () => { throw new Error('blocked'); }
+    };
+    assert.equal(loadUiPref('rjmm:any', 'fallback'), 'fallback');
+    assert.doesNotThrow(() => saveUiPref('rjmm:any', 'value'));
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});

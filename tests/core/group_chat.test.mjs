@@ -21,6 +21,7 @@ const {
   createCliMemberDispatcher,
   createMuseMemberDispatcher,
   createOpenAiMemberDispatcher,
+  formatProviderNetworkError,
   parseAndValidatePngDataUrl,
   parseAtMentions,
   parseCommanderAssignments,
@@ -932,4 +933,163 @@ test('resolveCliExecutable resolves Windows .cmd shims via node.exe and never fa
     readFileSync: () => shimBody
   });
   assert.equal(noNodeUnderElectron, null);
+});
+
+test('P1-02: OpenAI dispatcher fails fast when apiKeyResetRequired or bearer apiKey is empty', async () => {
+  let fetchCalls = 0;
+  const member = {
+    id: 'm-oa-key',
+    groupId: 'g1',
+    sortOrder: 0,
+    kind: 'openai',
+    alias: 'GPT',
+    role: 'Reviewer',
+    accountId: null,
+    providerId: 'prov-key',
+    modelOverride: null,
+    cliId: null,
+    conversationId: null,
+    createdAt: 0,
+    updatedAt: 0
+  };
+
+  const makeDispatcher = (providerPatch) =>
+    createOpenAiMemberDispatcher({
+      resolveProvider: async () => ({
+        id: 'prov-key',
+        name: 'Key Check',
+        preset: 'openrouter',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        model: 'openai/gpt-4o-mini',
+        authMode: 'bearer',
+        hasApiKey: false,
+        maskedApiKey: null,
+        lastLatencyMs: null,
+        availableModels: [],
+        createdAt: 1,
+        updatedAt: 1,
+        apiKey: '',
+        ...providerPatch
+      }),
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      }
+    });
+
+  await assert.rejects(
+    () => makeDispatcher({ apiKey: '   ' }).dispatch(member, 'hi', new AbortController().signal),
+    (err) =>
+      err instanceof GroupChatError &&
+      err.code === 'unavailable' &&
+      /missing or must be re-entered/i.test(err.message)
+  );
+  await assert.rejects(
+    () =>
+      makeDispatcher({ apiKey: 'sk-old', apiKeyResetRequired: true }).dispatch(
+        member,
+        'hi',
+        new AbortController().signal
+      ),
+    (err) =>
+      err instanceof GroupChatError &&
+      err.code === 'unavailable' &&
+      /missing or must be re-entered/i.test(err.message)
+  );
+  await assert.rejects(
+    () =>
+      makeDispatcher({ authMode: 'none', apiKey: '', apiKeyResetRequired: true }).dispatch(
+        member,
+        'hi',
+        new AbortController().signal
+      ),
+    (err) =>
+      err instanceof GroupChatError &&
+      err.code === 'unavailable' &&
+      /missing or must be re-entered/i.test(err.message)
+  );
+  assert.equal(fetchCalls, 0);
+});
+
+test('P2-02: OpenAI dispatcher unwraps fetch cause errors into actionable host/path messages', async () => {
+  const member = {
+    id: 'm-oa-net',
+    groupId: 'g1',
+    sortOrder: 0,
+    kind: 'openai',
+    alias: 'Local',
+    role: 'Helper',
+    accountId: null,
+    providerId: 'prov-local',
+    modelOverride: null,
+    cliId: null,
+    conversationId: null,
+    createdAt: 0,
+    updatedAt: 0
+  };
+
+  const refusedErr = new TypeError('fetch failed', {
+    cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), { code: 'ECONNREFUSED' })
+  });
+  const dispatcher = createOpenAiMemberDispatcher({
+    resolveProvider: async () => ({
+      id: 'prov-local',
+      name: 'Local Relay',
+      preset: 'ollama',
+      baseUrl: 'http://127.0.0.1:1/v1',
+      model: 'llama3',
+      authMode: 'none',
+      hasApiKey: false,
+      maskedApiKey: null,
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: ''
+    }),
+    fetchImpl: async () => {
+      throw refusedErr;
+    }
+  });
+
+  await assert.rejects(
+    () => dispatcher.dispatch(member, 'hi', new AbortController().signal),
+    (err) => {
+      assert.match(err.message, /127\.0\.0\.1:1\/v1\/chat\/completions/);
+      assert.match(err.message, /ECONNREFUSED/);
+      assert.match(err.message, /connection refused/i);
+      assert.doesNotMatch(err.message, /^fetch failed$/i);
+      return true;
+    }
+  );
+
+  // Check DNS, TLS, AggregateError, and non-network passthrough formatting.
+  const dnsErr = new TypeError('fetch failed', {
+    cause: Object.assign(new Error('getaddrinfo ENOTFOUND dead.local'), { code: 'ENOTFOUND' })
+  });
+  const dnsMsg = formatProviderNetworkError(dnsErr, 'https://dead.local/v1/chat/completions?k=sk-or-v1-secret1234567890');
+  assert.match(dnsMsg, /dead\.local\/v1\/chat\/completions/);
+  assert.match(dnsMsg, /ENOTFOUND/);
+  assert.equal(dnsMsg.includes('sk-or-v1-secret1234567890'), false);
+
+  const tlsErr = new TypeError('fetch failed', {
+    cause: Object.assign(new Error('certificate has expired'), { code: 'CERT_HAS_EXPIRED' })
+  });
+  assert.match(
+    formatProviderNetworkError(tlsErr, 'https://expired.local/v1/chat/completions'),
+    /TLS certificate expired \(CERT_HAS_EXPIRED\)/
+  );
+
+  const aggErr = new TypeError('fetch failed', {
+    cause: { errors: [Object.assign(new Error('connect ECONNREFUSED ::1:11434'), { code: 'ECONNREFUSED' })] }
+  });
+  assert.match(
+    formatProviderNetworkError(aggErr, 'http://localhost:11434/v1/chat/completions'),
+    /connection refused \(ECONNREFUSED\)/
+  );
+
+  assert.equal(
+    formatProviderNetworkError(new Error('Provider request failed (HTTP 401).'), 'https://api.example/v1/chat/completions'),
+    'Provider request failed (HTTP 401).'
+  );
 });

@@ -17,17 +17,22 @@ const { WorkforceCommandError } = require('../../electron/dist/workforce/employe
 const { MuseFiles } = require('../../electron/dist/workforce/museFiles.js');
 const { TaskService } = require('../../electron/dist/workforce/taskService.js');
 const {
+  HTTP_MEDIA_GRACE_MS,
+  HTTP_VIDEO_MEDIA_GRACE_MS,
   IMAGE_INLINE_MAX_BYTES,
   PRIORITY_BUMPED,
   StudioCommandError,
   classifyMuseReply,
   fitImage,
   fittedName,
+  isInProgressMediaAck,
+  isRetryableError,
   looksLikeSegment,
   museSandboxLocator,
   nextMuseChainStep,
   parseBatchText,
   sniffMediaMime,
+  stripHatchWidgetTokens,
   validateMuseExtend
 } = require('../../electron/dist/workforce/studioRules.js');
 const { StudioMediaStore } = require('../../electron/dist/workforce/studioMedia.js');
@@ -95,6 +100,7 @@ function fastTimings(overrides = {}) {
     reconcileGiveUpMs: 200,
     stableGapMs: 15,
     mediaGraceMs: 60,
+    videoMediaGraceMs: 60,
     idleCloseMs: 500,
     pollMs: 5,
     historyFallbackMs: 15,
@@ -113,6 +119,7 @@ function makeHarness({
   trashItem = undefined,
   openPath = undefined,
   showItemInFolder = undefined,
+  probe = undefined,
   now = () => Date.now(),
   timings = {}
 } = {}) {
@@ -126,7 +133,8 @@ function makeHarness({
   const media = new StudioMediaStore({
     libraryDir: () => path.join(dir, 'library'),
     thumbsDir: path.join(dir, 'thumbs'),
-    refsDir: path.join(dir, 'refs')
+    refsDir: path.join(dir, 'refs'),
+    probe
   });
   const leases = new AccountLeaseCoordinator();
   const channels = new Map();
@@ -938,12 +946,17 @@ test('staffed Auto media rotation: busy stays queued, idle runs image and video 
 test('classifyMuseReply safety/region refusals, webp thumb fallback, and unknown no-media reply persistence', async () => {
   const safetyReply = "That image request was blocked by the safety check, so I couldn't generate it.";
   const regionReply =
+    "video generation still isn't available for this account in its country/region, and retrying won't fix it. [[hatch_widget:widget-c68348ebef0b]]";
+  const expectedRegionClean =
     "video generation still isn't available for this account in its country/region, and retrying won't fix it.";
   const unknownReply = 'I need a bit more detail about the lighting and framing before creating that.';
 
   assert.equal(classifyMuseReply(safetyReply), 'refused');
-  assert.equal(classifyMuseReply(regionReply), 'refused');
+  assert.equal(classifyMuseReply(regionReply), 'region_unavailable');
   assert.equal(classifyMuseReply(unknownReply), 'unknown');
+  assert.equal(isRetryableError('CONTENT_REFUSED'), false);
+  assert.equal(isRetryableError('REGION_UNAVAILABLE'), false);
+  assert.equal(stripHatchWidgetTokens(regionReply), expectedRegionClean);
 
   const h = makeHarness({
     channelConfigs: {
@@ -985,7 +998,7 @@ test('classifyMuseReply safety/region refusals, webp thumb fallback, and unknown
     assert.equal(safetyJob.resultText, safetyReply);
     assert.throws(() => h.coord.retryJob(safetyJobId), StudioCommandError);
 
-    // Region unavailability fails as non-retryable CONTENT_REFUSED.
+    // Region unavailability fails as non-retryable REGION_UNAVAILABLE with clean text and guidance.
     const [regionJobId] = h.coord.createJobs({
       kind: 'video',
       mode: 'text',
@@ -997,8 +1010,10 @@ test('classifyMuseReply safety/region refusals, webp thumb fallback, and unknown
       'region refusal job fails'
     );
     const regionJob = h.coord.getJobDetail(regionJobId).job;
-    assert.equal(regionJob.errorClass, 'CONTENT_REFUSED');
-    assert.equal(regionJob.resultText, regionReply);
+    assert.equal(regionJob.errorClass, 'REGION_UNAVAILABLE');
+    assert.equal(regionJob.resultText, expectedRegionClean);
+    assert.equal(regionJob.errorMessage.includes('[[hatch_widget:'), false);
+    assert.match(regionJob.errorMessage, /Try another account or generate an image\./);
     assert.throws(() => h.coord.retryJob(regionJobId), StudioCommandError);
 
     // Unknown no-media text reply includes snippet in errorMessage and stores resultText.
@@ -1974,6 +1989,230 @@ test('4.6 M-24: cancelJob safely cancels submitting, downloading, and download_r
     } finally {
       h.coord.cancelJob = origCancelJob;
     }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P1-10: video mediaGraceMs defaults to 150s and in-progress ack keeps polling until MP4 arrives', async () => {
+  assert.equal(HTTP_MEDIA_GRACE_MS, 30_000);
+  assert.equal(HTTP_VIDEO_MEDIA_GRACE_MS, 150_000);
+  assert.equal(isInProgressMediaAck('On it - generating your slow pan over a calm dark ocean now.'), true);
+  assert.equal(isInProgressMediaAck('Working on your video now.'), true);
+  assert.equal(isInProgressMediaAck('Creating your video, please wait.'), true);
+  assert.equal(isInProgressMediaAck('Rendering your clip.'), true);
+  assert.equal(
+    isInProgressMediaAck("video generation isn't available in your region on this account"),
+    false
+  );
+  assert.equal(isInProgressMediaAck('Blocked by the safety check.'), false);
+
+  const h = makeHarness({
+    timings: { mediaGraceMs: 40, videoMediaGraceMs: 350, stableGapMs: 10, pollMs: 5 },
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 10,
+        reply: () => ({
+          text: 'On it - generating your slow pan over a calm dark ocean now.',
+          files: []
+        })
+      }
+    }
+  });
+  try {
+    const [jobId] = h.coord.createJobs({
+      kind: 'video',
+      mode: 'text',
+      prompt: 'Slow pan over a calm dark ocean'
+    });
+    await waitFor(() => {
+      const s = h.studioStore.getJob(jobId)?.remoteSessionId;
+      return Boolean(s && FakeHttpChannel.sessions.get(s)?.turns?.length > 0);
+    }, 2_000, 'video job gets remote session and initial ack turn');
+    const sid = h.studioStore.getJob(jobId).remoteSessionId;
+
+    // Wait longer than image mediaGraceMs (40ms) but well under videoMediaGraceMs (350ms), then attach the MP4.
+    await new Promise((r) => setTimeout(r, 110));
+    assert.notEqual(
+      h.coord.getJobDetail(jobId).job.state,
+      'needs_review',
+      'video ack must not cut off prematurely at image mediaGraceMs'
+    );
+    const mp4Bytes = makeMp4(77, 8_000);
+    const sess = FakeHttpChannel.sessions.get(sid);
+    sess.turns[sess.turns.length - 1].reply.files.push({
+      name: 'ocean.mp4',
+      mime: 'video/mp4',
+      bytes: mp4Bytes
+    });
+
+    await waitFor(
+      () => h.coord.getJobDetail(jobId).job.state === 'completed',
+      4_000,
+      'video job completes when MP4 arrives during extended grace'
+    );
+    const detail = h.coord.getJobDetail(jobId);
+    assert.equal(detail.assets.length, 1);
+    assert.equal(detail.assets[0].kind, 'video');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P2-01: direct_chat rejects immediately with unavailable error when 0 accounts exist', async () => {
+  const h = makeHarness({ accounts: [] });
+  try {
+    assert.throws(
+      () => h.coord.createChatJob({ prompt: 'Hello Muse' }),
+      (err) =>
+        err instanceof StudioCommandError &&
+        err.code === 'unavailable' &&
+        /No Muse account is configured/i.test(err.message)
+    );
+    // Group chat and API jobs still queue normally without crashing.
+    const apiJobId = h.coord.createChatJob({
+      prompt: 'Queued via API',
+      api: { keyId: 'k1', fingerprint: 'fp1' }
+    });
+    assert.equal(h.coord.getJobDetail(apiJobId).job.state, 'queued');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P2-14: video poster JPEG thumbnail caching, webp resize/fallback, and imageFitElectron ffmpeg contract', async () => {
+  const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9]);
+  const src = fs.readFileSync(
+    path.resolve(process.cwd(), 'electron/src/workforce/imageFitElectron.ts'),
+    'utf8'
+  );
+  assert.match(src, /shell:\s*false/);
+  assert.match(src, /'-ss',\s*'00:00:00\.5'/);
+  assert.match(src, /'-vframes',\s*'1'/);
+  assert.match(src, /'scale=320:-2'/);
+  assert.match(src, /timeoutMs/);
+
+  let posterAvailable = true;
+  const h = makeHarness({
+    probe: async (_filePath, mime) => {
+      if (mime === 'video/mp4') {
+        return {
+          width: 1280,
+          height: 720,
+          durationMs: 8_000,
+          thumbnail: posterAvailable ? fakeJpeg : null
+        };
+      }
+      return { width: 64, height: 64, durationMs: null, thumbnail: null };
+    },
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt) => {
+          if (prompt.includes('POSTER_OK')) {
+            return {
+              text: 'Generated video',
+              files: [{ name: 'clip1.mp4', mime: 'video/mp4', bytes: makeMp4(101, 8_000) }]
+            };
+          }
+          if (prompt.includes('POSTER_NONE')) {
+            return {
+              text: 'Generated video',
+              files: [{ name: 'clip2.mp4', mime: 'video/mp4', bytes: makeMp4(102, 8_000) }]
+            };
+          }
+          return {
+            text: 'Generated webp',
+            files: [{ name: 'img.webp', mime: 'image/webp', bytes: makeWebp(103) }]
+          };
+        }
+      }
+    }
+  });
+  try {
+    // Poster extracted -> saved as .jpg in thumbsDir and served by getAssetThumbPath
+    const [okVidId] = h.coord.createJobs({ kind: 'video', mode: 'text', prompt: 'POSTER_OK' });
+    await waitFor(
+      () => h.coord.getJobDetail(okVidId).job.state === 'completed',
+      4_000,
+      'video poster ok completes'
+    );
+    const okAsset = h.coord.getJobDetail(okVidId).assets[0];
+    const thumbFile = await h.coord.getAssetThumbPath(okAsset.id);
+    assert.equal(thumbFile, h.media.thumbPath(okAsset.sha256));
+    assert.ok(thumbFile.endsWith('.jpg'));
+    assert.equal(fs.existsSync(thumbFile), true);
+
+    // No ffmpeg/poster available -> gracefully returns null without throwing
+    posterAvailable = false;
+    const [noPosterId] = h.coord.createJobs({ kind: 'video', mode: 'text', prompt: 'POSTER_NONE' });
+    await waitFor(
+      () => h.coord.getJobDetail(noPosterId).job.state === 'completed',
+      4_000,
+      'video without poster completes'
+    );
+    const noPosterAsset = h.coord.getJobDetail(noPosterId).assets[0];
+    assert.equal(await h.coord.getAssetThumbPath(noPosterAsset.id), null);
+
+    // WebP image with empty nativeImage thumb safely falls back to raw .webp file
+    const [webpId] = h.coord.createJobs({ kind: 'image', mode: 'text', prompt: 'WEBP_RAW' });
+    await waitFor(
+      () => h.coord.getJobDetail(webpId).job.state === 'completed',
+      4_000,
+      'webp raw completes'
+    );
+    const webpAsset = h.coord.getJobDetail(webpId).assets[0];
+    assert.equal(await h.coord.getAssetThumbPath(webpAsset.id), webpAsset.path);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P2-15: stripHatchWidgetTokens cleans resultText and errorMessage on region and unknown replies', async () => {
+  const rawWidget =
+    "Video generation isn't available in your region on this account. [[hatch_widget:widget-123456]]  \n\n\n";
+  assert.equal(
+    stripHatchWidgetTokens(rawWidget),
+    "Video generation isn't available in your region on this account."
+  );
+
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt) => {
+          if (prompt.includes('CHAT_WIDGET')) {
+            return { text: 'Here is your answer [[hatch_widget:widget-abc123]]', files: [] };
+          }
+          return { text: rawWidget, files: [] };
+        }
+      }
+    }
+  });
+  try {
+    const chatId = h.coord.createChatJob({ prompt: 'CHAT_WIDGET test' });
+    await waitFor(
+      () => h.coord.getJobDetail(chatId).job.state === 'completed',
+      4_000,
+      'chat job completes'
+    );
+    const chatJob = h.coord.getJobDetail(chatId).job;
+    assert.equal(chatJob.resultText, 'Here is your answer');
+    assert.equal(chatJob.resultText.includes('[[hatch_widget:'), false);
+
+    const [vidId] = h.coord.createJobs({ kind: 'video', mode: 'text', prompt: 'VID_REGION' });
+    await waitFor(
+      () => h.coord.getJobDetail(vidId).job.state === 'failed',
+      4_000,
+      'region vid fails'
+    );
+    const vidJob = h.coord.getJobDetail(vidId).job;
+    assert.equal(vidJob.errorClass, 'REGION_UNAVAILABLE');
+    assert.equal(vidJob.errorMessage.includes('[[hatch_widget:'), false);
+    assert.equal(vidJob.resultText.includes('[[hatch_widget:'), false);
   } finally {
     await h.cleanup();
   }

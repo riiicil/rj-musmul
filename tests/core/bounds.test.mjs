@@ -20,6 +20,7 @@ const {
   DEFAULT_ZOOM_FACTOR,
   DeckManager,
   clampZoomFactor,
+  isInAppPopupUrl,
   isPersistableAccountUrl,
   partitionForAccount,
   resolveDeckDownloadDir,
@@ -908,4 +909,62 @@ test('4.6 M-11: DeckManager acquires and releases Deck write lease across activa
   mgr.disposeAll();
   assert.equal(leases.getSummary('a3').deckActive, false);
   assert.ok(leaseEvents.length > 0);
+});
+
+test('UP-03/UP-04: isInAppPopupUrl separates OAuth popups from external links and attach permissions stay muse.ai-scoped and route-gated', () => {
+  assert.equal(isInAppPopupUrl('about:blank'), true);
+  assert.equal(isInAppPopupUrl('https://muse.ai/thread/1'), true);
+  assert.equal(isInAppPopupUrl('https://accounts.google.com/o/oauth2/v2/auth'), true);
+  assert.equal(isInAppPopupUrl('https://sso.example.org/oauth/authorize?client_id=abc&redirect_uri=https://muse.ai'), true);
+  assert.equal(isInAppPopupUrl('https://github.com/openai/whisper'), false);
+  assert.equal(isInAppPopupUrl('https://example.com/login'), false);
+  assert.equal(isInAppPopupUrl('http://accounts.google.com/signin'), false);
+
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+  let allowRoute = true;
+  let checkHandler;
+  let reqHandler;
+  const origLoader = fake.loader;
+  const wrappedLoader = () => {
+    const api = origLoader();
+    return {
+      ...api,
+      session: {
+        fromPartition: (partition) => {
+          const sess = api.session.fromPartition(partition);
+          sess.setPermissionCheckHandler = (fn) => { checkHandler = fn; };
+          sess.setPermissionRequestHandler = (fn) => { reqHandler = fn; };
+          return sess;
+        }
+      }
+    };
+  };
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: wrappedLoader,
+    canGrantMusePagePermission: () => allowRoute
+  });
+  mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: true });
+
+  assert.equal(checkHandler({}, 'clipboard-read', 'https://muse.ai/'), true);
+  assert.equal(checkHandler({}, 'fileSystem', 'https://muse.ai/'), true);
+  assert.equal(checkHandler({}, 'clipboard-read', 'https://evil.example.org/'), false);
+  allowRoute = false;
+  assert.equal(checkHandler({}, 'clipboard-read', 'https://muse.ai/'), false);
+  allowRoute = true;
+
+  let reqResult = null;
+  reqHandler({}, 'fileSystem', (ok) => { reqResult = ok; }, { requestingUrl: 'https://muse.ai/' });
+  assert.equal(reqResult, true);
+  reqHandler({}, 'clipboard-read', (ok) => { reqResult = ok; }, { requestingUrl: 'https://evil.example.org/' });
+  assert.equal(reqResult, false);
+
+  mgr.disposeAll();
 });

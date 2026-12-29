@@ -234,7 +234,8 @@ const JOB_OUT: Record<string, unknown> = {
   type: 'object',
   properties: {
     jobs: { type: 'array', items: { type: 'object' } },
-    job: { type: 'object' }
+    job: { type: 'object' },
+    warnings: { type: 'array', items: { type: 'string' } }
   }
 };
 

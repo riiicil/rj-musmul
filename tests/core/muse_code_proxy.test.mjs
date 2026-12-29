@@ -1246,13 +1246,18 @@ test('P3B-07: updateProxyConfig re-applies settings.json and testProvider refuse
     assert.equal(seenFetches[0].url, 'https://openrouter.ai/api/v1/models');
     assert.equal(seenFetches[0].auth, 'Bearer sk-vault-secret-do-not-leak');
 
-    // testProvider with overridden baseUrl MUST NOT reuse vaulted apiKey.
-    await ctrl.testProvider({
+    // testProvider with overridden baseUrl MUST NOT reuse vaulted apiKey and MUST fail fast for bearer auth.
+    const refusedOverride = await ctrl.testProvider({
       providerId: saved.id,
       baseUrl: 'https://evil.example/v1'
     });
-    assert.equal(seenFetches[1].url, 'https://evil.example/v1/models');
-    assert.equal(seenFetches[1].auth, null);
+    assert.equal(refusedOverride.ok, false);
+    assert.equal(refusedOverride.statusCode, null);
+    assert.equal(refusedOverride.latencyMs, 0);
+    assert.equal(refusedOverride.modelCount, 0);
+    assert.deepEqual(refusedOverride.models, []);
+    assert.match(refusedOverride.message, /API key is required/i);
+    assert.equal(seenFetches.length, 1, 'must fail fast without contacting overridden host');
 
     // testProvider with overridden baseUrl AND explicit input.apiKey uses only the explicit key.
     await ctrl.testProvider({
@@ -1260,8 +1265,8 @@ test('P3B-07: updateProxyConfig re-applies settings.json and testProvider refuse
       baseUrl: 'https://other.example/v1',
       apiKey: 'sk-explicit-only'
     });
-    assert.equal(seenFetches[2].url, 'https://other.example/v1/models');
-    assert.equal(seenFetches[2].auth, 'Bearer sk-explicit-only');
+    assert.equal(seenFetches[1].url, 'https://other.example/v1/models');
+    assert.equal(seenFetches[1].auth, 'Bearer sk-explicit-only');
   } finally {
     await ctrl.stop();
     db.close();
@@ -2120,6 +2125,154 @@ test('M-17 & M-18: testProvider and proxy enforce redirect error and bounded 4 M
     assert.equal(proxyInitSeen[0].redirect, 'error');
   } finally {
     await proxy.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-01 & P1-02: empty Bearer key fails fast in testProvider, controller, and proxy server', async () => {
+  let fetchCalls = 0;
+  const mockFetch = async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-4o-mini' }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  };
+
+  // 1. Direct testProvider rejects empty/whitespace Bearer key before making any network call.
+  const emptyRes = await testProvider('https://openrouter.ai/api/v1', '   ', 'bearer', {
+    fetchImpl: mockFetch
+  });
+  assert.deepEqual(emptyRes, {
+    ok: false,
+    statusCode: null,
+    latencyMs: 0,
+    modelCount: 0,
+    models: [],
+    message: 'API key is required for Bearer authentication.'
+  });
+  assert.equal(fetchCalls, 0);
+
+  // authMode: 'none' still works without an API key.
+  const localNoneRes = await testProvider('http://127.0.0.1:11434/v1', '', 'none', {
+    fetchImpl: mockFetch
+  });
+  assert.equal(localNoneRes.ok, true);
+  assert.equal(localNoneRes.modelCount, 1);
+  assert.equal(fetchCalls, 1);
+
+  // 2. Controller testProvider rejects saved/unsaved bearer provider without a key.
+  const dir = makeTempDir('rjmm-mc-p101-');
+  const db = openTestDb(dir);
+  const vault = makePlainAsyncVault(dir);
+  await vault.init();
+  const usage = new UsageTracker(db);
+  const ctrl = new MuseCodeController({
+    db,
+    vault,
+    usage,
+    settingsPath: path.join(dir, 'muse', 'settings.json'),
+    fetchImpl: mockFetch
+  });
+  const proxy = new MuseCodeProxyServer(usage, { fetchImpl: mockFetch });
+  try {
+    await ctrl.init();
+    fetchCalls = 0;
+
+    const unsavedRes = await ctrl.testProvider({
+      baseUrl: 'https://openrouter.ai/api/v1',
+      authMode: 'bearer',
+      apiKey: ''
+    });
+    assert.deepEqual(unsavedRes, {
+      ok: false,
+      statusCode: null,
+      latencyMs: 0,
+      modelCount: 0,
+      models: [],
+      message: 'API key is required for Bearer authentication.'
+    });
+    assert.equal(fetchCalls, 0);
+
+    const savedNoKey = await ctrl.saveProvider({
+      name: 'Empty Key Bearer',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      authMode: 'bearer'
+    });
+    const savedRes = await ctrl.testProvider({ providerId: savedNoKey.id });
+    assert.equal(savedRes.ok, false);
+    assert.equal(savedRes.modelCount, 0);
+    assert.match(savedRes.message, /API key is required/i);
+    assert.equal(fetchCalls, 0);
+
+    // 3. Proxy fails fast with 503 when authMode !== 'none' and apiKey is empty (even if client sends Authorization).
+    const port = await proxy.start(0);
+    proxy.setActiveProvider({
+      id: 'p-empty-key',
+      name: 'NoKey',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      authMode: 'bearer',
+      hasApiKey: false,
+      maskedApiKey: null,
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: '   '
+    });
+    const emptyProxyRes = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer client-should-not-bypass'
+      },
+      body: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }] }
+    });
+    assert.equal(emptyProxyRes.status, 503);
+    assert.equal(
+      emptyProxyRes.json?.error?.message,
+      'API key is missing or must be re-entered for this provider.'
+    );
+    assert.equal(fetchCalls, 0);
+
+    // 4. Proxy fails fast with 503 when apiKeyResetRequired is true even if stale apiKey string exists.
+    proxy.setActiveProvider({
+      id: 'p-reset-flag',
+      name: 'ResetFlag',
+      preset: 'openrouter',
+      baseUrl: 'https://other.example/v1',
+      model: 'openai/gpt-4o-mini',
+      authMode: 'bearer',
+      hasApiKey: true,
+      maskedApiKey: '****1234',
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: 'sk-stale-key',
+      apiKeyResetRequired: true
+    });
+    const resetProxyRes = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }] }
+    });
+    assert.equal(resetProxyRes.status, 503);
+    assert.equal(
+      resetProxyRes.json?.error?.message,
+      'API key is missing or must be re-entered for this provider.'
+    );
+    assert.equal(fetchCalls, 0);
+  } finally {
+    await proxy.stop();
+    await ctrl.stop();
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

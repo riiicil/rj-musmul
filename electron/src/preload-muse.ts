@@ -38,6 +38,7 @@ const IN_APP_HOSTS = [
   'muse.ai',
   'metaaivm.com',
   'meta.ai',
+  'metaaiusercontent.com',
   'accounts.google.com',
   'accounts.youtube.com',
   'myaccount.google.com',
@@ -112,6 +113,7 @@ function buildMainWorldBootstrap(config: PreloadIsolationConfig): string {
   function conf() { return cfg; }
 
   try {
+    if (window.top === window.self)
     window.addEventListener('keydown', function (event) {
       if (!event.isTrusted) return;
       var mod = event.ctrlKey || event.metaKey;
@@ -406,7 +408,7 @@ function buildMainWorldBootstrap(config: PreloadIsolationConfig): string {
   } catch (e) {}
 
   try {
-    if (!window.__rjMusmulExternalLinks) {
+    if (window.top === window.self && (location.protocol === 'https:' || location.hostname === '127.0.0.1' || location.hostname === 'localhost') && !window.__rjMusmulExternalLinks) {
       window.__rjMusmulExternalLinks = true;
       var IN_APP = ${hosts};
       function isExternal(raw) {

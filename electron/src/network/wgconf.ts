@@ -382,8 +382,27 @@ export function summarizeWgConf(parsed: WgConf): ConfSummary {
 }
 
 /**
+ * Returns true when a DNS entry is a routable IP literal suitable for wireproxy
+ * (rejects hostnames, loopback, and unspecified addresses so lookups cannot fall
+ * back to the OS resolver).
+ */
+export function isUsableWireproxyDns(raw: string): boolean {
+  const value = String(raw ?? '').trim();
+  const ver = net.isIP(value);
+  if (ver === 4) {
+    return value !== '0.0.0.0' && !value.startsWith('127.');
+  }
+  if (ver === 6) {
+    const lower = value.toLowerCase();
+    return lower !== '::' && lower !== '::1' && !/^0*:0*:0*:0*:0*:0*:0*:0*1?$/.test(lower);
+  }
+  return false;
+}
+
+/**
  * Generate a wireproxy config exposing userspace WireGuard as a loopback-only SOCKS5
- * proxy. Uses a single CheckAlive target at a 15 s interval to minimize false ICMP stalls.
+ * proxy. Uses a single CheckAlive target at a 15 s interval to minimize false ICMP stalls,
+ * and always emits an IP-literal DNS resolver so wireproxy never falls back to the OS resolver.
  */
 export function buildWireproxyConf(parsed: WgConf, socksPort: number): string {
   if (!Number.isInteger(socksPort) || socksPort < 1 || socksPort > 65535) {
@@ -393,8 +412,12 @@ export function buildWireproxyConf(parsed: WgConf, socksPort: number): string {
   lines.push('[Interface]');
   lines.push(`Address = ${parsed.interface.address.join(', ')}`);
   lines.push(`PrivateKey = ${parsed.interface.privateKey}`);
-  if (parsed.interface.dns.length > 0) {
-    lines.push(`DNS = ${parsed.interface.dns.join(', ')}`);
+  const usableDns = parsed.interface.dns.filter(isUsableWireproxyDns);
+  if (usableDns.length === 0) {
+    const hasIpv4 = parsed.interface.address.some((addr) => !addr.includes(':'));
+    lines.push(`DNS = ${hasIpv4 ? '1.1.1.1' : '2606:4700:4700::1111'}`);
+  } else {
+    lines.push(`DNS = ${usableDns.join(', ')}`);
   }
   if (parsed.interface.mtu !== null) {
     lines.push(`MTU = ${parsed.interface.mtu}`);

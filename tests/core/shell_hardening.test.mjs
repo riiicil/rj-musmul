@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
+
+const require = createRequire(path.resolve(process.cwd(), 'electron/package.json'));
+const ts = require('typescript');
 
 const mainSrcPath = path.resolve(process.cwd(), 'electron/src/main.ts');
 const directConnPath = path.resolve(process.cwd(), 'electron/src/network/directConnection.ts');
@@ -89,4 +93,66 @@ test('4.6 M-01, M-11, M-15, M-23 glue and M-67 header comment are wired cleanly'
   const directSrc = fs.readFileSync(directConnPath, 'utf8');
   assert.ok(directSrc.includes('Settings -> Network & Routing'));
   assert.ok(!directSrc.includes('Settings -> Proxy'));
+});
+
+test('P1-04: backup:import stops active mobileRelayService before importBackupToDb', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  const importStart = src.indexOf("handleTrustedIpc(\n    'backup:import'");
+  const importEnd = src.indexOf("handleTrustedIpc('window:minimize'", importStart);
+  assert.ok(importStart > 0 && importEnd > importStart);
+  const block = src.slice(importStart, importEnd);
+  const stopRelayIdx = block.indexOf('await mobileRelayService?.stop()');
+  const importDbIdx = block.indexOf('importBackupToDb(');
+  assert.ok(stopRelayIdx > 0, 'backup:import must call await mobileRelayService?.stop()');
+  assert.ok(importDbIdx > stopRelayIdx, 'mobileRelayService.stop() must run before importBackupToDb()');
+});
+
+test('P1-09: /__media/ protocol handler streams via createReadStream with Range/206/416 and preserves security guards', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  const mediaStart = src.indexOf("if (url.pathname.startsWith('/__media/'))");
+  const mediaEnd = src.indexOf("const rawPath = decodeURIComponent", mediaStart);
+  assert.ok(mediaStart > 0 && mediaEnd > mediaStart);
+  const mediaBlock = src.slice(mediaStart, mediaEnd);
+
+  assert.ok(!mediaBlock.includes('fs.readFileSync'), '/__media/ must not buffer whole files synchronously');
+  assert.ok(mediaBlock.includes('fs.statSync(resolvedFile)'));
+  assert.ok(mediaBlock.includes('fs.createReadStream(resolvedFile'));
+  assert.ok(mediaBlock.includes('Readable.toWeb('));
+  assert.ok(mediaBlock.includes("'Accept-Ranges': 'bytes'"));
+  assert.ok(mediaBlock.includes("'Content-Range':"));
+  assert.ok(mediaBlock.includes("'Content-Length':"));
+  assert.ok(mediaBlock.includes('status: 206'));
+  assert.ok(mediaBlock.includes('status: 416'));
+  assert.ok(mediaBlock.includes('isPathInsideDir(resolvedFile, resolvedData)'));
+  assert.ok(mediaBlock.includes('SAFE_MEDIA_MIME[ext]'));
+  assert.ok(mediaBlock.includes("'Cache-Control': 'no-store'"));
+  assert.ok(mediaBlock.includes("'X-Content-Type-Options': 'nosniff'"));
+
+  // Transpile and unit-test parseHttpByteRange edge cases directly.
+  const fnStart = src.indexOf('export type ParsedByteRange =');
+  const fnEnd = src.indexOf('function registerAppProtocol(', fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart);
+  const snippet = src.slice(fnStart, fnEnd);
+  const compiled = ts.transpileModule(snippet, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+  }).outputText;
+  const mod = { exports: {} };
+  new Function('exports', compiled)(mod.exports);
+  const { parseHttpByteRange } = mod.exports;
+
+  assert.deepEqual(parseHttpByteRange(null, 100), { kind: 'none' });
+  assert.deepEqual(parseHttpByteRange('', 100), { kind: 'none' });
+  assert.deepEqual(parseHttpByteRange('items=0-5', 100), { kind: 'none' });
+  assert.deepEqual(parseHttpByteRange('bytes=0-1, 4-5', 100), { kind: 'none' });
+  assert.deepEqual(parseHttpByteRange('bytes=0-15', 100), { kind: 'satisfiable', start: 0, end: 15 });
+  assert.deepEqual(parseHttpByteRange('bytes=90-999', 100), { kind: 'satisfiable', start: 90, end: 99 });
+  assert.deepEqual(parseHttpByteRange('bytes=25-', 100), { kind: 'satisfiable', start: 25, end: 99 });
+  assert.deepEqual(parseHttpByteRange('bytes=-10', 100), { kind: 'satisfiable', start: 90, end: 99 });
+  assert.deepEqual(parseHttpByteRange('bytes=-500', 100), { kind: 'satisfiable', start: 0, end: 99 });
+  assert.deepEqual(parseHttpByteRange('bytes=100-120', 100), { kind: 'unsatisfiable' });
+  assert.deepEqual(parseHttpByteRange('bytes=50-40', 100), { kind: 'unsatisfiable' });
+  assert.deepEqual(parseHttpByteRange('bytes=-0', 100), { kind: 'unsatisfiable' });
+  assert.deepEqual(parseHttpByteRange('bytes=-', 100), { kind: 'unsatisfiable' });
+  assert.deepEqual(parseHttpByteRange('bytes=abc-def', 100), { kind: 'unsatisfiable' });
+  assert.deepEqual(parseHttpByteRange('bytes=0-0', 0), { kind: 'unsatisfiable' });
 });

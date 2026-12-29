@@ -46,6 +46,7 @@ import {
   HTTP_RECONNECT_DELAYS_MS,
   HTTP_STABLE_READ_GAP_MS,
   HTTP_TIMEOUT_MS,
+  HTTP_VIDEO_MEDIA_GRACE_MS,
   IMAGE_INLINE_MAX_BYTES,
   JOB_LABEL,
   MUSE_EXTEND_MAX_STEPS,
@@ -71,6 +72,7 @@ import {
   httpUsable,
   incompatibleAppWide,
   initialHealth,
+  isInProgressMediaAck,
   isRetryableError,
   isShrinkableImage,
   leafName,
@@ -89,6 +91,7 @@ import {
   remainingSteps,
   samePrompt,
   scheduleStudioJobs,
+  stripHatchWidgetTokens,
   submitGap,
   summarizeBatch,
   truncateUtf8,
@@ -164,6 +167,7 @@ export interface StudioTimings {
   reconcileGiveUpMs: number;
   stableGapMs: number;
   mediaGraceMs: number;
+  videoMediaGraceMs?: number;
   idleCloseMs: number;
   pollMs: number;
   historyFallbackMs: number;
@@ -181,6 +185,7 @@ export const DEFAULT_STUDIO_TIMINGS: StudioTimings = {
   reconcileGiveUpMs: HTTP_RECONCILE_GIVE_UP_MS,
   stableGapMs: HTTP_STABLE_READ_GAP_MS,
   mediaGraceMs: HTTP_MEDIA_GRACE_MS,
+  videoMediaGraceMs: HTTP_VIDEO_MEDIA_GRACE_MS,
   idleCloseMs: HTTP_IDLE_CLOSE_MS,
   pollMs: GW_POLL_MS,
   historyFallbackMs: GW_HISTORY_FALLBACK_MS,
@@ -1833,8 +1838,23 @@ export class StudioCoordinator {
             const waitForMedia =
               kind !== 'chat' && turn.status !== 'failed' && !wantedMedia(kind, files()).length;
             if (!waitForMedia) return result();
+            const replyText = stripHatchWidgetTokens(turn.assistant?.text ?? '');
+            const replyCls = replyText ? classifyMuseReply(replyText) : 'unknown';
+            if (
+              replyCls === 'quota' ||
+              replyCls === 'region_unavailable' ||
+              replyCls === 'refused' ||
+              replyCls === 'provider_error'
+            ) {
+              return result();
+            }
+            const videoGrace = t.videoMediaGraceMs ?? HTTP_VIDEO_MEDIA_GRACE_MS;
+            const baseGrace = kind === 'video' ? videoGrace : t.mediaGraceMs;
+            const graceMs = isInProgressMediaAck(replyText)
+              ? Math.max(baseGrace, videoGrace)
+              : baseGrace;
             mediaWaitSince ??= Date.now();
-            if (Date.now() - mediaWaitSince >= t.mediaGraceMs) return result();
+            if (Date.now() - mediaWaitSince >= graceMs) return result();
           }
           if (!done || prev?.updated !== upd) {
             lastDone = { at: Date.now(), updated: upd };
@@ -1883,7 +1903,7 @@ export class StudioCoordinator {
     if (job.state !== 'downloading') {
       job = this.setJob(job, 'downloading');
     }
-    const text = turn.assistant?.text ?? '';
+    const text = stripHatchWidgetTokens(turn.assistant?.text ?? '');
     if (turn.choices?.length || job.choices.length) {
       job = this.setJob(job.id, job.state, { choices: turn.choices ?? [] });
     }
@@ -2108,8 +2128,8 @@ export class StudioCoordinator {
     );
 
     if (!wanted.length) {
-      const text = turn.assistant?.text ?? '';
-      if (text.trim()) {
+      const text = stripHatchWidgetTokens(turn.assistant?.text ?? '');
+      if (text) {
         const cut = truncateUtf8(text);
         if (cut.truncated) {
           const stored = await this.media.storeChatOutput({
@@ -2144,6 +2164,13 @@ export class StudioCoordinator {
       if (cls === 'quota') {
         throw new ChannelError('Muse reported quota limit.', 'quota');
       }
+      if (cls === 'region_unavailable') {
+        const base = text.slice(0, 260) || ERROR_LABEL.REGION_UNAVAILABLE;
+        const guidance = /try another account/i.test(base)
+          ? base
+          : `${base} Try another account or generate an image.`;
+        throw new TurnFailedError('REGION_UNAVAILABLE', guidance);
+      }
       if (cls === 'refused') {
         throw new TurnFailedError(
           'CONTENT_REFUSED',
@@ -2164,10 +2191,8 @@ export class StudioCoordinator {
       }
       throw new TurnFailedError(
         'UNKNOWN',
-        text.trim()
-          ? `Muse returned no media: "${text.trim().slice(0, 260)}"`
-          : 'Muse returned no media file.',
-        Boolean(text.trim())
+        text ? `Muse returned no media: "${text.slice(0, 260)}"` : 'Muse returned no media file.',
+        Boolean(text)
       );
     }
 
@@ -2893,6 +2918,17 @@ export class StudioCoordinator {
           : input.api
             ? 'studio'
             : 'direct_chat');
+
+    if (
+      resolvedOrigin === 'direct_chat' &&
+      accountPref === 'auto' &&
+      this.d.accounts().length === 0
+    ) {
+      throw new StudioCommandError(
+        'No Muse account is configured. Add and sign in to an account in Deck first.',
+        'unavailable'
+      );
+    }
 
     const now = this.now();
     const id = this.store.tx(() => {

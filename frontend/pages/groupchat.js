@@ -998,8 +998,6 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
             <div class="field-group gc-modal-name-field">
               <label class="field-label" for="gcModalName">Group Name</label>
               <input class="field-input" id="gcModalName" type="text" maxlength="${MAX_GROUP_NAME_CHARS}" autocomplete="off" aria-describedby="gcModalNameError gcModalNameDupWarn" placeholder="e.g. Code Review Squad" />
-              <div class="field-error" id="gcModalNameError" role="alert" hidden></div>
-              <div class="gc-modal-name-dup" id="gcModalNameDupWarn" role="status" hidden></div>
             </div>
             <div class="field-group gc-modal-mode-field">
               <span class="field-label" id="gcModalModeLabel">Workflow Mode</span>
@@ -1009,6 +1007,10 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
               <label class="field-label" for="gcModalMaxHops">Max Hops</label>
               <input class="field-input tabular-nums" id="gcModalMaxHops" type="number" data-stepper="true" min="1" max="6" step="1" value="${maxRelayHops}" />
             </div>
+          </div>
+          <div class="gc-modal-name-status">
+            <div class="field-error" id="gcModalNameError" role="alert" hidden></div>
+            <div class="gc-modal-name-dup" id="gcModalNameDupWarn" role="status" hidden></div>
           </div>
 
           <div class="field-group">
@@ -1026,6 +1028,8 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
                 <select class="field-select rj-select" id="gcModalCandidateSelect" data-searchable="true" aria-label="Choose candidate member"></select>
               </div>
               <button type="button" class="btn btn--sm" id="gcModalAddMemberBtn">${ICONS.plus} Add Member</button>
+              <button type="button" class="btn btn--sm btn--ghost" id="gcModalAddAllReadyBtn">Add All Ready</button>
+              <button type="button" class="btn btn--sm btn--ghost" id="gcModalClearMembersBtn">Clear</button>
             </div>
             <div class="gc-member-cap-hint" id="gcModalMemberCapHint" role="status" hidden></div>
             <div class="field-error" id="gcModalMembersError" role="alert" hidden></div>
@@ -1047,9 +1051,40 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
         const tplGrid = body.querySelector('#gcTemplateGrid');
         const candSelect = body.querySelector('#gcModalCandidateSelect');
         const addMemberBtn = body.querySelector('#gcModalAddMemberBtn');
+        const addAllReadyBtn = body.querySelector('#gcModalAddAllReadyBtn');
+        const clearMembersBtn = body.querySelector('#gcModalClearMembersBtn');
         const memberCapHintEl = body.querySelector('#gcModalMemberCapHint');
         const membersErrorEl = body.querySelector('#gcModalMembersError');
         const membersListEl = body.querySelector('#gcModalMembersList');
+
+        const memberTargetKey = (mem) => {
+          if (mem.kind === 'muse') return candidateOptionKey('muse', mem.accountId || '');
+          if (mem.kind === 'openai') return candidateOptionKey('openai', mem.providerId || '');
+          if (mem.kind === 'cli') return candidateOptionKey('cli', mem.cliId || '');
+          return '';
+        };
+
+        const syncSubmitState = () => {
+          const submitBtn = ctx.submitBtn;
+          if (!submitBtn) return;
+          const missingName = !String(nameInput?.value || '').trim();
+          const missingMembers = members.length === 0;
+          const disabled = missingName || missingMembers;
+          submitBtn.disabled = disabled;
+          if (disabled) {
+            submitBtn.setAttribute('data-tooltip-disabled', 'true');
+            if (missingName && missingMembers) {
+              submitBtn.title = 'Add at least one member and enter a group name';
+            } else if (missingName) {
+              submitBtn.title = 'Enter a group name';
+            } else {
+              submitBtn.title = 'Add at least one member';
+            }
+          } else {
+            submitBtn.removeAttribute('data-tooltip-disabled');
+            submitBtn.title = '';
+          }
+        };
 
         const clearMembersError = () => {
           if (membersErrorEl) {
@@ -1065,6 +1100,16 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
         const syncMemberLimitUi = () => {
           const atCap = members.length >= MAX_GROUP_MEMBERS;
           addMemberBtn.disabled = candidateOptions.length === 0 || atCap;
+          if (addAllReadyBtn) {
+            const existingKeys = new Set(members.map(memberTargetKey));
+            const remainingReady = candidateOptions.filter(
+              (opt) => opt.ready && !existingKeys.has(opt.key)
+            ).length;
+            addAllReadyBtn.disabled = atCap || remainingReady === 0;
+          }
+          if (clearMembersBtn) {
+            clearMembersBtn.disabled = members.length === 0;
+          }
           if (memberCapHintEl) {
             memberCapHintEl.hidden = !atCap;
             if (atCap) {
@@ -1075,6 +1120,7 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
               memberCapHintEl.textContent = '';
             }
           }
+          syncSubmitState();
         };
 
         clearModalErrors = () => {
@@ -1156,6 +1202,7 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
         nameInput.value = existingGroup?.name || '';
         sharedInput.value = existingGroup?.sharedContext || '';
         syncDupWarning();
+        syncSubmitState();
         nameInput.addEventListener('input', () => {
           if (nameInput.getAttribute('aria-invalid') === 'true' && nameInput.value.trim()) {
             nameInput.removeAttribute('aria-invalid');
@@ -1164,6 +1211,7 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
             nameErrorEl.textContent = '';
           }
           syncDupWarning();
+          syncSubmitState();
         });
 
         const syncModeUi = () => {
@@ -1245,6 +1293,7 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
           if (!isEdit && (!nameInput.value.trim() || templates.some((t) => t.name === nameInput.value.trim()))) {
             nameInput.value = tpl.name || '';
             syncDupWarning();
+            syncSubmitState();
           }
           if (tpl.mode && WORKFLOW_MODES.some((w) => w.id === tpl.mode)) {
             currentMode = tpl.mode;
@@ -1308,6 +1357,7 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
         };
 
         const renderSelectedMembers = (restoreFocus = null) => {
+          const prevScrollTop = Number(membersListEl.scrollTop || 0);
           membersListEl.innerHTML = '';
           syncMemberLimitUi();
           if (members.length === 0) {
@@ -1503,6 +1553,9 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
             membersListEl.appendChild(row);
           });
 
+          if (prevScrollTop > 0) {
+            membersListEl.scrollTop = prevScrollTop;
+          }
           if (restoreFocus && membersListEl) {
             const targetRow = membersListEl.querySelector(`[data-member-idx="${restoreFocus.idx}"]`);
             const targetBtn =
@@ -1541,15 +1594,9 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
           onOpenChange: overlayHook
         });
 
-        addMemberBtn.addEventListener('click', () => {
-          if (members.length >= MAX_GROUP_MEMBERS) {
-            syncMemberLimitUi();
-            return;
-          }
-          const key = candSelect.value;
-          const chosen = candidateOptions.find((c) => c.key === key);
-          if (!chosen) {
-            return;
+        const appendCandidateMember = (chosen) => {
+          if (!chosen || members.length >= MAX_GROUP_MEMBERS) {
+            return false;
           }
           const tpl = templates.find((t) => t.id === selectedTemplateId);
           const defaultRole =
@@ -1581,6 +1628,45 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
             modelOverride: String(chosen.modelOverride || '').slice(0, MAX_MODEL_OVERRIDE_CHARS),
             cliId: chosen.cliId
           });
+          return true;
+        };
+
+        addMemberBtn.addEventListener('click', () => {
+          if (members.length >= MAX_GROUP_MEMBERS) {
+            syncMemberLimitUi();
+            return;
+          }
+          const key = candSelect.value;
+          const chosen = candidateOptions.find((c) => c.key === key);
+          if (!appendCandidateMember(chosen)) {
+            return;
+          }
+          clearMembersError();
+          renderSelectedMembers();
+        });
+
+        addAllReadyBtn?.addEventListener('click', () => {
+          const existingKeys = new Set(members.map(memberTargetKey));
+          let added = 0;
+          for (const opt of candidateOptions) {
+            if (members.length >= MAX_GROUP_MEMBERS) break;
+            if (!opt.ready || existingKeys.has(opt.key)) continue;
+            if (appendCandidateMember(opt)) {
+              existingKeys.add(opt.key);
+              added += 1;
+            }
+          }
+          if (added > 0) {
+            clearMembersError();
+            renderSelectedMembers();
+          } else {
+            syncMemberLimitUi();
+          }
+        });
+
+        clearMembersBtn?.addEventListener('click', () => {
+          if (members.length === 0) return;
+          members = [];
           clearMembersError();
           renderSelectedMembers();
         });
@@ -1770,19 +1856,10 @@ function renderGroupSidebar(root, st) {
     desc.className = 'gc-empty-desc';
     desc.textContent =
       allGroups.length === 0
-        ? 'Create a room to orchestrate Muse accounts, OpenAI providers, and local CLIs together.'
+        ? 'No rooms configured yet. Use New Group to get started.'
         : 'Try clearing the search query or create a new group.';
     empty.appendChild(title);
     empty.appendChild(desc);
-    if (allGroups.length === 0) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn btn--accent-soft btn--sm';
-      btn.id = 'gcEmptyCreateBtn';
-      btn.innerHTML = `${ICONS.plus} Create First Group`;
-      btn.addEventListener('click', () => void openGroupEditorModal(null));
-      empty.appendChild(btn);
-    }
     listEl.appendChild(empty);
   } else {
     for (const g of paged.items) {

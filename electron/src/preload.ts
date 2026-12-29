@@ -88,6 +88,20 @@ contextBridge.exposeInMainWorld('rjMusmul', {
   },
   autoApprove: {
     getConfig: (accountId: string) => ipcRenderer.invoke('autoApprove:getConfig', accountId),
+    getState: (accountId: string) => ipcRenderer.invoke('autoApprove:getState', accountId),
+    setEnabled: (
+      accountId: string,
+      enabled: boolean,
+      acknowledgedWarning?: boolean,
+      mode?: string
+    ) =>
+      ipcRenderer.invoke(
+        'autoApprove:setEnabled',
+        accountId,
+        Boolean(enabled),
+        Boolean(acknowledgedWarning),
+        mode
+      ),
     saveConfig: (accountId: string, config: unknown) =>
       ipcRenderer.invoke('autoApprove:saveConfig', accountId, config),
     addTrust: (accountId: string, kind: string, value: string) =>

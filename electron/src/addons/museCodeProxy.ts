@@ -1169,6 +1169,13 @@ export class MuseCodeProxyServer {
         sendJsonError(res, 503, msg);
         return;
       }
+      if (provider.authMode !== 'none' && (!provider.apiKey?.trim() || provider.apiKeyResetRequired)) {
+        const msg = 'API key is missing or must be re-entered for this provider.';
+        this.lastError = msg;
+        this.onChange?.();
+        sendJsonError(res, 503, msg);
+        return;
+      }
 
       const targetUrl = resolveUpstreamUrl(provider.baseUrl, reqPath);
       if (!targetUrl) {
@@ -1263,17 +1270,7 @@ export class MuseCodeProxyServer {
         out['accept-encoding'] = 'identity';
         if (provider.authMode !== 'none') {
           const upstreamKey = provider.apiKey.trim();
-          if (upstreamKey) {
-            out.authorization = `Bearer ${upstreamKey}`;
-          } else if (requiredToken === null) {
-            // Only pass through client authorization if local proxy auth is NOT active.
-            const incAuth = Array.isArray(req.headers.authorization)
-              ? req.headers.authorization[0]
-              : req.headers.authorization;
-            if (incAuth && incAuth.trim()) {
-              out.authorization = incAuth.trim();
-            }
-          }
+          out.authorization = `Bearer ${upstreamKey}`;
         }
         return out;
       };
@@ -2215,6 +2212,7 @@ export class MuseCodeController {
               ok: false,
               latencyMs: 0,
               statusCode: null,
+              modelCount: 0,
               models: [],
               message:
                 'API key was cleared because the provider Base URL origin changed. Re-enter your API key before testing.'
@@ -2223,6 +2221,17 @@ export class MuseCodeController {
           apiKey = secret.apiKey;
         }
       }
+    }
+
+    if (authMode !== 'none' && !String(apiKey ?? '').trim()) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        statusCode: null,
+        modelCount: 0,
+        models: [],
+        message: 'API key is required for Bearer authentication.'
+      };
     }
 
     const result = await runTestProvider(baseUrl, apiKey, authMode, {

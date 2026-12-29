@@ -418,7 +418,7 @@ test('4.6 M-09: importBackupToDb preserves local Phase 3/4 settings, reconciles 
       return row ? row.value : null;
     };
 
-    // Portable settings updated; local Phase 3/4 settings preserved; mobile_relay_enabled=0 & room_id cleared.
+    // Portable settings updated; local Phase 3/4 settings preserved (including mobile_relay_room_id); mobile_relay_enabled forced to 0.
     assert.equal(getSetting('global_hotkey'), 'ctrl+shift+v');
     assert.equal(getSetting('download_dir'), 'C:\\Users\\tester\\Downloads');
     assert.equal(getSetting('api_enabled'), '1');
@@ -427,7 +427,7 @@ test('4.6 M-09: importBackupToDb preserves local Phase 3/4 settings, reconciles 
     assert.equal(getSetting('muse_code_proxy_port'), '18421');
     assert.equal(getSetting('mobile_relay_port'), '18422');
     assert.equal(getSetting('mobile_relay_enabled'), '0');
-    assert.equal(getSetting('mobile_relay_room_id'), null);
+    assert.equal(getSetting('mobile_relay_room_id'), 'local-room-secret');
 
     // Dangling group_chat_members removed; kept Muse & BYOK members preserved.
     const members = dbRes.db.prepare('SELECT id FROM group_chat_members ORDER BY sort_order').all().map((r) => r.id);
@@ -481,6 +481,53 @@ test('4.6 M-09: importBackupToDb preserves local Phase 3/4 settings, reconciles 
 
     dbRes.db.close();
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-03: importBackupToDb preserves local mobile_relay_room_id (matching Worker pairings) and never imports backup room_id', async () => {
+  const dir = makeTempDir('rjmm-bak-p103-');
+  let dbRes = null;
+  try {
+    dbRes = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'b'));
+    const vault = new AsyncVault(path.join(dir, 'vault.json'), makeAsyncCipher(), 'dpapi');
+    await vault.init();
+
+    const set = dbRes.db.prepare('INSERT INTO settings(key, value) VALUES(?, ?)');
+    set.run('mobile_relay_enabled', '1');
+    set.run('mobile_relay_room_id', 'local-active-room-xyz');
+    dbRes.db
+      .prepare(
+        "INSERT INTO relay_pairings(id, label, mode, token_hash, created_at) VALUES('pair-w1', 'Phone', 'worker', 'sha256:test-hash', 100)"
+      )
+      .run();
+    await vault.set('mobileRelay:hostToken', 'host-tok-keep');
+    await vault.set('mobileRelay:key:pair-w1', 'aes-key-keep');
+
+    const payload = basePayload();
+    payload.settings = {
+      global_hotkey: 'ctrl+alt+v',
+      mobile_relay_enabled: '1',
+      mobile_relay_room_id: 'foreign-backup-room-overwrite-attempt'
+    };
+
+    await importBackupToDb(dbRes.db, vault, payload);
+
+    const getSetting = (key) => {
+      const row = dbRes.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+      return row ? row.value : null;
+    };
+    assert.equal(getSetting('mobile_relay_room_id'), 'local-active-room-xyz');
+    assert.equal(getSetting('mobile_relay_enabled'), '0');
+    assert.equal(dbRes.db.prepare('SELECT COUNT(*) AS c FROM relay_pairings WHERE revoked_at IS NULL').get().c, 1);
+    assert.equal(await vault.get('mobileRelay:hostToken'), 'host-tok-keep');
+    assert.equal(await vault.get('mobileRelay:key:pair-w1'), 'aes-key-keep');
+  } finally {
+    try {
+      dbRes?.db?.close();
+    } catch {
+      // Ignore close errors during cleanup.
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

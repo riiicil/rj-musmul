@@ -73,6 +73,7 @@ export const IN_APP_HOSTS: readonly string[] = [
   'muse.ai',
   'metaaivm.com',
   'meta.ai',
+  'metaaiusercontent.com',
   'accounts.google.com',
   'accounts.youtube.com',
   'myaccount.google.com',
@@ -467,6 +468,7 @@ export function buildIsolationInitScriptFromConfig(config: IsolationRuntimeConfi
   function conf() { return cfg; }
 
   try {
+    if (window.top === window.self)
     window.addEventListener('keydown', function (event) {
       if (!event.isTrusted) return;
       var mod = event.ctrlKey || event.metaKey;
@@ -1105,6 +1107,9 @@ export function parseSwitchSignal(rawUrl: string): string | null {
 export function buildExternalLinkInitScript(): string {
   const hosts = JSON.stringify(IN_APP_HOSTS);
   return `(function () {
+  // Top frame + https only so subframe Muse Spaces are never navigated away.
+  if (window.top !== window.self) return;
+  if (location.protocol !== 'https:' && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') return;
   if (window.__rjMusmulExternalLinks) return;
   window.__rjMusmulExternalLinks = true;
   var IN_APP = ${hosts};

@@ -90,6 +90,7 @@ export interface MuseCodeTestResult {
   ok: boolean;
   latencyMs: number;
   statusCode: number | null;
+  modelCount?: number;
   models: string[];
   modelMeta?: Record<string, MuseCodeModelMeta>;
   message: string;
@@ -594,6 +595,16 @@ export async function testProvider(
     Accept: 'application/json'
   };
   const cleanKey = String(apiKey ?? '').trim();
+  if (authMode !== 'none' && !cleanKey) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      statusCode: null,
+      modelCount: 0,
+      models: [],
+      message: 'API key is required for Bearer authentication.'
+    };
+  }
   if (authMode !== 'none' && cleanKey) {
     headers.Authorization = `Bearer ${cleanKey}`;
   }
@@ -726,6 +737,7 @@ export async function testProvider(
       ok: true,
       latencyMs,
       statusCode,
+      modelCount: models.length,
       models,
       ...(modelMeta ? { modelMeta } : {}),
       message

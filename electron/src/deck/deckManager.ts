@@ -87,6 +87,7 @@ export interface DeckManagerOptions {
   electronLoader?: () => typeof import('electron');
   onPrepareSession?: (accountId: string, sess: Electron.Session) => Promise<void> | void;
   getMediaPermissions?: () => readonly MediaPermission[];
+  canGrantMusePagePermission?: (accountId: string) => boolean;
   onOpenExternal?: (url: string) => void;
   onSwitchSignal?: (target: string) => void;
   onRadarSignal?: (accountId: string, signal: RadarPageSignal) => void;
@@ -226,6 +227,53 @@ export function shouldAutoSleep(
   return now - lastActiveAt >= idleTimeoutMs;
 }
 
+export function isInAppPopupUrl(rawUrl: string, testHomeActive = false): boolean {
+  if (rawUrl === 'about:blank') {
+    return true;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    testHomeActive &&
+    parsed.protocol === 'http:' &&
+    (host === '127.0.0.1' || host === 'localhost')
+  ) {
+    return true;
+  }
+  if (parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (isAuthPopupHost(host) || isMuseHost(host)) {
+    return true;
+  }
+  const lowerPath = parsed.pathname.toLowerCase();
+  const hasOAuthPath = lowerPath.includes('/oauth') || lowerPath.includes('/authorize');
+  const hasOAuthParams =
+    parsed.searchParams.has('client_id') ||
+    parsed.searchParams.has('redirect_uri') ||
+    parsed.searchParams.has('response_type') ||
+    parsed.searchParams.has('oauth_token');
+  return hasOAuthPath && hasOAuthParams;
+}
+
+const MUSE_ATTACH_PERMISSIONS = new Set<string>([
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'fileSystem'
+]);
+
+function isAttachHostAllowed(host: string, testHomeActive: boolean): boolean {
+  return (
+    hostMayPromptMedia(host) ||
+    (testHomeActive && (host === '127.0.0.1' || host === 'localhost'))
+  );
+}
+
 function loadElectron(): typeof import('electron') {
   return require('electron') as typeof import('electron');
 }
@@ -249,6 +297,7 @@ export class DeckManager {
   private readonly electronLoader: () => typeof import('electron');
   private readonly onPrepareSession?: (accountId: string, sess: Electron.Session) => Promise<void> | void;
   private readonly getMediaPermissions: () => readonly MediaPermission[];
+  private readonly canGrantMusePagePermission?: (accountId: string) => boolean;
   private readonly onOpenExternal?: (url: string) => void;
   private readonly onSwitchSignal?: (target: string) => void;
   private readonly onRadarSignal?: (accountId: string, signal: RadarPageSignal) => void;
@@ -286,6 +335,7 @@ export class DeckManager {
     this.electronLoader = opts.electronLoader ?? loadElectron;
     this.onPrepareSession = opts.onPrepareSession;
     this.getMediaPermissions = opts.getMediaPermissions ?? (() => []);
+    this.canGrantMusePagePermission = opts.canGrantMusePagePermission;
     this.onOpenExternal = opts.onOpenExternal;
     this.onSwitchSignal = opts.onSwitchSignal;
     this.onRadarSignal = opts.onRadarSignal;
@@ -456,11 +506,21 @@ export class DeckManager {
     }
 
     sess.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
+      const host = safeHostOf(requestingOrigin);
+      if (!host) {
+        return false;
+      }
+      if (MUSE_ATTACH_PERMISSIONS.has(permission)) {
+        const entry = this.views.get(accountId);
+        const routeOk =
+          (entry ? entry.routeOpen && !entry.needsReloadOnResume : true) &&
+          (this.canGrantMusePagePermission ? this.canGrantMusePagePermission(accountId) : true);
+        return routeOk && isAttachHostAllowed(host, this.testHomeActive);
+      }
       if (permission !== 'media') {
         return false;
       }
-      const host = safeHostOf(requestingOrigin);
-      if (!host || !hostMayPromptMedia(host)) {
+      if (!hostMayPromptMedia(host)) {
         return false;
       }
       const perms = this.getMediaPermissions();
@@ -471,13 +531,25 @@ export class DeckManager {
     });
 
     sess.setPermissionRequestHandler((_wc, permission, callback, details) => {
+      const requestingUrl = details.requestingUrl || '';
+      const host = safeHostOf(requestingUrl);
+      if (!host) {
+        callback(false);
+        return;
+      }
+      if (MUSE_ATTACH_PERMISSIONS.has(permission)) {
+        const entry = this.views.get(accountId);
+        const routeOk =
+          (entry ? entry.routeOpen && !entry.needsReloadOnResume : true) &&
+          (this.canGrantMusePagePermission ? this.canGrantMusePagePermission(accountId) : true);
+        callback(routeOk && isAttachHostAllowed(host, this.testHomeActive));
+        return;
+      }
       if (permission !== 'media') {
         callback(false);
         return;
       }
-      const requestingUrl = details.requestingUrl || '';
-      const host = safeHostOf(requestingUrl);
-      if (!host || !hostMayPromptMedia(host)) {
+      if (!hostMayPromptMedia(host)) {
         callback(false);
         return;
       }
@@ -843,13 +915,7 @@ export class DeckManager {
     });
 
     wc.setWindowOpenHandler(({ url }) => {
-      const host = safeHostOf(url);
-      const allowPopup =
-        url === 'about:blank' ||
-        (Boolean(host) &&
-          url.startsWith('https://') &&
-          (isAuthPopupHost(host as string) || isMuseHost(host as string)));
-      if (allowPopup) {
+      if (isInAppPopupUrl(url, this.testHomeActive)) {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
