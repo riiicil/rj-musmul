@@ -419,7 +419,7 @@ test('Settings page renders tabbed preferences, auto-save, network profiles, bac
   const tabIds = doc
     .querySelectorAll('[data-settings-tab]')
     .map((el) => el.getAttribute('data-settings-tab'));
-  assert.deepEqual(tabIds, ['network', 'privacy', 'workspace', 'backup']);
+  assert.deepEqual(tabIds, ['network', 'privacy', 'workspace', 'backup', 'about']);
 
   assert.ok(doc.getElementById('settingsProfileList').textContent.includes('SG Proton'));
   assert.equal(doc.getElementById('diagDb').textContent, 'WAL / v2');
@@ -445,7 +445,7 @@ test('Settings page renders tabbed preferences, auto-save, network profiles, bac
   // Debounced auto-save persists isolation edits
   doc.getElementById('isoGeo').value = 'fake';
   doc.getElementById('isoGeo').dispatchEvent({ type: 'change' });
-  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Unsaved changes...');
+  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Unsaved changes\u2026');
   await new Promise((r) => setTimeout(r, 480));
   assert.equal(getSavedSettings().defaultIsolation.geolocation, 'fake');
   assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Saved');
@@ -810,7 +810,7 @@ test('2.0c concurrency: fetchSeq rejects stale snapshots, live modals update & g
   connectBtn.dispatchEvent({ type: 'click' });
   const liveConnectBtn = doc.querySelector('[data-connect]');
   assert.equal(liveConnectBtn.disabled, true);
-  assert.equal(liveConnectBtn.textContent, 'Connecting...');
+  assert.equal(liveConnectBtn.textContent, 'Connecting\u2026');
   resolveSuperseded();
   await new Promise((r) => setTimeout(r, 15));
   assert.ok(doc.querySelector('.rc-modal-backdrop'), 'Superseded call should not close drawer');
@@ -1121,7 +1121,8 @@ test('2.0d visual craft & animation fixes: easing split, drawer, keyed tabs/chev
     settingsTab: 'network'
   });
   navigateTo('settings');
-  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, false);
+  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Toggles save immediately');
   assert.equal(doc.getElementById('settingsGlobalDisconnectWrap'), null);
   assert.ok(doc.querySelector('.profile-row.is-connected'));
   assert.ok(doc.querySelector('.profile-row.is-connected [data-disconnect]'));
@@ -2960,4 +2961,131 @@ test('Sub-Phase 5.3 B1/A3/A4/A5/A9: Decision Inbox renders auto-approve log rows
   assert.ok(utilIdx >= 0, 'Expected @layer utilities in reset.css');
   assert.ok(resetCss.indexOf('.mono {', utilIdx) > utilIdx, 'Expected .mono inside @layer utilities');
   assert.ok(resetCss.indexOf('.tabular-nums {', utilIdx) > utilIdx, 'Expected .tabular-nums inside @layer utilities');
+});
+
+test('Sub-Phase 5.4 2.3/2.4/2.5/B5/B12/B13/C4/A11: Network Drawer auto-connect, Open Logs Folder, About tab + Copy System Info, Deck Projects search & Note tag, sidecar pills, clean timezone, and Decision Inbox dirty submit', async () => {
+  const { doc, getSavedSettings } = setupDom();
+  let openLogsCalls = 0;
+  let copiedText = '';
+  globalThis.rjMusmul.openLogsDir = async () => {
+    openLogsCalls += 1;
+    return { ok: true };
+  };
+  globalThis.rjMusmul.getAppInfo = async () => ({
+    version: '0.1.0',
+    electronVersion: '45.0.0',
+    chromeVersion: '132.0.0',
+    nodeVersion: '22.14.0',
+    dbSchemaVersion: 2,
+    dbMode: 'WAL',
+    platform: 'win32',
+    arch: 'x64',
+    dataDir: 'C:\\Users\\test\\AppData\\Local\\.rjmusmul',
+    logsDir: 'C:\\Users\\test\\AppData\\Local\\.rjmusmul\\logs'
+  });
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async (txt) => {
+          copiedText = String(txt || '');
+        }
+      }
+    }
+  });
+
+  try {
+    const { setState } = await import('../../frontend/state.js');
+    const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+    const { bootstrapApp } = await import('../../frontend/app.js');
+    const { navigateTo } = await import('../../frontend/router.js');
+    setState({ settingsTab: 'network', deckSidebarTab: 'accounts', deckSearch: '' });
+    await bootstrapApp();
+    await new Promise((r) => setTimeout(r, 30));
+    navigateTo('deck');
+    await new Promise((r) => setTimeout(r, 30));
+
+    // B5: Dynamic search placeholder & Note tag on Decision Notes
+    const deckSearchEl = doc.getElementById('deckSearchInput');
+    assert.equal(deckSearchEl.placeholder || deckSearchEl.getAttribute('placeholder'), 'Search accounts');
+    doc.getElementById('deckTabProjects').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(deckSearchEl.placeholder, 'Search projects & notes');
+    assert.equal(deckSearchEl.getAttribute('aria-label'), 'Search projects and notes');
+    const noteRow = doc.querySelector('.deck-note-row');
+    assert.ok(noteRow);
+    assert.ok(noteRow.querySelector('.deck-note-tag')?.textContent.includes('Note'));
+
+    // 2.3: Network Drawer Auto-Connect toggle saves via updateSettings
+    doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 25));
+    const drawerAuto = doc.getElementById('drawerAutoConnectRoute');
+    assert.ok(drawerAuto, 'Expected #drawerAutoConnectRoute in Network Drawer');
+    assert.equal(drawerAuto.checked, false);
+    drawerAuto.checked = true;
+    drawerAuto.dispatchEvent({ type: 'change' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(getSavedSettings().autoConnectRoute, true);
+    closeAllModals({ immediate: true });
+
+    // C4: Decision Inbox footer keeps Close + Save Auto-Approve Rules; submit stays disabled & neutral until dirty
+    doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 25));
+    const inboxSubmit = doc.querySelector('.rc-modal [data-action="submit"]');
+    const inboxCancel = doc.querySelector('.rc-modal [data-action="cancel"]');
+    assert.ok(inboxCancel && inboxSubmit);
+    assert.equal(inboxSubmit.disabled, true);
+    assert.equal(inboxSubmit.classList.contains('btn--primary'), false);
+    closeAllModals({ immediate: true });
+
+    // A11: Account Options Delete Account button drops btn--sm
+    const optBtn = doc.querySelector('.deck-account-row [data-account-options], #btnAccountOptions, [aria-label*="options" i]');
+    if (optBtn) {
+      optBtn.dispatchEvent({ type: 'click' });
+      await new Promise((r) => setTimeout(r, 20));
+      const delBtn = doc.getElementById('deleteAccBtn');
+      if (delBtn) assert.equal(delBtn.classList.contains('btn--sm'), false);
+      closeAllModals({ immediate: true });
+    }
+
+    // B12, B13, 2.4, 2.5: Settings sidecar pills, clean IANA timezone, Open Logs Folder, About tab + Copy System Info
+    navigateTo('settings');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(doc.querySelectorAll('.settings-sidecar-pill').length >= 2);
+
+    doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    const tzOpts = doc.getElementById('isoCustomTz').options.map((o) => o.textContent);
+    assert.ok(tzOpts.includes('Asia/Singapore'));
+    assert.equal(tzOpts.some((t) => t.includes('(en-SG)')), false);
+
+    doc.querySelector('[data-settings-tab="backup"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+    const backupOpenLogs = doc.getElementById('backupOpenLogsBtn');
+    assert.ok(backupOpenLogs);
+    backupOpenLogs.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(openLogsCalls, 1);
+
+    doc.querySelector('[data-settings-tab="about"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(doc.getElementById('settingsPane_about').classList.contains('is-active'));
+    assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+    assert.equal(doc.querySelector('.about-wordmark')?.textContent, 'Musmul');
+    assert.equal(doc.getElementById('aboutElectron')?.textContent, '45.0.0');
+    doc.getElementById('aboutOpenLogsBtn').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(openLogsCalls, 2);
+
+    doc.getElementById('aboutCopyInfoBtn').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(copiedText.includes('Musmul'));
+    assert.equal(copiedText.includes('C:\\Users\\test'), false, 'Copy System Info must omit user paths');
+  } finally {
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    }
+  }
 });

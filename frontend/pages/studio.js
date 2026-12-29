@@ -1062,7 +1062,7 @@ function openMediaPreviewModal(asset) {
     renderFooterLeft: (left) => {
       const openExtBtn = document.createElement('button');
       openExtBtn.type = 'button';
-      openExtBtn.className = 'btn btn--sm';
+      openExtBtn.className = 'btn';
       openExtBtn.innerHTML = `${ICONS.externalLink}<span>Open External</span>`;
       openExtBtn.addEventListener('click', () => {
         void studioApi.openAssetFile(asset.id).catch((err) => showToast(formatIpcError(err), 'err'));
@@ -1070,7 +1070,7 @@ function openMediaPreviewModal(asset) {
 
       const revealBtn = document.createElement('button');
       revealBtn.type = 'button';
-      revealBtn.className = 'btn btn--sm';
+      revealBtn.className = 'btn';
       revealBtn.innerHTML = `${ICONS.folderOpen}<span>Reveal in Folder</span>`;
       revealBtn.addEventListener('click', () => {
         try {
@@ -1240,7 +1240,7 @@ function openJobDetailModal(jobId) {
       ctx.onClose(() => {
         jobDetailModalOpen = false;
       });
-      body.textContent = 'Loading job details...';
+      body.textContent = 'Loading job details\u2026';
       void studioApi
         .getJobDetail(jobId)
         .then((detail) => {
@@ -1377,7 +1377,7 @@ function openChangeAccountModal(job) {
     title: 'Change Job Account',
     size: 'sm',
     submitLabel: 'Update Account',
-    submittingLabel: 'Updating...',
+    submittingLabel: 'Updating\u2026',
     onOpenChange: overlayHook,
     renderContent: (body) => {
       const sel = document.createElement('select');
@@ -1404,12 +1404,12 @@ function openBatchBuilderModal() {
     title: 'New Batch',
     size: 'lg',
     submitLabel: 'Save & Start',
-    submittingLabel: 'Starting...',
+    submittingLabel: 'Starting\u2026',
     onOpenChange: overlayHook,
     renderFooterLeft: (left, close) => {
       const saveDraftBtn = document.createElement('button');
       saveDraftBtn.type = 'button';
-      saveDraftBtn.className = 'btn btn--sm';
+      saveDraftBtn.className = 'btn';
       saveDraftBtn.id = 'studioSaveBatchDraftBtn';
       saveDraftBtn.textContent = 'Save Draft';
       saveDraftBtn.addEventListener('click', async () => {
@@ -1479,7 +1479,7 @@ function openBatchBuilderModal() {
       enhanceNumberStepper(repInput);
 
       const promptsEl = document.createElement('textarea');
-      promptsEl.className = 'field-textarea field-textarea--code studio-textarea-fixed';
+      promptsEl.className = 'field-textarea studio-textarea-fixed';
       promptsEl.placeholder = 'One prompt per line (.txt) or CSV with a "prompt" header column';
       const promptsGroup = makeFieldGroup('Prompts', promptsEl, 'studioBatchText');
 
@@ -1547,8 +1547,27 @@ function openBatchBuilderModal() {
           previewEl.hidden = false;
           previewEl.innerHTML = '';
           const summary = document.createElement('div');
-          summary.className = 'wf-preview-summary tabular-nums';
-          summary.textContent = `Valid: ${parsedResult.validCount} | Errors: ${parsedResult.errorCount} | Total jobs: ${parsedResult.totalJobs}`;
+          summary.className = 'wf-preview-summary wf-preview-metrics tabular-nums';
+          const buildMetricChip = (label, value, tone = '') => {
+            const chip = document.createElement('span');
+            chip.className = tone ? `wf-metric-chip wf-metric-chip--${tone}` : 'wf-metric-chip';
+            const lbl = document.createElement('span');
+            lbl.className = 'wf-metric-label';
+            lbl.textContent = label;
+            const val = document.createElement('span');
+            val.className = 'wf-metric-val';
+            val.textContent = String(value);
+            chip.appendChild(lbl);
+            chip.appendChild(val);
+            return chip;
+          };
+          summary.appendChild(
+            buildMetricChip('Valid', parsedResult.validCount, parsedResult.validCount > 0 ? 'ok' : '')
+          );
+          summary.appendChild(
+            buildMetricChip('Errors', parsedResult.errorCount, parsedResult.errorCount > 0 ? 'err' : '')
+          );
+          summary.appendChild(buildMetricChip('Total jobs', parsedResult.totalJobs));
           previewEl.appendChild(summary);
           if (parsedResult.batchError) {
             const err = document.createElement('div');
@@ -1678,16 +1697,40 @@ function openChainDetailModal(chainId) {
     size: 'md',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
-      body.textContent = 'Loading chain details...';
+      body.textContent = 'Loading chain details\u2026';
       void studioApi
         .getChainDetail(chainId)
         .then((detail) => {
           if (ctx.isClosed()) return;
           body.innerHTML = '';
           const c = detail.chain;
+          const meta = CHAIN_STATE_META[c.status] || { label: String(c.status || 'Unknown'), badge: 'badge' };
+          const statusTone = meta.badge.includes('badge--ok')
+            ? 'ok'
+            : meta.badge.includes('badge--err')
+              ? 'err'
+              : meta.badge.includes('badge--warn')
+                ? 'warn'
+                : '';
           const summary = document.createElement('div');
-          summary.className = 'wf-preview-summary wf-mb-10 tabular-nums';
-          summary.textContent = `Status: ${c.status} | Mode: ${c.mode} | Steps: ${c.stepsDone}/${c.maxSteps} | Duration: ${formatDuration(c.lastDurationMs) || '-'}`;
+          summary.className = 'wf-preview-summary wf-preview-metrics wf-mb-10 tabular-nums';
+          const buildMetricChip = (label, value, tone = '') => {
+            const chip = document.createElement('span');
+            chip.className = tone ? `wf-metric-chip wf-metric-chip--${tone}` : 'wf-metric-chip';
+            const lbl = document.createElement('span');
+            lbl.className = 'wf-metric-label';
+            lbl.textContent = label;
+            const val = document.createElement('span');
+            val.className = 'wf-metric-val';
+            val.textContent = String(value);
+            chip.appendChild(lbl);
+            chip.appendChild(val);
+            return chip;
+          };
+          summary.appendChild(buildMetricChip('Status', meta.label, statusTone));
+          summary.appendChild(buildMetricChip('Mode', c.mode === 'directive' ? 'Directive' : 'Auto'));
+          summary.appendChild(buildMetricChip('Steps', `${c.stepsDone}/${c.maxSteps}`));
+          summary.appendChild(buildMetricChip('Duration', formatDuration(c.lastDurationMs) || '-'));
           body.appendChild(summary);
           if (c.reason) {
             const note = document.createElement('div');
@@ -1733,7 +1776,7 @@ async function openExtendVideoModal(asset) {
     title: 'Extend Video',
     size: 'md',
     submitLabel: 'Start Extend Chain',
-    submittingLabel: 'Starting...',
+    submittingLabel: 'Starting\u2026',
     onOpenChange: overlayHook,
     renderContent: (body) => {
       if (eligibility.waitNote) {
@@ -2017,7 +2060,7 @@ async function attachDroppedReferences(fileList, refListEl, refLimitEl) {
   if (added > 0) {
     setState({ studioComposerRefs: nextRefs });
     renderComposerRefs(refListEl, refLimitEl);
-    showToast(`Added ${added} reference file(s)`, 'ok');
+    showToast(`Added ${added} reference ${added === 1 ? 'file' : 'files'}`, 'ok');
   }
 }
 
@@ -2264,7 +2307,7 @@ function renderComposerPane(pane, st) {
         });
         promptEl.value = '';
         counter.textContent = '0 / 4000';
-        showToast(`Queued ${ids.length} ${kind} job(s)`, 'ok');
+        showToast(`Queued ${ids.length} ${kind} ${ids.length === 1 ? 'job' : 'jobs'}`, 'ok');
         await refreshStudioState();
       } catch (err) {
         showToast(formatIpcError(err), 'err');
@@ -2341,7 +2384,7 @@ function renderComposerPane(pane, st) {
     const clearFinishedBtn = document.createElement('button');
     clearFinishedBtn.type = 'button';
     clearFinishedBtn.id = 'studioClearFinishedBtn';
-    clearFinishedBtn.className = 'btn btn--ghost btn--sm';
+    clearFinishedBtn.className = 'btn btn--sm';
     clearFinishedBtn.textContent = 'Clear Finished';
     clearFinishedBtn.hidden = true;
     clearFinishedBtn.addEventListener('click', () => {
@@ -2367,7 +2410,7 @@ function renderComposerPane(pane, st) {
           await refreshStudioState();
           showToast(
             deleted > 0
-              ? `Cleared ${deleted} finished job(s) from queue (Library media and AI Employee answers kept).`
+              ? `Cleared ${deleted} finished ${deleted === 1 ? 'job' : 'jobs'} from queue (Library media and AI Employee answers kept).`
               : 'No finished jobs to clear.',
             deleted > 0 ? 'ok' : 'info'
           );
@@ -3000,7 +3043,7 @@ function renderBatchChildJobs(card, b) {
 
   if (items.length === 0) {
     const msg = entry.loading && !entry.loaded
-      ? 'Loading batch jobs...'
+      ? 'Loading batch jobs\u2026'
       : b.state === 'draft'
         ? 'Draft batch. Click Start to enqueue jobs.'
         : 'No jobs in this batch.';
@@ -3446,7 +3489,7 @@ function buildChainActions(acts, c) {
   acts.innerHTML = '';
   const detBtn = document.createElement('button');
   detBtn.type = 'button';
-  detBtn.className = 'btn btn--ghost btn--sm';
+  detBtn.className = 'btn btn--sm';
   detBtn.textContent = 'Details';
   detBtn.addEventListener('click', () => openChainDetailModal(c.id));
   acts.appendChild(detBtn);
@@ -3537,9 +3580,10 @@ function patchChainCard(card, c) {
     card.querySelector('[data-role="chain-mode"]'),
     c.mode === 'directive' ? 'Directive' : 'Auto'
   );
+  const totalSteps = c.plan?.value || c.maxSteps;
   const targetText = c.plan?.type === 'target'
     ? `Target ${c.plan.value}s`
-    : `${c.stepsDone}/${c.plan?.value || c.maxSteps} step(s)`;
+    : `${c.stepsDone}/${totalSteps} ${Number(totalSteps) === 1 ? 'step' : 'steps'}`;
   setTextIfChanged(
     card.querySelector('[data-role="chain-steps"]'),
     `${targetText}${c.lastDurationMs ? ` · ${formatDuration(c.lastDurationMs)}` : ''}`
@@ -3723,7 +3767,7 @@ function renderLibrarySelectionBar(bar, st) {
     const ids = [...selectedAssetIds];
     openConfirmModal({
       title: 'Move to Trash',
-      body: `Move ${ids.length} selected asset(s) to OS Trash?`,
+      body: `Move ${ids.length} selected ${ids.length === 1 ? 'asset' : 'assets'} to OS Trash?`,
       confirmLabel: 'Move to Trash',
       danger: true,
       onOpenChange: overlayHook,
@@ -3731,7 +3775,7 @@ function renderLibrarySelectionBar(bar, st) {
         const res = await studioApi.trashAssets(ids);
         selectedAssetIds.clear();
         lastAssetAnchorIdx = -1;
-        showToast(`Trashed ${res.trashed} asset(s)`, 'info');
+        showToast(`Trashed ${res.trashed} ${res.trashed === 1 ? 'asset' : 'assets'}`, 'info');
         await refreshStudioState({ includeAssets: true });
       }
     });

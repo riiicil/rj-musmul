@@ -1748,6 +1748,133 @@
     padding: 8px;
   }
 
+  /* Sub-Phase 5.4: Network Drawer Auto-Connect row */
+  .drawer-autoconnect-card {
+    border-radius: var(--radius-md);
+    border: 1px solid var(--rc-control-border);
+    background: var(--bg-elevated);
+    overflow: hidden;
+  }
+
+  .drawer-autoconnect-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+  }
+
+  /* Sub-Phase 5.4: Deck Decision Note tag */
+  .deck-note-content {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .deck-note-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--accent-text);
+    line-height: 1.2;
+  }
+
+  .deck-note-tag svg {
+    width: 11px;
+    height: 11px;
+    flex-shrink: 0;
+  }
+
+  .deck-note-text {
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-secondary);
+    word-break: break-word;
+  }
+
+  /* Sub-Phase 5.4: Uniform Settings sidecar pills */
+  .settings-sidecar-pill {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+  }
+
+  /* Sub-Phase 5.4: Settings About tab */
+  .about-hero-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 16px;
+    flex-wrap: wrap;
+  }
+
+  .about-hero-main {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .about-logo {
+    width: 40px;
+    height: 40px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--rc-control-border);
+    background: var(--bg-elevated);
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+
+  .about-hero-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .about-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .about-wordmark {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
+  }
+
+  .about-summary {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .about-path-row {
+    align-items: center;
+  }
+
+  .about-path-value {
+    word-break: break-all;
+  }
+
   /* Motion Keyframes */
   @keyframes rcModalBackdropIn {
     from { opacity: 0; }

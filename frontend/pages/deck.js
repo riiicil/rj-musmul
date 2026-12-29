@@ -1,3 +1,4 @@
+import { makeSwitchControl } from '../components/custom_controls.js';
 import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
@@ -15,6 +16,7 @@ import {
   createAccount,
   deleteAccount,
   fetchDeckSnapshot,
+  fetchSettings,
   formatIpcError,
   navigateAccount,
   networkApi,
@@ -22,6 +24,7 @@ import {
   setStageInsets,
   sleepAccount,
   updateAccount,
+  updateSettings,
   zoomAccount
 } from '../services/ipc_bridge.js';
 import {
@@ -811,7 +814,7 @@ export function openNetworkDrawerModal(snapshotInput) {
                     : 'btn btn--sm';
                 connectBtn.setAttribute('data-connect', escapeText(prof.id));
                 connectBtn.disabled = busyAction !== null;
-                connectBtn.textContent = isConnectingThis ? 'Connecting...' : 'Connect Global';
+                connectBtn.textContent = isConnectingThis ? 'Connecting…' : 'Connect Global';
                 connectBtn.addEventListener('click', async () => {
                   if (busyAction !== null || ctx.isClosed()) {
                     return;
@@ -858,6 +861,74 @@ export function openNetworkDrawerModal(snapshotInput) {
       body.appendChild(drawerErrorEl);
       body.appendChild(profilesRegion);
       renderLiveSections(initialSnap);
+
+      const autoConnectCard = document.createElement('div');
+      autoConnectCard.className = 'drawer-autoconnect-card';
+      const autoConnectRow = document.createElement('label');
+      autoConnectRow.className = 'drawer-autoconnect-row rc-settings-row-clickable';
+      const autoConnectCopy = document.createElement('span');
+      autoConnectCopy.className = 'rc-toggle-copy';
+      const autoConnectTitle = document.createElement('span');
+      autoConnectTitle.className = 'rc-toggle-title';
+      autoConnectTitle.textContent = 'Auto-connect last global route on launch';
+      const autoConnectDesc = document.createElement('span');
+      autoConnectDesc.className = 'rc-toggle-desc';
+      autoConnectDesc.textContent = 'Starts Blocked until exit IP is verified. Explicit Disconnect clears the saved launch route.';
+      autoConnectCopy.appendChild(autoConnectTitle);
+      autoConnectCopy.appendChild(autoConnectDesc);
+      const autoConnectSwitch = makeSwitchControl(
+        'drawerAutoConnectRoute',
+        getState().settingsData?.autoConnectRoute === true,
+        { ariaLabel: 'Auto-connect last global route on launch' }
+      );
+      autoConnectRow.appendChild(autoConnectCopy);
+      autoConnectRow.appendChild(autoConnectSwitch.wrap);
+      autoConnectCard.appendChild(autoConnectRow);
+      body.appendChild(autoConnectCard);
+
+      const autoConnectChk = autoConnectSwitch.input;
+      if (autoConnectChk) {
+        autoConnectChk.addEventListener('change', async () => {
+          const nextValue = Boolean(autoConnectChk.checked);
+          autoConnectChk._saving = true;
+          autoConnectChk.disabled = true;
+          autoConnectSwitch.wrap.classList.add('disabled');
+          try {
+            const seq = nextSliceSeq('settingsData');
+            const updated = await updateSettings({ autoConnectRoute: nextValue });
+            commitSliceIfCurrent('settingsData', seq, updated);
+            if (!ctx.isClosed() && updated && typeof updated.autoConnectRoute === 'boolean') {
+              autoConnectChk.checked = updated.autoConnectRoute;
+            }
+          } catch (err) {
+            if (!ctx.isClosed()) {
+              autoConnectChk.checked = !nextValue;
+              showToast(formatIpcError(err, 'Failed to update auto-connect setting.'), 'err');
+            }
+          } finally {
+            autoConnectChk._saving = false;
+            if (!ctx.isClosed()) {
+              autoConnectChk.disabled = false;
+              autoConnectSwitch.wrap.classList.remove('disabled');
+            }
+          }
+        });
+      }
+
+      if (!getState().settingsData) {
+        const initSettingsSeq = nextSliceSeq('settingsData');
+        void fetchSettings()
+          .then((loaded) => {
+            if (ctx.isClosed() || !loaded) {
+              return;
+            }
+            commitSliceIfCurrent('settingsData', initSettingsSeq, loaded);
+            if (autoConnectChk && !autoConnectChk._saving) {
+              autoConnectChk.checked = loaded.autoConnectRoute === true;
+            }
+          })
+          .catch(() => {});
+      }
 
       const quickCard = document.createElement('div');
       quickCard.className = 'drawer-quick-card mt-sm';
@@ -932,12 +1003,21 @@ export function openNetworkDrawerModal(snapshotInput) {
       body.appendChild(quickCard);
 
       let lastRenderedSnap = initialSnap;
+      let lastRenderedSettings = getState().settingsData;
       const unsub = subscribe((st) => {
-        if (ctx.isClosed() || st.deckSnapshot === lastRenderedSnap) {
+        if (ctx.isClosed()) {
           return;
         }
-        lastRenderedSnap = st.deckSnapshot;
-        renderLiveSections(st.deckSnapshot);
+        if (st.deckSnapshot !== lastRenderedSnap) {
+          lastRenderedSnap = st.deckSnapshot;
+          renderLiveSections(st.deckSnapshot);
+        }
+        if (st.settingsData !== lastRenderedSettings) {
+          lastRenderedSettings = st.settingsData;
+          if (autoConnectChk && !autoConnectChk._saving) {
+            autoConnectChk.checked = st.settingsData?.autoConnectRoute === true;
+          }
+        }
       });
       ctx.onClose(unsub);
     },
@@ -1086,7 +1166,7 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
     renderFooterLeft: (leftEl, close) => {
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'btn btn--danger-quiet btn--sm';
+      delBtn.className = 'btn btn--danger-quiet';
       delBtn.id = 'deleteAccBtn';
       delBtn.textContent = 'Delete Account';
       delBtn.addEventListener('click', () => {
@@ -1383,6 +1463,11 @@ function openDecisionInboxModal(snapshotInput) {
     trustedChats: []
   };
 
+  const origEnabled = Boolean(activeCfg.enabled);
+  const origMode = resolveAutoApproveMode(activeCfg, activeAccount);
+  const origWarned = Boolean(activeCfg.warned);
+  let checkInboxDirty = () => false;
+
   openFormModal({
     title: 'Decision Inbox & Auto-Approve',
     size: 'lg',
@@ -1391,6 +1476,14 @@ function openDecisionInboxModal(snapshotInput) {
     renderContent: (body, _close, ctx) => {
       const initSnap = getState().deckSnapshot || snapshotInput || {};
 
+      ctx.cancelBtn.textContent = 'Close';
+      const setSubmitState = (dirty) => {
+        const canSave = Boolean(activeId && dirty);
+        ctx.submitBtn.disabled = !canSave;
+        ctx.submitBtn.classList.toggle('btn--primary', canSave);
+      };
+      setSubmitState(false);
+
       const notice = document.createElement('div');
       notice.className = activeCfg.warned ? 'field-hint inbox-notice-quiet' : 'notice-banner';
       notice.textContent =
@@ -1398,8 +1491,6 @@ function openDecisionInboxModal(snapshotInput) {
       body.appendChild(notice);
 
       if (activeId) {
-        const initMode = resolveAutoApproveMode(activeCfg, activeAccount);
-        const initEnabled = Boolean(activeCfg.enabled);
         const cfgCard = document.createElement('div');
         cfgCard.className = 'inbox-item';
         cfgCard.innerHTML = `
@@ -1407,10 +1498,10 @@ function openDecisionInboxModal(snapshotInput) {
             <span id="aaEnabledLabel"></span>
             <span class="rj-switch"><input type="checkbox" id="aaEnabledChk" /><span class="rj-switch-track"></span></span>
           </label>
-          <div class="aa-mode-group" id="aaModeGroup"${initEnabled ? '' : ' hidden'}>
+          <div class="aa-mode-group" id="aaModeGroup"${origEnabled ? '' : ' hidden'}>
             <label class="field-label" for="aaModeSelect">Auto-Approve Mode</label>
             <select class="field-select rj-select" id="aaModeSelect">
-              ${buildAutoApproveModeOptionsHtml(initMode)}
+              ${buildAutoApproveModeOptionsHtml(origMode)}
             </select>
             <div class="field-hint">${AUTO_APPROVE_MODE_NOTE}</div>
           </div>
@@ -1423,14 +1514,27 @@ function openDecisionInboxModal(snapshotInput) {
         const enabledChk = cfgCard.querySelector('#aaEnabledChk');
         const modeGroup = cfgCard.querySelector('#aaModeGroup');
         const modeSel = cfgCard.querySelector('#aaModeSelect');
-        enabledChk.checked = initEnabled;
-        modeSel.value = initMode;
-        cfgCard.querySelector('#aaWarnedChk').checked = Boolean(activeCfg.warned);
+        const warnedChk = cfgCard.querySelector('#aaWarnedChk');
+        enabledChk.checked = origEnabled;
+        modeSel.value = origMode;
+        warnedChk.checked = origWarned;
+
+        checkInboxDirty = () => {
+          const curEnabled = Boolean(enabledChk.checked);
+          const curMode = normalizeAutoApproveMode(modeSel.value);
+          const curWarned = Boolean(warnedChk.checked);
+          return curEnabled !== origEnabled || curMode !== origMode || curWarned !== origWarned;
+        };
+        const syncDirty = () => setSubmitState(checkInboxDirty());
+
         enabledChk.addEventListener('change', () => {
           if (modeGroup) {
             modeGroup.hidden = !enabledChk.checked;
           }
+          syncDirty();
         });
+        modeSel.addEventListener('change', syncDirty);
+        warnedChk.addEventListener('change', syncDirty);
         CustomSelect.initAll(cfgCard, { onOpenChange: overlayHook });
         body.appendChild(cfgCard);
       }
@@ -1764,30 +1868,31 @@ function openDecisionInboxModal(snapshotInput) {
       });
       ctx.onClose(unsub);
     },
-    onSubmit: activeId
-      ? async (body, _close, ctx) => {
-          const latestCfg = getState().deckSnapshot?.autoApproveConfig || activeCfg;
-          const mode = normalizeAutoApproveMode(body.querySelector('#aaModeSelect')?.value);
-          const nextCfg = {
-            ...latestCfg,
-            enabled: body.querySelector('#aaEnabledChk').checked,
-            mode,
-            smart: mode === 'smart',
-            warned: body.querySelector('#aaWarnedChk').checked
-          };
-          if (nextCfg.enabled && !nextCfg.warned) {
-            throw new Error('Acknowledge the heuristic selector warning before enabling auto-approve.');
-          }
-          await autoApproveApi.saveConfig(activeId, nextCfg);
-          if (ctx.isClosed()) {
-            await refreshDeck();
-            return false;
-          }
-          showToast('Auto-approve rules saved.', 'ok');
-          await refreshDeck();
-          return true;
-        }
-      : undefined
+    onSubmit: async (body, _close, ctx) => {
+      if (!activeId || !checkInboxDirty()) {
+        return false;
+      }
+      const latestCfg = getState().deckSnapshot?.autoApproveConfig || activeCfg;
+      const mode = normalizeAutoApproveMode(body.querySelector('#aaModeSelect')?.value);
+      const nextCfg = {
+        ...latestCfg,
+        enabled: body.querySelector('#aaEnabledChk').checked,
+        mode,
+        smart: mode === 'smart',
+        warned: body.querySelector('#aaWarnedChk').checked
+      };
+      if (nextCfg.enabled && !nextCfg.warned) {
+        throw new Error('Acknowledge the heuristic selector warning before enabling auto-approve.');
+      }
+      await autoApproveApi.saveConfig(activeId, nextCfg);
+      if (ctx.isClosed()) {
+        await refreshDeck();
+        return false;
+      }
+      showToast('Auto-approve rules saved.', 'ok');
+      await refreshDeck();
+      return true;
+    }
   });
 
   if (typeof document !== 'undefined') {
@@ -2244,9 +2349,31 @@ function reconcileAccountsTab(listEl, snap, state) {
   }
 }
 
-function reconcileProjectsTab(listEl, snap) {
+function reconcileProjectsTab(listEl, snap, state) {
+  const query = String(state?.deckSearch || '').trim().toLowerCase();
   const projects = snap.projects || [];
   const accounts = snap.accounts || [];
+
+  const filteredProjects = query
+    ? projects
+        .map((proj) => {
+          const projMatches = String(proj.name || '').toLowerCase().includes(query);
+          if (projMatches) {
+            return proj;
+          }
+          const matchedChats = (proj.chats || []).filter((c) =>
+            String(c.title || '').toLowerCase().includes(query)
+          );
+          const matchedNotes = (proj.decisions || []).filter((d) =>
+            String(d.text || '').toLowerCase().includes(query)
+          );
+          if (matchedChats.length === 0 && matchedNotes.length === 0) {
+            return null;
+          }
+          return { ...proj, chats: matchedChats, decisions: matchedNotes };
+        })
+        .filter(Boolean)
+    : projects;
 
   if (listEl._renderedTab !== 'projects') {
     listEl.innerHTML = '';
@@ -2276,7 +2403,7 @@ function reconcileProjectsTab(listEl, snap) {
     banner = null;
   }
 
-  if (projects.length === 0) {
+  if (filteredProjects.length === 0) {
     for (const child of Array.from(listEl.children)) {
       if (child !== banner && child !== existingEmpty) {
         child.remove();
@@ -2289,8 +2416,13 @@ function reconcileProjectsTab(listEl, snap) {
       const empty = document.createElement('div');
       empty.className = 'field-hint list-empty';
       empty.setAttribute('data-empty', 'projects');
-      empty.textContent = 'No projects yet. Group saved side chats and decision notes by project.';
       listEl.appendChild(empty);
+    }
+    const targetEmpty = listEl.querySelector('[data-empty="projects"]');
+    if (targetEmpty) {
+      targetEmpty.textContent = projects.length === 0
+        ? 'No projects yet. Group saved side chats and decision notes by project.'
+        : 'No projects or notes match your current search.';
     }
     return;
   }
@@ -2307,7 +2439,7 @@ function reconcileProjectsTab(listEl, snap) {
   const keptNodes = [];
   if (banner) keptNodes.push(banner);
 
-  for (const proj of projects) {
+  for (const proj of filteredProjects) {
     let block = existingProjects.get(proj.id);
     if (!block) {
       block = document.createElement('div');
@@ -2352,7 +2484,7 @@ function reconcileProjectsTab(listEl, snap) {
               </div>
               <div class="field-group">
                 <label class="field-label" for="scUrl">https://muse.ai URL (optional if tracking new)</label>
-                <input class="field-input" id="scUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://muse.ai/thread/..." />
+                <input class="field-input" id="scUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://muse.ai/thread/id" />
               </div>
               <div class="field-group">
                 <label class="field-label" for="scAcc">Account</label>
@@ -2524,8 +2656,16 @@ function reconcileProjectsTab(listEl, snap) {
       for (const note of proj.decisions || []) {
         const noteRow = document.createElement('div');
         noteRow.className = 'deck-note-row';
+        const content = document.createElement('div');
+        content.className = 'deck-note-content';
+        const tag = document.createElement('span');
+        tag.className = 'deck-note-tag';
+        tag.innerHTML = `${ICONS.fileText}<span>Note</span>`;
         const text = document.createElement('span');
+        text.className = 'deck-note-text';
         text.textContent = note.text;
+        content.appendChild(tag);
+        content.appendChild(text);
         const delNote = document.createElement('button');
         delNote.type = 'button';
         delNote.className = 'btn btn--ghost btn--icon';
@@ -2536,7 +2676,7 @@ function reconcileProjectsTab(listEl, snap) {
           await organizeApi.deleteDecision(note.id);
           await refreshDeck();
         });
-        noteRow.appendChild(text);
+        noteRow.appendChild(content);
         noteRow.appendChild(delNote);
         itemsWrap.appendChild(noteRow);
       }
@@ -2603,7 +2743,7 @@ function renderDeckListRegion(listEl, snap, st) {
   listEl._lastRenderKey = renderKey;
   const prevScrollTop = listEl.scrollTop || 0;
   if (st.deckSidebarTab === 'projects') {
-    reconcileProjectsTab(listEl, snap);
+    reconcileProjectsTab(listEl, snap, st);
   } else {
     reconcileAccountsTab(listEl, snap, st);
   }
@@ -3055,12 +3195,14 @@ export function renderDeckPage(container, stateInput) {
   sidebar.appendChild(routeCard);
 
   const isProjectsTab = st.deckSidebarTab === 'projects';
+  const searchPlaceholder = isProjectsTab ? 'Search projects & notes' : 'Search accounts';
+  const searchAriaLabel = isProjectsTab ? 'Search projects and notes' : 'Search accounts';
   const controls = document.createElement('div');
   controls.className = 'deck-controls';
   controls.innerHTML = `
     <div class="deck-search-wrap">
       <span class="deck-search-icon" aria-hidden="true">${ICONS.search}</span>
-      <input type="text" class="field-input deck-search-input" id="deckSearchInput" aria-label="Search accounts" autocomplete="off" spellcheck="false" placeholder="Search accounts" />
+      <input type="text" class="field-input deck-search-input" id="deckSearchInput" aria-label="${searchAriaLabel}" autocomplete="off" spellcheck="false" placeholder="${searchPlaceholder}" />
     </div>
     <div class="deck-tabs">
       <div class="rj-segment-group" role="tablist" aria-label="Deck view">
@@ -3112,6 +3254,11 @@ export function renderDeckPage(container, stateInput) {
     projTabBtn.setAttribute('aria-selected', nextIsProjects ? 'true' : 'false');
     projTabBtn.setAttribute('tabindex', nextIsProjects ? '0' : '-1');
     filterRow.hidden = nextIsProjects;
+    searchInput.placeholder = nextIsProjects ? 'Search projects & notes' : 'Search accounts';
+    searchInput.setAttribute(
+      'aria-label',
+      nextIsProjects ? 'Search projects and notes' : 'Search accounts'
+    );
     const latest = getState();
     renderDeckListRegion(listEl, latest.deckSnapshot || snap, latest);
     renderDeckSidebarFooter(footer, nextIsProjects, latest.deckSnapshot || snap);

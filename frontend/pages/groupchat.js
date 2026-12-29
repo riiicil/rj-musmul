@@ -349,9 +349,40 @@ function extractExplicitMentions(text, members) {
 
 // ------------------------------------------------------------------ 2x Retina Share Card PNG
 
+function workflowModeLabel(mode) {
+  const found = WORKFLOW_MODES.find((w) => w.id === mode);
+  return found ? found.label : modeLabel(mode);
+}
+
+const STAGE_LABELS = Object.freeze({
+  commander: 'Commander',
+  parallel: 'Parallel',
+  review: 'Review',
+  handoff: 'Handoff',
+  synthesis: 'Synthesis',
+  draft: 'Draft',
+  critique: 'Critique',
+  a2a_relay: 'A2A Relay',
+  relay: 'Relay',
+  final: 'Final'
+});
+
+function formatBadgeTitleCase(value, fallback = '') {
+  const raw = String(value || '').trim();
+  if (!raw) return fallback;
+  const key = raw.toLowerCase();
+  if (STAGE_LABELS[key]) return STAGE_LABELS[key];
+  if (MODE_LABELS[key]) return MODE_LABELS[key];
+  return raw
+    .split(/[_\-\s]+/)
+    .filter(Boolean)
+    .map((part) => (part.toLowerCase() === 'a2a' ? 'A2A' : part.charAt(0).toUpperCase() + part.slice(1).toLowerCase()))
+    .join(' ');
+}
+
 function ellipsizeLine(str) {
   const chars = Array.from(String(str || ''));
-  return (chars.length > 1 ? chars.slice(0, -1).join('') : str) + '...';
+  return (chars.length > 1 ? chars.slice(0, -1).join('') : str) + '\u2026';
 }
 
 function wrapCanvasText(ctx, text, maxWidth, maxLines) {
@@ -460,16 +491,16 @@ export function buildShareCardModel(group, opts = {}) {
 
   const byId = new Map(allMsgs.map((m) => [m.id, m]));
   const items = selected.map((msg) => {
-    const senderRaw = msg.role === 'user' ? 'User' : msg.senderAlias || 'Assistant';
+    const senderRaw = msg.role === 'user' ? 'You' : msg.senderAlias || 'Assistant';
     const quoted = msg.quoteMessageId ? byId.get(msg.quoteMessageId) : null;
     const quoteText = quoted
       ? clean(
-          `Replying to ${quoted.role === 'user' ? 'User' : quoted.senderAlias || 'Assistant'}: ${String(quoted.content || '').replace(/\s+/g, ' ').slice(0, 120)}`
+          `Replying to ${quoted.role === 'user' ? 'You' : quoted.senderAlias || 'Assistant'}: ${String(quoted.content || '').replace(/\s+/g, ' ').slice(0, 120)}`
         )
       : '';
     const bodyText = clean(msg.content || msg.errorMessage || '');
     const stageBadge = [
-      msg.stage ? String(msg.stage) : '',
+      msg.stage ? formatBadgeTitleCase(msg.stage) : '',
       Number(msg.hop) > 0 ? `Hop ${Number(msg.hop)}` : ''
     ]
       .filter(Boolean)
@@ -976,7 +1007,7 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
       title: isEdit ? `Edit Group: ${existingGroup.name}` : 'New Group Chat',
       size: 'lg',
       submitLabel: isEdit ? 'Save Changes' : 'Create Group',
-      submittingLabel: isEdit ? 'Saving...' : 'Creating...',
+      submittingLabel: isEdit ? 'Saving\u2026' : 'Creating\u2026',
       onOpenChange: overlayHook,
       renderContent: (body, _close, ctx) => {
         ctx.onClose(() => {
@@ -1028,8 +1059,8 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
                 <select class="field-select rj-select" id="gcModalCandidateSelect" data-searchable="true" aria-label="Choose candidate member"></select>
               </div>
               <button type="button" class="btn btn--sm" id="gcModalAddMemberBtn">${ICONS.plus} Add Member</button>
-              <button type="button" class="btn btn--sm btn--ghost" id="gcModalAddAllReadyBtn">Add All Ready</button>
-              <button type="button" class="btn btn--sm btn--ghost" id="gcModalClearMembersBtn">Clear</button>
+              <button type="button" class="btn btn--sm" id="gcModalAddAllReadyBtn">Add All Ready</button>
+              <button type="button" class="btn btn--sm" id="gcModalClearMembersBtn">Clear</button>
             </div>
             <div class="gc-member-cap-hint" id="gcModalMemberCapHint" role="status" hidden></div>
             <div class="field-error" id="gcModalMembersError" role="alert" hidden></div>
@@ -1330,7 +1361,7 @@ export async function openGroupEditorModal(existingGroup = null, { _lockHeld = f
             nameSpan.textContent = tpl.name || tpl.id;
             const badgeSpan = document.createElement('span');
             badgeSpan.className = 'badge';
-            badgeSpan.textContent = tpl.badge || modeLabel(tpl.mode);
+            badgeSpan.textContent = workflowModeLabel(tpl.mode);
             chip.appendChild(nameSpan);
             chip.appendChild(badgeSpan);
             chip.addEventListener('click', () => {
@@ -1796,7 +1827,7 @@ function openDeleteGroupModal(group) {
     title: 'Delete Group Chat',
     body: `Delete "${group.name}" and its local transcript history? Linked Muse accounts and providers are not affected.`,
     confirmLabel: 'Delete Group',
-    submittingLabel: 'Deleting...',
+    submittingLabel: 'Deleting\u2026',
     danger: true,
     onOpenChange: overlayHook,
     onConfirm: async () => {
@@ -1895,7 +1926,7 @@ function renderGroupSidebar(root, st) {
       countSpan.className = 'gc-group-counts';
       const memCount = Array.isArray(g.members) ? g.members.length : 0;
       const msgCount = Number(g.messageCount || 0);
-      countSpan.textContent = `${memCount} member${memCount === 1 ? '' : 's'}, ${msgCount} message${msgCount === 1 ? '' : 's'}`;
+      countSpan.textContent = `${memCount} member${memCount === 1 ? '' : 's'} \u00b7 ${msgCount} ${msgCount === 1 ? 'msg' : 'msgs'}`;
       meta.appendChild(modeSpan);
       meta.appendChild(countSpan);
 
@@ -2244,20 +2275,20 @@ function renderGroupStage(root, st) {
 
     const sender = document.createElement('span');
     sender.className = 'gc-msg-sender';
-    sender.textContent = m.role === 'user' ? 'User' : m.senderAlias || 'Assistant';
+    sender.textContent = m.role === 'user' ? 'You' : m.senderAlias || 'Assistant';
     left.appendChild(sender);
 
     if (m.role !== 'user' && m.senderKind) {
       const kindChip = document.createElement('span');
       kindChip.className = 'badge';
-      kindChip.textContent = KIND_LABELS[m.senderKind] || m.senderKind;
+      kindChip.textContent = KIND_LABELS[m.senderKind] || formatBadgeTitleCase(m.senderKind);
       left.appendChild(kindChip);
     }
 
     if (m.stage) {
       const stagePill = document.createElement('span');
       stagePill.className = 'badge badge--info';
-      stagePill.textContent = String(m.stage);
+      stagePill.textContent = formatBadgeTitleCase(m.stage);
       left.appendChild(stagePill);
     }
 
@@ -2269,7 +2300,7 @@ function renderGroupStage(root, st) {
     }
 
     if (m.status && m.status !== 'done') {
-      const sm = MESSAGE_STATUS_META[m.status] || { label: m.status, cls: 'badge' };
+      const sm = MESSAGE_STATUS_META[m.status] || { label: formatBadgeTitleCase(m.status), cls: 'badge' };
       const stPill = document.createElement('span');
       stPill.className = sm.cls;
       stPill.textContent = sm.label;
@@ -2313,7 +2344,7 @@ function renderGroupStage(root, st) {
     if (quoted) {
       const qBlock = document.createElement('div');
       qBlock.className = 'gc-msg-quote';
-      const qAuthor = quoted.role === 'user' ? 'User' : quoted.senderAlias || 'Assistant';
+      const qAuthor = quoted.role === 'user' ? 'You' : quoted.senderAlias || 'Assistant';
       const qSnippet = String(quoted.content || '').replace(/\s+/g, ' ').trim().slice(0, 140);
       qBlock.textContent = `Replying to ${qAuthor}: ${qSnippet}`;
       card.appendChild(qBlock);
@@ -2329,7 +2360,7 @@ function renderGroupStage(root, st) {
     } else if (m.status === 'running' || m.status === 'pending') {
       const pending = document.createElement('span');
       pending.className = 'gc-msg-pending';
-      pending.textContent = m.status === 'running' ? 'Generating response...' : 'Queued...';
+      pending.textContent = m.status === 'running' ? 'Generating response\u2026' : 'Queued\u2026';
       bodyEl.appendChild(pending);
     }
     card.appendChild(bodyEl);
@@ -2351,7 +2382,7 @@ function renderGroupStage(root, st) {
     const announceKey = `${detail.id}:${newest.id}:${newest.status || ''}:${newest.content?.length || 0}`;
     if (announceKey !== lastAnnouncedGroupKey) {
       lastAnnouncedGroupKey = announceKey;
-      const author = newest.role === 'user' ? 'User' : newest.senderAlias || 'Assistant';
+      const author = newest.role === 'user' ? 'You' : newest.senderAlias || 'Assistant';
       const statusText = newest.status && newest.status !== 'done' ? ` (${newest.status})` : '';
       const snippet = String(newest.content || newest.errorMessage || '').replace(/\s+/g, ' ').trim().slice(0, 160);
       liveAnnouncer.textContent = snippet ? `${author}${statusText}: ${snippet}` : `${author}${statusText}`;
@@ -2856,7 +2887,7 @@ function renderDirectPane(root, st) {
       aSender.textContent = senderLabel;
       aLeft.appendChild(aSender);
 
-      const stMeta = DIRECT_JOB_STATE_META[job.state] || { label: job.state || 'Queued', cls: 'badge' };
+      const stMeta = DIRECT_JOB_STATE_META[job.state] || { label: formatBadgeTitleCase(job.state || 'Queued'), cls: 'badge' };
       if (job.state && job.state !== 'completed') {
         const stBadge = document.createElement('span');
         stBadge.className = stMeta.cls;
@@ -2869,7 +2900,7 @@ function renderDirectPane(root, st) {
       if (ACTIVE_DIRECT_STATES.has(job.state)) {
         const cancelJobBtn = document.createElement('button');
         cancelJobBtn.type = 'button';
-        cancelJobBtn.className = 'btn btn--sm btn--ghost';
+        cancelJobBtn.className = 'btn btn--danger-quiet btn--sm';
         cancelJobBtn.textContent = 'Cancel';
         cancelJobBtn.addEventListener('click', async () => {
           try {
@@ -2903,7 +2934,7 @@ function renderDirectPane(root, st) {
         retryBtn.addEventListener('click', async () => {
           try {
             await studioApi.retryJob(job.id);
-            showToast('Retrying chat turn...', 'info');
+            showToast('Retrying chat turn\u2026', 'info');
             lastDirectConvLoadedId = null;
             lastDirectConvLoadedRev = -1;
             const [snap] = await Promise.all([
@@ -2940,7 +2971,7 @@ function renderDirectPane(root, st) {
       } else if (ACTIVE_DIRECT_STATES.has(job.state)) {
         const pending = document.createElement('span');
         pending.className = 'gc-msg-pending';
-        pending.textContent = `${stMeta.label}...`;
+        pending.textContent = `${stMeta.label}\u2026`;
         aBody.appendChild(pending);
       } else if (!job.errorMessage) {
         const emptyText = document.createElement('span');
@@ -3110,7 +3141,7 @@ export function renderGroupChatPage(container, initialState = getState()) {
                   class="field-input gc-search-input"
                   id="gcGroupSearch"
                   autocomplete="off"
-                  placeholder="Search groups..."
+                  placeholder="Search groups"
                   aria-label="Search groups"
                 />
               </div>
@@ -3165,7 +3196,7 @@ export function renderGroupChatPage(container, initialState = getState()) {
                   class="field-textarea gc-composer-input"
                   id="gcComposerInput"
                   rows="3"
-                  placeholder="Ask the group..."
+                  placeholder="Ask the group"
                   aria-label="Group message"
                 ></textarea>
                 <div class="gc-composer-footer">
@@ -3174,7 +3205,7 @@ export function renderGroupChatPage(container, initialState = getState()) {
                     <span class="gc-composer-reason" id="gcComposerReason" role="status" hidden></span>
                   </div>
                   <div class="gc-composer-actions">
-                    <button type="button" class="btn btn--danger btn--sm" id="gcCancelBtn" hidden>${ICONS.stop} Cancel</button>
+                    <button type="button" class="btn btn--danger-quiet btn--sm" id="gcCancelBtn" hidden>${ICONS.stop} Cancel</button>
                     <button type="button" class="btn btn--primary btn--sm" id="gcSendBtn" disabled>${ICONS.send} Send</button>
                   </div>
                 </div>
@@ -3221,7 +3252,7 @@ export function renderGroupChatPage(container, initialState = getState()) {
                 class="field-textarea gc-composer-input"
                 id="dcComposerInput"
                 rows="3"
-                placeholder="Send a direct message to Muse..."
+                placeholder="Send a direct message to Muse"
                 aria-label="Direct chat message"
               ></textarea>
               <div class="gc-composer-footer">

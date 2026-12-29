@@ -1523,7 +1523,8 @@ test('Connect Mobile Relay tab renders off-by-default controls, CustomSelect, Pa
     const enableChk = doc.getElementById('mobileRelayEnabled');
     assert.equal(enableChk.checked, false);
     assert.equal(doc.getElementById('mobileRelayPairBtn').disabled, true);
-    assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Off');
+    assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Stopped');
+    assert.equal(doc.getElementById('mobileRelayEnableText').textContent, 'Off');
     assert.equal(doc.getElementById('mobileRelayPortInput').value, '18422');
     assert.equal(doc.getElementById('mobileRelayWorkerPanel').hidden, true);
     assert.equal(doc.getElementById('mobileRelayWorkerUrlInput').value, '');
@@ -1538,6 +1539,7 @@ test('Connect Mobile Relay tab renders off-by-default controls, CustomSelect, Pa
     assert.equal(calls.start, 1);
     assert.equal(calls.configure[0].bindHost, '192.168.1.50');
     assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'LAN Listening');
+    assert.equal(doc.getElementById('mobileRelayEnableText').textContent, 'Active');
     assert.equal(doc.getElementById('mobileRelayPairBtn').disabled, false);
 
     // Change interface via CustomSelect -> configure({ bindHost })
@@ -1602,7 +1604,8 @@ test('Connect Mobile Relay tab renders off-by-default controls, CustomSelect, Pa
     enableChk.click();
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(calls.stop, 1);
-    assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Off');
+    assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Stopped');
+    assert.equal(doc.getElementById('mobileRelayEnableText').textContent, 'Off');
 
     cleanup();
   } finally {

@@ -755,7 +755,11 @@ test('Workforce page renders employees, guards dirty markdown on push, edits ski
   doc.getElementById('wfSwapBtn').dispatchEvent({ type: 'click' });
   doc.getElementById('wfPreviewSwapBtn').dispatchEvent({ type: 'click' });
   await flush();
-  assert.ok(doc.getElementById('wfSwapPreviewResult').textContent.includes('Write: 2'));
+  const swapSummary = doc.getElementById('wfSwapPreviewResult').querySelector('.wf-preview-metrics');
+  assert.ok(swapSummary, 'Expected metric chips in Swap Account preview');
+  assert.ok(swapSummary.textContent.includes('Write'));
+  assert.ok(swapSummary.textContent.includes('2'));
+  assert.equal(swapSummary.textContent.includes('|'), false);
   doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
   await flush();
   assert.equal(calls.swapAccount.length, 1);
@@ -856,7 +860,11 @@ test('Studio page handles 4 tabs, composer + merged queue actions, batches, chai
   doc.getElementById('studioBatchText').value = 'Prompt A\nPrompt B';
   doc.getElementById('studioParseBatchBtn').dispatchEvent({ type: 'click' });
   await flush();
-  assert.ok(doc.getElementById('studioBatchPreview').textContent.includes('Valid: 2'));
+  const batchSummary = doc.getElementById('studioBatchPreview').querySelector('.wf-preview-metrics');
+  assert.ok(batchSummary, 'Expected metric chips in New Batch preview');
+  assert.ok(batchSummary.textContent.includes('Valid'));
+  assert.ok(batchSummary.textContent.includes('2'));
+  assert.equal(batchSummary.textContent.includes('|'), false);
   doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
   await flush();
   assert.equal(calls.saveBatchDraft.length, 1);
@@ -1213,7 +1221,7 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     adoptSubmit.dispatchEvent({ type: 'click' });
     assert.ok(adoptSubmit.classList.contains('is-submitting'));
     assert.ok(adoptSubmit.querySelector('.rc-btn-spinner svg'));
-    assert.equal(adoptSubmit.querySelector('.rc-btn-label').textContent, 'Adopting...');
+    assert.equal(adoptSubmit.querySelector('.rc-btn-label').textContent, 'Adopting\u2026');
     releaseAdopt();
     await flush();
     closeAllModals({ immediate: true });
@@ -2702,4 +2710,116 @@ test('Sub-Phase 5.3 A2/B2/B3/B4: Studio overlay select, framed Library video act
   assert.ok(pagesCss.includes('@media (max-width: 1040px)'));
   assert.ok(pagesCss.includes('.studio-topbar-review-badge'));
   assert.ok(pagesCss.includes('.studio-topbar-warnings.has-only-review'));
+});
+
+test('Sub-Phase 5.4 A7/A11/B8/B10/C6/C7: Studio metric chips, non-code Prompts textarea, 32px modal footer left buttons, framed Clear Finished/Details, pluralization, Workforce status priority & empty search disable', async () => {
+  const { doc } = setupDom();
+  const { setState, getState } = await import('../../frontend/state.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { renderWorkforcePage, patchWorkforceLive } = await import('../../frontend/pages/workforce.js');
+  const { renderStudioPage } = await import('../../frontend/pages/studio.js');
+  const stage = doc.getElementById('pageStage');
+
+  // C6: Workforce empty state disables search and labels Import button clearly
+  setState({ workforceEmployees: [], workforceSelectedEmployeeId: null });
+  const cleanupWfEmpty = renderWorkforcePage(stage, getState());
+  await flush();
+  assert.equal(doc.getElementById('wfSearchInput').disabled, true);
+  assert.ok(doc.getElementById('wfImportZipBtn').textContent.includes('Import'));
+  assert.equal(doc.getElementById('wfImportZipBtn').classList.contains('btn--icon'), false);
+
+  // B10: Sync Error and Waiting badges override Idle; A11: Employee Options footer left buttons drop btn--sm
+  setState({
+    workforceEmployees: [
+      { id: 'e-err', name: 'ErrBot', status: 'idle', syncError: 'Disk full', accountId: 'a1', accountAlias: '@a1' },
+      { id: 'e-wait', name: 'WaitBot', status: 'idle', syncError: null, currentTask: { code: 'V-1', state: 'waiting_account' }, accountId: 'a1', accountAlias: '@a1' }
+    ],
+    workforceSelectedEmployeeId: 'e-err'
+  });
+  patchWorkforceLive(getState());
+  await flush();
+  assert.equal(doc.getElementById('wfSearchInput').disabled, false);
+  assert.equal(doc.querySelector('[data-wf-emp-id="e-err"] .badge').textContent, 'Sync Error');
+  assert.equal(doc.querySelector('[data-wf-emp-id="e-wait"] .badge').textContent, 'Waiting');
+  const optBtn = doc.getElementById('wfOptionsBtn');
+  if (optBtn) {
+    optBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const detachBtn = doc.getElementById('wfDetachBtn');
+    const delBtn = doc.getElementById('wfDeleteEmployeeBtn');
+    if (detachBtn) assert.equal(detachBtn.classList.contains('btn--sm'), false);
+    if (delBtn) assert.equal(delBtn.classList.contains('btn--sm'), false);
+    closeAllModals({ immediate: true });
+  }
+  cleanupWfEmpty?.();
+
+  // Studio: A7 non-code Prompts textarea, A11 32px Save Draft button, B8 framed Clear Finished & Details + step pluralization, C7 job pluralization
+  const origCreateJobs = globalThis.rjMusmul.studio.createJobs;
+  const origGetSnapshot = globalThis.rjMusmul.studio.getSnapshot;
+  const mockSnap = {
+    jobs: [
+      { id: 'jb-done', kind: 'image', mode: 'text', prompt: 'Done', state: 'completed', createdAt: Date.now() }
+    ],
+    batches: [],
+    chains: [
+      { id: 'ch-p1', status: 'running', mode: 'auto', stepsDone: 1, maxSteps: 1, plan: { type: 'steps', value: 1 }, lastDurationMs: 1000 },
+      { id: 'ch-p4', status: 'running', mode: 'auto', stepsDone: 2, maxSteps: 4, plan: { type: 'steps', value: 4 }, lastDurationMs: 2000 }
+    ],
+    assets: [],
+    counts: { queued: 0, running: 0, waiting: 0, review: 0, failedUnseen: 0 }
+  };
+  globalThis.rjMusmul.studio.createJobs = async () => ['jb-new-1'];
+  globalThis.rjMusmul.studio.getSnapshot = async () => mockSnap;
+  setState({
+    studioTab: 'composer',
+    studioComposerKind: 'image',
+    deckSnapshot: {
+      ...(getState().deckSnapshot || {}),
+      accounts: [{ id: 'a1', name: '@ready', routeOpen: true, sleeping: false }]
+    },
+    studioSnapshot: mockSnap
+  });
+  const cleanupSt = renderStudioPage(stage, getState());
+  await flush();
+
+  // B8: Clear Finished is bordered .btn.btn--sm (not .btn--ghost)
+  assert.equal(doc.getElementById('studioClearFinishedBtn').classList.contains('btn--ghost'), false);
+  assert.equal(doc.getElementById('studioClearFinishedBtn').classList.contains('btn--sm'), true);
+
+  // C7: Queued 1 image job (no "(s)")
+  const promptEl = doc.getElementById('studioPromptInput');
+  promptEl.value = 'obsidian cube';
+  promptEl.dispatchEvent({ type: 'input' });
+  const genBtn = doc.getElementById('studioGenerateBtn');
+  assert.equal(genBtn.disabled, false);
+  genBtn.dispatchEvent({ type: 'click' });
+  await flush();
+  const toastText = doc.getElementById('toastRegion')?.textContent || '';
+  assert.ok(toastText.includes('Queued 1 image job'), `Expected toast with singular job, got: ${toastText}`);
+  assert.equal(toastText.includes('job(s)'), false);
+  globalThis.rjMusmul.studio.createJobs = origCreateJobs;
+
+  // B8: Chains Details button bordered + proper singular/plural steps
+  doc.querySelector('[data-studio-tab="chains"]').dispatchEvent({ type: 'click' });
+  await flush();
+  const chain1 = doc.querySelector('[data-studio-chain-id="ch-p1"]');
+  const chain4 = doc.querySelector('[data-studio-chain-id="ch-p4"]');
+  assert.ok(chain1.textContent.includes('1/1 step'));
+  assert.equal(chain1.textContent.includes('step(s)'), false);
+  assert.ok(chain4.textContent.includes('2/4 steps'));
+  const detBtn = chain1.querySelector('button');
+  assert.equal(detBtn.classList.contains('btn--ghost'), false);
+  assert.equal(detBtn.classList.contains('btn--sm'), true);
+
+  // A7 & A11: New Batch modal Prompts textarea has no field-textarea--code & Save Draft drops btn--sm
+  doc.querySelector('[data-studio-tab="batches"]').dispatchEvent({ type: 'click' });
+  await flush();
+  doc.getElementById('studioNewBatchBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(doc.getElementById('studioBatchText').classList.contains('field-textarea--code'), false);
+  assert.equal(doc.getElementById('studioSaveBatchDraftBtn').classList.contains('btn--sm'), false);
+  closeAllModals({ immediate: true });
+
+  globalThis.rjMusmul.studio.getSnapshot = origGetSnapshot;
+  cleanupSt?.();
 });

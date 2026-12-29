@@ -392,18 +392,23 @@ function formatDiskBadge(diskState) {
   return { cls: 'badge--ok', text: 'Disk: OK' };
 }
 
-function formatPresetSubtitle(preset) {
+function parsePresetSubtitle(preset) {
   const authLabel = preset?.authMode === 'none' ? 'No Auth' : 'Bearer';
   const rawUrl = String(preset?.baseUrl || '').trim();
   if (!rawUrl) {
-    return `Custom URL | ${authLabel}`;
+    return { host: 'Custom URL', authLabel };
   }
   try {
     const parsed = new URL(rawUrl);
-    return `${parsed.host} | ${authLabel}`;
+    return { host: parsed.host, authLabel };
   } catch {
-    return `${rawUrl} | ${authLabel}`;
+    return { host: rawUrl, authLabel };
   }
+}
+
+function formatPresetSubtitle(preset) {
+  const { host, authLabel } = parsePresetSubtitle(preset);
+  return `${host} \u00b7 ${authLabel}`;
 }
 
 function normalizeModelMetaMap(rawMeta) {
@@ -2161,7 +2166,7 @@ function renderApiPane(paneEl, st) {
     hostSaveBtn.id = 'connectTunnelHostSaveBtn';
     hostSaveBtn.className = 'btn btn--sm';
     hostSaveBtn.disabled = busyAction === 'tunnelHost';
-    hostSaveBtn.textContent = 'Save';
+    hostSaveBtn.textContent = 'Apply';
     const submitTunnelHost = async ({ fromEnter = false } = {}) => {
       if (busyAction === 'tunnelHost') return;
       busyAction = 'tunnelHost';
@@ -2233,7 +2238,7 @@ function renderApiPane(paneEl, st) {
           title: 'Clear Tunnel Token?',
           body: 'This removes the saved named-tunnel token from OS Vault. The named tunnel will stop and remain unavailable until a new token is set.',
           confirmLabel: 'Clear Token',
-          submittingLabel: 'Clearing...',
+          submittingLabel: 'Clearing\u2026',
           danger: true,
           onOpenChange: overlayHook,
           onConfirm: async () => {
@@ -2950,7 +2955,7 @@ function renderProxyPane(paneEl, st) {
       }
     });
   });
-  appendAll(authControls, authSwitchLabel, rotateBtn);
+  appendAll(authControls, rotateBtn, authSwitchLabel);
   appendAll(authRow, authCopy, authControls);
 
   // Row 3: Force active provider model (M36-01)
@@ -3036,9 +3041,23 @@ function renderProxyPane(paneEl, st) {
     const lbl = document.createElement('span');
     lbl.className = 'connect-preset-label';
     lbl.textContent = preset.label;
+    if (preset?.baseUrl) {
+      btn.title = `${preset.label} (${preset.baseUrl})`;
+    }
+    const subParts = parsePresetSubtitle(preset);
     const hint = document.createElement('span');
-    hint.className = 'connect-preset-hint mono';
-    hint.textContent = formatPresetSubtitle(preset);
+    hint.className = 'connect-preset-hint';
+    const hostSpan = document.createElement('span');
+    hostSpan.className = 'connect-preset-host mono';
+    hostSpan.textContent = subParts.host;
+    const sepSpan = document.createElement('span');
+    sepSpan.className = 'connect-preset-sep';
+    sepSpan.setAttribute('aria-hidden', 'true');
+    sepSpan.textContent = '\u00b7';
+    const authSpan = document.createElement('span');
+    authSpan.className = 'connect-preset-auth';
+    authSpan.textContent = subParts.authLabel;
+    appendAll(hint, hostSpan, sepSpan, authSpan);
     appendAll(btn, lbl, hint);
     btn.addEventListener('click', () => openProviderModal({ preset, presets }));
     presetGrid.appendChild(btn);
@@ -3581,9 +3600,9 @@ function renderAnalyticsPane(paneEl, st) {
           : '';
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td class="connect-cell-truncate"${cellTitle}>
-          <span>${escapeHtml(row.providerName)}</span>
-          <span class="connect-list-meta mono"> ${escapeHtml(row.model)}</span>
+        <td class="connect-cell-stacked"${cellTitle}>
+          <span class="connect-cell-primary">${escapeHtml(row.providerName)}</span>
+          <span class="connect-cell-sub mono">${escapeHtml(row.model)}</span>
         </td>
         <td class="mono tabular-nums">${formatNumber(row.requests)}</td>
         <td class="mono tabular-nums">${formatNumber(row.totalTokens)}</td>
@@ -3965,7 +3984,7 @@ function renderRelayPane(paneEl) {
   const statusDesc = document.createElement('p');
   statusDesc.className = 'field-hint';
   statusDesc.id = 'mobileRelayStatusDesc';
-  statusDesc.textContent = 'Loading Mobile Companion status...';
+  statusDesc.textContent = 'Loading Mobile Companion status\u2026';
   card.appendChild(statusDesc);
 
   const rows = document.createElement('div');
@@ -4072,21 +4091,25 @@ function renderRelayPane(paneEl) {
   workerInput.setAttribute('aria-label', 'Self-Hosted Worker URL');
   workerInput.setAttribute('aria-describedby', 'mobileRelayWorkerHint');
 
+  const workerActions = document.createElement('div');
+  workerActions.className = 'mobile-relay-worker-actions';
+
   const testBtn = document.createElement('button');
   testBtn.type = 'button';
   testBtn.className = 'btn btn--sm';
   testBtn.id = 'mobileRelayTestWorkerBtn';
   testBtn.disabled = true;
-  testBtn.innerHTML = `${ICONS.activity} Test`;
+  testBtn.textContent = 'Test';
 
   const saveWorkerBtn = document.createElement('button');
   saveWorkerBtn.type = 'button';
   saveWorkerBtn.className = 'btn btn--sm';
   saveWorkerBtn.id = 'mobileRelaySaveWorkerBtn';
   saveWorkerBtn.disabled = true;
-  saveWorkerBtn.innerHTML = `${ICONS.check} Apply`;
+  saveWorkerBtn.textContent = 'Apply';
 
-  appendAll(workerInputRow, workerInput, testBtn, saveWorkerBtn);
+  appendAll(workerActions, testBtn, saveWorkerBtn);
+  appendAll(workerInputRow, workerInput, workerActions);
 
   const WORKER_SECRET_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,256}$/;
 
@@ -4122,6 +4145,9 @@ function renderRelayPane(paneEl) {
   secretInput.setAttribute('aria-label', 'Relay Secret');
   secretInput.setAttribute('aria-describedby', 'mobileRelayWorkerSecretHint');
 
+  const secretActions = document.createElement('div');
+  secretActions.className = 'mobile-relay-worker-actions';
+
   const applySecretBtn = document.createElement('button');
   applySecretBtn.type = 'button';
   applySecretBtn.className = 'btn btn--sm';
@@ -4136,7 +4162,8 @@ function renderRelayPane(paneEl) {
   clearSecretBtn.disabled = true;
   clearSecretBtn.textContent = 'Clear';
 
-  appendAll(secretRow, secretInput, applySecretBtn, clearSecretBtn);
+  appendAll(secretActions, applySecretBtn, clearSecretBtn);
+  appendAll(secretRow, secretInput, secretActions);
 
   const secretHint = document.createElement('div');
   secretHint.className = 'field-hint';
@@ -4169,7 +4196,7 @@ function renderRelayPane(paneEl) {
   pairingsList.id = 'mobileRelayPairingsList';
   const loadingMsg = document.createElement('div');
   loadingMsg.className = 'field-hint';
-  loadingMsg.textContent = 'Loading paired devices...';
+  loadingMsg.textContent = 'Loading paired devices\u2026';
   pairingsList.appendChild(loadingMsg);
 
   appendAll(pairCard, pairHead, pairingsList);
@@ -4304,7 +4331,7 @@ function renderRelayPane(paneEl) {
       );
     pairBtn.disabled = !canPair;
     if (locked) {
-      pairBtn.setAttribute('title', 'Loading Mobile Relay status...');
+      pairBtn.setAttribute('title', 'Loading Mobile Relay status\u2026');
     } else if (!canPair) {
       pairBtn.setAttribute('title', 'Enable Mobile Companion Relay to pair a device.');
     } else {
@@ -4428,7 +4455,7 @@ function renderRelayPane(paneEl) {
     if (!enableChk._saving) {
       enableChk.checked = Boolean(mobileRelayState.enabled);
     }
-    enableText.textContent = mobileRelayState.enabled ? 'Enabled' : 'Disabled';
+    enableText.textContent = mobileRelayState.enabled ? 'Active' : 'Off';
 
     if (mobileRelayState.lanError || mobileRelayState.workerError) {
       statusBadge.className = 'badge badge--err';
@@ -4447,7 +4474,7 @@ function renderRelayPane(paneEl) {
       statusBadge.textContent = 'Starting…';
     } else {
       statusBadge.className = 'badge';
-      statusBadge.textContent = 'Off';
+      statusBadge.textContent = 'Stopped';
     }
 
     if (mobileRelayState.lanError) {
@@ -4462,7 +4489,7 @@ function renderRelayPane(paneEl) {
         : '';
       statusDesc.textContent = `Listening on ${mobileRelayState.lanUrl || `${mobileRelayState.bindHost}:${mobileRelayState.port}`}${extra}`;
     } else if (mobileRelayState.enabled) {
-      statusDesc.textContent = 'Starting relay...';
+      statusDesc.textContent = 'Starting relay\u2026';
     } else {
       statusDesc.textContent = 'Relay stopped. Enable to accept paired devices.';
     }
@@ -4767,7 +4794,7 @@ function renderRelayPane(paneEl) {
     }
     testBtn._busy = true;
     syncControlDisabledState();
-    setWorkerHint('', 'Testing worker /health endpoint...');
+    setWorkerHint('', 'Testing worker /health endpoint\u2026');
     try {
       const res = await mobileRelayApi.testWorker({ url });
       if (isDisposed) return;

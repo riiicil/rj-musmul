@@ -452,14 +452,18 @@ test('Connect page Muse Code Proxy tab: 8 presets (4x2 with Ollama), CLI Actions
   const paneHost = doc.getElementById('connectPaneHost');
   assert.ok(paneHost);
 
-  // 8 presets (4x2) including Ollama (Local) with uniform 'domain | auth' subtitles
+  // 8 presets (4x2 with Ollama) using dot/badge separation instead of raw '|'
   const presetBtns = doc.querySelectorAll('#connectMcPresetGrid .connect-preset-btn');
   assert.equal(presetBtns.length, 8, 'Must render all 8 Muse Code presets including Ollama');
   const ollamaBtn = doc.querySelector('[data-preset-kind="ollama"]');
   assert.ok(ollamaBtn, 'Expected Ollama (Local) preset');
-  assert.ok(ollamaBtn.textContent.includes('127.0.0.1:11434 | No Auth'));
+  assert.equal(ollamaBtn.textContent.includes('|'), false, 'Preset card must not use raw | separator');
+  assert.ok(ollamaBtn.textContent.includes('127.0.0.1:11434'));
+  assert.equal(ollamaBtn.querySelector('.connect-preset-auth')?.textContent, 'No Auth');
   const orBtn = doc.querySelector('[data-preset-kind="openrouter"]');
-  assert.ok(orBtn.textContent.includes('openrouter.ai | Bearer'));
+  assert.equal(orBtn.textContent.includes('|'), false, 'Preset card must not use raw | separator');
+  assert.ok(orBtn.textContent.includes('openrouter.ai'));
+  assert.equal(orBtn.querySelector('.connect-preset-auth')?.textContent, 'Bearer');
 
   // Leaked internal ID '(R-04)' must not appear anywhere in the pane
   assert.equal(paneHost.textContent.includes('(R-04)'), false, 'Must not leak (R-04) in UI');
@@ -1214,8 +1218,10 @@ test('3.5 P3U-06, P3U-07, P3U-08: SVG chart math/30d ticks/B suffix/no-<title>, 
   const prevX = Number(xLabels[xLabels.length - 2].getAttribute('x'));
   assert.ok(lastX - prevX >= 40, `Expected >=40px gap between last two 30d X labels, got ${lastX - prevX}`);
 
-  const byokCells = doc.querySelectorAll('.connect-table td.connect-cell-truncate');
+  const byokCells = doc.querySelectorAll('.connect-table td.connect-cell-stacked');
   assert.equal(byokCells.length, 2);
+  assert.ok(byokCells[0].querySelector('.connect-cell-primary'));
+  assert.ok(byokCells[0].querySelector('.connect-cell-sub.mono'));
   assert.equal(byokCells[0].getAttribute('title'), null);
   assert.ok(byokCells[1].getAttribute('title')?.includes('OpenRouter Enterprise'));
   assert.ok(doc.getElementById('connectPaneHost').textContent.includes('Exact'));
@@ -1398,7 +1404,7 @@ test('Phase 4.4 P4M-03/04/05/06: Connect Mobile Relay tab loading state, LAN Lis
   resolveInitialStatus();
   await new Promise((r) => setTimeout(r, 25));
 
-  assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Off');
+  assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Stopped');
   assert.equal(doc.getElementById('mobileRelayEnabled').disabled, false);
   // P4M-03: Pair Device button gated disabled when Relay is OFF
   assert.equal(doc.getElementById('mobileRelayPairBtn').disabled, true);
@@ -1987,8 +1993,9 @@ test('Batch 3 P2-07/P2-11/P2-12/P3-03: worker collapse persistence, stopped endp
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(doc.getElementById('mobileRelayWorkerPanel').hidden, true);
 
-    // P2-11: Mobile Relay disabled state does not repeat "Off" across all 3 controls
-    assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Off');
+    // A6: Mobile Relay stopped badge is 'Stopped' and toggle uses 'Active'/'Off'
+    assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Stopped');
+    assert.equal(doc.getElementById('mobileRelayEnableText').textContent, 'Off');
     assert.equal(doc.getElementById('mobileRelayStatusDesc').textContent.includes('Off'), false);
   } finally {
     globalThis.localStorage = prevStorage;
@@ -2044,6 +2051,69 @@ test('Phase 5.1 Tier A/B Connect: sr-only h1, dynamic Add Provider title on pres
   workerInp.dispatchEvent({ type: 'input' });
   doc.getElementById('mobileRelaySaveWorkerBtn').dispatchEvent({ type: 'click' });
   assert.ok(doc.getElementById('mobileRelayWorkerHint').textContent.includes('HTTPS'));
+
+  cleanup?.();
+});
+
+test('Sub-Phase 5.4 A6/B6/B9/B11/A13: Connect standardized labels, Rotate Token order, preset badges, worker action symmetry, and stacked BYOK cells', async () => {
+  const { doc, apiState } = setupConnectEnv();
+  apiState.tunnelMode = 'named';
+  globalThis.rjMusmul.mobileRelay = {
+    status: async () => ({
+      enabled: false,
+      bindHost: '127.0.0.1',
+      port: 18422,
+      lanRunning: false,
+      lanUrl: null,
+      lanError: null,
+      workerBaseUrl: '',
+      workerConfigured: false,
+      workerSecretConfigured: false,
+      workerConnected: false,
+      workerError: null,
+      workerPeers: 0
+    }),
+    interfaces: async () => [{ address: '127.0.0.1', name: 'Loopback', kind: 'loopback', label: '127.0.0.1' }],
+    listPairings: async () => []
+  };
+  const { setState } = await import('../../frontend/state.js');
+  const { renderConnectPage } = await import('../../frontend/pages/connect.js');
+
+  setState({ connectTab: 'api' });
+  const stage = doc.getElementById('pageStage');
+  const cleanup = renderConnectPage(stage);
+  await new Promise((r) => setTimeout(r, 25));
+
+  // A6: Tunnel Hostname commit verb unified to Apply
+  assert.equal(doc.getElementById('connectTunnelHostSaveBtn').textContent, 'Apply');
+
+  // B6: Rotate Token placed BEFORE Local Bearer Auth switch so right-edge switches align
+  doc.getElementById('connectTab_proxy').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  const rotateBtn = doc.getElementById('connectMcProxyRotateBtn');
+  const authSwitchWrap = doc.getElementById('connectMcProxyAuthSwitch').parentNode;
+  const authControls = rotateBtn.parentNode;
+  const kids = Array.from(authControls.children || authControls.childNodes);
+  assert.ok(kids.indexOf(rotateBtn) >= 0 && kids.indexOf(rotateBtn) < kids.indexOf(authSwitchWrap.parentNode));
+
+  // A6/B9: Mobile Relay plain Test/Apply buttons + matching .mobile-relay-worker-actions wrappers
+  doc.getElementById('connectTab_relay').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(doc.getElementById('mobileRelayEnableText').textContent, 'Off');
+  assert.equal(doc.getElementById('mobileRelayStatusBadge').textContent, 'Stopped');
+  const testWorkerBtn = doc.getElementById('mobileRelayTestWorkerBtn');
+  const saveWorkerBtn = doc.getElementById('mobileRelaySaveWorkerBtn');
+  assert.equal(testWorkerBtn.querySelector('svg'), null);
+  assert.equal(testWorkerBtn.textContent.trim(), 'Test');
+  assert.equal(saveWorkerBtn.querySelector('svg'), null);
+  assert.equal(saveWorkerBtn.textContent.trim(), 'Apply');
+  assert.equal(doc.querySelectorAll('.mobile-relay-worker-row .mobile-relay-worker-actions').length, 2);
+
+  // CSS invariants: B6 responsive preset grid + B9 equal trailing actions + B11 stacked table cell
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  assert.ok(pagesCss.includes('@media (max-width: 1000px)'));
+  assert.ok(/\.mobile-relay-worker-actions\s*\{[\s\S]*?min-width:\s*132px;/.test(pagesCss));
+  assert.ok(pagesCss.includes('.connect-cell-stacked'));
 
   cleanup?.();
 });

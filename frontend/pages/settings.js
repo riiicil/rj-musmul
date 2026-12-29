@@ -10,11 +10,13 @@ import { showToast } from '../components/toast.js';
 import { rerenderCurrentRoute, setModalOverlayDelta } from '../router.js';
 import {
   exportEncryptedBackup,
+  fetchAppInfo,
   fetchDeckSnapshot,
   fetchSettings,
   formatIpcError,
   importEncryptedBackup,
   networkApi,
+  openLogsDir,
   updateSettings
 } from '../services/ipc_bridge.js';
 import { createDebouncedSaver, registerSettingsFlusher } from '../services/settings_autosave.js';
@@ -30,11 +32,35 @@ const SETTINGS_TABS = Object.freeze([
   { id: 'network', label: 'Network & Routing', icon: 'shield' },
   { id: 'privacy', label: 'Privacy Isolation', icon: 'globe' },
   { id: 'workspace', label: 'Workspace & Hotkeys', icon: 'keyboard' },
-  { id: 'backup', label: 'Backup & Diagnostics', icon: 'database' }
+  { id: 'backup', label: 'Backup & Diagnostics', icon: 'database' },
+  { id: 'about', label: 'About', icon: 'info' }
 ]);
 
-const AUTOSAVE_TABS = new Set(['privacy', 'workspace']);
+const AUTOSAVE_TABS = new Set(['network', 'privacy', 'workspace']);
 const SAVED_REVERT_MS = 2500;
+
+function idleAutosaveLabel(tabId) {
+  return tabId === 'network' ? 'Toggles save immediately' : 'Auto-save on';
+}
+
+function formatSanitizedSystemInfo(info) {
+  const version = String(info?.version || '0.1.0-dev.0');
+  const platform = String(info?.platform || 'unknown');
+  const arch = String(info?.osArch || '').trim();
+  const osRelease = String(info?.osRelease || '').trim();
+  const osLine = [platform, arch].filter(Boolean).join(' ') + (osRelease ? ` (${osRelease})` : '');
+  const dbMode = String(info?.dbMode || 'offline');
+  const dbSchema = info?.dbSchemaVersion ?? 0;
+  return [
+    `Musmul v${version}`,
+    `Platform: ${osLine}`,
+    `Electron: ${String(info?.electronVersion || 'unknown')}`,
+    `Chromium: ${String(info?.chromeVersion || 'unknown')}`,
+    `Node.js: ${String(info?.nodeVersion || 'unknown')}`,
+    `SQLite: ${dbMode} / schema v${dbSchema}`,
+    'Telemetry: none (offline-first)'
+  ].join('\n');
+}
 
 let busyNetworkAction = null;
 let installingXray = false;
@@ -67,11 +93,14 @@ async function refreshSettingsAndDeck() {
 function renderSettingsSidecars(sidecarsEl, settingsData) {
   const wp = settingsData?.sidecars?.wireproxy;
   const xr = settingsData?.sidecars?.xray;
+  const cf = settingsData?.sidecars?.cloudflared || getState().connectApiStatus?.sidecars?.cloudflared || null;
   const key = JSON.stringify({
     wpAvail: Boolean(wp?.available),
     wpSource: wp?.source || 'missing',
     xrAvail: Boolean(xr?.available),
     xrSource: xr?.source || 'on-demand',
+    cfAvail: cf ? Boolean(cf.available) : null,
+    cfSource: cf ? cf.source || 'missing' : null,
     installingXray
   });
   if (sidecarsEl._lastKey === key && sidecarsEl.childNodes.length > 0) {
@@ -82,7 +111,9 @@ function renderSettingsSidecars(sidecarsEl, settingsData) {
 
   const makeSidecarChip = (name, info) => {
     const el = document.createElement('span');
-    el.className = info?.available ? 'rc-sidecar-meta' : 'badge badge--warn rc-sidecar-pill';
+    el.className = info?.available
+      ? 'badge badge--neutral rc-sidecar-meta rc-sidecar-pill settings-sidecar-pill'
+      : 'badge badge--warn rc-sidecar-pill settings-sidecar-pill';
     const dot = document.createElement('span');
     dot.className = `status-dot ${info?.available ? 'status-dot--ok' : 'status-dot--warn'}`;
     dot.setAttribute('aria-hidden', 'true');
@@ -95,6 +126,9 @@ function renderSettingsSidecars(sidecarsEl, settingsData) {
 
   sidecarsEl.appendChild(makeSidecarChip('wireproxy', wp));
   sidecarsEl.appendChild(makeSidecarChip('xray', xr));
+  if (cf) {
+    sidecarsEl.appendChild(makeSidecarChip('cloudflared', cf));
+  }
 
   if (!xr?.available) {
     const installBtn = document.createElement('button');
@@ -276,7 +310,7 @@ function renderSettingsProfiles(profList, profiles, routeGlobal) {
       connectBtn.className = 'btn btn--sm';
       connectBtn.setAttribute('data-connect', '1');
       connectBtn.disabled = busyNetworkAction !== null;
-      connectBtn.textContent = isConnectingThis ? 'Connecting...' : 'Connect Global';
+      connectBtn.textContent = isConnectingThis ? 'Connecting…' : 'Connect Global';
       connectBtn.addEventListener('click', async () => {
         if (busyNetworkAction !== null) {
           return;
@@ -387,6 +421,10 @@ export function patchSettingsLiveStatus(statusInput, deckSnapshotInput, settings
   const diagDataDir = document.getElementById('diagDataDir');
   if (diagDataDir) {
     diagDataDir.textContent = String(status.dataDir || 'unavailable');
+  }
+  const diagLogsDir = document.getElementById('diagLogsDir');
+  if (diagLogsDir) {
+    diagLogsDir.textContent = String(settingsData.logsDir || status.logsDir || 'unavailable');
   }
   const diagDb = document.getElementById('diagDb');
   if (diagDb) {
@@ -763,7 +801,7 @@ export function renderSettingsPage(container, stateInput) {
           </button>`
         ).join('')}
       </div>
-      <span class="rc-autosave-indicator" id="settingsAutosaveStatus" aria-live="polite"${AUTOSAVE_TABS.has(activeTab) ? '' : ' hidden'}>Auto-save on</span>
+      <span class="rc-autosave-indicator" id="settingsAutosaveStatus" aria-live="polite"${AUTOSAVE_TABS.has(activeTab) ? '' : ' hidden'}>${idleAutosaveLabel(activeTab)}</span>
     </div>
 
     <div class="rc-settings-scroll">
@@ -831,7 +869,7 @@ export function renderSettingsPage(container, stateInput) {
             <div class="field-group">
               <label class="rc-toggle-title" for="isoCustomTz">Custom Timezone</label>
               <select class="field-select rj-select" id="isoCustomTz" data-searchable="true"></select>
-              <span class="rc-toggle-desc">Enabled only when Timezone Mode is set to Custom</span>
+              <span class="rc-toggle-desc">Enabled only when Timezone Mode is set to Custom (IANA timezone)</span>
             </div>
 
             <div class="field-group">
@@ -979,6 +1017,7 @@ export function renderSettingsPage(container, stateInput) {
             <h2 class="rc-settings-section-title">Local Storage &amp; Vault Diagnostics</h2>
             <p class="rc-settings-section-desc">Live runtime metadata for troubleshooting and audits.</p>
           </div>
+          <button type="button" class="btn btn--sm" id="backupOpenLogsBtn">${ICONS.folderOpen} Open Logs Folder</button>
         </div>
 
         <div class="rc-settings-panel rc-settings-diag-pad">
@@ -986,8 +1025,90 @@ export function renderSettingsPage(container, stateInput) {
             <span class="kv-key">App Version</span><span class="kv-value" id="diagVersion"></span>
             <span class="kv-key">Platform</span><span class="kv-value" id="diagPlatform"></span>
             <span class="kv-key">Data Directory</span><span class="kv-value" id="diagDataDir"></span>
+            <span class="kv-key">Logs Directory</span><span class="kv-value" id="diagLogsDir"></span>
             <span class="kv-key">SQLite Mode / Schema</span><span class="kv-value" id="diagDb"></span>
             <span class="kv-key">Vault Protection</span><span class="kv-value" id="diagVault"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="rc-settings-pane ${activeTab === 'about' ? 'is-active' : ''}" id="settingsPane_about" role="tabpanel" aria-labelledby="settingsTab_about" data-settings-pane="about">
+        <div class="rc-settings-panel about-hero-card">
+          <div class="about-hero-main">
+            <img class="about-logo" src="assets/logo_rj.png" alt="RJ" width="40" height="40" />
+            <div class="about-hero-copy">
+              <div class="about-title-row">
+                <h2 class="about-wordmark">Musmul</h2>
+                <span class="badge badge--accent mono tabular-nums" id="aboutVersionBadge"></span>
+              </div>
+              <p class="about-summary">Local-first, hardened desktop workstation for isolated Meta Muse accounts, fail-closed VPN/proxy routing, and direct protocol automation.</p>
+            </div>
+          </div>
+          <button type="button" class="btn btn--sm" id="aboutCopyInfoBtn">${ICONS.copy} Copy System Info</button>
+        </div>
+
+        <div class="rc-settings-section-head mt-sm">
+          <div>
+            <h2 class="rc-settings-section-title">Zero Telemetry &amp; License</h2>
+            <p class="rc-settings-section-desc">Privacy guarantees and open-source licensing summary.</p>
+          </div>
+        </div>
+
+        <div class="rc-settings-panel">
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <span class="rc-toggle-title">Offline-First &amp; Zero Telemetry</span>
+              <span class="rc-toggle-desc">No analytics SDKs, no crash beacons, and no background phone-home calls.</span>
+            </div>
+            <span class="badge badge--ok">Verified</span>
+          </div>
+          <div class="rc-settings-row">
+            <div class="rc-toggle-copy">
+              <span class="rc-toggle-title">MIT License &amp; Third-Party Licenses</span>
+              <span class="rc-toggle-desc">Copyright (c) 2026 Riiicil. Third-party notices and sidecar licenses are bundled in THIRD_PARTY_LICENSES.md.</span>
+            </div>
+            <span class="badge badge--neutral">MIT</span>
+          </div>
+        </div>
+
+        <div class="rc-settings-section-head mt-sm">
+          <div>
+            <h2 class="rc-settings-section-title">Runtime Stack</h2>
+            <p class="rc-settings-section-desc">Live versions reported by the local desktop runtime.</p>
+          </div>
+        </div>
+
+        <div class="rc-settings-panel rc-settings-diag-pad">
+          <div class="kv-grid" id="aboutRuntimeGrid">
+            <span class="kv-key">App Version</span><span class="kv-value mono tabular-nums" id="aboutVersion"></span>
+            <span class="kv-key">Electron</span><span class="kv-value mono tabular-nums" id="aboutElectron"></span>
+            <span class="kv-key">Chromium</span><span class="kv-value mono tabular-nums" id="aboutChromium"></span>
+            <span class="kv-key">Node.js</span><span class="kv-value mono tabular-nums" id="aboutNode"></span>
+            <span class="kv-key">SQLite Schema / Mode</span><span class="kv-value mono tabular-nums" id="aboutSqlite"></span>
+            <span class="kv-key">OS Platform / Arch</span><span class="kv-value mono tabular-nums" id="aboutOs"></span>
+          </div>
+        </div>
+
+        <div class="rc-settings-section-head mt-sm">
+          <div>
+            <h2 class="rc-settings-section-title">Local Paths</h2>
+            <p class="rc-settings-section-desc">Encrypted state, SQLite storage, and daily rotating redacted logs.</p>
+          </div>
+        </div>
+
+        <div class="rc-settings-panel">
+          <div class="rc-settings-row about-path-row">
+            <div class="rc-toggle-copy">
+              <span class="rc-toggle-title">Data Directory</span>
+              <span class="rc-toggle-desc mono about-path-value" id="aboutDataDir"></span>
+            </div>
+          </div>
+          <div class="rc-settings-row about-path-row">
+            <div class="rc-toggle-copy">
+              <span class="rc-toggle-title">Logs Directory</span>
+              <span class="rc-toggle-desc mono about-path-value" id="aboutLogsDir"></span>
+            </div>
+            <button type="button" class="btn btn--sm" id="aboutOpenLogsBtn">${ICONS.folderOpen} Open Logs Folder</button>
           </div>
         </div>
       </div>
@@ -1133,7 +1254,7 @@ export function renderSettingsPage(container, stateInput) {
   for (const place of settingsData.places || []) {
     const opt = document.createElement('option');
     opt.value = place.timezone;
-    opt.textContent = `${place.timezone} (${place.language})`;
+    opt.textContent = place.timezone;
     tzSel.appendChild(opt);
   }
   tzModeSel.value = iso.timezoneMode || 'auto';
@@ -1237,8 +1358,106 @@ export function renderSettingsPage(container, stateInput) {
   shell.querySelector('#diagVersion').textContent = String(status.version || '0.1.0-dev.0');
   shell.querySelector('#diagPlatform').textContent = String(status.platform || 'unknown');
   shell.querySelector('#diagDataDir').textContent = String(status.dataDir || 'unavailable');
+  shell.querySelector('#diagLogsDir').textContent = String(settingsData.logsDir || status.logsDir || 'unavailable');
   shell.querySelector('#diagDb').textContent = `${status.dbMode || 'offline'} / v${status.dbSchemaVersion || 0}`;
   shell.querySelector('#diagVault').textContent = `${vault.level || 'plain'} (${vault.backend || 'unknown'}, entries: ${vault.entryCount || 0})`;
+
+  const bindOpenLogsButton = (btn) => {
+    if (!btn) {
+      return;
+    }
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) {
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const res = await openLogsDir();
+        if (res && res.ok === false) {
+          throw new Error(res.error || 'Failed to open logs folder.');
+        }
+      } catch (err) {
+        showToast(formatIpcError(err, 'Failed to open logs folder.'), 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  };
+  bindOpenLogsButton(shell.querySelector('#backupOpenLogsBtn'));
+  bindOpenLogsButton(shell.querySelector('#aboutOpenLogsBtn'));
+
+  // Hydrate About tab with immediate status fallback and live fetchAppInfo()
+  let latestAppInfo = {
+    version: status.version || '0.1.0-dev.0',
+    platform: status.platform || 'unknown',
+    dataDir: status.dataDir || 'unavailable',
+    logsDir: settingsData.logsDir || status.logsDir || 'unavailable',
+    electronVersion: '',
+    chromeVersion: '',
+    nodeVersion: '',
+    osArch: '',
+    osRelease: '',
+    dbSchemaVersion: status.dbSchemaVersion || 0,
+    dbMode: status.dbMode || 'offline'
+  };
+  let aboutInfoRequested = false;
+
+  const applyAboutInfo = (info) => {
+    if (!info) {
+      return;
+    }
+    latestAppInfo = { ...latestAppInfo, ...info };
+    const version = String(latestAppInfo.version || '0.1.0-dev.0');
+    const osText = [latestAppInfo.platform || 'unknown', latestAppInfo.osArch || '']
+      .filter(Boolean)
+      .join(' ') + (latestAppInfo.osRelease ? ` (${latestAppInfo.osRelease})` : '');
+
+    shell.querySelector('#aboutVersionBadge').textContent = `v${version}`;
+    shell.querySelector('#aboutVersion').textContent = version;
+    shell.querySelector('#aboutElectron').textContent = latestAppInfo.electronVersion || 'unavailable';
+    shell.querySelector('#aboutChromium').textContent = latestAppInfo.chromeVersion || 'unavailable';
+    shell.querySelector('#aboutNode').textContent = latestAppInfo.nodeVersion || 'unavailable';
+    shell.querySelector('#aboutSqlite').textContent = `${latestAppInfo.dbMode || 'offline'} / v${latestAppInfo.dbSchemaVersion ?? 0}`;
+    shell.querySelector('#aboutOs').textContent = osText;
+    shell.querySelector('#aboutDataDir').textContent = String(latestAppInfo.dataDir || 'unavailable');
+    shell.querySelector('#aboutLogsDir').textContent = String(latestAppInfo.logsDir || 'unavailable');
+  };
+  applyAboutInfo(latestAppInfo);
+
+  const loadAboutInfo = () => {
+    if (aboutInfoRequested) {
+      return;
+    }
+    aboutInfoRequested = true;
+    void fetchAppInfo()
+      .then((info) => {
+        if (!isDisposed && info) {
+          applyAboutInfo(info);
+        }
+      })
+      .catch(() => {
+        aboutInfoRequested = false;
+      });
+  };
+  if (activeTab === 'about') {
+    loadAboutInfo();
+  }
+
+  const copyInfoBtn = shell.querySelector('#aboutCopyInfoBtn');
+  if (copyInfoBtn) {
+    copyInfoBtn.addEventListener('click', async () => {
+      const text = formatSanitizedSystemInfo(latestAppInfo);
+      try {
+        if (!globalThis.navigator?.clipboard?.writeText) {
+          throw new Error('Clipboard API is unavailable.');
+        }
+        await globalThis.navigator.clipboard.writeText(text);
+        showToast('System info copied to clipboard.', 'ok');
+      } catch (err) {
+        showToast(formatIpcError(err, 'Failed to copy system info.'), 'err');
+      }
+    });
+  }
 
   // Progressive enhancement for CustomSelect and NumberStepper
   CustomSelect.initAll(shell, { overlay: true, onOpenChange: overlayHook });
@@ -1270,7 +1489,16 @@ export function renderSettingsPage(container, stateInput) {
 
   const syncAutosaveVisibility = (tabId) => {
     if (statusEl) {
-      statusEl.hidden = !AUTOSAVE_TABS.has(tabId);
+      const show = AUTOSAVE_TABS.has(tabId);
+      statusEl.hidden = !show;
+      if (
+        show &&
+        !statusEl.classList.contains('is-saving') &&
+        !statusEl.classList.contains('is-saved') &&
+        !statusEl.classList.contains('is-error')
+      ) {
+        statusEl.textContent = idleAutosaveLabel(tabId);
+      }
     }
   };
 
@@ -1322,6 +1550,9 @@ export function renderSettingsPage(container, stateInput) {
       CustomSelect.closeAll();
       setState({ settingsTab: targetTab });
       syncAutosaveVisibility(targetTab);
+      if (targetTab === 'about') {
+        loadAboutInfo();
+      }
       for (const peer of tabBtns) {
         const active = peer.getAttribute('data-settings-tab') === targetTab;
         peer.classList.toggle('active', active);
@@ -1349,7 +1580,7 @@ export function renderSettingsPage(container, stateInput) {
     clearSavedRevertTimer();
     statusEl.classList.remove('is-saving', 'is-saved', 'is-error');
     if (stateName === 'pending') {
-      statusEl.textContent = 'Unsaved changes...';
+      statusEl.textContent = 'Unsaved changes…';
     } else if (stateName === 'saving') {
       statusEl.classList.add('is-saving');
       statusEl.textContent = 'Saving…';
@@ -1360,7 +1591,7 @@ export function renderSettingsPage(container, stateInput) {
         savedRevertTimer = null;
         if (!isDisposed && statusEl && statusEl.classList.contains('is-saved')) {
           statusEl.classList.remove('is-saved');
-          statusEl.textContent = 'Auto-save on';
+          statusEl.textContent = idleAutosaveLabel(currentTab);
         }
       }, SAVED_REVERT_MS);
     } else if (stateName === 'error') {
@@ -1368,7 +1599,7 @@ export function renderSettingsPage(container, stateInput) {
       statusEl.textContent = 'Save failed';
       showToast(formatIpcError(err, 'Failed to save settings.'), 'err');
     } else {
-      statusEl.textContent = 'Auto-save on';
+      statusEl.textContent = idleAutosaveLabel(currentTab);
     }
   };
 
