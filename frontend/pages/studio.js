@@ -171,7 +171,7 @@ const RUNNING_JOB_STATES = new Set([
 ]);
 
 const ROW_BORDER_GLOW_HTML =
-  '<svg class="border-glow-svg" viewBox="0 0 100 100" preserveAspectRatio="none">' +
+  '<svg class="border-glow-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">' +
   '<rect class="glow-outline glow-blur" x="0.5" y="0.5" width="99" height="99" rx="4" ry="4" pathLength="100"></rect>' +
   '<rect class="glow-outline glow-sharp" x="0.5" y="0.5" width="99" height="99" rx="4" ry="4" pathLength="100"></rect>' +
   '</svg>';
@@ -1091,6 +1091,10 @@ function openMediaPreviewModal(asset) {
       });
       const stage = document.createElement('div');
       stage.className = 'studio-lightbox-stage';
+      const hasDims = Number(asset.width) > 0 && Number(asset.height) > 0;
+      if (hasDims && stage.style) {
+        stage.style.aspectRatio = `${Number(asset.width)} / ${Number(asset.height)}`;
+      }
 
       if (asset.kind === 'video') {
         const video = document.createElement('video');
@@ -1098,6 +1102,10 @@ function openMediaPreviewModal(asset) {
         video.controls = true;
         video.src = mediaUrl;
         video.setAttribute('controls', '');
+        if (hasDims) {
+          video.setAttribute('width', String(Number(asset.width)));
+          video.setAttribute('height', String(Number(asset.height)));
+        }
 
         let fallbackShown = false;
         const cleanupVideo = () => {
@@ -1183,6 +1191,10 @@ function openMediaPreviewModal(asset) {
         img.className = 'studio-lightbox-img';
         img.src = mediaUrl;
         img.alt = asset.filename || asset.prompt || 'Studio preview';
+        if (hasDims) {
+          img.setAttribute('width', String(Number(asset.width)));
+          img.setAttribute('height', String(Number(asset.height)));
+        }
         stage.appendChild(img);
       }
       body.appendChild(stage);
@@ -1272,19 +1284,36 @@ function openJobDetailModal(jobId) {
             body.appendChild(replyBody);
           }
 
+          const attempts = Array.isArray(detail.attempts) ? detail.attempts : [];
+          const ATTEMPT_PREVIEW_CAP = 20;
           const attTitle = document.createElement('div');
           attTitle.className = 'wf-section-label';
-          attTitle.textContent = `Attempts (${(detail.attempts || []).length})`;
+          attTitle.textContent = `Attempts (${attempts.length})`;
           body.appendChild(attTitle);
           const attList = document.createElement('div');
           attList.className = 'wf-card-list wf-mb-10';
-          for (const a of detail.attempts || []) {
-            const row = document.createElement('div');
-            row.className = 'wf-item-card wf-item-card--compact';
-            row.textContent = `${a.phase} · ${a.outcome || 'open'} · ${accountAliasOf(a.accountId)}${a.note ? ` · ${a.note}` : ''}`;
-            attList.appendChild(row);
-          }
+          const renderAttemptRows = (slice) => {
+            attList.innerHTML = '';
+            for (const a of slice) {
+              const row = document.createElement('div');
+              row.className = 'wf-item-card wf-item-card--compact';
+              row.textContent = `${a.phase} · ${a.outcome || 'open'} · ${accountAliasOf(a.accountId)}${a.note ? ` · ${a.note}` : ''}`;
+              attList.appendChild(row);
+            }
+          };
+          renderAttemptRows(attempts.slice(0, ATTEMPT_PREVIEW_CAP));
           body.appendChild(attList);
+          if (attempts.length > ATTEMPT_PREVIEW_CAP) {
+            const moreBtn = document.createElement('button');
+            moreBtn.type = 'button';
+            moreBtn.className = 'btn btn--sm wf-mb-10';
+            moreBtn.textContent = `Show all ${attempts.length} attempts`;
+            moreBtn.addEventListener('click', () => {
+              renderAttemptRows(attempts);
+              moreBtn.remove();
+            });
+            body.appendChild(moreBtn);
+          }
 
           const outTitle = document.createElement('div');
           outTitle.className = 'wf-section-label';
@@ -1303,6 +1332,8 @@ function openJobDetailModal(jobId) {
               thumb.className = 'studio-detail-output-thumb';
               thumb.src = `app://rjmm/__media/thumb/${encodeURIComponent(asset.id)}`;
               thumb.alt = asset.filename || 'Output preview';
+              thumb.setAttribute('width', String(Number(asset.width) > 0 ? Number(asset.width) : 40));
+              thumb.setAttribute('height', String(Number(asset.height) > 0 ? Number(asset.height) : 40));
               thumb.addEventListener('error', () => {
                 if (thumb.parentNode) thumb.parentNode.removeChild(thumb);
               });
@@ -1822,6 +1853,7 @@ function renderHeader(root, st) {
     const isActive = id === tab;
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    btn.setAttribute('tabindex', isActive ? '0' : '-1');
     const countSpan = btn.querySelector('[data-studio-tab-count]');
     if (countSpan) {
       if (id === 'composer') {
@@ -2374,7 +2406,9 @@ function renderComposerPane(pane, st) {
         clearQueueSearchTimer();
         setState({ studioQueueFilter: id, studioQueuePage: 1 });
         for (const p of pills.querySelectorAll('[data-studio-qfilter]')) {
-          p.classList.toggle('is-active', p.getAttribute('data-studio-qfilter') === id);
+          const active = p.getAttribute('data-studio-qfilter') === id;
+          p.classList.toggle('is-active', active);
+          p.setAttribute('aria-pressed', active ? 'true' : 'false');
         }
         const curSt = getState();
         renderQueueList(right.querySelector('#studioQueueList'), curSt);
@@ -2441,10 +2475,9 @@ function renderComposerPane(pane, st) {
 
   const snap = getSnapshot(st);
   for (const p of grid.querySelectorAll('[data-studio-qfilter]')) {
-    p.classList.toggle(
-      'is-active',
-      p.getAttribute('data-studio-qfilter') === (st.studioQueueFilter || 'all')
-    );
+    const active = p.getAttribute('data-studio-qfilter') === (st.studioQueueFilter || 'all');
+    p.classList.toggle('is-active', active);
+    p.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
   const searchEl = grid.querySelector('#studioQueueSearch');
   if (searchEl && typeof document !== 'undefined' && document.activeElement !== searchEl) {
@@ -3040,7 +3073,7 @@ function buildBatchPrimaryAction(acts, b) {
   };
 
   if (b.state === 'draft') {
-    addBtn('Start', 'btn btn--primary btn--sm', () => studioApi.startBatch(b.id));
+    addBtn('Start', 'btn btn--accent-soft btn--sm', () => studioApi.startBatch(b.id));
   } else if (b.state === 'running') {
     addBtn('Pause', 'btn btn--sm', () => studioApi.pauseBatch(b.id));
   } else if (b.state === 'paused') {
@@ -3761,6 +3794,11 @@ function buildAssetCard(asset) {
   thumbWrap.className = 'studio-asset-thumb';
   const isPreviewable = (asset.kind === 'image' || asset.kind === 'video') && !asset.missing;
   thumbWrap.classList.toggle('is-previewable', isPreviewable);
+  if (isPreviewable) {
+    thumbWrap.setAttribute('role', 'button');
+    thumbWrap.setAttribute('tabindex', '0');
+    thumbWrap.setAttribute('aria-label', `Preview ${asset.filename || asset.prompt || asset.kind}`);
+  }
   const check = document.createElement('input');
   check.type = 'checkbox';
   check.className = 'rj-checkbox studio-asset-check';
@@ -3816,6 +3854,24 @@ function buildAssetCard(asset) {
       openMediaPreviewModal(curAsset);
     }
   });
+  thumbWrap.addEventListener('keydown', (e) => {
+    if (e?.key !== 'Enter' && e?.key !== ' ') {
+      return;
+    }
+    const target = e?.target;
+    if (
+      target === check ||
+      target?.classList?.contains('studio-asset-check') ||
+      target?.closest?.('.studio-asset-check')
+    ) {
+      return;
+    }
+    const curAsset = card._asset || asset;
+    if ((curAsset.kind === 'image' || curAsset.kind === 'video') && !curAsset.missing) {
+      e.preventDefault?.();
+      openMediaPreviewModal(curAsset);
+    }
+  });
   thumbWrap.appendChild(check);
 
   if (asset.kind !== 'file' && !asset.missing) {
@@ -3824,6 +3880,8 @@ function buildAssetCard(asset) {
     img.src = `app://rjmm/__media/thumb/${encodeURIComponent(asset.id)}`;
     img.loading = 'lazy';
     img.alt = asset.filename || asset.prompt || 'Studio asset';
+    img.setAttribute('width', String(Number(asset.width) > 0 ? Number(asset.width) : 320));
+    img.setAttribute('height', String(Number(asset.height) > 0 ? Number(asset.height) : 180));
     img.addEventListener('error', () => {
       if (img.parentNode) img.parentNode.removeChild(img);
       const ph = document.createElement('span');
@@ -4112,7 +4170,9 @@ function renderLibraryPane(pane, st) {
         lastAssetAnchorIdx = -1;
         setState({ studioLibraryFilter: id, studioLibraryPage: 1 });
         for (const p of pills.querySelectorAll('[data-studio-lfilter]')) {
-          p.classList.toggle('is-active', p.getAttribute('data-studio-lfilter') === id);
+          const active = p.getAttribute('data-studio-lfilter') === id;
+          p.classList.toggle('is-active', active);
+          p.setAttribute('aria-pressed', active ? 'true' : 'false');
         }
         void refreshStudioAssets({ page: 1 });
       });
@@ -4214,10 +4274,9 @@ function renderLibraryPane(pane, st) {
   }
 
   for (const p of wrap.querySelectorAll('[data-studio-lfilter]')) {
-    p.classList.toggle(
-      'is-active',
-      p.getAttribute('data-studio-lfilter') === (st.studioLibraryFilter || 'all')
-    );
+    const active = p.getAttribute('data-studio-lfilter') === (st.studioLibraryFilter || 'all');
+    p.classList.toggle('is-active', active);
+    p.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
   const viewMode = st.studioLibraryView === 'list' ? 'list' : 'grid';
   for (const vb of wrap.querySelectorAll('[data-studio-lview]')) {
@@ -4245,6 +4304,7 @@ export function patchStudioLive(state = getState()) {
   renderHeader(activeRoot, effectiveState);
   const body = activeRoot.querySelector('#studioBody');
   if (!body) return false;
+  body.setAttribute('aria-labelledby', `studioTab_${tab}`);
   body.classList.toggle('studio-body--composer', tab === 'composer');
   body.classList.toggle('studio-body--docked', tab === 'library');
   if (tab === 'composer') renderComposerPane(body, effectiveState);
@@ -4272,6 +4332,10 @@ export function renderStudioPage(container, state = getState()) {
 
   const shell = document.createElement('div');
   shell.className = 'studio-shell';
+  const studioHeading = document.createElement('h1');
+  studioHeading.className = 'sr-only';
+  studioHeading.textContent = 'Studio';
+  shell.appendChild(studioHeading);
 
   const topbar = document.createElement('div');
   topbar.className = 'studio-topbar';
@@ -4279,6 +4343,8 @@ export function renderStudioPage(container, state = getState()) {
   const tabBar = document.createElement('div');
   tabBar.className = 'rc-settings-tabs';
   tabBar.setAttribute('role', 'tablist');
+  tabBar.setAttribute('aria-label', 'Studio sections');
+  const studioTabBtns = [];
   for (const [id, label, hasCount] of [
     ['composer', 'Composer', true],
     ['batches', 'Batches', false],
@@ -4287,9 +4353,11 @@ export function renderStudioPage(container, state = getState()) {
   ]) {
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.id = `studioTab_${id}`;
     btn.className = 'rc-settings-tab-btn';
     btn.setAttribute('role', 'tab');
     btn.setAttribute('data-studio-tab', id);
+    btn.setAttribute('aria-controls', 'studioBody');
     const span = document.createElement('span');
     span.textContent = label;
     btn.appendChild(span);
@@ -4300,6 +4368,21 @@ export function renderStudioPage(container, state = getState()) {
       cnt.hidden = true;
       btn.appendChild(cnt);
     }
+    btn.addEventListener('keydown', (event) => {
+      const idx = studioTabBtns.indexOf(btn);
+      if (idx === -1) return;
+      let nextIdx = -1;
+      if (event.key === 'ArrowRight') nextIdx = (idx + 1) % studioTabBtns.length;
+      else if (event.key === 'ArrowLeft')
+        nextIdx = (idx - 1 + studioTabBtns.length) % studioTabBtns.length;
+      else if (event.key === 'Home') nextIdx = 0;
+      else if (event.key === 'End') nextIdx = studioTabBtns.length - 1;
+      if (nextIdx !== -1) {
+        event.preventDefault?.();
+        studioTabBtns[nextIdx]?.focus?.();
+        studioTabBtns[nextIdx]?.click?.();
+      }
+    });
     btn.addEventListener('click', () => {
       if (normalizeStudioTab(getState().studioTab) === id) return;
       closeStudioRowMenu({ restoreFocus: false });
@@ -4310,6 +4393,7 @@ export function renderStudioPage(container, state = getState()) {
         void refreshStudioAssets();
       }
     });
+    studioTabBtns.push(btn);
     tabBar.appendChild(btn);
   }
 
@@ -4324,6 +4408,8 @@ export function renderStudioPage(container, state = getState()) {
   const body = document.createElement('div');
   body.id = 'studioBody';
   body.className = 'studio-body';
+  body.setAttribute('role', 'tabpanel');
+  body.setAttribute('aria-labelledby', `studioTab_${normalizeStudioTab(initialState.studioTab)}`);
 
   shell.appendChild(topbar);
   shell.appendChild(body);

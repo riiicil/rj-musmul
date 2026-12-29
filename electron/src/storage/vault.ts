@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -18,6 +19,22 @@ export interface VaultStatus {
   backend: string;
   unreadable: number;
   entryCount: number;
+}
+
+export interface VaultHealthReport {
+  ok: boolean;
+  level: 'os' | 'plain';
+  backend: string;
+  entryCount: number;
+  encryptedCount: number;
+  plainCount: number;
+  unreadableRefs: number;
+  unknownFormatRefs: number;
+  canWrite: boolean;
+  cipherRoundTripOk: boolean;
+  upgradedCount: number;
+  error: string | null;
+  checkedAt: number;
 }
 
 export class SecretUnreadableError extends Error {
@@ -268,6 +285,129 @@ export class AsyncVault {
         this.flush();
       }
       return upgraded;
+    });
+  }
+
+  async probeHealth(opts?: { retryEncryptPlain?: boolean }): Promise<VaultHealthReport> {
+    return this.enqueue(async () => {
+      const checkedAt = Date.now();
+      let error: string | null = null;
+      try {
+        this.isAvailable = await this.cipher.available();
+      } catch (err) {
+        this.isAvailable = false;
+        error = err instanceof Error ? err.message : String(err);
+      }
+
+      let upgradedCount = 0;
+      if (opts?.retryEncryptPlain && this.isAvailable) {
+        for (const [key, entry] of Object.entries(this.data)) {
+          if (!entry.startsWith(PLAIN_PREFIX)) {
+            continue;
+          }
+          try {
+            const value = Buffer.from(entry.slice(PLAIN_PREFIX.length), 'base64').toString('utf8');
+            this.data[key] = ENCRYPTED_PREFIX + (await this.cipher.encrypt(value)).toString('base64');
+            upgradedCount += 1;
+          } catch (err) {
+            if (!error) {
+              error = err instanceof Error ? err.message : String(err);
+            }
+          }
+        }
+        if (upgradedCount > 0) {
+          this.flush();
+        }
+      }
+
+      let cipherRoundTripOk = false;
+      if (this.isAvailable) {
+        try {
+          const probe = `rjmm-vault-probe-${crypto.randomBytes(8).toString('hex')}`;
+          const encrypted = await this.cipher.encrypt(probe);
+          const decrypted = await this.cipher.decrypt(encrypted);
+          cipherRoundTripOk = decrypted.result === probe;
+          if (!cipherRoundTripOk && !error) {
+            error = 'OS keychain round-trip verification returned mismatched data.';
+          }
+        } catch (err) {
+          cipherRoundTripOk = false;
+          if (!error) {
+            error = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      let encryptedCount = 0;
+      let plainCount = 0;
+      let unreadableRefs = 0;
+      let unknownFormatRefs = 0;
+      for (const [key, entry] of Object.entries(this.data)) {
+        if (typeof entry !== 'string') {
+          unknownFormatRefs += 1;
+          this.unreadable.add(key);
+          continue;
+        }
+        if (entry.startsWith(PLAIN_PREFIX)) {
+          plainCount += 1;
+          this.unreadable.delete(key);
+          continue;
+        }
+        if (!entry.startsWith(ENCRYPTED_PREFIX)) {
+          unknownFormatRefs += 1;
+          this.unreadable.add(key);
+          continue;
+        }
+        try {
+          await this.cipher.decrypt(Buffer.from(entry.slice(ENCRYPTED_PREFIX.length), 'base64'));
+          encryptedCount += 1;
+          this.unreadable.delete(key);
+        } catch {
+          unreadableRefs += 1;
+          this.unreadable.add(key);
+        }
+      }
+
+      let canWrite = false;
+      const probeFile = `${this.file}.probe`;
+      try {
+        fs.mkdirSync(path.dirname(this.file), { recursive: true });
+        fs.writeFileSync(probeFile, '', { mode: 0o600 });
+        canWrite = true;
+      } catch (err) {
+        canWrite = false;
+        if (!error) {
+          error = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        try {
+          fs.rmSync(probeFile, { force: true });
+        } catch {
+          // Ignore cleanup errors for temp probe file.
+        }
+      }
+
+      const ok =
+        unreadableRefs === 0 &&
+        unknownFormatRefs === 0 &&
+        canWrite &&
+        (!this.isAvailable || cipherRoundTripOk);
+
+      return {
+        ok,
+        level: this.isAvailable ? 'os' : 'plain',
+        backend: this.backend,
+        entryCount: Object.keys(this.data).length,
+        encryptedCount,
+        plainCount,
+        unreadableRefs,
+        unknownFormatRefs,
+        canWrite,
+        cipherRoundTripOk,
+        upgradedCount,
+        error,
+        checkedAt
+      };
     });
   }
 

@@ -1365,6 +1365,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
         const chosen = effectivePresets.find((p) => p.preset === presetSelect.value);
         if (!chosen) return;
         if (!isEdit) {
+          ctx.setTitle?.(`Add Provider (${chosen.label})`);
           if (nameInput && !nameInput.dataset.userEdited) nameInput.value = chosen.defaultName || '';
           if (baseUrlInput) baseUrlInput.value = chosen.baseUrl || '';
           if (modelInput) modelInput.value = chosen.defaultModel || '';
@@ -2517,6 +2518,7 @@ function renderProxyPane(paneEl, st) {
   appendAll(cliMenu, officialBtn, restoreBtn);
   appendAll(cliMenuWrap, cliMenuBtn, cliMenu);
 
+  const cliMenuItems = [officialBtn, restoreBtn];
   let cliMenuOpen = false;
   const setCliMenuOpen = (nextOpen) => {
     const open = Boolean(nextOpen);
@@ -2528,9 +2530,58 @@ function renderProxyPane(paneEl, st) {
     void setModalOverlayDelta(open ? 1 : -1);
   };
 
+  const focusEnabledCliItem = (startIdx, dir = 1) => {
+    const enabled = cliMenuItems.filter((el) => el && !el.disabled);
+    if (enabled.length === 0) return;
+    if (startIdx === 'first') {
+      enabled[0].focus?.();
+      return;
+    }
+    if (startIdx === 'last') {
+      enabled[enabled.length - 1].focus?.();
+      return;
+    }
+    const cur = enabled.indexOf(document.activeElement);
+    const next = cur === -1 ? 0 : (cur + dir + enabled.length) % enabled.length;
+    enabled[next].focus?.();
+  };
+
   cliMenuBtn.addEventListener('click', (event) => {
     event?.stopPropagation?.();
     setCliMenuOpen(!cliMenuOpen);
+  });
+
+  cliMenuBtn.addEventListener('keydown', (event) => {
+    if (event?.key === 'ArrowDown') {
+      event.preventDefault?.();
+      setCliMenuOpen(true);
+      focusEnabledCliItem('first');
+    } else if (event?.key === 'ArrowUp') {
+      event.preventDefault?.();
+      setCliMenuOpen(true);
+      focusEnabledCliItem('last');
+    }
+  });
+
+  cliMenu.addEventListener('keydown', (event) => {
+    if (event?.key === 'ArrowDown') {
+      event.preventDefault?.();
+      focusEnabledCliItem(0, 1);
+    } else if (event?.key === 'ArrowUp') {
+      event.preventDefault?.();
+      focusEnabledCliItem(0, -1);
+    } else if (event?.key === 'Home') {
+      event.preventDefault?.();
+      focusEnabledCliItem('first');
+    } else if (event?.key === 'End') {
+      event.preventDefault?.();
+      focusEnabledCliItem('last');
+    } else if (event?.key === 'Escape') {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      setCliMenuOpen(false);
+      cliMenuBtn.focus?.();
+    }
   });
 
   const onDocClickCliMenu = (event) => {
@@ -2869,7 +2920,7 @@ function renderProxyPane(paneEl, st) {
       title: 'Rotate Local Proxy Token?',
       body: 'Rotating the local bearer token immediately invalidates the current token for active clients. When proxy mode is enabled, Muse Code settings.json is updated with the new token.',
       confirmLabel: 'Rotate Token',
-      submittingLabel: 'Rotating...',
+      submittingLabel: 'Rotating…',
       danger: true,
       onOpenChange: overlayHook,
       onConfirm: async () => {
@@ -3246,9 +3297,10 @@ function buildUsageTrendSvg(summary, range) {
       : '';
 
     return `
-      <g class="connect-chart-bar-group" aria-label="${escapeHtml(tip)}" title="${escapeHtml(tip)}">
-        ${byokDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${byokY.toFixed(1)}" width="${barW.toFixed(1)}" height="${byokDrawH.toFixed(1)}" rx="2" fill="#57c1ff" />` : ''}
-        ${museDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${museY.toFixed(1)}" width="${barW.toFixed(1)}" height="${museDrawH.toFixed(1)}" rx="2" fill="#14b8a6" />` : ''}
+      <g class="connect-chart-bar-group" aria-label="${escapeHtml(tip)}">
+        <title>${escapeHtml(tip)}</title>
+        ${byokDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${byokY.toFixed(1)}" width="${barW.toFixed(1)}" height="${byokDrawH.toFixed(1)}" rx="2" fill="var(--accent-blue)" />` : ''}
+        ${museDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${museY.toFixed(1)}" width="${barW.toFixed(1)}" height="${museDrawH.toFixed(1)}" rx="2" fill="var(--accent-bright)" />` : ''}
         ${labelEl}
       </g>
     `;
@@ -3723,9 +3775,16 @@ function openMobilePairModal({ relayStatus, onPaired }) {
     title: 'Pair Mobile Device',
     size: 'md',
     submitLabel: 'Generate QR',
-    submittingLabel: 'Generating...',
+    submittingLabel: 'Generating…',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
+      ctx.onClose?.(() => {
+        pairResult = null;
+        const qrImg = body.querySelector('#mobileRelayQrImg');
+        if (qrImg) {
+          qrImg.removeAttribute?.('src');
+        }
+      });
       body.innerHTML = `
         <div class="notice-banner" id="mobilePairLoopbackWarning" role="alert" hidden>
           Loopback only (this machine): 127.0.0.1 cannot be reached by phones on Wi-Fi. Pick a LAN or Tailscale interface in LAN Listener to pair from a phone.
@@ -3876,7 +3935,7 @@ function renderRelayPane(paneEl) {
   const statusBadge = document.createElement('span');
   statusBadge.className = 'badge';
   statusBadge.id = 'mobileRelayStatusBadge';
-  statusBadge.textContent = 'Loading...';
+  statusBadge.textContent = 'Loading…';
   appendAll(titleWrap, title, statusBadge);
 
   const headActions = document.createElement('div');
@@ -4102,7 +4161,7 @@ function renderRelayPane(paneEl) {
   const pairingsMeta = document.createElement('span');
   pairingsMeta.className = 'rc-toggle-desc';
   pairingsMeta.id = 'mobileRelayPairingsMeta';
-  pairingsMeta.textContent = 'Loading...';
+  pairingsMeta.textContent = 'Loading…';
   appendAll(pairHead, pairTitle, pairingsMeta);
 
   const pairingsList = document.createElement('div');
@@ -4283,7 +4342,7 @@ function renderRelayPane(paneEl) {
 
   const renderMobileRelayPairings = (pairings) => {
     if (mobileRelayLoading) {
-      pairingsMeta.textContent = 'Loading...';
+      pairingsMeta.textContent = 'Loading…';
       return;
     }
     const rowsList = Array.isArray(pairings) ? pairings : [];
@@ -4385,7 +4444,7 @@ function renderRelayPane(paneEl) {
       statusBadge.textContent = `Worker (${mobileRelayState.workerPeers || 0})`;
     } else if (mobileRelayState.enabled) {
       statusBadge.className = 'badge badge--warn';
-      statusBadge.textContent = 'Starting...';
+      statusBadge.textContent = 'Starting…';
     } else {
       statusBadge.className = 'badge';
       statusBadge.textContent = 'Off';
@@ -4399,7 +4458,7 @@ function renderRelayPane(paneEl) {
       const extra = mobileRelayState.workerConfigured
         ? mobileRelayState.workerConnected
           ? ' | Worker connected'
-          : ' | Worker connecting...'
+          : ' | Worker connecting…'
         : '';
       statusDesc.textContent = `Listening on ${mobileRelayState.lanUrl || `${mobileRelayState.bindHost}:${mobileRelayState.port}`}${extra}`;
     } else if (mobileRelayState.enabled) {
@@ -4619,6 +4678,30 @@ function renderRelayPane(paneEl) {
 
   saveWorkerBtn.addEventListener('click', () => {
     const url = String(workerInput.value || '').trim();
+    if (url) {
+      let validationError = '';
+      if (/\s/.test(url)) {
+        validationError = 'Worker URL must not contain whitespace.';
+      } else {
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol !== 'https:') {
+            validationError = 'Worker URL must use HTTPS.';
+          } else if (parsed.username || parsed.password || parsed.hash) {
+            validationError = 'Worker URL must not include credentials or fragments.';
+          }
+        } catch {
+          validationError = 'Enter a valid HTTPS Worker URL.';
+        }
+      }
+      if (validationError) {
+        workerDraftDirty = true;
+        workerTempExpanded = true;
+        setWorkerHint('error', validationError);
+        syncWorkerCollapse();
+        return;
+      }
+    }
     void saveMobileRelayConfig(
       { workerBaseUrl: url },
       url ? 'Worker URL saved.' : 'Worker URL cleared (LAN-only).',
@@ -4765,7 +4848,9 @@ export function patchConnectLive(st = getState(), { force = false, ignoreFocus =
     const isActive = btn.getAttribute('data-connect-tab') === tab;
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    btn.setAttribute('tabindex', isActive ? '0' : '-1');
   }
+  pane.setAttribute('aria-labelledby', `connectTab_${tab}`);
   if (tab === 'relay') {
     if (!force && activeRelayController && activeRelayController.host === pane) {
       return true;
@@ -4812,6 +4897,10 @@ export function renderConnectPage(container, initialState = getState()) {
 
   const shell = document.createElement('div');
   shell.className = 'connect-shell';
+  const connectHeading = document.createElement('h1');
+  connectHeading.className = 'sr-only';
+  connectHeading.textContent = 'Connect';
+  shell.appendChild(connectHeading);
 
   const topbar = document.createElement('div');
   topbar.className = 'connect-topbar';
@@ -4858,6 +4947,8 @@ export function renderConnectPage(container, initialState = getState()) {
   const pane = document.createElement('div');
   pane.id = 'connectPaneHost';
   pane.className = 'connect-pane';
+  pane.setAttribute('role', 'tabpanel');
+  pane.setAttribute('aria-labelledby', `connectTab_${activeTab}`);
   body.appendChild(pane);
 
   const connectTabButtons = [];
@@ -4868,7 +4959,9 @@ export function renderConnectPage(container, initialState = getState()) {
     btn.className = `rc-settings-tab-btn${tab.id === activeTab ? ' active' : ''}`;
     btn.setAttribute('role', 'tab');
     btn.setAttribute('data-connect-tab', tab.id);
+    btn.setAttribute('aria-controls', 'connectPaneHost');
     btn.setAttribute('aria-selected', tab.id === activeTab ? 'true' : 'false');
+    btn.setAttribute('tabindex', tab.id === activeTab ? '0' : '-1');
     btn.innerHTML = `${ICONS[tab.icon] || ''}<span>${tab.label}</span>`;
     btn.addEventListener('keydown', (event) => {
       const idx = connectTabButtons.indexOf(btn);

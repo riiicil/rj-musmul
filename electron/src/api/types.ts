@@ -14,6 +14,9 @@ export const API_BUCKETS = {
   create: { capacity: 30, perMinute: 120 },
   read: { capacity: 60, perMinute: 240 },
   upload: { capacity: 10, perMinute: 60 },
+  publicRead: { capacity: 30, perMinute: 60 },
+  oauthRegister: { capacity: 10, perMinute: 20 },
+  oauthRegisterGlobal: { capacity: 20, perMinute: 30 },
   authfail: { capacity: 10, perMinute: 20 },
   authfailGlobal: { capacity: 40, perMinute: 120 }
 } as const;
@@ -117,6 +120,13 @@ export const EXPORT_LINK_TTL_S = 600;
 
 export const API_LOG_RETENTION_DAYS = 14;
 export const API_LOG_MAX_ROWS = 20_000;
+export const API_LOG_PRUNE_INTERVAL = 250;
+
+export const API_REPLIES_TTL_MS = 24 * 3_600_000;
+export const API_REPLIES_MAX_ROWS = 5_000;
+export const API_REPLIES_PRUNE_INTERVAL = 100;
+
+export const RATE_LIMITER_MAX_BUCKETS = 10_000;
 
 export const API_HEADERS_TIMEOUT_MS = 10_000;
 export const API_REQUEST_TIMEOUT_MS = 120_000;
@@ -561,11 +571,10 @@ export interface HostPolicy {
   port: number;
   local: string[];
   public: string[];
-  domain?: string[];
   machineName?: string | null;
 }
 
-export type HostVerdict = { ok: true; via: 'local' | 'public' | 'domain' } | { ok: false };
+export type HostVerdict = { ok: true; via: 'local' | 'public' } | { ok: false };
 
 export function checkHost(hostHeader: string | undefined, policy: HostPolicy): HostVerdict {
   const h = parseHost(hostHeader);
@@ -576,18 +585,12 @@ export function checkHost(hostHeader: string | undefined, policy: HostPolicy): H
   ) {
     return { ok: true, via: 'public' };
   }
-  if (
-    policy.domain?.some((n) => n.toLowerCase() === h.name) &&
-    (h.port === null || h.port === 443)
-  ) {
-    return { ok: true, via: 'domain' };
-  }
   if (h.port !== policy.port) return { ok: false };
   if (policy.local.some((n) => n.toLowerCase() === h.name)) {
     return { ok: true, via: 'local' };
   }
   const m = policy.machineName?.toLowerCase();
-  if (m && (h.name === m || h.name.startsWith(`${m}.`))) {
+  if (m && (h.name === m || (!m.includes('.') && h.name === `${m}.local`))) {
     return { ok: true, via: 'local' };
   }
   return { ok: false };
@@ -650,12 +653,25 @@ class TokenBucket {
 export class RateLimiter<B extends string> {
   private readonly buckets = new Map<string, TokenBucket>();
 
-  constructor(private readonly specs: Record<B, BucketSpec>) {}
+  constructor(
+    private readonly specs: Record<B, BucketSpec>,
+    private readonly maxBuckets: number = RATE_LIMITER_MAX_BUCKETS
+  ) {}
+
+  get size(): number {
+    return this.buckets.size;
+  }
 
   take(keyId: string, bucket: B, now: number = Date.now()): TakeResult {
     const k = `${keyId}\u0000${bucket}`;
     let b = this.buckets.get(k);
     if (!b) {
+      if (this.buckets.size >= this.maxBuckets) {
+        this.sweep(now);
+        if (this.buckets.size >= this.maxBuckets) {
+          return { ok: false, retryAfterSec: 1, remaining: 0 };
+        }
+      }
       const spec =
         this.specs[bucket] ?? (API_BUCKETS as Record<string, BucketSpec>)[bucket];
       b = new TokenBucket(spec, now);

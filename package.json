@@ -1,6 +1,6 @@
 {
   "name": "rj-musmul",
-  "version": "0.1.0-dev.0",
+  "version": "0.1.0",
   "private": true,
   "description": "Hardened local-first Meta Muse multi-account desktop workstation.",
   "packageManager": "pnpm@11.5.2",

@@ -2103,7 +2103,9 @@ function renderActiveTabContent(root, emp, detail, st) {
     const isActive = btn.getAttribute('data-wf-tab') === tab;
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    btn.setAttribute('tabindex', isActive ? '0' : '-1');
   }
+  pane.setAttribute('aria-labelledby', `wfTab_${tab}`);
 
   if (tab === 'tasks') {
     let tasksWrap = pane.querySelector('#wfTasksPane');
@@ -2453,13 +2455,31 @@ export function patchWorkforceLive(state = getState()) {
       ['skills', 'Skills'],
       ['backups', 'Backups']
     ];
+    const wfTabBtns = [];
     for (const [id, label] of tabs) {
       const btn = document.createElement('button');
       btn.type = 'button';
+      btn.id = `wfTab_${id}`;
       btn.className = 'rc-settings-tab-btn';
       btn.setAttribute('role', 'tab');
       btn.setAttribute('data-wf-tab', id);
+      btn.setAttribute('aria-controls', 'wfTabBody');
       btn.textContent = label;
+      btn.addEventListener('keydown', (event) => {
+        const idx = wfTabBtns.indexOf(btn);
+        if (idx === -1) return;
+        let nextIdx = -1;
+        if (event.key === 'ArrowRight') nextIdx = (idx + 1) % wfTabBtns.length;
+        else if (event.key === 'ArrowLeft')
+          nextIdx = (idx - 1 + wfTabBtns.length) % wfTabBtns.length;
+        else if (event.key === 'Home') nextIdx = 0;
+        else if (event.key === 'End') nextIdx = wfTabBtns.length - 1;
+        if (nextIdx !== -1) {
+          event.preventDefault?.();
+          wfTabBtns[nextIdx]?.focus?.();
+          wfTabBtns[nextIdx]?.click?.();
+        }
+      });
       btn.addEventListener('click', () => {
         const cur = getState();
         if (cur.workforceTab === id) return;
@@ -2489,6 +2509,7 @@ export function patchWorkforceLive(state = getState()) {
         }
         doSwitch();
       });
+      wfTabBtns.push(btn);
       tabBar.appendChild(btn);
     }
     header.appendChild(tabBar);
@@ -2509,6 +2530,8 @@ export function patchWorkforceLive(state = getState()) {
     const body = document.createElement('div');
     body.id = 'wfTabBody';
     body.className = 'wf-tab-body';
+    body.setAttribute('role', 'tabpanel');
+    body.setAttribute('aria-labelledby', `wfTab_${state.workforceTab || 'tasks'}`);
     shell.appendChild(body);
     mainEl.appendChild(shell);
   }
@@ -2570,6 +2593,10 @@ export function renderWorkforcePage(container, state = getState()) {
 
   const layout = document.createElement('div');
   layout.className = 'wf-layout';
+  const wfHeading = document.createElement('h1');
+  wfHeading.className = 'sr-only';
+  wfHeading.textContent = 'Workforce';
+  layout.appendChild(wfHeading);
 
   const sidebar = document.createElement('aside');
   sidebar.className = 'wf-sidebar';
@@ -2630,6 +2657,7 @@ export function renderWorkforcePage(container, state = getState()) {
   searchBox.className = 'deck-search-wrap';
   const searchIcon = document.createElement('span');
   searchIcon.className = 'deck-search-icon';
+  searchIcon.setAttribute('aria-hidden', 'true');
   searchIcon.innerHTML = ICONS.search;
   const searchInput = document.createElement('input');
   searchInput.type = 'text';

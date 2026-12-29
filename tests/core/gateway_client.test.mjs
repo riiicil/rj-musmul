@@ -124,10 +124,15 @@ function fakeGateway(opts) {
         return dead;
       }
       if (socketHangs > 0 || socketSilent > 0) {
+        const triggerStall = () => {
+          if (opts.onQuietSocket) setImmediate(() => opts.onQuietSocket());
+        };
         const quiet = {
           binaryType: '',
           readyState: 1,
-          send: () => undefined,
+          send: () => {
+            triggerStall();
+          },
           close: () => {
             quiet.readyState = 3;
           },
@@ -138,6 +143,7 @@ function fakeGateway(opts) {
         };
         if (socketHangs > 0) {
           socketHangs--;
+          triggerStall();
         } else {
           socketSilent--;
           setTimeout(() => quiet.onopen?.(), 0);
@@ -257,6 +263,7 @@ const fastClock = (env) => {
 
 const longClock = (env, seen) => {
   let t = 0;
+  const pendingLong = [];
   env.now = () => t;
   env.setTimeout = (fn, ms) => {
     seen.push(ms);
@@ -265,12 +272,25 @@ const longClock = (env, seen) => {
       return setTimeout(fn, 0);
     }
     if (ms >= 10_000) {
-      return setTimeout(() => {
-        t += ms;
-        fn();
-      }, 40);
+      const entry = { fn, ms, cleared: false };
+      pendingLong.push(entry);
+      return entry;
     }
     return setTimeout(fn, ms);
+  };
+  env.clearTimeout = (handle) => {
+    if (handle && typeof handle === 'object' && 'cleared' in handle) {
+      handle.cleared = true;
+      return;
+    }
+    clearTimeout(handle);
+  };
+  env.__flushLong = () => {
+    const entry = pendingLong.find((e) => !e.cleared);
+    if (!entry) return;
+    entry.cleared = true;
+    t += entry.ms;
+    entry.fn();
   };
   return env;
 };
@@ -645,7 +665,18 @@ test('GatewayClient VM wake matrix covers SUSPENDED, RUNNING, UNKNOWN, DISABLED,
   {
     const calls = [];
     const seen = [];
-    const c = new GatewayClient(longClock(fakeGateway({ handler: () => undefined, vmStates: ['UNKNOWN'], socketHangs: 1, calls }), seen));
+    let env;
+    env = longClock(
+      fakeGateway({
+        handler: () => undefined,
+        vmStates: ['UNKNOWN'],
+        socketHangs: 1,
+        calls,
+        onQuietSocket: () => env.__flushLong()
+      }),
+      seen
+    );
+    const c = new GatewayClient(env);
     const r = await c.connect();
     assert.deepEqual(r, { vmState: 'UNKNOWN', woke: true, wake: { states: ['UNKNOWN'], ms: 2_000, tries: 1 } });
     assert.equal(VM_UNSURE_SOCKET_MS, 15_000);
@@ -659,7 +690,18 @@ test('GatewayClient VM wake matrix covers SUSPENDED, RUNNING, UNKNOWN, DISABLED,
   // UNKNOWN silent socket continues into wake wait and connects on 2nd socket
   {
     const calls = [];
-    const c = new GatewayClient(longClock(fakeGateway({ handler: () => undefined, vmStates: ['UNKNOWN'], socketSilent: 1, calls }), []));
+    let env;
+    env = longClock(
+      fakeGateway({
+        handler: () => undefined,
+        vmStates: ['UNKNOWN'],
+        socketSilent: 1,
+        calls,
+        onQuietSocket: () => env.__flushLong()
+      }),
+      []
+    );
+    const c = new GatewayClient(env);
     const r = await c.connect();
     assert.equal(r.vmState, 'UNKNOWN');
     assert.equal(r.woke, true);
@@ -671,7 +713,18 @@ test('GatewayClient VM wake matrix covers SUSPENDED, RUNNING, UNKNOWN, DISABLED,
   {
     const calls = [];
     const seen = [];
-    const c = new GatewayClient(longClock(fakeGateway({ handler: () => undefined, vmStates: ['RUNNING'], socketSilent: 1, calls }), seen));
+    let env;
+    env = longClock(
+      fakeGateway({
+        handler: () => undefined,
+        vmStates: ['RUNNING'],
+        socketSilent: 1,
+        calls,
+        onQuietSocket: () => env.__flushLong()
+      }),
+      seen
+    );
+    const c = new GatewayClient(env);
     await assert.rejects(
       () => c.connect(),
       (err) => err.reason === 'connect_failed' && err.detail.step === 'handshake'
@@ -1875,4 +1928,182 @@ test('4.6 M-26: concurrent NDJSON streams isolate multi-byte UTF-8 decoder state
   assert.deepEqual(recA, { stream: 'A', text: '\u4f60\u597d\u4e16\u754c' });
   assert.deepEqual(recB, { stream: 'B', text: `clef-${String.fromCodePoint(0x1d11e)}-ok` });
   c.close();
+});
+
+test('5.1 M-71: mid-download abort throws cancelled instead of fetch_failed', async () => {
+  const ac = new AbortController();
+  let fileDoneCalls = 0;
+  const ch = new ElectronHttpChannel({
+    openPage: async () => ({
+      eval: async (code) => {
+        if (code.startsWith('typeof window.__msg')) return true;
+        if (code === 'location.origin') return 'https://muse.ai';
+        if (code.includes('__msg.connect(')) return { ok: true, vmState: null };
+        if (code.includes('__msg.fileStart(')) {
+          return { fid: 'f1', status: 200, contentType: 'image/png', length: 6, reset: null };
+        }
+        if (code.includes('__msg.fileNext(')) {
+          ac.abort();
+          return { b64: Buffer.from([1, 2, 3]).toString('base64'), done: false, reset: null, timedOut: false };
+        }
+        if (code.includes('__msg.fileDone(')) {
+          fileDoneCalls += 1;
+          return true;
+        }
+        return undefined;
+      },
+      resolveProxy: async () => 'PROXY 10.0.0.1:8080',
+      memoryBytes: () => null,
+      destroy: () => undefined
+    }),
+    script: () => ''
+  });
+  await ch.connect();
+  await assert.rejects(
+    () => ch.fetchFile('/workspace/pic.png', 1_000, ac.signal),
+    (err) => err instanceof ChannelError && err.reason === 'cancelled'
+  );
+  assert.equal(fileDoneCalls, 1);
+});
+
+test('5.1 M-74: GatewayClient.open() closes WebSocket on timeout and onerror', async () => {
+  for (const mode of ['timeout', 'error']) {
+    let closedCount = 0;
+    let openTimer = null;
+    const base = fakeGateway({ handler: () => undefined, vmStates: ['RUNNING'] });
+    const env = {
+      ...base,
+      setTimeout: (fn, ms) => {
+        if (mode === 'timeout' && ms >= 10_000) {
+          openTimer = fn;
+          return 1;
+        }
+        return setTimeout(fn, ms);
+      },
+      clearTimeout: (t) => {
+        if (t !== 1) clearTimeout(t);
+      },
+      openSocket: () => {
+        const sock = {
+          binaryType: '',
+          readyState: 0,
+          send: () => undefined,
+          close: () => {
+            closedCount += 1;
+            sock.readyState = 3;
+          },
+          onopen: null,
+          onerror: null,
+          onclose: null,
+          onmessage: null
+        };
+        if (mode === 'timeout') {
+          setImmediate(() => openTimer?.());
+        } else {
+          setImmediate(() => sock.onerror?.());
+        }
+        return sock;
+      }
+    };
+    const c = new GatewayClient(env);
+    await assert.rejects(
+      () => c.connect({ wake: false }),
+      (err) => err.reason === 'connect_failed' && err.detail.step === 'socket'
+    );
+    assert.equal(closedCount, 1, `expected socket close on ${mode}`);
+  }
+});
+
+test('5.1 M-76: hidden gateway page blocks off-origin will-redirect and checks origin at bootstrap', async () => {
+  const listeners = new Map();
+  class FakeBrowserWindow {
+    constructor() {
+      this.webContents = {
+        setWebRTCIPHandlingPolicy: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        on: (ev, fn) => listeners.set(ev, fn),
+        executeJavaScript: async () => undefined,
+        getOSProcessId: () => 0
+      };
+    }
+    setMenu() {}
+    isDestroyed() { return false; }
+    once() {}
+    close() {}
+    destroy() {}
+    async loadURL() {}
+  }
+  const mgr = new GatewayChannelManager({
+    getSession: () => ({ resolveProxy: async () => 'PROXY 10.0.0.1:8080' }),
+    prepareSession: () => undefined,
+    isRouteOpen: () => true,
+    isDirectAllowed: () => false,
+    scriptLoader: () => '',
+    electronLoader: () => ({ BrowserWindow: FakeBrowserWindow, app: {} })
+  });
+  await mgr.channelFor('acc-redir').probe().catch(() => undefined);
+  const onRedirect = listeners.get('will-redirect');
+  assert.equal(typeof onRedirect, 'function');
+
+  let blockedEvil = false;
+  onRedirect({ preventDefault: () => { blockedEvil = true; } }, 'https://evil.example/steal');
+  assert.equal(blockedEvil, true);
+
+  let blockedSame = false;
+  onRedirect({ preventDefault: () => { blockedSame = true; } }, 'https://muse.ai/other');
+  assert.equal(blockedSame, false);
+
+  let blockedBad = false;
+  onRedirect({ preventDefault: () => { blockedBad = true; } }, 'not a valid url');
+  assert.equal(blockedBad, true);
+
+  const gwSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'electron/src/gateway/gatewayPage.ts'),
+    'utf8'
+  );
+  assert.match(gwSrc, /typeof location !== 'undefined'/);
+  assert.match(gwSrc, /location\?\.origin/);
+  assert.match(gwSrc, /ORIGIN/);
+  mgr.disposeAll();
+});
+
+test('5.1 M-79a: GatewayClient validates chunk total mismatch and clears assembling/streams on close()', async () => {
+  const env = fakeGateway({ handler: () => undefined, vmStates: ['RUNNING'] });
+  const c = new GatewayClient(env);
+  await c.connect();
+  c.tx = {
+    send: c.tx.send,
+    recv: { decrypt: async (_ad, ct) => ct }
+  };
+  const makeChunk = (cid, idx, total, data) =>
+    concat(fieldVarint(1, cid), fieldVarint(2, idx), fieldVarint(3, total), fieldBytes(4, data));
+  await c.onTransport(makeChunk(42, 0, 2, Uint8Array.of(1, 2)));
+  assert.equal(c.assembling.size, 1);
+  await assert.rejects(
+    () => c.onTransport(makeChunk(42, 1, 3, Uint8Array.of(3, 4))),
+    (err) => err instanceof ProtoError && /mismatched chunk total/i.test(err.message)
+  );
+  assert.equal(c.assembling.size, 0);
+
+  await c.onTransport(makeChunk(43, 0, 2, Uint8Array.of(5)));
+  c.streams.set(999, {
+    id: 999,
+    kind: 'plain',
+    status: null,
+    headers: [],
+    body: [],
+    bytes: 0,
+    done: false,
+    reset: null,
+    buf: '',
+    decoder: null,
+    last: null,
+    t0: 0,
+    tEnd: null,
+    limit: 10,
+    waiters: []
+  });
+  c.close();
+  assert.equal(c.assembling.size, 0);
+  assert.equal(c.streams.size, 0);
 });

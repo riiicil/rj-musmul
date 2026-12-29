@@ -28,7 +28,7 @@ import { openApiDocument } from './openapi';
 import { ApiServer, type ServerPolicy } from './server';
 import { ApiService, StaffApi, type ApiAccountSummary } from './service';
 import { ApiStore, keyView } from './store';
-import { TunnelManager, currentTunnelBinary, type TunnelDeps } from './tunnel';
+import { TUNNEL_HOST_RE, TunnelManager, currentTunnelBinary, type TunnelDeps } from './tunnel';
 import {
   API_BUCKETS,
   API_DEFAULT_PORT,
@@ -68,8 +68,6 @@ export const API_VAULT_KEYS = {
   oauthJwk: 'api_oauth_jwk',
   tunnelToken: 'api_tunnel_token'
 } as const;
-
-const HOST_RE = /^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
 export interface ApiVaultLike {
   get(ref: string): Promise<string | null> | string | null;
@@ -287,7 +285,8 @@ export class ApiController {
     const rawTunnel = this.getSetting(API_SETTING_KEYS.tunnelMode, 'off');
     const tunnelMode: ApiTunnelMode =
       rawTunnel === 'quick' || rawTunnel === 'named' ? rawTunnel : 'off';
-    const tunnelHostname = this.getSetting(API_SETTING_KEYS.tunnelHostname, '').trim().toLowerCase();
+    const rawHost = this.getSetting(API_SETTING_KEYS.tunnelHostname, '').trim().toLowerCase();
+    const tunnelHostname = rawHost && TUNNEL_HOST_RE.test(rawHost) ? rawHost : '';
     return { enabled, port, access, tunnelMode, tunnelHostname };
   }
 
@@ -357,7 +356,7 @@ export class ApiController {
     await this.loadVaultSecrets();
     await this.tunnel.cleanupOrphan().catch(() => 'none');
     this.prune();
-    this.pruneTimer = setInterval(() => this.prune(), 6 * 3_600_000);
+    this.pruneTimer = setInterval(() => this.prune(), 15 * 60_000);
     this.pruneTimer.unref?.();
     await this.apply();
   }
@@ -411,6 +410,10 @@ export class ApiController {
       const logGone = this.store.pruneRequests(this.now());
       if (logGone > 0) {
         this.d.log?.('info', 'api', 'Pruned old API request logs', { removed: logGone });
+      }
+      const replyGone = this.store.pruneReplies(this.now());
+      if (replyGone > 0) {
+        this.d.log?.('info', 'api', 'Pruned expired API idempotency replies', { removed: replyGone });
       }
       this.limiter.sweep(this.now());
     } catch (err) {
@@ -590,7 +593,7 @@ export class ApiController {
         .toLowerCase()
         .replace(/^https?:\/\//, '')
         .replace(/\/.*$/, '');
-      if (host && !HOST_RE.test(host)) {
+      if (host && !TUNNEL_HOST_RE.test(host)) {
         throw new Error('Invalid tunnel hostname (example: api.example.com).');
       }
       updates.push([API_SETTING_KEYS.tunnelHostname, host]);

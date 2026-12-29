@@ -84,7 +84,12 @@ test('titlebar displays Musmul, nav is progressive (deck+workforce+studio+connec
   assert.equal(doc.getElementById('hudRouteText').textContent, 'Route: Blocked');
   assert.equal(doc.getElementById('hudRouteDot').className, 'status-dot status-dot--err');
   assert.equal(doc.getElementById('hudViewsText').textContent, 'Awake: 0/8');
-  assert.ok(doc.getElementById('hudViewsPill').getAttribute('title').includes('LRU'));
+  assert.ok(doc.getElementById('hudViewsPill').getAttribute('title').includes('auto-sleep to save memory'));
+  assert.equal(doc.getElementById('hudViewsPill').getAttribute('title').includes('LRU'), false);
+  const skipLink = doc.querySelector('.skip-link');
+  assert.ok(skipLink, 'Expected skip-to-content link');
+  assert.equal(skipLink.getAttribute('href'), '#pageStage');
+  assert.equal(doc.getElementById('pageStage').getAttribute('tabindex'), '-1');
   const storagePill = doc.getElementById('hudStoragePill');
   assert.equal(storagePill.tagName, 'BUTTON');
   assert.equal(storagePill.hidden, true);
@@ -128,7 +133,8 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
   assert.equal(doc.getElementById('hudViewsText').textContent, 'Awake: 10/8');
   assert.equal(doc.getElementById('hudViewsPill').hidden, false);
   const viewsTip = doc.getElementById('hudViewsPill').getAttribute('title');
-  assert.ok(viewsTip.includes('LRU'));
+  assert.ok(viewsTip.includes('auto-sleep to save memory'));
+  assert.equal(viewsTip.includes('LRU'), false);
   assert.ok(viewsTip.includes('Pinned accounts currently exceed the default awake cap.'));
   assert.ok(viewsTip.includes('Includes 2 detached blocked view(s) awaiting route resume.'));
   assert.equal(doc.getElementById('hudStoragePill').hidden, true);
@@ -435,4 +441,82 @@ test('Batch 3: desktop UI state persistence round-trips safely, rejects invalid 
   } finally {
     globalThis.localStorage = prevStorage;
   }
+});
+
+test('Phase 5.1 Tier A/B CSS, modal inert, setTitle, and CustomSelect combobox a11y', async () => {
+  const { doc } = setupDom();
+  const tokensCss = fs.readFileSync(path.resolve('frontend/styles/tokens.css'), 'utf8');
+  const resetCss = fs.readFileSync(path.resolve('frontend/styles/reset.css'), 'utf8');
+  const componentsCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+
+  // tokens.css: darkened --win-close-hover and tokenized --accent-blue
+  assert.ok(tokensCss.includes('--win-close-hover: #c53030;'));
+  assert.equal(tokensCss.includes('#d94141'), false);
+  assert.ok(tokensCss.includes('--accent-blue: #57c1ff;'));
+  assert.equal(componentsCss.includes('#57c1ff'), false);
+  assert.equal(pagesCss.includes('#57c1ff'), false);
+
+  // reset.css: global ::placeholder AA contrast & interactive/disabled cursors
+  assert.ok(/::placeholder\s*\{[\s\S]*?color:\s*var\(--text-muted\);[\s\S]*?opacity:\s*1;/.test(resetCss));
+  assert.ok(/\[aria-disabled='true'\]\s*\{[\s\S]*?cursor:\s*not-allowed;/.test(resetCss));
+  assert.ok(/\[role='button'\]:not\(\[aria-disabled='true'\]\)\s*\{[\s\S]*?cursor:\s*pointer;/.test(resetCss));
+
+  // components.css: reduced-motion drawer overhang fix
+  assert.ok(/\.rc-modal--drawer[\s\S]*?animation:\s*none\s*!important;\s*transform:\s*none\s*!important;/.test(componentsCss));
+
+  // pages.css: M-49 contrast (--text-muted), sleeping row without opacity: 0.65, M-51 960px 3-col strip
+  assert.ok(/\.deck-section-divider\s*\{[\s\S]*?color:\s*var\(--text-muted\);/.test(pagesCss));
+  assert.ok(/\.wf-event-time\s*\{[\s\S]*?color:\s*var\(--text-muted\);/.test(pagesCss));
+  const sleepingRule = pagesCss.match(/\.deck-account-row\.is-sleeping\s*\{[^}]*\}/);
+  assert.ok(sleepingRule && !sleepingRule[0].includes('opacity: 0.65'));
+  assert.ok(/@media \(max-width: 960px\)[\s\S]*?\.connect-diag-strip--3\s*\{\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/.test(pagesCss));
+
+  // dialog_modal.js: M-42 inert background + ctx.setTitle
+  const { openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  let modalCtx = null;
+  const closeFn = openFormModal({
+    title: 'Initial Title',
+    renderContent: (_body, _close, ctx) => {
+      modalCtx = ctx;
+    },
+    onSubmit: async () => true
+  });
+  assert.equal(doc.getElementById('appShell').hasAttribute('inert'), true);
+  assert.equal(doc.getElementById('toastRegion').hasAttribute('inert'), true);
+  modalCtx.setTitle('Updated Title');
+  assert.equal(doc.querySelector('.rc-modal-title').textContent, 'Updated Title');
+  closeFn({ immediate: true });
+  assert.equal(doc.getElementById('appShell').hasAttribute('inert'), false);
+  assert.equal(doc.getElementById('toastRegion').hasAttribute('inert'), false);
+
+  // custom_select.js: M-47 combobox, aria-controls, Home/End, typeahead, Tab close
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const wrap = doc.createElement('div');
+  const sel = doc.createElement('select');
+  sel.id = 'testA11ySel';
+  for (const [v, t] of [['a', 'Alpha'], ['b', 'Bravo'], ['c', 'Charlie']]) {
+    const o = doc.createElement('option');
+    o.value = v;
+    o.textContent = t;
+    sel.appendChild(o);
+  }
+  wrap.appendChild(sel);
+  doc.body.appendChild(wrap);
+  const inst = CustomSelect.enhance(sel);
+  assert.equal(inst.trigger.getAttribute('role'), 'combobox');
+  assert.ok(inst.dropdown.id);
+  assert.equal(inst.trigger.getAttribute('aria-controls'), inst.dropdown.id);
+  inst.trigger.dispatchEvent({ type: 'keydown', key: 'End', preventDefault() {}, stopPropagation() {} });
+  assert.equal(sel.value, 'c');
+  inst.trigger.dispatchEvent({ type: 'keydown', key: 'Home', preventDefault() {}, stopPropagation() {} });
+  assert.equal(sel.value, 'a');
+  inst.trigger.dispatchEvent({ type: 'keydown', key: 'b', preventDefault() {}, stopPropagation() {} });
+  assert.equal(sel.value, 'b');
+  CustomSelect.open(sel);
+  assert.equal(inst.isOpen, true);
+  inst.trigger.dispatchEvent({ type: 'keydown', key: 'Tab', preventDefault() {}, stopPropagation() {} });
+  assert.equal(inst.isOpen, false);
+  CustomSelect.destroy(sel);
+  closeAllModals({ immediate: true });
 });

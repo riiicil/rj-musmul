@@ -179,7 +179,8 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     createJobs: (input: unknown) => ipcRenderer.invoke('studio:createJobs', input),
     createChatJob: (input: unknown) => ipcRenderer.invoke('studio:createChatJob', input),
     queryJobs: (query?: unknown) => ipcRenderer.invoke('studio:queryJobs', query),
-    getJobDetail: (jobId: string) => ipcRenderer.invoke('studio:getJobDetail', jobId),
+    getJobDetail: (jobId: string, opts?: { attemptsLimit?: number; attemptsOffset?: number }) =>
+      ipcRenderer.invoke('studio:getJobDetail', jobId, opts),
     jobStateCounts: (batchId?: string | null, search?: string) =>
       ipcRenderer.invoke('studio:jobStateCounts', batchId, search),
     cancelJob: (jobId: string, opts?: unknown) =>
@@ -316,6 +317,10 @@ contextBridge.exposeInMainWorld('rjMusmul', {
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
     update: (patch: unknown) => ipcRenderer.invoke('settings:update', patch)
+  },
+  vault: {
+    probeHealth: (opts?: { retryEncryptPlain?: boolean }) =>
+      ipcRenderer.invoke('vault:probeHealth', opts)
   },
   backup: {
     export: (opts: unknown) => ipcRenderer.invoke('backup:export', opts),

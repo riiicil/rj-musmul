@@ -767,6 +767,25 @@ export class EmployeeStore {
     return rows.map(this.mapTask);
   }
 
+  countOpenTasksForOwner(ownerId: string | null): number {
+    const states = [...TASK_OPEN];
+    const marks = states.map(() => '?').join(',');
+    const row = (
+      ownerId === null
+        ? this.db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM employee_tasks WHERE owner_id IS NULL AND state IN (${marks})`
+            )
+            .get(...states)
+        : this.db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM employee_tasks WHERE owner_id=? AND state IN (${marks})`
+            )
+            .get(ownerId, ...states)
+    ) as { n?: number } | undefined;
+    return Number(row?.n ?? 0);
+  }
+
   openTaskCounts(): Map<string, number> {
     const states = [...TASK_OPEN];
     const out = new Map<string, number>();

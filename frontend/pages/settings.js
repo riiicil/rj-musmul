@@ -130,7 +130,7 @@ function renderSettingsSidecars(sidecarsEl, settingsData) {
           renderSettingsSidecars(liveSidecars, latestSettings);
         }
         showToast(
-          `${formatIpcError(err)} (Manual fallback: node scripts/fetch-xray.mjs)`,
+          `${formatIpcError(err)} (Check your connection and retry to install Xray locally.)`,
           'err'
         );
       }
@@ -738,6 +738,7 @@ export function renderSettingsPage(container, stateInput) {
   shell.className = 'rc-settings-shell';
   shell.setAttribute('data-view', 'settings');
   shell.innerHTML = `
+    <h1 class="sr-only">Settings</h1>
     <div class="rc-settings-topbar">
       <div class="rc-settings-tabs" role="tablist" aria-label="Settings Categories">
         ${SETTINGS_TABS.map(
@@ -745,9 +746,12 @@ export function renderSettingsPage(container, stateInput) {
           <button
             type="button"
             role="tab"
+            id="settingsTab_${tab.id}"
             class="rc-settings-tab-btn ${tab.id === activeTab ? 'active' : ''}"
             data-settings-tab="${tab.id}"
+            aria-controls="settingsPane_${tab.id}"
             aria-selected="${tab.id === activeTab ? 'true' : 'false'}"
+            tabindex="${tab.id === activeTab ? '0' : '-1'}"
           >
             ${ICONS[tab.icon]}
             <span>${tab.label}</span>
@@ -758,7 +762,7 @@ export function renderSettingsPage(container, stateInput) {
     </div>
 
     <div class="rc-settings-scroll">
-      <div class="rc-settings-pane ${activeTab === 'network' ? 'is-active' : ''}" role="tabpanel" data-settings-pane="network">
+      <div class="rc-settings-pane ${activeTab === 'network' ? 'is-active' : ''}" id="settingsPane_network" role="tabpanel" aria-labelledby="settingsTab_network" data-settings-pane="network">
         <div class="rc-settings-section-head">
           <div>
             <h2 class="rc-settings-section-title">Network Profiles &amp; Hybrid Routing</h2>
@@ -794,12 +798,12 @@ export function renderSettingsPage(container, stateInput) {
               <span class="rc-toggle-title">Auto-connect last global route on launch</span>
               <span class="rc-toggle-desc">Opt-in startup reconnect after orphan sidecar cleanup. App always starts Blocked.</span>
             </span>
-            <span class="rj-switch"><input type="checkbox" id="setAutoConnectRoute" /><span class="rj-switch-track"></span></span>
+            <span id="setAutoConnectRouteSlot"></span>
           </label>
         </div>
       </div>
 
-      <div class="rc-settings-pane ${activeTab === 'privacy' ? 'is-active' : ''}" role="tabpanel" data-settings-pane="privacy">
+      <div class="rc-settings-pane ${activeTab === 'privacy' ? 'is-active' : ''}" id="settingsPane_privacy" role="tabpanel" aria-labelledby="settingsTab_privacy" data-settings-pane="privacy">
         <div class="rc-settings-section-head">
           <div>
             <h2 class="rc-settings-section-title">Privacy Isolation Defaults</h2>
@@ -861,12 +865,12 @@ export function renderSettingsPage(container, stateInput) {
               <span class="rc-toggle-title">Block non-proxied WebRTC UDP</span>
               <span class="rc-toggle-desc">Prevents STUN/TURN local and public IP leaks across partitions</span>
             </span>
-            <span class="rj-switch"><input type="checkbox" id="isoWebrtc" /><span class="rj-switch-track"></span></span>
+            <span id="isoWebrtcSlot"></span>
           </label>
         </div>
       </div>
 
-      <div class="rc-settings-pane ${activeTab === 'workspace' ? 'is-active' : ''}" role="tabpanel" data-settings-pane="workspace">
+      <div class="rc-settings-pane ${activeTab === 'workspace' ? 'is-active' : ''}" id="settingsPane_workspace" role="tabpanel" aria-labelledby="settingsTab_workspace" data-settings-pane="workspace">
         <div class="rc-settings-section-head">
           <div>
             <h2 class="rc-settings-section-title">Workspace &amp; Hotkeys</h2>
@@ -936,7 +940,7 @@ export function renderSettingsPage(container, stateInput) {
         </div>
       </div>
 
-      <div class="rc-settings-pane ${activeTab === 'backup' ? 'is-active' : ''}" role="tabpanel" data-settings-pane="backup">
+      <div class="rc-settings-pane ${activeTab === 'backup' ? 'is-active' : ''}" id="settingsPane_backup" role="tabpanel" aria-labelledby="settingsTab_backup" data-settings-pane="backup">
         <div class="rc-settings-section-head">
           <div>
             <h2 class="rc-settings-section-title">Encrypted Backup</h2>
@@ -981,13 +985,23 @@ export function renderSettingsPage(container, stateInput) {
 
   // Hydrate Network tab (+ Add Profile menu)
   shell.querySelector('#setGlobalStatusText').textContent = formattedStatus.text;
-  const autoConnectChk = shell.querySelector('#setAutoConnectRoute');
+  const autoConnectSlot = shell.querySelector('#setAutoConnectRouteSlot');
+  const autoConnectSwitch = makeSwitchControl(
+    'setAutoConnectRoute',
+    settingsData.autoConnectRoute === true,
+    { ariaLabel: 'Auto-connect last global route on launch' }
+  );
+  if (autoConnectSlot?.parentNode) {
+    autoConnectSlot.parentNode.insertBefore(autoConnectSwitch.wrap, autoConnectSlot);
+    autoConnectSlot.remove();
+  }
+  const autoConnectChk = autoConnectSwitch.input;
   if (autoConnectChk) {
-    autoConnectChk.checked = settingsData.autoConnectRoute === true;
     autoConnectChk.addEventListener('change', async () => {
       const nextValue = Boolean(autoConnectChk.checked);
       autoConnectChk._saving = true;
       autoConnectChk.disabled = true;
+      autoConnectSwitch.wrap.classList.add('disabled');
       try {
         const seq = nextSliceSeq('settingsData');
         const updated = await updateSettings({ autoConnectRoute: nextValue });
@@ -1001,6 +1015,7 @@ export function renderSettingsPage(container, stateInput) {
       } finally {
         autoConnectChk._saving = false;
         autoConnectChk.disabled = false;
+        autoConnectSwitch.wrap.classList.remove('disabled');
       }
     });
   }
@@ -1090,7 +1105,17 @@ export function renderSettingsPage(container, stateInput) {
   const langModeSel = shell.querySelector('#isoLangMode');
   const customLangInput = shell.querySelector('#isoCustomLang');
   const geoSel = shell.querySelector('#isoGeo');
-  const webrtcChk = shell.querySelector('#isoWebrtc');
+  const webrtcSlot = shell.querySelector('#isoWebrtcSlot');
+  const webrtcSwitch = makeSwitchControl(
+    'isoWebrtc',
+    iso.blockWebrtc !== false,
+    { ariaLabel: 'Block non-proxied WebRTC UDP' }
+  );
+  if (webrtcSlot?.parentNode) {
+    webrtcSlot.parentNode.insertBefore(webrtcSwitch.wrap, webrtcSlot);
+    webrtcSlot.remove();
+  }
+  const webrtcChk = webrtcSwitch.input;
 
   for (const place of settingsData.places || []) {
     const opt = document.createElement('option');
@@ -1103,7 +1128,6 @@ export function renderSettingsPage(container, stateInput) {
   langModeSel.value = iso.languageMode || 'auto';
   customLangInput.value = iso.customLanguage || 'en-SG';
   geoSel.value = iso.geolocation || 'block';
-  webrtcChk.checked = iso.blockWebrtc !== false;
 
   // Hydrate Workspace & Hotkeys tab
   const formatHotkeyLabel = (raw) => {
@@ -1256,6 +1280,7 @@ export function renderSettingsPage(container, stateInput) {
         const active = peer.getAttribute('data-settings-tab') === targetTab;
         peer.classList.toggle('active', active);
         peer.setAttribute('aria-selected', active ? 'true' : 'false');
+        peer.setAttribute('tabindex', active ? '0' : '-1');
       }
       const skipAnim = prefersReducedMotion();
       for (const pane of panes) {

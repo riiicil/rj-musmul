@@ -903,7 +903,7 @@ test('2.7 Workforce guards blocked accounts in pickers and handles missing emplo
   const { doc } = setupDom();
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
-  const { setState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
   const blockedAccounts = [
     { id: 'acc-b1', name: '@blocked-one', routeMode: 'global_vpn', routeOpen: false, sleeping: false, pinned: false, radarStatus: 'idle', active: false, awake: false },
@@ -1528,7 +1528,7 @@ test('CP2 Studio & Workforce refinements: Job Details Muse Reply, Library lightb
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
   const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
-  const { setState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
   const origGetJobDetail = globalThis.rjMusmul.studio.getJobDetail;
   globalThis.rjMusmul.studio.getJobDetail = async (id) => ({
@@ -1615,7 +1615,7 @@ test('Studio UX: compact Queue rows + popover menu actions, Clear Finished confi
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
   const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
-  const { setState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
   const origStudioSnap = globalThis.rjMusmul.studio.getSnapshot;
   const origQueryJobs = globalThis.rjMusmul.studio.queryJobs;
@@ -2181,7 +2181,7 @@ test('Phase 4.6 M-01/M-24/M-41/M-45: Studio hides Delete on workforce jobs, Clea
   const { doc, calls } = setupDom();
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
-  const { setState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
   const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
 
   const flush = () => new Promise((r) => setTimeout(r, 20));
@@ -2505,4 +2505,104 @@ test('Batch 2 P1-07 & P2-04: Studio and Workforce submit preconditions disable r
   briefInp.value = 'Resume task';
   briefInp.dispatchEvent({ type: 'input' });
   assert.equal(assignBtn.disabled, false);
+});
+
+test('Phase 5.1 Tier A/B Studio & Workforce: sr-only h1, btn--accent-soft batch Start, keyboard asset preview, img width/height, and attempt cap', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { patchStudioLive } = await import('../../frontend/pages/studio.js');
+  const flush = () => new Promise((r) => setTimeout(r, 20));
+
+  const manyAttempts = Array.from({ length: 25 }, (_, i) => ({
+    phase: `phase_${i + 1}`,
+    outcome: 'ok',
+    accountId: 'acc_1',
+    note: ''
+  }));
+  const origDetail = globalThis.rjMusmul.studio.getJobDetail;
+  const origQueryJobs = globalThis.rjMusmul.studio.queryJobs;
+  const mockJob = { id: 'j_many', kind: 'image', state: 'completed', prompt: 'cap test', accountId: 'acc_1', updatedAt: Date.now() };
+  globalThis.rjMusmul.studio.queryJobs = async () => ({ items: [mockJob], total: 1 });
+  globalThis.rjMusmul.studio.getJobDetail = async () => ({
+    job: { id: 'j_many', kind: 'image', state: 'completed', prompt: 'cap test', resultText: '' },
+    attempts: manyAttempts,
+    assets: []
+  });
+
+  try {
+    await bootstrapApp();
+    navigateTo('workforce');
+    await flush();
+    const wfH1 = doc.querySelector('#pageStage h1.sr-only');
+    assert.ok(wfH1 && wfH1.textContent === 'Workforce');
+    const wfSearchIcon = doc.querySelector('.wf-search-wrap .deck-search-icon');
+    assert.equal(wfSearchIcon?.getAttribute('aria-hidden'), 'true');
+
+    navigateTo('studio');
+    await flush();
+    setState({
+      studioTab: 'batches',
+      studioSnapshot: {
+        rev: 10,
+        counts: { unfinished: 1, running: 0, review: 0, failed: 0, completed: 1, assets: 1 },
+        jobs: [{ id: 'j_many', kind: 'image', state: 'completed', prompt: 'cap test', accountId: 'acc_1', updatedAt: Date.now() }],
+        batches: [{ id: 'b_draft', name: 'Draft Batch', state: 'draft', totalCount: 1, counts: { queued: 0, running: 0, completed: 0, failed: 0, cancelled: 0 }, createdAt: Date.now(), updatedAt: Date.now() }],
+        chains: []
+      },
+      studioAssets: {
+        items: [{ id: 'a_prev', kind: 'image', filename: 'img.png', prompt: 'sunset', width: 640, height: 360, bytes: 1024, missing: false }],
+        total: 1
+      }
+    });
+    patchStudioLive(getState());
+    await flush();
+
+    const stH1 = doc.querySelector('#pageStage h1.sr-only');
+    assert.ok(stH1 && stH1.textContent === 'Studio');
+    const batchStart = doc.querySelector('[data-studio-batch-id="b_draft"] .studio-batch-actions button');
+    assert.ok(batchStart);
+    assert.equal(batchStart.textContent, 'Start');
+    assert.equal(batchStart.classList.contains('btn--accent-soft'), true);
+    assert.equal(batchStart.classList.contains('btn--primary'), false);
+
+    // Library thumbnail keyboard preview + explicit img width/height
+    setState({ studioTab: 'library' });
+    patchStudioLive(getState());
+    await flush();
+    const thumb = doc.querySelector('.studio-asset-thumb');
+    assert.equal(thumb.getAttribute('role'), 'button');
+    assert.equal(thumb.getAttribute('tabindex'), '0');
+    const img = thumb.querySelector('img');
+    assert.equal(img.getAttribute('width'), '640');
+    assert.equal(img.getAttribute('height'), '360');
+    thumb.dispatchEvent({ type: 'keydown', key: 'Enter', target: thumb, preventDefault() {} });
+    await flush();
+    assert.equal(doc.querySelector('.rc-modal-title')?.textContent, 'img.png');
+    const lbImg = doc.querySelector('.studio-lightbox-img');
+    assert.equal(lbImg?.getAttribute('width'), '640');
+    assert.equal(lbImg?.getAttribute('height'), '360');
+    closeAllModals({ immediate: true });
+
+    // Composer Job Details attempt cap (>20 renders Show all 25 attempts)
+    setState({ studioTab: 'composer', studioQueueFilter: 'all', studioQueueSearch: '' });
+    patchStudioLive(getState());
+    await flush();
+    const row = doc.querySelector('[data-studio-job-id="j_many"]');
+    assert.ok(row);
+    row.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+    doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').find((b) => b.textContent.trim() === 'Details').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(doc.querySelectorAll('.wf-item-card--compact').length, 20);
+    const showAllBtn = doc.querySelectorAll('.rc-modal-body button').find((b) => b.textContent === 'Show all 25 attempts');
+    assert.ok(showAllBtn);
+    showAllBtn.dispatchEvent({ type: 'click' });
+    assert.equal(doc.querySelectorAll('.wf-item-card--compact').length, 25);
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.rjMusmul.studio.getJobDetail = origDetail;
+    globalThis.rjMusmul.studio.queryJobs = origQueryJobs;
+  }
 });

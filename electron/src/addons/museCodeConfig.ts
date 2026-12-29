@@ -1,6 +1,7 @@
 // Muse Code CLI configuration, provider presets, backup management, and endpoint testing.
 // Pure TypeScript / Node built-ins only; English-only; zero native emoji.
 
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,12 +17,95 @@ export type MuseCodePresetKind =
   | 'custom';
 
 export const MUSE_CODE_MAX_MODELS = 2000;
+export const MUSE_CODE_MAX_MODEL_META_KEYS = 4000;
 export const MUSE_CODE_TEST_MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 export interface MuseCodeModelMeta {
   supported_parameters?: string[];
   context_length?: number;
   mode?: string;
+}
+
+export type MuseCodeModelMetaSnapshot = Record<string, MuseCodeModelMeta>;
+
+function normalizeModelMetaEntry(raw: unknown): MuseCodeModelMeta | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const meta: MuseCodeModelMeta = {};
+  if (Array.isArray(rec.supported_parameters)) {
+    const params = [
+      ...new Set(
+        rec.supported_parameters
+          .filter((p): p is string => typeof p === 'string')
+          .map((p) => p.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    ];
+    if (params.length > 0) {
+      meta.supported_parameters = params;
+    }
+  }
+  const rawCtx = rec.context_length;
+  if (typeof rawCtx === 'number' && Number.isFinite(rawCtx) && rawCtx > 0) {
+    meta.context_length = Math.trunc(rawCtx);
+  }
+  if (typeof rec.mode === 'string' && rec.mode.trim()) {
+    meta.mode = rec.mode.trim().toLowerCase();
+  }
+  if (
+    meta.supported_parameters === undefined &&
+    meta.context_length === undefined &&
+    meta.mode === undefined
+  ) {
+    return null;
+  }
+  return meta;
+}
+
+/**
+ * Parses and sanitizes a persisted modelMetaCache JSON string or object snapshot.
+ */
+export function parseModelMetaCache(
+  raw: unknown,
+  maxKeys = MUSE_CODE_MAX_MODEL_META_KEYS
+): MuseCodeModelMetaSnapshot {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return {};
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return {};
+  }
+  const out: MuseCodeModelMetaSnapshot = {};
+  const dangerousKeys = new Set(['__proto__', 'constructor', 'prototype']);
+  const entries = Object.entries(obj as Record<string, unknown>);
+  const limit = Math.max(0, Math.trunc(maxKeys));
+  let count = 0;
+  for (const [key, val] of entries) {
+    if (count >= limit) break;
+    if (!key || dangerousKeys.has(key)) {
+      continue;
+    }
+    const colonIdx = key.indexOf(':');
+    if (colonIdx <= 0 || colonIdx === key.length - 1) continue;
+    const providerPart = key.slice(0, colonIdx);
+    const modelPart = key.slice(colonIdx + 1);
+    if (dangerousKeys.has(providerPart) || dangerousKeys.has(modelPart)) {
+      continue;
+    }
+    const normalized = normalizeModelMetaEntry(val);
+    if (!normalized) continue;
+    out[key] = normalized;
+    count += 1;
+  }
+  return out;
 }
 
 export type MuseCodeAuthMode = 'bearer' | 'none';
@@ -213,6 +297,72 @@ export function hasBaseUrlOriginChanged(previousBaseUrl: string, nextBaseUrl: st
   return prevOrigin !== nextOrigin;
 }
 
+function parseIpv4FromHostname(host: string): [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function parseMappedIpv4FromIpv6(bareHost: string): [number, number, number, number] | null {
+  const lower = bareHost.toLowerCase();
+  if (!lower.startsWith('::ffff:')) return null;
+  const tail = lower.slice('::ffff:'.length);
+  const dotted = parseIpv4FromHostname(tail);
+  if (dotted) return dotted;
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (!hexMatch) return null;
+  const hi = Number.parseInt(hexMatch[1], 16);
+  const lo = Number.parseInt(hexMatch[2], 16);
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
+function isLinkLocalOrBlockedHost(rawHost: string): boolean {
+  const bare = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const withoutZone = bare.split('%')[0];
+  if (!withoutZone) return true;
+  if (
+    withoutZone === '0.0.0.0' ||
+    withoutZone === '::' ||
+    withoutZone === '0:0:0:0:0:0:0:0' ||
+    withoutZone === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  const v4 = parseIpv4FromHostname(withoutZone) ?? parseMappedIpv4FromIpv6(withoutZone);
+  if (v4) {
+    const [a, b, c, d] = v4;
+    if (a === 169 && b === 254) return true;
+    if (a === 0 && b === 0 && c === 0 && d === 0) return true;
+    return false;
+  }
+  // IPv6 link-local range fe80::/10 (fe80..febf)
+  const firstGroup = withoutZone.split(':')[0];
+  if (firstGroup && /^[0-9a-f]{4}$/i.test(firstGroup)) {
+    const val = Number.parseInt(firstGroup, 16);
+    if (val >= 0xfe80 && val <= 0xfebf) return true;
+  }
+  return false;
+}
+
+function isLoopbackHost(rawHost: string): boolean {
+  const bare = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (bare === 'localhost' || bare === '::1' || bare === '0:0:0:0:0:0:0:1') {
+    return true;
+  }
+  const v4 = parseIpv4FromHostname(bare) ?? parseMappedIpv4FromIpv6(bare);
+  if (v4) {
+    return v4[0] === 127;
+  }
+  return false;
+}
+
 export function validateHttpBaseUrl(raw: string): string {
   const clean = normalizeBaseUrl(raw);
   if (!clean) {
@@ -226,6 +376,17 @@ export function validateHttpBaseUrl(raw: string): string {
   }
   if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
     throw new Error('Base URL must use http or https with a valid host.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Base URL must not contain embedded credentials.');
+  }
+  if (isLinkLocalOrBlockedHost(parsed.hostname)) {
+    throw new Error('Base URL host is blocked (link-local, metadata, or unspecified address).');
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(
+      'Plain HTTP base URLs are allowed only for loopback hosts (127.0.0.1, localhost, ::1). Use HTTPS for remote endpoints.'
+    );
   }
   return clean;
 }
@@ -412,18 +573,69 @@ export function readStatusAt(
   };
 }
 
+function enforceMode0600(filePath: string): void {
+  try {
+    const lst = fs.lstatSync(filePath);
+    if (lst.isFile() && !lst.isSymbolicLink()) {
+      fs.chmodSync(filePath, 0o600);
+    }
+  } catch {
+    // Ignore chmod failures on filesystems that do not enforce POSIX mode bits.
+  }
+}
+
+function writeFileExclusive0600(targetPath: string, data: string | Buffer): boolean {
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL;
+  let fd: number;
+  try {
+    fd = fs.openSync(targetPath, flags, 0o600);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      enforceMode0600(targetPath);
+      return false;
+    }
+    throw err;
+  }
+  try {
+    try {
+      fs.fchmodSync(fd, 0o600);
+    } catch {
+      // Ignore fchmod failures on filesystems without POSIX permissions.
+    }
+    fs.writeFileSync(fd, data);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return true;
+}
+
 function atomicWriteFile(targetPath: string, data: string | Buffer): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `${path.basename(targetPath)}.rjmusmul.tmp`);
+  const tmpPath = path.join(
+    dir,
+    `${path.basename(targetPath)}.${process.pid}.${randomBytes(6).toString('hex')}.rjmusmul.tmp`
+  );
   try {
-    fs.writeFileSync(tmpPath, data, { mode: 0o600 });
+    const fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+      0o600
+    );
     try {
-      fs.renameSync(tmpPath, targetPath);
-    } catch {
-      fs.rmSync(targetPath, { force: true });
-      fs.renameSync(tmpPath, targetPath);
+      try {
+        fs.fchmodSync(fd, 0o600);
+      } catch {
+        // Ignore fchmod failures on filesystems without POSIX permissions.
+      }
+      fs.writeFileSync(fd, data);
+    } finally {
+      fs.closeSync(fd);
     }
+    // Atomic replacement without delete-then-rename race (POSIX rename(2) and Windows MoveFileExW replace atomically).
+    fs.renameSync(tmpPath, targetPath);
+    enforceMode0600(targetPath);
   } catch (err) {
     try {
       fs.rmSync(tmpPath, { force: true });
@@ -449,12 +661,14 @@ export function applyProviderAt(
   let root: Record<string, unknown> = {};
 
   if (isFileSafe(settingsPath)) {
+    const rawBytes = fs.readFileSync(settingsPath);
     if (!isFileSafe(backupPath)) {
-      fs.copyFileSync(settingsPath, backupPath);
+      writeFileExclusive0600(backupPath, rawBytes);
+    } else {
+      enforceMode0600(backupPath);
     }
     try {
-      const raw = fs.readFileSync(settingsPath, 'utf8');
-      const parsed = JSON.parse(raw) as unknown;
+      const parsed = JSON.parse(rawBytes.toString('utf8')) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         root = { ...(parsed as Record<string, unknown>) };
       }

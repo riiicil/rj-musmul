@@ -354,8 +354,9 @@ test('Deck page renders folders/accounts, filters, projects tab, modals with ove
 
   // Open Network Drawer and close.
   doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
-  assert.ok(doc.body.textContent.includes('Network Route Drawer'));
+  assert.ok(doc.body.textContent.includes('Network Drawer'));
   assert.ok(doc.body.textContent.includes('SG Proton'));
+  assert.equal(doc.body.textContent.includes('Network Route Drawer'), false);
   doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
 
   // Open Decision Inbox modal and verify clean copy without U-02 [UNVERIFIED] prefix.
@@ -2785,4 +2786,52 @@ test('Batch 4 UP-01 & UP-04: autoApproveApi.setEnabled mode forwarding, Account 
     globalThis.rjMusmul.autoApprove.saveConfig = origSaveConfig;
     globalThis.rjMusmul.autoApprove.getConfig = origGetConfig;
   }
+});
+
+test('Phase 5.1 Tier A/B Deck & Settings: sr-only h1, shared switches, Create Project/Folder labels, clean copy, and ARIA tabs', async () => {
+  const { doc } = setupDom();
+  const { renderDeckPage } = await import('../../frontend/pages/deck.js');
+  const { renderSettingsPage } = await import('../../frontend/pages/settings.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const stage = doc.getElementById('pageStage');
+
+  const cleanupDeck = renderDeckPage(stage);
+  const deckH1 = stage.querySelector('h1.sr-only');
+  assert.ok(deckH1 && deckH1.textContent === 'Deck');
+  assert.equal(doc.body.textContent.includes('127.0.0.1:9'), false);
+  assert.equal(doc.body.textContent.includes('Native WebContentsView'), false);
+
+  // Create Folder submit label
+  doc.getElementById('deckAddFolderBtn').dispatchEvent({ type: 'click' });
+  assert.equal(doc.querySelector('[data-action="submit"]').textContent, 'Create Folder');
+  closeAllModals({ immediate: true });
+
+  // Switch to Projects via ArrowRight on Deck tablist and verify Create Project submit label
+  const accTab = doc.getElementById('deckTabAccounts');
+  assert.equal(accTab.getAttribute('aria-controls'), 'deckListRegion');
+  accTab.dispatchEvent({ type: 'keydown', key: 'ArrowRight', preventDefault() {} });
+  assert.equal(doc.getElementById('deckTabProjects').getAttribute('aria-selected'), 'true');
+  assert.equal(doc.getElementById('deckTabProjects').getAttribute('tabindex'), '0');
+  assert.equal(accTab.getAttribute('tabindex'), '-1');
+  doc.getElementById('deckAddProjectBtn').dispatchEvent({ type: 'click' });
+  assert.equal(doc.querySelector('[data-action="submit"]').textContent, 'Create Project');
+  closeAllModals({ immediate: true });
+  cleanupDeck?.();
+
+  // Settings: sr-only h1, shared makeSwitchControl on #setAutoConnectRoute & #isoWebrtc, ARIA tabpanels
+  stage.innerHTML = '';
+  const cleanupSettings = renderSettingsPage(stage);
+  const setH1 = stage.querySelector('h1.sr-only');
+  assert.ok(setH1 && setH1.textContent === 'Settings');
+  for (const id of ['setAutoConnectRoute', 'isoWebrtc']) {
+    const chk = doc.getElementById(id);
+    assert.ok(chk, `Expected #${id}`);
+    assert.ok(chk.getAttribute('aria-label'), `Expected aria-label on #${id}`);
+    assert.ok(chk.parentNode?.classList?.contains('rj-switch'));
+    assert.equal(chk.parentNode.querySelector('.rj-switch-track')?.getAttribute('aria-hidden'), 'true');
+  }
+  const setTabNet = doc.getElementById('settingsTab_network');
+  assert.equal(setTabNet.getAttribute('aria-controls'), 'settingsPane_network');
+  assert.equal(doc.getElementById('settingsPane_network').getAttribute('aria-labelledby'), 'settingsTab_network');
+  cleanupSettings?.();
 });

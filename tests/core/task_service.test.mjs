@@ -12,6 +12,7 @@ const { FakeHttpChannel } = require('../../electron/dist/gateway/fakeGateway.js'
 const { BlobStore } = require('../../electron/dist/workforce/blobs.js');
 const { EmployeeStore } = require('../../electron/dist/workforce/employeeStore.js');
 const { EmployeeService } = require('../../electron/dist/workforce/employeeService.js');
+const { WorkforceCommandError } = require('../../electron/dist/workforce/employeeRules.js');
 const { MuseFiles } = require('../../electron/dist/workforce/museFiles.js');
 const {
   APP_VIEWER,
@@ -394,6 +395,66 @@ test('K37-09: taskService.remove cleans ended and needs_review staff-turn jobs w
     liveJob.state = 'submitted';
     h.tasks.onJob(liveJob);
     assert.equal(liveJob.state, 'cancelled');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('5.1 M-88: assignOnce enforces maxOpen atomically inside transaction while allowing idempotent replay', () => {
+  const h = createHarness();
+  try {
+    const emp = h.employees.create({ name: 'Capped' });
+    const by = { id: 'key-cap', label: 'Key Cap' };
+
+    const first = h.tasks.assignOnce({
+      employee: emp.id,
+      prompt: 'First open task',
+      by,
+      idempotencyKey: 'cap-1',
+      maxOpen: 2
+    });
+    const second = h.tasks.assignOnce({
+      employee: emp.id,
+      prompt: 'Second open task',
+      by,
+      idempotencyKey: 'cap-2',
+      maxOpen: 2
+    });
+    assert.equal(h.tasks.openCountOf(by.id), 2);
+    assert.equal(first.replayed, false);
+    assert.equal(second.replayed, false);
+
+    // Third distinct request hits maxOpen and rolls back cleanly without inserting rows.
+    assert.throws(
+      () =>
+        h.tasks.assignOnce({
+          employee: emp.id,
+          prompt: 'Over cap task',
+          by,
+          idempotencyKey: 'cap-3',
+          maxOpen: 2
+        }),
+      (err) => err instanceof WorkforceCommandError && err.code === 'queue_full'
+    );
+    assert.equal(h.tasks.openCountOf(by.id), 2);
+    assert.equal(h.tasks.list({ ownerId: by.id }).length, 2);
+
+    // Idempotent replay succeeds even while at cap.
+    const replay = h.tasks.assignOnce({
+      employee: emp.id,
+      prompt: 'First open task',
+      by,
+      idempotencyKey: 'cap-1',
+      maxOpen: 2
+    });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.task.code, first.task.code);
+
+    // Invalid maxOpen fails validation.
+    assert.throws(
+      () => h.tasks.assignOnce({ employee: emp.id, prompt: 'Bad cap', by, maxOpen: 0 }),
+      (err) => err instanceof WorkforceCommandError && err.code === 'validation'
+    );
   } finally {
     h.cleanup();
   }

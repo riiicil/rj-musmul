@@ -156,3 +156,66 @@ test('P1-09: /__media/ protocol handler streams via createReadStream with Range/
   assert.deepEqual(parseHttpByteRange('bytes=abc-def', 100), { kind: 'unsatisfiable' });
   assert.deepEqual(parseHttpByteRange('bytes=0-0', 0), { kind: 'unsatisfiable' });
 });
+
+test('5.1 M-68: app://rjmm/ emits CSP HTTP header matching frontend meta CSP and media uses default-src none', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  const html = fs.readFileSync(path.resolve(process.cwd(), 'frontend/index.html'), 'utf8');
+  const cspMatch = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
+  assert.ok(cspMatch, 'frontend/index.html must define meta CSP');
+  assert.ok(src.includes(`export const APP_SHELL_CSP =\n  "${cspMatch[1]}";`), 'APP_SHELL_CSP must match index.html meta CSP');
+  assert.ok(src.includes("'Content-Security-Policy': APP_SHELL_CSP"));
+  assert.ok(src.includes("'Content-Security-Policy': \"default-src 'none'\""));
+});
+
+test('5.1 M-69: runBoundedTeardown enforces aggregate budget under 4s', async () => {
+  const { runBoundedTeardown, DEFAULT_TEARDOWN_BUDGET_MS } = require(
+    path.resolve(process.cwd(), 'electron/dist/lifecycle/teardown.js')
+  );
+  assert.ok(DEFAULT_TEARDOWN_BUDGET_MS < 4000);
+  const started = Date.now();
+  const timers = [];
+  try {
+    const results = await runBoundedTeardown(
+      [
+        {
+          name: 'slow-1',
+          timeoutMs: 1000,
+          run: () => new Promise((r) => timers.push(setTimeout(r, 5000)))
+        },
+        {
+          name: 'slow-2',
+          timeoutMs: 1000,
+          run: () => new Promise((r) => timers.push(setTimeout(r, 5000)))
+        },
+        {
+          name: 'skipped-3',
+          timeoutMs: 1000,
+          run: () => undefined
+        }
+      ],
+      1000,
+      200
+    );
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 450, `Expected aggregate teardown < 450ms, got ${elapsed}ms`);
+    assert.equal(results.length, 3);
+    assert.equal(results[0].timedOut, true);
+    assert.equal(results[2].timedOut, true);
+    assert.ok(String(results[2].error).includes('aggregate budget'));
+  } finally {
+    for (const t of timers) clearTimeout(t);
+  }
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  assert.ok(src.includes('runBoundedTeardown(') && src.includes('3800'));
+});
+
+test('5.1 M-70 & R2:L-12: main.ts wires backup recovery dialog and vault:probeHealth IPC', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  const preloadSrc = fs.readFileSync(path.resolve(process.cwd(), 'electron/src/preload.ts'), 'utf8');
+  assert.ok(src.includes('recoverDatabaseFromLatestBackup'));
+  assert.ok(src.includes('Restore Latest Backup'));
+  assert.ok(src.includes("handleTrustedIpc(\n    'vault:probeHealth'"));
+  assert.ok(src.includes('lastVaultHealth = await vault.probeHealth()'));
+  assert.ok(src.includes('vaultHealth: lastVaultHealth'));
+  assert.ok(preloadSrc.includes("ipcRenderer.invoke('vault:probeHealth', opts)"));
+});

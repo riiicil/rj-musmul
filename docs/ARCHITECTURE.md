@@ -51,7 +51,7 @@ flowchart LR
 
 ## 2. Repository Layout (`0.1.0-dev.0` -> `0.1.0` Target)
 
-See [`docs/INDEX.md`](INDEX.md) Section 2 for the live checked-in directory tree. Planned additions land phase by phase under `electron/src/{network,deck,gateway,workforce,api,addons}/`, `cli/rjmusmul.mjs`, `relay-worker/`, and `frontend/pages/`.
+See [`docs/INDEX.md`](INDEX.md) Section 2 for the live repository directory tree. Implemented runtime subsystems live under `electron/src/{storage,network,deck,gateway,workforce,api,addons,lifecycle}/`, `cli/rjmusmul.mjs`, `relay-worker/`, `frontend/{components,services,pages,styles,mobile}/`, and `scripts/`. Packaging assets (`electron/build/installer.nsh`, `scripts/build.ps1`, `scripts/cdp_smoke.mjs`) land in Phase 5 (`Sub-Phase 5.1`).
 
 ---
 
@@ -71,7 +71,7 @@ See [`docs/INDEX.md`](INDEX.md) Section 2 for the live checked-in directory tree
 
 - **Titlebar (36px):** `[icon RJ] Musmul` + dynamic SemVer badge + breadcrumb + frameless window controls.
 - **Left Icon Rail (48px):** Progressive rollout — only implemented routes are rendered (`Phase 0-1`: `Deck`, `Settings`; `Phase 2`: `+Workforce`, `+Studio`; `Phase 3`: `+Connect`; `Phase 4`: `+Group Chat`).
-- **HUD Footer (46px):** Calm, uncluttered strip limited to 2–3 essential live status pills (`Route`, `Views`, `Store`).
+- **HUD Footer (46px):** Calm, uncluttered strip limited to essential live status pills (`Route`, `Awake` hidden when `0`, idle-hidden `Queue`, and degraded-only interactive `Storage`).
 - **`WebContentsView` Overlay Guard:** All child browser views detach immediately whenever `activeRoute !== 'deck'` or any modal/dropdown overlay is open (`setOverlayOpen(true)`).
 
 ---

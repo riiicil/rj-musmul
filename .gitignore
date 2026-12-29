@@ -13,6 +13,9 @@ releases/
 electron/dist/
 electron/out/
 build/
+!electron/build/
+electron/build/*
+!electron/build/installer.nsh
 *.exe
 *.zip
 *.dmg

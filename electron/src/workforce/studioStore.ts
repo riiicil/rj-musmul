@@ -43,6 +43,9 @@ export interface MuseSourceRef {
 
 export type JobOrigin = 'studio' | 'direct_chat' | 'group_chat' | 'workforce';
 
+export const DEFAULT_JOB_ATTEMPTS_LIMIT = 50;
+export const MAX_JOB_ATTEMPTS_LIMIT = 500;
+
 export const JOB_ORIGINS: readonly JobOrigin[] = Object.freeze([
   'studio',
   'direct_chat',
@@ -953,8 +956,15 @@ export class StudioStore {
     return Number(r?.n ?? 0);
   }
 
-  markFailedSeen(): void {
-    this.db.prepare("UPDATE jobs SET seen=1 WHERE state='failed' AND seen=0").run();
+  markFailedSeen(opts?: OriginFilter): void {
+    const where: string[] = ["state='failed'", 'seen=0'];
+    const params: Array<string | number> = [];
+    if (opts) {
+      this.pushOriginFilter(where, params, opts);
+    } else {
+      where.push("origin NOT IN ('direct_chat', 'group_chat', 'workforce')");
+    }
+    this.db.prepare(`UPDATE jobs SET seen=1 WHERE ${where.join(' AND ')}`).run(...params);
   }
 
   stateCounts(batchId?: string | null, search?: string, opts?: OriginFilter): Record<string, number> {
@@ -1018,9 +1028,30 @@ export class StudioStore {
       );
   }
 
-  attemptsForJob(jobId: string): AttemptRow[] {
+  countAttemptsForJob(jobId: string): number {
+    const r = this.db
+      .prepare('SELECT COUNT(*) AS n FROM attempts WHERE job_id=?')
+      .get(jobId) as { n: number };
+    return Number(r?.n ?? 0);
+  }
+
+  attemptsForJob(jobId: string, opts?: { limit?: number; offset?: number }): AttemptRow[] {
+    if (opts && (opts.limit !== undefined || opts.offset !== undefined)) {
+      const limit =
+        typeof opts.limit === 'number' && Number.isFinite(opts.limit)
+          ? Math.min(MAX_JOB_ATTEMPTS_LIMIT, Math.max(1, Math.floor(opts.limit)))
+          : DEFAULT_JOB_ATTEMPTS_LIMIT;
+      const offset =
+        typeof opts.offset === 'number' && Number.isFinite(opts.offset)
+          ? Math.max(0, Math.floor(opts.offset))
+          : 0;
+      const rows = this.db
+        .prepare('SELECT * FROM attempts WHERE job_id=? ORDER BY started_at ASC, rowid ASC LIMIT ? OFFSET ?')
+        .all(jobId, limit, offset) as Row[];
+      return rows.map((r) => this.mapAttempt(r));
+    }
     const rows = this.db
-      .prepare('SELECT * FROM attempts WHERE job_id=? ORDER BY started_at ASC')
+      .prepare('SELECT * FROM attempts WHERE job_id=? ORDER BY started_at ASC, rowid ASC')
       .all(jobId) as Row[];
     return rows.map((r) => this.mapAttempt(r));
   }

@@ -35,4 +35,11 @@ if ($frontendTests) {
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
+$packagedExe = 'dist/win-unpacked/RJ Musmul.exe'
+if (Test-Path $packagedExe) {
+  Write-Host '[CHECK] Verifying packaged Electron fuses...'
+  node scripts/verify_electron_fuses.mjs $packagedExe
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 Write-Host '[CHECK_OK] All active verification gates passed.'

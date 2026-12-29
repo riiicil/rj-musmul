@@ -775,7 +775,7 @@ const STAFF_TOOL_SPECS: StaffToolMeta[] = [
     }
   },
   {
-    bucket: 'read',
+    bucket: 'create',
     def: {
       name: 'employee_update',
       title: 'Update an AI employee',

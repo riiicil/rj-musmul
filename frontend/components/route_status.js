@@ -75,20 +75,20 @@ export function formatHudRoute(status) {
       dotClass: phaseDotClass('connected'),
       text: `VPN: ${target}`,
       tooltip: status?.routeExitIp
-        ? `Exit IP: ${status.routeExitIp}. Click to open Network Route Drawer`
-        : 'Click to open Network Route Drawer'
+        ? `Exit IP: ${status.routeExitIp}. Click to open Network Drawer`
+        : 'Click to open Network Drawer'
     };
   }
   if (phase === 'connecting') {
     return {
       dotClass: phaseDotClass('connecting'),
       text: 'Route: Connecting…',
-      tooltip: 'Connecting route. Click to open Network Route Drawer'
+      tooltip: 'Connecting route. Click to open Network Drawer'
     };
   }
   return {
     dotClass: phaseDotClass('off'),
     text: 'Route: Blocked',
-    tooltip: 'Fail-closed blocked. Click to open Network Route Drawer'
+    tooltip: 'Fail-closed blocked. Click to open Network Drawer'
   };
 }

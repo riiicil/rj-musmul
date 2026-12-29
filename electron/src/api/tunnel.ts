@@ -86,6 +86,8 @@ export const TUNNEL_DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 export const TUNNEL_HEALTH_INTERVAL_MS = 60_000;
 export const TUNNEL_FAIL_THRESHOLD = 3;
 
+export const TUNNEL_HOST_RE = /^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
 export const TUNNEL_MSG = {
   hashMismatch: 'Tunnel binary SHA-256 verification failed; the corrupted file was deleted. Click Retry to download again.',
   download: 'Failed to download cloudflared tunnel binary. Check network connectivity and retry.',
@@ -96,6 +98,7 @@ export const TUNNEL_MSG = {
   verify: 'Tunnel started, but the public URL did not respond with this RJ Musmul instance ID. Check hostname routing.',
   gaveUp: 'Tunnel stopped 5 consecutive times. Click Retry to restart.',
   missingNamed: 'Named tunnel requires both a tunnel token and a public hostname.',
+  badHostname: 'Invalid named tunnel hostname (example: api.example.com).',
   lost: 'Tunnel connectivity lost; reconnecting.'
 } as const;
 
@@ -372,7 +375,46 @@ export async function downloadVerified(opts: {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), opts.timeoutMs);
   try {
-    const res = await opts.fetchFn(opts.url, { signal: ac.signal, redirect: 'follow' });
+    const maxRedirects = 5;
+    let currentUrl = opts.url;
+    let res: Response | null = null;
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      let parsed: URL;
+      try {
+        parsed = new URL(currentUrl);
+      } catch {
+        throw new Error('Download URL is invalid.');
+      }
+      if (parsed.protocol !== 'https:') {
+        throw new Error(`Refused non-HTTPS download URL protocol: ${parsed.protocol}`);
+      }
+      res = await opts.fetchFn(currentUrl, { signal: ac.signal, redirect: 'manual' });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        await res.body?.cancel?.().catch(() => undefined);
+        if (!location) {
+          throw new Error(`Redirect HTTP ${res.status} missing Location header.`);
+        }
+        if (hop === maxRedirects) {
+          throw new Error('Too many redirects while downloading tunnel binary.');
+        }
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          throw new Error('Redirect Location URL is invalid.');
+        }
+        if (nextUrl.protocol !== 'https:') {
+          throw new Error(`Refused redirect to non-HTTPS protocol: ${nextUrl.protocol}`);
+        }
+        currentUrl = nextUrl.toString();
+        continue;
+      }
+      break;
+    }
+    if (!res) {
+      throw new Error('Download failed without response.');
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -581,9 +623,28 @@ export class TunnelManager {
   // ---------------------------------------------------------------- lifecycle
 
   start(run: TunnelRun): void {
+    const normalizedRun: TunnelRun =
+      run.mode === 'named' && typeof run.hostname === 'string'
+        ? { ...run, hostname: run.hostname.trim().toLowerCase() }
+        : run;
+    if (
+      normalizedRun.mode === 'named' &&
+      normalizedRun.hostname !== undefined &&
+      (!normalizedRun.hostname || !TUNNEL_HOST_RE.test(normalizedRun.hostname))
+    ) {
+      const seq = ++this.seq;
+      void this.halt().then(() => {
+        if (seq !== this.seq) {
+          return;
+        }
+        this.hostname = null;
+        this.set('error', { error: TUNNEL_MSG.badHostname, url: null, progress: null });
+      });
+      return;
+    }
     const same =
       this.run !== null &&
-      JSON.stringify(this.run) === JSON.stringify(run) &&
+      JSON.stringify(this.run) === JSON.stringify(normalizedRun) &&
       this.status.state !== 'error' &&
       this.status.state !== 'off';
     if (same) {
@@ -594,7 +655,7 @@ export class TunnelManager {
       if (seq !== this.seq) {
         return;
       }
-      this.run = run;
+      this.run = normalizedRun;
       this.status.attempt = 0;
       void this.launch(++this.gen);
     });
@@ -893,6 +954,12 @@ export class TunnelManager {
       this.set('error', { error: TUNNEL_MSG.missingNamed, url: null, progress: null });
       return;
     }
+    const namedHost = run.mode === 'named' ? run.hostname!.trim().toLowerCase() : null;
+    if (run.mode === 'named' && (!namedHost || !TUNNEL_HOST_RE.test(namedHost))) {
+      this.hostname = null;
+      this.set('error', { error: TUNNEL_MSG.badHostname, url: null, progress: null });
+      return;
+    }
 
     let exe: string;
     try {
@@ -943,7 +1010,7 @@ export class TunnelManager {
       args.push('run');
     }
 
-    this.hostname = run.mode === 'named' ? run.hostname!.trim().toLowerCase() : null;
+    this.hostname = namedHost;
     this.lastStderrError = null;
 
     let child: ChildProcess;
@@ -1114,7 +1181,10 @@ export class TunnelManager {
     }
     const delayS = delays[attempt - 1];
     this.set('retrying', { error: reason, url: null, attempt });
-    this.hostname = this.run?.mode === 'named' ? (this.run.hostname?.trim().toLowerCase() ?? null) : null;
+    const nextNamedHost =
+      this.run?.mode === 'named' ? (this.run.hostname?.trim().toLowerCase() ?? '') : '';
+    this.hostname =
+      this.run?.mode === 'named' && TUNNEL_HOST_RE.test(nextNamedHost) ? nextNamedHost : null;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (gen === this.gen) {
@@ -1135,7 +1205,7 @@ export class TunnelManager {
       }
       const data = (await res.json()) as { hostname?: unknown };
       const host = typeof data.hostname === 'string' ? data.hostname.trim().toLowerCase() : '';
-      return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) ? host : null;
+      return TUNNEL_HOST_RE.test(host) ? host : null;
     } catch {
       return null;
     }

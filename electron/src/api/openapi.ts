@@ -694,6 +694,11 @@ function staffPaths(): Json {
             in: 'header',
             required: false,
             schema: { type: 'string', maxLength: API_IDEMPOTENCY_MAX }
+          },
+          {
+            name: 'wait',
+            in: 'query',
+            schema: { type: 'integer', minimum: 0, maximum: TASK_WAIT_MAX_S, default: 0 }
           }
         ],
         requestBody: { required: true, ...jsonContent(refTo('CreateTask')) },
@@ -1034,6 +1039,11 @@ export function openApiDocument(version: string, staff = true): Record<string, u
               in: 'header',
               required: false,
               schema: { type: 'string', maxLength: API_IDEMPOTENCY_MAX }
+            },
+            {
+              name: 'wait',
+              in: 'query',
+              schema: { type: 'integer', minimum: 0, maximum: API_WAIT_MAX_S, default: 0 }
             }
           ],
           requestBody: {
@@ -1092,6 +1102,7 @@ export function openApiDocument(version: string, staff = true): Record<string, u
               'image/jpeg': {},
               'image/webp': {},
               'video/mp4': {},
+              'application/octet-stream': {},
               'text/csv': {},
               'text/plain': {},
               'text/markdown': {},
@@ -1161,6 +1172,11 @@ export function openApiDocument(version: string, staff = true): Record<string, u
               in: 'header',
               required: false,
               schema: { type: 'string', maxLength: API_IDEMPOTENCY_MAX }
+            },
+            {
+              name: 'wait',
+              in: 'query',
+              schema: { type: 'integer', minimum: 0, maximum: API_WAIT_MAX_S, default: 0 }
             }
           ],
           requestBody: { required: true, ...jsonContent(refTo('Extend')) },
@@ -1193,6 +1209,11 @@ export function openApiDocument(version: string, staff = true): Record<string, u
               in: 'header',
               required: false,
               schema: { type: 'string', maxLength: API_IDEMPOTENCY_MAX }
+            },
+            {
+              name: 'wait',
+              in: 'query',
+              schema: { type: 'integer', minimum: 0, maximum: API_WAIT_MAX_S, default: 0 }
             }
           ],
           requestBody: { required: true, ...jsonContent(refTo('Extend')) },

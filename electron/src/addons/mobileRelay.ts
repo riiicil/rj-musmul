@@ -42,7 +42,22 @@ export const WS_DECRYPT_FAIL_LIMIT = 5;
 export const WS_DECRYPT_COOLDOWN_MS = 10_000;
 
 export const MOBILE_PWA_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+export const ALLOWED_PWA_FILES: ReadonlySet<string> = Object.freeze(
+  new Set([
+    'index.html',
+    'app.js',
+    'transport.js',
+    'aes_gcm.js',
+    'styles.css',
+    'manifest.webmanifest',
+    'sw.js',
+    'icon.png',
+    'fonts/inter-var.woff2',
+    'fonts/jetbrains-mono-var.woff2'
+  ])
+);
 
 export const MOBILE_RELAY_SETTINGS_KEYS = Object.freeze({
   enabled: 'mobile_relay_enabled',
@@ -742,6 +757,9 @@ function resolveSafeStaticFile(mobileDir: string, rawSubPath: string): string | 
     return null;
   }
   const rel = decoded === '' ? 'index.html' : decoded;
+  if (!ALLOWED_PWA_FILES.has(rel)) {
+    return null;
+  }
   const resolvedRoot = path.resolve(mobileDir);
   const candidate = path.resolve(resolvedRoot, rel);
   if (!isInsideRoot(candidate, resolvedRoot)) {

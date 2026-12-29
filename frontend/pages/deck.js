@@ -573,7 +573,7 @@ export function openNetworkDrawerModal(snapshotInput) {
   const quickExpandedDefault = (initSnapForDrawer.profiles || []).length === 0;
 
   openFormModal({
-    title: 'Network Route Drawer',
+    title: 'Network Drawer',
     variant: 'drawer',
     submitLabel: 'Save WireGuard Profile',
     hideFooter: !quickExpandedDefault,
@@ -1703,6 +1703,11 @@ function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
   if (hasUsage) {
     labelParts.push(`${account.weeklyUsedPct}% weekly`);
   }
+  if (account.active) {
+    row.setAttribute('aria-current', 'true');
+  } else {
+    row.removeAttribute('aria-current');
+  }
   row.setAttribute('aria-label', labelParts.join(' - '));
   row.removeAttribute('title');
 
@@ -2486,7 +2491,7 @@ function renderDeckSidebarFooter(footer, isProjectsTab, snap) {
       openFormModal({
         title: 'Create Project',
         size: 'sm',
-        submitLabel: 'Create',
+        submitLabel: 'Create Project',
         onOpenChange: overlayHook,
         renderContent: (body) => {
           body.innerHTML = `
@@ -2514,7 +2519,7 @@ function renderDeckSidebarFooter(footer, isProjectsTab, snap) {
       openFormModal({
         title: 'Create Folder',
         size: 'sm',
-        submitLabel: 'Create',
+        submitLabel: 'Create Folder',
         onOpenChange: overlayHook,
         renderContent: (body) => {
           body.innerHTML = `
@@ -2673,7 +2678,7 @@ function renderDeckViewport(viewport, snap) {
         <strong>Route Blocked (Fail-Closed)</strong>
       </div>
       <p class="vp-card-copy">
-        Traffic for this account is pinned to 127.0.0.1:9 so your real IP cannot leak.
+        Traffic for this account is blocked at a local dead-end so your real IP cannot leak.
         Connect a verified VPN or proxy profile, or explicitly opt into Direct mode.
       </p>
       <div class="vp-card-actions">
@@ -2729,8 +2734,8 @@ function renderDeckViewport(viewport, snap) {
         <strong id="vpReadyTitle"></strong>
       </div>
       <p class="vp-card-copy">
-        Verified route active. Native WebContentsView overlays this region and automatically
-        detaches whenever any modal, drawer, or non-Deck route opens.
+        Verified route active. This isolated Muse session displays here and pauses
+        automatically whenever a modal, drawer, or another page opens.
       </p>
     `;
     card.querySelector('#vpReadyTitle').textContent = `${activeAccount.name} active`;
@@ -2884,6 +2889,10 @@ export function renderDeckPage(container, stateInput) {
   // Left sidebar (260px)
   const sidebar = document.createElement('aside');
   sidebar.className = 'deck-sidebar';
+  const deckHeading = document.createElement('h1');
+  deckHeading.className = 'sr-only';
+  deckHeading.textContent = 'Deck';
+  sidebar.appendChild(deckHeading);
 
   const routeMeta = globalPhaseMeta(snap.routeGlobal);
   const routeCard = document.createElement('div');
@@ -2919,15 +2928,15 @@ export function renderDeckPage(container, stateInput) {
     </div>
     <div class="deck-tabs">
       <div class="rj-segment-group" role="tablist" aria-label="Deck view">
-        <button type="button" role="tab" class="rj-segment-btn ${!isProjectsTab ? 'active is-active' : ''}" id="deckTabAccounts" aria-selected="${!isProjectsTab ? 'true' : 'false'}">Accounts</button>
-        <button type="button" role="tab" class="rj-segment-btn ${isProjectsTab ? 'active is-active' : ''}" id="deckTabProjects" aria-selected="${isProjectsTab ? 'true' : 'false'}">Projects</button>
+        <button type="button" role="tab" class="rj-segment-btn ${!isProjectsTab ? 'active is-active' : ''}" id="deckTabAccounts" aria-controls="deckListRegion" aria-selected="${!isProjectsTab ? 'true' : 'false'}" tabindex="${!isProjectsTab ? '0' : '-1'}">Accounts</button>
+        <button type="button" role="tab" class="rj-segment-btn ${isProjectsTab ? 'active is-active' : ''}" id="deckTabProjects" aria-controls="deckListRegion" aria-selected="${isProjectsTab ? 'true' : 'false'}" tabindex="${isProjectsTab ? '0' : '-1'}">Projects</button>
       </div>
     </div>
     <div class="deck-filter-row" id="deckFilterRow">
-      <button type="button" class="pill-tab ${st.deckFilter === 'all' ? 'is-active' : ''}" data-filter="all">All</button>
-      <button type="button" class="pill-tab ${st.deckFilter === 'active' ? 'is-active' : ''}" data-filter="active">On</button>
-      <button type="button" class="pill-tab ${st.deckFilter === 'sleeping' ? 'is-active' : ''}" data-filter="sleeping">Sleep</button>
-      <button type="button" class="pill-tab ${st.deckFilter === 'pinned' ? 'is-active' : ''}" data-filter="pinned">Pin</button>
+      <button type="button" class="pill-tab ${st.deckFilter === 'all' ? 'is-active' : ''}" data-filter="all" aria-pressed="${st.deckFilter === 'all' ? 'true' : 'false'}">All</button>
+      <button type="button" class="pill-tab ${st.deckFilter === 'active' ? 'is-active' : ''}" data-filter="active" aria-pressed="${st.deckFilter === 'active' ? 'true' : 'false'}">On</button>
+      <button type="button" class="pill-tab ${st.deckFilter === 'sleeping' ? 'is-active' : ''}" data-filter="sleeping" aria-pressed="${st.deckFilter === 'sleeping' ? 'true' : 'false'}">Sleep</button>
+      <button type="button" class="pill-tab ${st.deckFilter === 'pinned' ? 'is-active' : ''}" data-filter="pinned" aria-pressed="${st.deckFilter === 'pinned' ? 'true' : 'false'}">Pin</button>
     </div>
   `;
   const searchInput = controls.querySelector('#deckSearchInput');
@@ -2961,9 +2970,11 @@ export function renderDeckPage(container, stateInput) {
     accTabBtn.classList.toggle('active', !nextIsProjects);
     accTabBtn.classList.toggle('is-active', !nextIsProjects);
     accTabBtn.setAttribute('aria-selected', nextIsProjects ? 'false' : 'true');
+    accTabBtn.setAttribute('tabindex', nextIsProjects ? '-1' : '0');
     projTabBtn.classList.toggle('active', nextIsProjects);
     projTabBtn.classList.toggle('is-active', nextIsProjects);
     projTabBtn.setAttribute('aria-selected', nextIsProjects ? 'true' : 'false');
+    projTabBtn.setAttribute('tabindex', nextIsProjects ? '0' : '-1');
     filterRow.hidden = nextIsProjects;
     const latest = getState();
     renderDeckListRegion(listEl, latest.deckSnapshot || snap, latest);
@@ -2972,13 +2983,30 @@ export function renderDeckPage(container, stateInput) {
 
   accTabBtn.addEventListener('click', () => switchDeckTab('accounts'));
   projTabBtn.addEventListener('click', () => switchDeckTab('projects'));
+  const deckTabButtons = [accTabBtn, projTabBtn];
+  deckTabButtons.forEach((tBtn, idx) => {
+    tBtn.addEventListener('keydown', (event) => {
+      let nextIdx = -1;
+      if (event.key === 'ArrowRight') nextIdx = (idx + 1) % deckTabButtons.length;
+      else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + deckTabButtons.length) % deckTabButtons.length;
+      else if (event.key === 'Home') nextIdx = 0;
+      else if (event.key === 'End') nextIdx = deckTabButtons.length - 1;
+      if (nextIdx !== -1) {
+        event.preventDefault?.();
+        deckTabButtons[nextIdx]?.focus?.();
+        switchDeckTab(nextIdx === 0 ? 'accounts' : 'projects');
+      }
+    });
+  });
 
   for (const btn of controls.querySelectorAll('[data-filter]')) {
     btn.addEventListener('click', () => {
       const nextFilter = btn.getAttribute('data-filter') || 'all';
       setState({ deckFilter: nextFilter });
       for (const peer of controls.querySelectorAll('[data-filter]')) {
-        peer.classList.toggle('is-active', peer.getAttribute('data-filter') === nextFilter);
+        const active = peer.getAttribute('data-filter') === nextFilter;
+        peer.classList.toggle('is-active', active);
+        peer.setAttribute('aria-pressed', active ? 'true' : 'false');
       }
       const latest = getState();
       renderDeckListRegion(listEl, latest.deckSnapshot || snap, latest);

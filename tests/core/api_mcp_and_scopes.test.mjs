@@ -559,6 +559,7 @@ test('P3B-09: MCP rate buckets align with REST /v1 (upload / create / read)', as
     'muse_extend_video',
     'muse_chat',
     'employee_create',
+    'employee_update',
     'employee_swap',
     'employee_set_account',
     'employee_swap_retry',
@@ -583,7 +584,6 @@ test('P3B-09: MCP rate buckets align with REST /v1 (upload / create / read)', as
     'muse_delete_output',
     'employee_list',
     'employee_get',
-    'employee_update',
     'employee_files',
     'employee_file_read',
     'employee_snapshots',
@@ -641,7 +641,7 @@ test('P3B-09: MCP rate buckets align with REST /v1 (upload / create / read)', as
   await call('employee_update', { employee: 'analyst', description: 'updated' });
   await call('muse_status', {});
 
-  assert.deepEqual(taken, ['upload', 'create', 'read', 'read']);
+  assert.deepEqual(taken, ['upload', 'create', 'create', 'read']);
 });
 
 test('M-57: MCP validateValue rejects __proto__ and toString prototype keys under additionalProperties:false', async () => {

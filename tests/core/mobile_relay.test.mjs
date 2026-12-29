@@ -14,6 +14,7 @@ const { openDatabase, readSchemaVersion, SCHEMA_VERSION } = require('../../elect
 const { AsyncVault } = require('../../electron/dist/storage/vault.js');
 const { encodeQr, qrToSvg } = require('../../electron/dist/addons/qrCode.js');
 const {
+  ALLOWED_PWA_FILES,
   AUTH_FAIL_DELAY_MS,
   DEFAULT_RELAY_BASE_URL,
   DEFAULT_RELAY_PORT,
@@ -457,9 +458,25 @@ test('LAN server enforces off-by-default, refuses 0.0.0.0, strict Host 421, no-C
     assert.ok(idx.body.includes('Musmul Mobile'));
     assert.equal(idx.headers['cache-control'], 'no-store');
     assert.equal(idx.headers['content-security-policy'], MOBILE_PWA_CSP);
+    assert.ok(MOBILE_PWA_CSP.includes("font-src 'self'"));
+    assert.ok(MOBILE_PWA_CSP.includes("form-action 'none'"));
+    assert.ok(MOBILE_PWA_CSP.includes("object-src 'none'"));
     assert.equal(idx.headers['x-content-type-options'], 'nosniff');
     assert.equal(idx.headers['referrer-policy'], 'no-referrer');
     assert.equal(idx.headers['access-control-allow-origin'], undefined);
+
+    // M-99: ALLOWED_PWA_FILES blocks non-allowlisted files even if present inside mobileDir
+    assert.ok(ALLOWED_PWA_FILES.has('index.html'));
+    assert.ok(ALLOWED_PWA_FILES.has('fonts/inter-var.woff2'));
+    assert.equal(ALLOWED_PWA_FILES.has('internal-debug.txt'), false);
+    fs.writeFileSync(path.join(h.mobileDir, 'internal-debug.txt'), 'SHOULD-NOT-SERVE', 'utf8');
+    const blockedStatic = await rawHttpRequest({
+      port,
+      reqPath: '/m/internal-debug.txt',
+      host: goodHost
+    });
+    assert.equal(blockedStatic.status, 404);
+    assert.equal(blockedStatic.body.includes('SHOULD-NOT-SERVE'), false);
 
     // Path traversal attempts -> 404
     for (const badPath of [

@@ -255,9 +255,9 @@
   }
 
   .badge--info {
-    background: rgba(87, 193, 255, 0.14);
-    border-color: rgba(87, 193, 255, 0.35);
-    color: #57c1ff;
+    background: var(--accent-blue-soft);
+    border-color: var(--accent-blue-border);
+    color: var(--accent-blue);
   }
 
   .badge--neutral {
@@ -1272,6 +1272,30 @@
     display: none;
   }
 
+  .skip-link {
+    position: fixed;
+    top: 6px;
+    left: 6px;
+    z-index: 400;
+    padding: 6px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--btn-primary-bg);
+    border: 1px solid var(--btn-primary-border);
+    color: var(--btn-primary-fg);
+    font-size: 12px;
+    font-weight: 600;
+    text-decoration: none;
+    transform: translateY(-200%);
+    transition: transform 120ms ease;
+  }
+
+  .skip-link:focus,
+  .skip-link:focus-visible {
+    transform: translateY(0);
+    outline: 2px solid var(--accent-bright);
+    outline-offset: 2px;
+  }
+
   .sr-only {
     position: absolute;
     width: 1px;
@@ -1593,8 +1617,8 @@
   }
 
   .toast-close {
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: var(--radius-xs);
     display: inline-flex;
     align-items: center;
@@ -1842,6 +1866,21 @@
       animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
       scroll-behavior: auto !important;
+    }
+
+    .rc-modal,
+    .rc-modal--drawer,
+    .rc-modal-backdrop,
+    .rc-modal-backdrop.is-closing,
+    .rc-modal-backdrop.is-closing .rc-modal,
+    .rc-modal-backdrop.is-closing .rc-modal--drawer,
+    .toast,
+    .toast.is-leaving,
+    .rj-select-dropdown,
+    .rj-action-menu,
+    .page-stage > * {
+      animation: none !important;
+      transform: none !important;
     }
 
     .btn:active:not(:disabled),

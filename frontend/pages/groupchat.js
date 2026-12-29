@@ -2113,10 +2113,11 @@ function renderGroupStage(root, st) {
     exportBtn.disabled = Boolean(exportingPng || !hasMsgs);
   }
 
-  // @mention helper pills (hidden when <= 1 member)
+  // @mention helper pills (hidden when <= 1 member or in commander/review mode)
   const members = Array.isArray(detail.members) ? detail.members : [];
   if (mentionBar) {
-    const showMentions = members.length > 1;
+    const mode = String(detail.mode || 'parallel').toLowerCase();
+    const showMentions = members.length > 1 && mode !== 'commander' && mode !== 'review';
     mentionBar.hidden = !showMentions;
     if (showMentions) mentionBar.removeAttribute('hidden');
     else mentionBar.setAttribute('hidden', '');
@@ -3074,14 +3075,17 @@ export function renderGroupChatPage(container, initialState = getState()) {
   const shell = document.createElement('div');
   shell.className = 'gc-shell';
   shell.innerHTML = `
+    <h1 class="sr-only">Group Chat</h1>
     <div class="rc-settings-topbar gc-topbar">
       <div class="rc-settings-tabs" role="tablist" aria-label="Chat workspace">
         ${GROUPCHAT_TABS.map(
           (t) => `
             <button
               type="button"
+              id="gcTab_${t.id}"
               class="rc-settings-tab-btn${activeTab === t.id ? ' active' : ''}"
               role="tab"
+              aria-controls="gcPane_${t.id}"
               aria-selected="${activeTab === t.id ? 'true' : 'false'}"
               tabindex="${activeTab === t.id ? '0' : '-1'}"
               data-gc-tab="${t.id}"
@@ -3095,7 +3099,7 @@ export function renderGroupChatPage(container, initialState = getState()) {
     </div>
 
     <div class="gc-body">
-      <section class="gc-pane${activeTab === 'groups' ? ' is-active' : ''}" role="tabpanel" data-gc-pane="groups"${activeTab === 'groups' ? '' : ' hidden'}>
+      <section class="gc-pane${activeTab === 'groups' ? ' is-active' : ''}" id="gcPane_groups" role="tabpanel" aria-labelledby="gcTab_groups" data-gc-pane="groups"${activeTab === 'groups' ? '' : ' hidden'}>
         <div class="gc-split">
           <aside class="gc-sidebar" aria-label="Group chats">
             <div class="gc-sidebar-head">
@@ -3180,7 +3184,7 @@ export function renderGroupChatPage(container, initialState = getState()) {
         </div>
       </section>
 
-      <section class="gc-pane${activeTab === 'direct' ? ' is-active' : ''}" role="tabpanel" data-gc-pane="direct"${activeTab === 'direct' ? '' : ' hidden'}>
+      <section class="gc-pane${activeTab === 'direct' ? ' is-active' : ''}" id="gcPane_direct" role="tabpanel" aria-labelledby="gcTab_direct" data-gc-pane="direct"${activeTab === 'direct' ? '' : ' hidden'}>
         <div class="gc-split">
           <aside class="gc-sidebar" aria-label="Direct conversations">
             <div class="gc-sidebar-head gc-sidebar-head--direct">
@@ -3261,10 +3265,14 @@ export function renderGroupChatPage(container, initialState = getState()) {
   tabBtns.forEach((btn, idx) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.gcTab));
     btn.addEventListener('keydown', (evt) => {
-      if (evt.key === 'ArrowRight' || evt.key === 'ArrowLeft') {
+      let nextIdx = -1;
+      if (evt.key === 'ArrowRight') nextIdx = (idx + 1) % tabBtns.length;
+      else if (evt.key === 'ArrowLeft') nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+      else if (evt.key === 'Home') nextIdx = 0;
+      else if (evt.key === 'End') nextIdx = tabBtns.length - 1;
+      if (nextIdx !== -1) {
         evt.preventDefault();
-        const dir = evt.key === 'ArrowRight' ? 1 : -1;
-        const target = tabBtns[(idx + dir + tabBtns.length) % tabBtns.length];
+        const target = tabBtns[nextIdx];
         target?.focus();
         switchTab(target?.dataset.gcTab);
       }

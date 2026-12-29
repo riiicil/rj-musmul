@@ -104,7 +104,7 @@
 
 | Spike ID | Scope | Verdict | Notes |
 | :--- | :--- | :---: | :--- |
-| **S-01** | `node:sqlite` + Electron 45 + `safeStorage` + `app://rjmm/` + 7 `electronFuses` | `[GO]` | Verified on Electron `45.6.1` / Node `24.23.0`: `journal_mode=wal`, `VACUUM INTO` backup OK, `safeStorage` DPAPI round-trip OK. Note: sync `safeStorage.*` emits deprecation warnings in favor of `*Async` (migrate later). Packaged fuse binary check runs in Phase 5. |
+| **S-01** | `node:sqlite` + Electron 45 + `safeStorage` + `app://rjmm/` + 7 `electronFuses` | `[GO]` | Verified on Electron `45.6.1` / Node `24.23.0`: `journal_mode=wal`, `VACUUM INTO` backup OK, `safeStorage` DPAPI round-trip OK. Migrated to `*Async` `safeStorage` in Sub-Phase `1.5`. Packaged fuse binary check & `U-04` `[VERIFIED LIVE]` in Sub-Phase `5.1` (`dist/win-unpacked/RJ Musmul.exe` `0.1.0`, `[FUSES_OK]`, 3-session `[CDP_SMOKE_OK]`, `db=WAL(v9)`, `vault=os/dpapi`). |
 | **S-02** | Interactive `WebContentsView` + hidden `robots.txt` Noise XX coexistence | `[GO — VERIFIED LIVE at 4a04a38]` | Verified live against signed-in `muse.ai` accounts during Phase 2–4 live E2E sweeps. |
 | **S-03** | Fail-closed `session.setProxy` + Node SOCKS5 forwarder + `wireproxy` + leak test | `[GO — VERIFIED LIVE at 4a04a38]` | Verified live against real WireGuard `.conf` profiles (fail-closed routing + exit IP) during Phase 1–4 live sweeps. |
 | **S-04** | `WebContentsView` bounds clamping & modal/route auto-hide | `[GO]` | Verified on Electron `45.6.1`: `removeChildView` detach in `0ms`, clamped bounds `{x:48, y:36, width:952, height:618}` for 1000x700 window, clean re-attach. |

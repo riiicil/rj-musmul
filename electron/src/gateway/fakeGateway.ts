@@ -274,7 +274,7 @@ export class FakeHttpChannel implements HttpChannel {
 
   async profileRead(path: string, maxBytes: number, signal: AbortSignal): Promise<Uint8Array> {
     if (this.dead() || !this.open) throw new ChannelError('closed', 'stream_lost');
-    if (signal.aborted) throw new ChannelError('cancelled', 'fetch_failed');
+    if (signal.aborted) throw new ChannelError('cancelled', 'cancelled');
     const raw = profileRawPath(path);
     if (!raw) throw new ChannelError('refused by page', 'fetch_failed');
     let r: { status: number | null; bytes: Uint8Array };

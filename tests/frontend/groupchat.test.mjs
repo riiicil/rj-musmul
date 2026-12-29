@@ -432,7 +432,7 @@ test('groupchat.js creates a group via modal, promotes Commander, quote-replies,
       {
         id: 'grp-existing',
         name: 'Audit Room alice@corp.com',
-        mode: 'commander',
+        mode: 'parallel',
         templateId: 'code_review',
         sharedContext: '',
         maxRelayHops: 4,
@@ -1604,6 +1604,45 @@ test('Phase 4.6 M-08/M-27/M-28/M-38/M-39/M-40/M-41/M-61/M-62: Group Chat modal c
   patchGroupChatLive(getState());
   assert.equal(doc.getElementById('gcEmptyCreateBtn'), null, 'Sidebar empty state must not duplicate Create CTA');
   assert.ok(doc.getElementById('gcStageNewGroupBtn'), 'Main stage empty card retains focal New Group CTA');
+
+  // Phase 5.1: sr-only h1, Home/End tab nav, and M-105 mention bar hidden in commander/review mode
+  const gcH1 = doc.querySelector('h1.sr-only');
+  assert.ok(gcH1 && gcH1.textContent === 'Group Chat');
+  const tabGroups = doc.getElementById('gcTab_groups');
+  const tabDirect = doc.getElementById('gcTab_direct');
+  assert.equal(tabGroups.getAttribute('aria-controls'), 'gcPane_groups');
+  tabGroups.dispatchEvent({ type: 'keydown', key: 'End', preventDefault() {} });
+  assert.equal(getState().groupChatTab, 'direct');
+  tabDirect.dispatchEvent({ type: 'keydown', key: 'Home', preventDefault() {} });
+  assert.equal(getState().groupChatTab, 'groups');
+
+  setState({
+    groupChatGroups: [
+      {
+        id: 'grp-cmd',
+        name: 'Commander Room',
+        mode: 'commander',
+        members: [
+          { id: 'c1', kind: 'muse', alias: 'Lead', accountId: 'acc-1' },
+          { id: 'c2', kind: 'muse', alias: 'Sub', accountId: 'acc-2' }
+        ]
+      }
+    ],
+    groupChatSelectedId: 'grp-cmd',
+    groupChatDetail: {
+      id: 'grp-cmd',
+      name: 'Commander Room',
+      mode: 'commander',
+      members: [
+        { id: 'c1', kind: 'muse', alias: 'Lead', accountId: 'acc-1' },
+        { id: 'c2', kind: 'muse', alias: 'Sub', accountId: 'acc-2' }
+      ],
+      messages: [],
+      running: false
+    }
+  });
+  patchGroupChatLive(getState());
+  assert.equal(doc.getElementById('gcMentionBar').hidden, true, 'Mention bar hidden in commander mode');
 
   cleanup();
 });

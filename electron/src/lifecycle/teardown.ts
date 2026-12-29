@@ -81,17 +81,30 @@ export async function runBoundedStep(
   });
 }
 
+export const DEFAULT_TEARDOWN_BUDGET_MS = 3800;
+
 export async function runBoundedTeardown(
   steps: readonly TeardownStep[],
-  defaultTimeoutMs = 2500
+  defaultTimeoutMs = 2500,
+  totalBudgetMs = DEFAULT_TEARDOWN_BUDGET_MS
 ): Promise<TeardownStepResult[]> {
+  const budgetMs = normalizeTimeoutMs(totalBudgetMs);
+  const deadline = Date.now() + budgetMs;
   const results: TeardownStepResult[] = [];
   for (const step of steps) {
-    const result = await runBoundedStep(
-      step.name,
-      step.run,
-      step.timeoutMs ?? defaultTimeoutMs
-    );
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      results.push({
+        name: step.name,
+        ok: false,
+        timedOut: true,
+        durationMs: 0,
+        error: `Teardown step "${step.name}" skipped: aggregate budget (${budgetMs}ms) exhausted.`
+      });
+      continue;
+    }
+    const stepTimeoutMs = Math.min(normalizeTimeoutMs(step.timeoutMs ?? defaultTimeoutMs), remainingMs);
+    const result = await runBoundedStep(step.name, step.run, stepTimeoutMs);
     results.push(result);
   }
   return results;

@@ -635,7 +635,8 @@ export class ElectronHttpChannel implements HttpChannel {
       FileStartResult,
       startExpr,
       'fileStart',
-      GW_FILE_HEAD_TIMEOUT_MS + 15_000
+      GW_FILE_HEAD_TIMEOUT_MS + 15_000,
+      signal
     );
     if (!start.fid && start.reset?.code === PAGE_REFUSED) {
       throw new ChannelError('Path is outside the employee profile scope.', 'fetch_failed');
@@ -660,7 +661,7 @@ export class ElectronHttpChannel implements HttpChannel {
     try {
       for (;;) {
         if (signal.aborted) {
-          throw new ChannelError('Cancelled.', 'fetch_failed');
+          throw new ChannelError('Cancelled.', 'cancelled');
         }
         if (Date.now() > deadline) {
           throw new ChannelError(
@@ -672,8 +673,12 @@ export class ElectronHttpChannel implements HttpChannel {
           FileNextResult,
           `fileNext(${js(start.fid)}, ${GW_FILE_PIECE_WAIT_MS})`,
           'fileNext',
-          GW_FILE_PIECE_WAIT_MS + 15_000
+          GW_FILE_PIECE_WAIT_MS + 15_000,
+          signal
         );
+        if (signal.aborted) {
+          throw new ChannelError('Cancelled.', 'cancelled');
+        }
         if (r.b64) {
           const b = Buffer.from(r.b64, 'base64');
           total += b.length;
@@ -978,6 +983,15 @@ export class GatewayChannelManager {
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', (event) => {
       event.preventDefault();
+    });
+    win.webContents.on('will-redirect', (event, url) => {
+      try {
+        if (new URL(url).origin !== GW_ORIGIN) {
+          event.preventDefault();
+        }
+      } catch {
+        event.preventDefault();
+      }
     });
     win.webContents.on('render-process-gone', () => {
       if (destroyedByCaller) {

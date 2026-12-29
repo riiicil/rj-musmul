@@ -79,7 +79,13 @@ function shouldUseViewportOverlay(instance) {
 }
 
 function clearTimers(instance) {
-  if (!instance || !instance._timers) return;
+  if (!instance) return;
+  if (instance._typeaheadTimer) {
+    clearTimeout(instance._typeaheadTimer);
+    instance._typeaheadTimer = null;
+  }
+  instance._typeahead = '';
+  if (!instance._timers) return;
   for (const id of instance._timers) {
     clearTimeout(id);
   }
@@ -306,15 +312,19 @@ export class CustomSelect {
 
     selectEl.style.display = 'none';
 
+    const uid = nextInstanceUid++;
     const wrapper = document.createElement('div');
     wrapper.className = 'rj-select-wrapper';
     if (selectEl.disabled) wrapper.classList.add('disabled');
 
     const trigger = document.createElement('button');
     trigger.type = 'button';
+    trigger.id = `rj-select-trigger-${uid}`;
     trigger.className = 'rj-select-trigger';
+    trigger.setAttribute('role', 'combobox');
     trigger.setAttribute('aria-haspopup', 'listbox');
     trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', `rj-select-listbox-${uid}`);
     syncTriggerLabel(selectEl, trigger);
     if (selectEl.disabled) trigger.disabled = true;
 
@@ -323,6 +333,7 @@ export class CustomSelect {
 
     const arrow = document.createElement('span');
     arrow.className = 'rj-select-arrow';
+    arrow.setAttribute('aria-hidden', 'true');
     arrow.innerHTML = ICONS.chevronDown;
 
     trigger.appendChild(triggerText);
@@ -330,6 +341,7 @@ export class CustomSelect {
     wrapper.appendChild(trigger);
 
     const dropdown = document.createElement('div');
+    dropdown.id = `rj-select-listbox-${uid}`;
     dropdown.className = 'rj-select-dropdown';
     dropdown.setAttribute('role', 'listbox');
     wrapper.appendChild(dropdown);
@@ -337,7 +349,7 @@ export class CustomSelect {
     selectEl.parentNode.insertBefore(wrapper, selectEl);
 
     const instance = {
-      uid: nextInstanceUid++,
+      uid,
       selectEl,
       wrapper,
       trigger,
@@ -351,6 +363,8 @@ export class CustomSelect {
       dropup: Boolean(opts.dropup),
       align: typeof opts.align === 'string' ? opts.align : 'auto',
       _timers: new Set(),
+      _typeahead: '',
+      _typeaheadTimer: null,
       _onScroll: null,
       _onResize: null,
       onOpenChange: typeof opts.onOpenChange === 'function' ? opts.onOpenChange : null
@@ -413,10 +427,73 @@ export class CustomSelect {
         e.preventDefault?.();
         e.stopPropagation?.();
         CustomSelect.toggle(selectEl);
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        const isHome = e.key === 'Home';
+        if (instance.isOpen) {
+          const visible = getVisibleOptionEls(instance);
+          setHighlight(instance, visible.length > 0 ? (isHome ? 0 : visible.length - 1) : -1, { scroll: true });
+        } else {
+          const options = getSelectOptions(selectEl);
+          const enabledIdx = [];
+          options.forEach((o, idx) => {
+            if (!o.disabled && !o.hasAttribute?.('disabled')) enabledIdx.push(idx);
+          });
+          if (enabledIdx.length > 0) {
+            const targetIdx = isHome ? enabledIdx[0] : enabledIdx[enabledIdx.length - 1];
+            selectEl.selectedIndex = targetIdx;
+            selectEl.value = getOptionValue(options[targetIdx]);
+            dispatchDomEvent(selectEl, 'change');
+            updateSelectedVisual(instance, targetIdx, options);
+          }
+        }
+      } else if (e.key === 'Tab' && instance.isOpen) {
+        CustomSelect.close(selectEl);
       } else if (e.key === 'Escape' && instance.isOpen) {
         e.preventDefault?.();
         e.stopPropagation?.();
         CustomSelect.close(selectEl);
+      } else if (
+        typeof e.key === 'string' &&
+        e.key.length === 1 &&
+        e.key !== ' ' &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey
+      ) {
+        if (instance._typeaheadTimer) {
+          clearTimeout(instance._typeaheadTimer);
+        }
+        instance._typeahead = `${instance._typeahead || ''}${e.key.toLowerCase()}`;
+        instance._typeaheadTimer = setTimeout(() => {
+          instance._typeahead = '';
+          instance._typeaheadTimer = null;
+        }, 500);
+        const query = instance._typeahead;
+        if (instance.isOpen) {
+          const visible = getVisibleOptionEls(instance);
+          const matchIdx = visible.findIndex((el) =>
+            String(el.textContent || '').trim().toLowerCase().startsWith(query)
+          );
+          if (matchIdx >= 0) {
+            setHighlight(instance, matchIdx, { scroll: true });
+          }
+        } else {
+          const options = getSelectOptions(selectEl);
+          const matchIdx = options.findIndex(
+            (o) =>
+              !o.disabled &&
+              !o.hasAttribute?.('disabled') &&
+              getOptionText(o).trim().toLowerCase().startsWith(query)
+          );
+          if (matchIdx >= 0) {
+            selectEl.selectedIndex = matchIdx;
+            selectEl.value = getOptionValue(options[matchIdx]);
+            dispatchDomEvent(selectEl, 'change');
+            updateSelectedVisual(instance, matchIdx, options);
+          }
+        }
       }
     });
 
@@ -468,6 +545,10 @@ export class CustomSelect {
           }
           return;
         }
+        if (e.key === 'Tab') {
+          CustomSelect.close(selectEl);
+          return;
+        }
         if (e.key === 'Escape') {
           e.preventDefault?.();
           e.stopPropagation?.();
@@ -507,6 +588,7 @@ export class CustomSelect {
 
       const checkWrap = document.createElement('span');
       checkWrap.className = 'rj-select-check';
+      checkWrap.setAttribute('aria-hidden', 'true');
       checkWrap.innerHTML = ICONS.check;
       optEl.appendChild(checkWrap);
 

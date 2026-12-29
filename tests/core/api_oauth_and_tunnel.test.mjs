@@ -26,7 +26,10 @@ const { ApiServer } = require('../../electron/dist/api/server.js');
 const { ApiStore } = require('../../electron/dist/api/store.js');
 const { ApiService } = require('../../electron/dist/api/service.js');
 const { McpHandler } = require('../../electron/dist/api/mcp.js');
+const { ApiController } = require('../../electron/dist/api/controller.js');
 const {
+  OAUTH_BODY_MAX,
+  OAUTH_CLIENT_IDLE_S,
   OAUTH_CLIENT_MAX,
   OAuthHttp,
   OAuthService,
@@ -39,6 +42,8 @@ const {
   verifyWithJwk
 } = require('../../electron/dist/api/oauth.js');
 const {
+  TUNNEL_HOST_RE,
+  TUNNEL_MSG,
   TunnelHashMismatchError,
   TunnelManager,
   downloadVerified
@@ -1355,5 +1360,390 @@ test('M-59: GET /oauth/authorize charges the tighter create bucket rather than r
     assert.equal(jwks.status, 200);
   } finally {
     await h.close();
+  }
+});
+
+test('M-81: /oauth/register has tighter oauthRegister limit, listClients surfaces pending clients, and prune expires unused registrations', async () => {
+  let clock = 1_750_000_000_000;
+  const h = await createOAuthServerHarness({
+    buckets: {
+      ...API_BUCKETS,
+      oauthRegister: { capacity: 2, perMinute: 2 },
+      oauthRegisterGlobal: { capacity: 10, perMinute: 10 }
+    },
+    now: () => clock
+  });
+  try {
+    const regBody = (i) => ({
+      client_name: `Pending Client ${i}`,
+      redirect_uris: [`http://127.0.0.1:${53500 + i}/cb`],
+      scope: 'read generate'
+    });
+    const r1 = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/register',
+      headers: { 'Content-Type': 'application/json' },
+      body: regBody(1)
+    });
+    const r2 = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/register',
+      headers: { 'Content-Type': 'application/json' },
+      body: regBody(2)
+    });
+    const r3 = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/register',
+      headers: { 'Content-Type': 'application/json' },
+      body: regBody(3)
+    });
+    assert.equal(r1.status, 201);
+    assert.equal(r2.status, 201);
+    assert.equal(r3.status, 429);
+
+    // Pending clients (0 active tokens) are surfaced by listClients()
+    const listed = h.oauthService.listClients(clock);
+    const pending1 = listed.find((c) => c.id === r1.json.client_id);
+    assert.ok(pending1);
+    assert.equal(pending1.activeTokens, 0);
+    assert.equal(pending1.pending, true);
+    assert.deepEqual(pending1.scope, ['read', 'generate']);
+
+    // Keep client 2 active with a live token so prune must spare it
+    const verifier = 'm81_verifier_abcdefghijklmnopqrstuvwxyz_0123456789_ABCD';
+    const { consent } = h.oauthService.authorize(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: r2.json.client_id,
+        redirect_uri: 'http://127.0.0.1:53502/cb',
+        code_challenge: pkceChallenge(verifier, 'S256'),
+        code_challenge_method: 'S256',
+        scope: 'read'
+      })
+    );
+    const approved = h.oauthService.decideConsent(consent.id, 'approve', consent.pairing, false);
+    h.oauthService.exchangeCode(
+      {
+        code: approved.code,
+        client_id: r2.json.client_id,
+        redirect_uri: 'http://127.0.0.1:53502/cb',
+        code_verifier: verifier
+      },
+      h.baseUrl
+    );
+
+    // Advance clock past OAUTH_CLIENT_IDLE_S and prune
+    clock += (OAUTH_CLIENT_IDLE_S + 30) * 1000;
+    const removed = h.oauthService.prune(clock);
+    assert.ok(removed >= 1);
+
+    const after = h.oauthService.listClients(clock);
+    assert.equal(after.some((c) => c.id === r1.json.client_id), false);
+    const kept2 = after.find((c) => c.id === r2.json.client_id);
+    assert.ok(kept2);
+    assert.equal(kept2.activeTokens, 1);
+    assert.equal(kept2.pending, false);
+  } finally {
+    await h.close();
+  }
+});
+
+test('M-83: OAuth enforces registered client scope and grant_types subset during authorize and token flows', async () => {
+  const fixedNow = 1_750_000_000_000;
+  const h = await createOAuthServerHarness({ now: () => fixedNow });
+  try {
+    const verifier = 'm83_verifier_abcdefghijklmnopqrstuvwxyz_0123456789_ABCD';
+    const challenge = pkceChallenge(verifier, 'S256');
+    const redirectUri = 'http://127.0.0.1:53600/cb';
+
+    // Unknown scope rejected at registration
+    assert.throws(
+      () =>
+        h.oauthService.register({
+          client_name: 'Bad Scope Client',
+          redirect_uris: [redirectUri],
+          scope: 'read admin'
+        }),
+      (err) => err.code === 'invalid_client_metadata'
+    );
+
+    // Client registered with read only cannot request generate/staff at authorize
+    const readClient = h.oauthService.register({
+      client_name: 'Read Only Client',
+      redirect_uris: [redirectUri],
+      scope: 'read',
+      grant_types: ['authorization_code']
+    });
+    assert.throws(
+      () =>
+        h.oauthService.authorize(
+          new URLSearchParams({
+            response_type: 'code',
+            client_id: readClient.client_id,
+            redirect_uri: redirectUri,
+            code_challenge: challenge,
+            code_challenge_method: 'S256',
+            scope: 'read generate'
+          })
+        ),
+      (err) => err.code === 'invalid_scope'
+    );
+
+    // Valid authorize + exchange succeeds; refresh fails because refresh_token grant was not registered
+    const { consent } = h.oauthService.authorize(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: readClient.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'read'
+      })
+    );
+    const approved = h.oauthService.decideConsent(consent.id, 'approve', consent.pairing, false);
+    const tok = h.oauthService.exchangeCode(
+      {
+        code: approved.code,
+        client_id: readClient.client_id,
+        redirect_uri: redirectUri,
+        code_verifier: verifier
+      },
+      h.baseUrl
+    );
+    assert.throws(
+      () => h.oauthService.refreshToken({ refresh_token: tok.refresh_token }, h.baseUrl),
+      (err) => err.code === 'unauthorized_client'
+    );
+
+    // Client registered without authorization_code cannot call authorize
+    const refreshOnly = h.oauthService.register({
+      client_name: 'Refresh Only Client',
+      redirect_uris: [redirectUri],
+      scope: 'read',
+      grant_types: ['refresh_token']
+    });
+    assert.throws(
+      () =>
+        h.oauthService.authorize(
+          new URLSearchParams({
+            response_type: 'code',
+            client_id: refreshOnly.client_id,
+            redirect_uri: redirectUri,
+            code_challenge: challenge,
+            code_challenge_method: 'S256',
+            scope: 'read'
+          })
+        ),
+      (err) => err.code === 'unauthorized_client'
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('M-85: oversized OAuth request bodies return 413 instead of 500 server_error', async () => {
+  const h = await createOAuthServerHarness();
+  try {
+    const oversizedJson = JSON.stringify({
+      client_name: 'Big',
+      redirect_uris: ['http://127.0.0.1:53610/cb'],
+      extra: 'a'.repeat(OAUTH_BODY_MAX + 1024)
+    });
+    const regRes = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/register',
+      headers: { 'Content-Type': 'application/json' },
+      body: oversizedJson
+    });
+    assert.equal(regRes.status, 413);
+    assert.equal(regRes.json.error, 'invalid_request');
+
+    const oversizedForm = `grant_type=refresh_token&refresh_token=${'b'.repeat(OAUTH_BODY_MAX + 1024)}`;
+    const tokRes = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/token',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: oversizedForm
+    });
+    assert.equal(tokRes.status, 413);
+    assert.equal(tokRes.json.error, 'invalid_request');
+
+    const authRes = await httpReq(h.port, {
+      method: 'POST',
+      path: '/oauth/authorize',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: h.baseUrl },
+      body: oversizedForm
+    });
+    assert.equal(authRes.status, 413);
+    assert.match(authRes.text, /Request too large/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('M-92: downloadVerified uses manual HTTPS-only redirects and blocks HTTP downgrades and redirect loops', async () => {
+  const binDir = makeTempDir('rjmm-tunnel-m92-');
+  try {
+    const payload = Buffer.from('verified-after-https-redirect', 'utf8');
+    const sha = createHash('sha256').update(payload).digest('hex');
+
+    // 1. Initial non-HTTPS URL refused without fetching
+    let called = false;
+    await assert.rejects(
+      () =>
+        downloadVerified({
+          url: 'http://example.invalid/bin',
+          dest: path.join(binDir, 'non-https.bin'),
+          sha256: sha,
+          expectedBytes: payload.length,
+          timeoutMs: 5_000,
+          fetchFn: async () => {
+            called = true;
+            return new Response(payload, { status: 200 });
+          },
+          cancelled: () => false,
+          onProgress: () => undefined
+        }),
+      /non-HTTPS/i
+    );
+    assert.equal(called, false);
+
+    // 2. HTTPS 302 -> HTTPS 200 succeeds with redirect: 'manual'
+    const calls = [];
+    const destOk = path.join(binDir, 'ok.bin');
+    const got = await downloadVerified({
+      url: 'https://github.example.test/release/bin',
+      dest: destOk,
+      sha256: sha,
+      expectedBytes: payload.length,
+      timeoutMs: 5_000,
+      fetchFn: async (url, init) => {
+        calls.push({ url: String(url), redirect: init?.redirect });
+        if (calls.length === 1) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://cdn.example.test/bin' }
+          });
+        }
+        return new Response(payload, { status: 200 });
+      },
+      cancelled: () => false,
+      onProgress: () => undefined
+    });
+    assert.equal(got, payload.length);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].redirect, 'manual');
+    assert.equal(calls[1].redirect, 'manual');
+    assert.deepEqual(fs.readFileSync(destOk), payload);
+
+    // 3. HTTPS 302 -> HTTP downgrade rejected
+    await assert.rejects(
+      () =>
+        downloadVerified({
+          url: 'https://github.example.test/release/bin',
+          dest: path.join(binDir, 'downgrade.bin'),
+          sha256: sha,
+          expectedBytes: payload.length,
+          timeoutMs: 5_000,
+          fetchFn: async () =>
+            new Response(null, {
+              status: 302,
+              headers: { location: 'http://cdn.example.test/bin' }
+            }),
+          cancelled: () => false,
+          onProgress: () => undefined
+        }),
+      /non-HTTPS/i
+    );
+
+    // 4. Redirect loop (> 5 hops) rejected
+    let hops = 0;
+    await assert.rejects(
+      () =>
+        downloadVerified({
+          url: 'https://github.example.test/loop',
+          dest: path.join(binDir, 'loop.bin'),
+          sha256: sha,
+          expectedBytes: payload.length,
+          timeoutMs: 5_000,
+          fetchFn: async () => {
+            hops += 1;
+            return new Response(null, {
+              status: 302,
+              headers: { location: `https://github.example.test/loop-${hops}` }
+            });
+          },
+          cancelled: () => false,
+          onProgress: () => undefined
+        }),
+      /Too many redirects/i
+    );
+  } finally {
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('M-93: TunnelManager and ApiController validate tunnel hostnames with TUNNEL_HOST_RE', async () => {
+  const dir = makeTempDir('rjmm-tunnel-m93-');
+  const dbRes = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'backups'));
+  try {
+    assert.equal(TUNNEL_HOST_RE.test('api.example.com'), true);
+    assert.equal(TUNNEL_HOST_RE.test('bad host!'), false);
+    assert.equal(TUNNEL_HOST_RE.test('https://api.example.com'), false);
+
+    const validBytes = Buffer.from('fake-cloudflared-m93', 'utf8');
+    const binary = {
+      url: 'https://example.invalid/cloudflared.exe',
+      sha256: createHash('sha256').update(validBytes).digest('hex'),
+      bytes: validBytes.length,
+      file: 'cloudflared-m93.exe'
+    };
+    fs.writeFileSync(path.join(dir, binary.file), validBytes);
+
+    let spawnCount = 0;
+    const mgr = new TunnelManager({
+      binDir: dir,
+      binary,
+      instanceId: 'inst-m93',
+      spawn: () => {
+        spawnCount += 1;
+        return createFakeChild(63636);
+      },
+      kill: () => undefined
+    });
+
+    mgr.start({
+      mode: 'named',
+      originPort: 47821,
+      hostname: 'bad host!/evil',
+      token: 'fake-token-1234567890'
+    });
+    const st = await waitForState(mgr, 'error');
+    assert.equal(st.error, TUNNEL_MSG.badHostname);
+    assert.deepEqual(mgr.publicHosts(), []);
+    assert.equal(spawnCount, 0);
+    await mgr.stop();
+
+    // Tampered api_tunnel_hostname in SQLite settings is sanitized to '' by readConfig()
+    dbRes.db
+      .prepare("INSERT INTO settings(key, value) VALUES('api_tunnel_hostname', 'bad host!/evil')")
+      .run();
+    const ctrl = new ApiController({
+      db: dbRes.db,
+      studio: { store: {}, stop: () => undefined },
+      vault: {
+        get: () => null,
+        set: () => undefined,
+        delete: () => undefined
+      },
+      accounts: () => [],
+      version: '0.1.0',
+      toolsDir: dir
+    });
+    assert.equal(ctrl.getStatus().tunnelHostname, '');
+    await ctrl.stop();
+  } finally {
+    dbRes.db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

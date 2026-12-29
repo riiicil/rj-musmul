@@ -164,6 +164,7 @@ import {
   optionalNullableString,
   optionalString,
   readSchemaVersion,
+  recoverDatabaseFromLatestBackup,
   requireNonEmptyString,
   requireOneOf,
   requirePlainObject,
@@ -175,7 +176,10 @@ import {
   resolveFrontendDir,
   resolveIconPath
 } from './paths';
-import { AsyncVault } from './storage/vault';
+import { AsyncVault, type VaultHealthReport } from './storage/vault';
+
+export const APP_SHELL_CSP =
+  "default-src 'self' app://rjmm; img-src 'self' app://rjmm data: blob:; style-src 'self' app://rjmm 'unsafe-inline'; script-src 'self' app://rjmm; font-src 'self' app://rjmm data:; object-src 'none'; base-uri 'self';";
 import { AccountLeaseCoordinator } from './workforce/lease';
 
 export const APP_PROTOCOL_SCHEME = 'app';
@@ -354,6 +358,7 @@ let lastOverlaySeq = 0;
 let dataDirPath = '';
 let runtimeDirPath = '';
 let localToolsDirPath = '';
+let lastVaultHealth: VaultHealthReport | null = null;
 let registeredHotkey = 'ctrl+alt+v';
 let orphanCleanupComplete = false;
 let workforceReady = false;
@@ -1335,6 +1340,7 @@ function buildAppStatus() {
     vault: vault
       ? vault.status()
       : { level: 'plain' as const, backend: 'unavailable', unreadable: 0, entryCount: 0 },
+    vaultHealth: lastVaultHealth,
     routeLabel: formatRouteLabel(hud),
     routePhase: hud?.globalPhase ?? 'off',
     routeExitIp: hud?.exitIp ?? null,
@@ -1459,6 +1465,7 @@ function getSettingsSnapshot() {
     studioSoundEnabled: getSetting(STUDIO_SOUND_ENABLED_KEY, '0') === '1',
     lastGlobalProfileId: lastGlobalProfileId || null,
     defaultIsolation: getDefaultIsolation(),
+    vaultHealth: lastVaultHealth,
     places: PLACES.map((p) => ({ timezone: p.timezone, language: p.language })),
     sidecars: {
       wireproxy: {
@@ -1615,7 +1622,8 @@ function registerAppProtocol(frontendRoot: string): void {
           'Content-Type': mediaMime,
           'Accept-Ranges': 'bytes',
           'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff'
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'"
         };
         const method = (request.method || 'GET').toUpperCase();
         const range = parseHttpByteRange(request.headers.get('range'), totalSize);
@@ -1671,7 +1679,8 @@ function registerAppProtocol(frontendRoot: string): void {
         headers: {
           'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
           'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff'
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': APP_SHELL_CSP
         }
       });
     } catch {
@@ -1705,6 +1714,16 @@ async function initStorage(): Promise<void> {
   );
   await vault.init();
   await vault.protectPlain();
+  lastVaultHealth = await vault.probeHealth();
+  if (!lastVaultHealth.ok) {
+    console.warn(
+      `[vault:health] check failed (level=${lastVaultHealth.level}, unreadable=${lastVaultHealth.unreadableRefs}, unknown=${lastVaultHealth.unknownFormatRefs}, canWrite=${lastVaultHealth.canWrite}, roundTrip=${lastVaultHealth.cipherRoundTripOk}): ${lastVaultHealth.error ?? 'inspect vault'}`
+    );
+  } else if (lastVaultHealth.level === 'plain') {
+    console.warn(
+      `[vault:health] OS encryption unavailable; ${lastVaultHealth.plainCount} secret(s) stored in plain fallback mode.`
+    );
+  }
 }
 
 function startBackgroundTimers(): void {
@@ -2923,6 +2942,23 @@ function registerIpcHandlers(): void {
     }
   );
 
+  handleTrustedIpc(
+    'vault:probeHealth',
+    async (_event, opts?: { retryEncryptPlain?: boolean }) => {
+      if (!vault) {
+        throw new Error('Vault is not ready.');
+      }
+      const cleanOpts =
+        opts !== undefined && opts !== null
+          ? requirePlainObject(opts, 'Vault health options')
+          : {};
+      const retryEncryptPlain = cleanOpts.retryEncryptPlain === true;
+      lastVaultHealth = await vault.probeHealth({ retryEncryptPlain });
+      emitDeckChanged('vault-health');
+      return lastVaultHealth;
+    }
+  );
+
   // Direct gateway status (read-only)
   handleTrustedIpc('gateway:probe', async (_event, accountId: string) => {
     if (!database || !gatewayManager) {
@@ -3251,11 +3287,31 @@ function registerIpcHandlers(): void {
     }
     return studioCoordinator.queryJobs(q);
   });
-  handleTrustedIpc('studio:getJobDetail', (_event, jobId: string) => {
-    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    const id = requireNonEmptyString(jobId, 'Job ID');
-    return studioCoordinator.getJobDetail(id);
-  });
+  handleTrustedIpc(
+    'studio:getJobDetail',
+    (_event, jobId: string, opts?: { attemptsLimit?: number; attemptsOffset?: number }) => {
+      if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      const id = requireNonEmptyString(jobId, 'Job ID');
+      if (opts === undefined || opts === null) {
+        return studioCoordinator.getJobDetail(id);
+      }
+      const optObj = requirePlainObject(opts, 'Job detail options');
+      const cleanOpts: { attemptsLimit?: number; attemptsOffset?: number } = {};
+      if (optObj.attemptsLimit !== undefined) {
+        if (typeof optObj.attemptsLimit !== 'number' || !Number.isFinite(optObj.attemptsLimit)) {
+          throw new StudioCommandError('attemptsLimit must be a finite number.', 'validation');
+        }
+        cleanOpts.attemptsLimit = Math.trunc(optObj.attemptsLimit);
+      }
+      if (optObj.attemptsOffset !== undefined) {
+        if (typeof optObj.attemptsOffset !== 'number' || !Number.isFinite(optObj.attemptsOffset)) {
+          throw new StudioCommandError('attemptsOffset must be a finite number.', 'validation');
+        }
+        cleanOpts.attemptsOffset = Math.trunc(optObj.attemptsOffset);
+      }
+      return studioCoordinator.getJobDetail(id, cleanOpts);
+    }
+  );
   handleTrustedIpc('studio:jobStateCounts', (_event, batchId?: string | null, search?: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const safeBatchId = optionalNullableString(batchId, 'Batch ID') ?? null;
@@ -4124,15 +4180,69 @@ app.whenReady().then(async () => {
   try {
     await initStorage();
   } catch (err) {
-    dialog.showMessageBoxSync({
-      type: 'error',
-      title: 'RJ Musmul',
-      message: 'Failed to open local storage.',
-      detail: String((err as Error)?.message ?? err),
-      buttons: ['Exit']
-    });
-    app.exit(1);
-    return;
+    const initialErrMsg = String((err as Error)?.message ?? err);
+    const recoverDir = resolveDataDir();
+    const recoverDbPath = path.join(recoverDir, 'store.sqlite3');
+    const recoverBackupDir = path.join(recoverDir, 'backups');
+    let recovered = false;
+
+    if (process.env.RJ_MUSMUL_HEADLESS_SMOKE !== '1') {
+      try {
+        const sqlite = loadNodeSqlite();
+        const candidate = recoverDatabaseFromLatestBackup(sqlite, recoverDbPath, recoverBackupDir, {
+          dryRun: true
+        });
+        if (!candidate.available) {
+          dialog.showMessageBoxSync({
+            type: 'error',
+            title: 'RJ Musmul',
+            message: 'Failed to open local storage.',
+            detail: `${initialErrMsg}\n\nNo valid backup was found in ${recoverBackupDir}.`,
+            buttons: ['Exit']
+          });
+        } else {
+          const choice = dialog.showMessageBoxSync({
+            type: 'error',
+            title: 'RJ Musmul',
+            message: 'Failed to open local storage.',
+            detail: `${initialErrMsg}\n\nA verified backup is available (${path.basename(candidate.backupPath)}). Restore it while preserving the damaged database file?`,
+            buttons: ['Restore Latest Backup', 'Exit'],
+            defaultId: 1,
+            cancelId: 1
+          });
+          if (choice === 0) {
+            const outcome = recoverDatabaseFromLatestBackup(sqlite, recoverDbPath, recoverBackupDir);
+            if (outcome.restored) {
+              await initStorage();
+              recovered = true;
+              dialog.showMessageBoxSync({
+                type: 'info',
+                title: 'RJ Musmul',
+                message: 'Local storage restored from backup.',
+                detail: `Restored ${path.basename(outcome.backupPath)}. Previous file preserved at ${path.basename(outcome.keptPath)}.`,
+                buttons: ['Continue']
+              });
+            }
+          }
+        }
+      } catch (recoveryErr) {
+        dialog.showMessageBoxSync({
+          type: 'error',
+          title: 'RJ Musmul',
+          message: 'Failed to restore local storage from backup.',
+          detail: String((recoveryErr as Error)?.message ?? recoveryErr),
+          buttons: ['Exit']
+        });
+      }
+    }
+
+    if (!recovered) {
+      if (process.env.RJ_MUSMUL_HEADLESS_SMOKE === '1') {
+        console.error(`[storage:init] failed: ${initialErrMsg}`);
+      }
+      app.exit(1);
+      return;
+    }
   }
 
   // Wait for orphan sidecar reaping and stale config cleanup before accepting network IPC.
@@ -4524,7 +4634,8 @@ app.on('before-quit', (event) => {
           }
         }
       ],
-      2500
+      2500,
+      3800
     );
     for (const res of results) {
       if (!res.ok) {

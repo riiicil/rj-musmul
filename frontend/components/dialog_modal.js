@@ -37,6 +37,32 @@ const modalStack = [];
 const closingModals = new Set();
 let boundEscDoc = null;
 
+function syncBackgroundInert() {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') {
+    return;
+  }
+  const hasModals = modalStack.length > 0;
+  for (const id of ['appShell', 'toastRegion']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.inert = hasModals;
+    if (hasModals) {
+      el.setAttribute?.('inert', '');
+    } else {
+      el.removeAttribute?.('inert');
+    }
+  }
+  modalStack.forEach((entry, idx) => {
+    const isTop = idx === modalStack.length - 1;
+    entry.backdrop.inert = !isTop;
+    if (!isTop) {
+      entry.backdrop.setAttribute?.('inert', '');
+    } else {
+      entry.backdrop.removeAttribute?.('inert');
+    }
+  });
+}
+
 function isTopmost(backdrop) {
   const top = modalStack[modalStack.length - 1];
   return Boolean(top && top.backdrop === backdrop);
@@ -229,6 +255,7 @@ function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChang
     if (idx !== -1) {
       modalStack.splice(idx, 1);
     }
+    syncBackgroundInert();
     for (const cb of [...closeCallbacks]) {
       closeCallbacks.delete(cb);
       try {
@@ -267,6 +294,7 @@ function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChang
 
   document.body.appendChild(backdrop);
   modalStack.push(stackEntry);
+  syncBackgroundInert();
   if (typeof onOpenChange === 'function') {
     openNotified = true;
     onOpenChange(true);
@@ -283,6 +311,7 @@ function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChang
     backdrop,
     panel,
     headerEl,
+    titleEl,
     bodyEl,
     actionsEl,
     close,
@@ -521,6 +550,11 @@ export function openFormModal({
   submitBtn.setAttribute('data-action', 'submit');
   submitBtn.textContent = currentSubmitLabel;
 
+  const setTitle = (nextTitle) => {
+    if (modal.titleEl) {
+      modal.titleEl.textContent = String(nextTitle || 'Notice');
+    }
+  };
   const setFooterVisible = (visible) => {
     modal.actionsEl.hidden = !visible;
   };
@@ -543,6 +577,7 @@ export function openFormModal({
     actionsEl: modal.actionsEl,
     submitBtn,
     cancelBtn,
+    setTitle,
     setFooterVisible,
     setSubmitVisible,
     setSubmitLabel,
