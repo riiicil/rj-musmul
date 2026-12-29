@@ -432,7 +432,7 @@ test('groupchat.js creates a group via modal, promotes Commander, quote-replies,
       {
         id: 'grp-existing',
         name: 'Audit Room alice@corp.com',
-        mode: 'commander',
+        mode: 'parallel',
         templateId: 'code_review',
         sharedContext: '',
         maxRelayHops: 4,
@@ -1248,7 +1248,7 @@ test('4.5 P4U-01/02/03/04: modal focus preventScroll, inline errors, maxlength, 
   const activeRow = doc.querySelector('.gc-group-row.is-active');
   assert.equal(activeRow.querySelector('[data-group-action="edit"]'), null);
   assert.equal(activeRow.querySelector('[data-group-action="delete"]'), null);
-  assert.ok(activeRow.textContent.includes('1 member, 1 message'));
+  assert.ok(activeRow.textContent.includes('1 member \u00b7 1 msg'));
   assert.equal(activeRow.querySelector('button div'), null, 'no div inside button');
   assert.equal(activeRow.querySelector('button p'), null, 'no p inside button');
 
@@ -1604,6 +1604,132 @@ test('Phase 4.6 M-08/M-27/M-28/M-38/M-39/M-40/M-41/M-61/M-62: Group Chat modal c
   patchGroupChatLive(getState());
   assert.equal(doc.getElementById('gcEmptyCreateBtn'), null, 'Sidebar empty state must not duplicate Create CTA');
   assert.ok(doc.getElementById('gcStageNewGroupBtn'), 'Main stage empty card retains focal New Group CTA');
+
+  // Phase 5.1: sr-only h1, Home/End tab nav, and M-105 mention bar hidden in commander/review mode
+  const gcH1 = doc.querySelector('h1.sr-only');
+  assert.ok(gcH1 && gcH1.textContent === 'Group Chat');
+  const tabGroups = doc.getElementById('gcTab_groups');
+  const tabDirect = doc.getElementById('gcTab_direct');
+  assert.equal(tabGroups.getAttribute('aria-controls'), 'gcPane_groups');
+  tabGroups.dispatchEvent({ type: 'keydown', key: 'End', preventDefault() {} });
+  assert.equal(getState().groupChatTab, 'direct');
+  tabDirect.dispatchEvent({ type: 'keydown', key: 'Home', preventDefault() {} });
+  assert.equal(getState().groupChatTab, 'groups');
+
+  setState({
+    groupChatGroups: [
+      {
+        id: 'grp-cmd',
+        name: 'Commander Room',
+        mode: 'commander',
+        members: [
+          { id: 'c1', kind: 'muse', alias: 'Lead', accountId: 'acc-1' },
+          { id: 'c2', kind: 'muse', alias: 'Sub', accountId: 'acc-2' }
+        ]
+      }
+    ],
+    groupChatSelectedId: 'grp-cmd',
+    groupChatDetail: {
+      id: 'grp-cmd',
+      name: 'Commander Room',
+      mode: 'commander',
+      members: [
+        { id: 'c1', kind: 'muse', alias: 'Lead', accountId: 'acc-1' },
+        { id: 'c2', kind: 'muse', alias: 'Sub', accountId: 'acc-2' }
+      ],
+      messages: [],
+      running: false
+    }
+  });
+  patchGroupChatLive(getState());
+  assert.equal(doc.getElementById('gcMentionBar').hidden, true, 'Mention bar hidden in commander mode');
+
+  cleanup();
+});
+
+test('Sub-Phase 5.4 A12/B7/C3/C5: Group Chat shortened sidebar meta, Title Case stage badges, You sender label, bordered Cancel buttons, modal toolbar borders & template badges', async () => {
+  const { doc } = setupGroupChatEnv({
+    groups: [
+      {
+        id: 'grp-54',
+        name: 'Polish Room',
+        mode: 'review',
+        maxRelayHops: 2,
+        sharedContext: '',
+        templateId: null,
+        members: [
+          { id: 'm1', kind: 'muse', accountId: 'acc-1', alias: 'Lead', role: 'Lead', position: 0 }
+        ],
+        running: true,
+        messageCount: 2,
+        messages: [
+          { id: 'u1', seq: 1, role: 'user', senderAlias: 'User', content: 'Check this', status: 'done', createdAt: Date.now() },
+          { id: 'a1', seq: 2, role: 'assistant', senderKind: 'muse', senderAlias: 'Lead', stage: 'handoff', hop: 1, content: 'Done', status: 'done', createdAt: Date.now() }
+        ]
+      }
+    ]
+  });
+  const { setState } = await import('../../frontend/state.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { renderGroupChatPage } = await import('../../frontend/pages/groupchat.js');
+
+  setState({ groupChatTab: 'groups', groupChatSelectedId: 'grp-54' });
+  const stage = doc.getElementById('pageStage');
+  const cleanup = renderGroupChatPage(stage);
+  await new Promise((r) => setTimeout(r, 30));
+
+  // B7: Search placeholder without ellipsis + compact sidebar count meta + Title Case stage badge
+  assert.equal(doc.getElementById('gcGroupSearch').getAttribute('placeholder'), 'Search groups');
+  assert.ok(doc.querySelector('.gc-group-counts').textContent.includes('1 member \u00b7 2 msgs'));
+  assert.ok(doc.getElementById('gcMessagesList').textContent.includes('Handoff'));
+
+  // C3: User sender label standardized to "You" & Group Chat Cancel uses btn--danger-quiet btn--sm
+  assert.equal(doc.querySelector('.gc-msg-card--user .gc-msg-sender').textContent, 'You');
+  const gcCancel = doc.getElementById('gcCancelBtn');
+  assert.ok(gcCancel.classList.contains('btn--danger-quiet'));
+  assert.ok(gcCancel.classList.contains('btn--sm'));
+
+  // C5: Add All Ready / Clear drop btn--ghost; Scenario Templates badges match Workflow Mode labels
+  doc.getElementById('gcNewGroupBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(doc.getElementById('gcModalAddAllReadyBtn').classList.contains('btn--ghost'), false);
+  assert.equal(doc.getElementById('gcModalClearMembersBtn').classList.contains('btn--ghost'), false);
+  const tplBadges = doc.querySelectorAll('.gc-template-card .badge').map((b) => b.textContent);
+  assert.ok(tplBadges.length > 0);
+  for (const label of tplBadges) {
+    assert.ok(['Commander', 'Parallel', 'Review', 'A2A Relay'].includes(label), `Unexpected template badge: ${label}`);
+  }
+  closeAllModals({ immediate: true });
+
+  // C3: Direct Chat active Cancel button uses btn--danger-quiet btn--sm
+  globalThis.rjMusmul.studio.listJobs = async () => ({
+    items: [
+      {
+        id: 'jb-dc-active',
+        kind: 'chat',
+        origin: 'direct_chat',
+        conversationId: 'conv-1',
+        prompt: 'Hi',
+        state: 'preparing',
+        accountAlias: '@alpha',
+        createdAt: Date.now()
+      }
+    ],
+    total: 1
+  });
+  setState({ groupChatTab: 'direct', directChatSelectedId: 'job:jb-dc-active' });
+  doc.getElementById('gcTab_direct').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 30));
+  const dcCancel = doc.querySelectorAll('#dcMessagesList button').find((b) => b.textContent === 'Cancel');
+  if (dcCancel) {
+    assert.ok(dcCancel.classList.contains('btn--danger-quiet'));
+    assert.ok(dcCancel.classList.contains('btn--sm'));
+  }
+
+  // A12: Harmonized search input & .gc-modal-top-row 32px height in pages.css
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  assert.ok(/\.gc-search-input\s*\{[\s\S]*?height:\s*28px;/.test(pagesCss));
+  assert.ok(/\.gc-modal-top-row \.rj-segment-group\s*\{[\s\S]*?height:\s*32px;/.test(pagesCss));
 
   cleanup();
 });

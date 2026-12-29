@@ -6,7 +6,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import type { Socket } from 'node:net';
+import net, { type Socket } from 'node:net';
 import path from 'node:path';
 import { PROFILE_FILE_MAX } from '../workforce/profileScope';
 import { isPathInsideDir } from '../workforce/studioCoordinator';
@@ -40,6 +40,7 @@ import {
   isLoopback,
   isPrivateSource,
   maskIp,
+  normalizeIp,
   toProblem,
   type ApiAccess,
   type ApiBucket,
@@ -241,7 +242,6 @@ export interface ServerPolicy {
   machineName: string | null;
   /** Active tunnel hostnames accepted on port 443 / default port. */
   publicHosts: string[];
-  domainHosts?: string[];
 }
 
 export interface ApiServerDeps {
@@ -371,9 +371,13 @@ export function disconnectSignal(res: ServerResponse): {
 
 // ------------------------------------------------------------------ ApiServer
 
+const API_LOG_SAMPLE_EVERY = 20;
+const API_LOG_SAMPLE_MAX_KEYS = 256;
+
 export class ApiServer {
   private server: http.Server | null = null;
   private readonly sockets = new Set<Socket>();
+  private readonly logSamples = new Map<string, number>();
   private boundHost: string | null = null;
   private boundPort: number | null = null;
   private startedAt: number;
@@ -526,7 +530,6 @@ export class ApiServer {
       port: policy.port,
       local: policy.localNames,
       public: policy.publicHosts,
-      domain: policy.domainHosts ?? [],
       machineName: policy.access === 'lan' ? policy.machineName : null
     };
     const verdict = checkHost(req.headers.host, hostPolicy);
@@ -539,24 +542,15 @@ export class ApiServer {
         throw new ApiError(
           421,
           'misdirected_request',
-          'Public/domain Host headers are only accepted from loopback proxy/tunnel peers.'
+          'Public Host headers are only accepted from loopback tunnel peers.'
         );
       }
       c.via = 'tunnel';
       const cf = req.headers['cf-connecting-ip'];
-      if (typeof cf === 'string' && cf) c.ip = cf;
-    } else if (verdict.via === 'domain') {
-      if (!isLoopback(c.ip)) {
-        throw new ApiError(
-          421,
-          'misdirected_request',
-          'Public/domain Host headers are only accepted from loopback proxy/tunnel peers.'
-        );
+      const cfTrimmed = typeof cf === 'string' ? cf.trim() : '';
+      if (cfTrimmed && net.isIP(cfTrimmed) !== 0) {
+        c.ip = normalizeIp(cfTrimmed);
       }
-      c.via = 'domain';
-      const xff = req.headers['x-forwarded-for'];
-      const last = typeof xff === 'string' ? xff.split(',').pop()?.trim() : undefined;
-      if (last) c.ip = last;
     }
 
     let url: URL;
@@ -567,7 +561,7 @@ export class ApiServer {
     }
 
     const base =
-      verdict.via === 'public' || verdict.via === 'domain'
+      verdict.via === 'public'
         ? `https://${req.headers.host}`
         : `http://${req.headers.host}`;
 
@@ -601,6 +595,10 @@ export class ApiServer {
           ? 'create'
           : 'read';
       this.takeSubject(`oauth:${c.ip}`, oauthBucket);
+      if (method === 'POST' && url.pathname === '/oauth/register') {
+        this.takeSubject(`oauth-reg:${c.ip}`, 'oauthRegister');
+        this.takeSubject('oauth-reg:global', 'oauthRegisterGlobal');
+      }
       const handled = await oauth.handle(req, res, url, base, (r, s, max) =>
         this.readBody(r, s, max, 'body_too_large', 'Request body too large.')
       );
@@ -681,12 +679,15 @@ export class ApiServer {
     switch (template) {
       case '/v1/health': {
         const self = req.headers[SELFCHECK_HEADER];
-        if (
+        const isSelfCheck = Boolean(
           this.d.selfCheckToken &&
-          typeof self === 'string' &&
-          sameSecret(self, this.d.selfCheckToken)
-        ) {
+            typeof self === 'string' &&
+            sameSecret(self, this.d.selfCheckToken)
+        );
+        if (isSelfCheck) {
           c.logged = true;
+        } else {
+          this.takeSubject(`public:${c.ip}`, 'publicRead');
         }
         return this.sendJson(
           res,
@@ -702,6 +703,7 @@ export class ApiServer {
       }
 
       case '/v1/openapi.json':
+        this.takeSubject(`public:${c.ip}`, 'publicRead');
         return this.sendJson(res, 200, this.d.openapi());
 
       case '/v1/status':
@@ -840,10 +842,16 @@ export class ApiServer {
           asset = this.d.service.resolveAssetDownload(id, { ctx: key });
         } else {
           this.takeSubject(`sig:${c.ip}`, 'read');
+          const sig = url.searchParams.get('sig') ?? '';
+          if (!sig) {
+            throw new ApiError(
+              403,
+              'download_expired',
+              'Download link is invalid or expired; request the job or task again for a fresh link.'
+            );
+          }
           try {
-            asset = this.d.service.resolveAssetDownload(id, {
-              sig: url.searchParams.get('sig') ?? ''
-            });
+            asset = this.d.service.resolveAssetDownload(id, { sig });
           } catch (err) {
             if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
               this.chargeAuthFailure(res, c);
@@ -1022,10 +1030,18 @@ export class ApiServer {
         zip = await staff.exportZip(id, { ctx: r.key }, snapshot);
       } else {
         this.takeSubject(`sig:${c.ip}`, 'read');
+        const sig = q.get('sig') ?? '';
+        if (!sig) {
+          throw new ApiError(
+            403,
+            'download_expired',
+            'Export download link is invalid or expired; request a new export link.'
+          );
+        }
         try {
           zip = await staff.exportZip(
             id,
-            { sig: q.get('sig') ?? '' },
+            { sig },
             snapshot,
             (verifiedKeyId) => {
               c.keyId = verifiedKeyId;
@@ -1596,16 +1612,37 @@ export class ApiServer {
     stream.pipe(res);
   }
 
+  private shouldLogRequest(status: number, route: string): boolean {
+    const isNoisyStatus = status === 401 || status === 421 || status === 429;
+    const isPublicRead =
+      (route === '/v1/health' || route === '/v1/openapi.json') && status === 200;
+    if (!isNoisyStatus && !isPublicRead) {
+      return true;
+    }
+    const sampleKey = isNoisyStatus ? `${status}:${route}` : route;
+    const count = this.logSamples.get(sampleKey) ?? 0;
+    if (!this.logSamples.has(sampleKey) && this.logSamples.size >= API_LOG_SAMPLE_MAX_KEYS) {
+      const oldest = this.logSamples.keys().next().value;
+      if (oldest !== undefined) this.logSamples.delete(oldest);
+    }
+    this.logSamples.set(sampleKey, count + 1);
+    return count % API_LOG_SAMPLE_EVERY === 0;
+  }
+
   private record(req: IncomingMessage, res: ServerResponse, c: RequestCtx): void {
     if (c.logged) return;
     c.logged = true;
+    const status = res.writableFinished ? res.statusCode : 499;
+    if (!this.shouldLogRequest(status, c.route)) {
+      return;
+    }
     try {
       this.d.store.insertRequest({
         ts: this.now(),
         keyId: c.keyId,
         method: req.method ?? '?',
         route: c.route,
-        status: res.writableFinished ? res.statusCode : 499,
+        status,
         durationMs: Date.now() - c.started,
         code: c.code,
         ipMasked: maskIp(c.ip) || null,

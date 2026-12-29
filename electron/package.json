@@ -1,6 +1,6 @@
 {
   "name": "@rj-musmul/electron",
-  "version": "0.1.0-dev.0",
+  "version": "0.1.0",
   "description": "Hardened Electron 45 desktop shell and core runtime for RJ Musmul.",
   "author": "Riiicil",
   "license": "MIT",
@@ -50,6 +50,10 @@
     ],
     "extraResources": [
       {
+        "from": "resources/tools/wireproxy.exe",
+        "to": "tools/wireproxy.exe"
+      },
+      {
         "from": "../resources/icons",
         "to": "icons",
         "filter": [
@@ -83,6 +87,7 @@
       ]
     },
     "nsis": {
+      "include": "build/installer.nsh",
       "artifactName": "rj-musmul-installer.exe",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,

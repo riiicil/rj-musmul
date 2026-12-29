@@ -20,6 +20,7 @@ const {
   optionalNullableString,
   optionalString,
   readSchemaVersion,
+  recoverDatabaseFromLatestBackup,
   requireNonEmptyString,
   requireOneOf,
   requirePlainObject,
@@ -609,6 +610,106 @@ test('4.3 P4B-01 & P4B-08: v8->v9 migration backfills jobs.origin and deleteAcco
       assert.equal(remaining[0].account_id, 'acc-keep');
     } finally {
       v9.db.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('5.1 R2:L-12 & M-72: AsyncVault.probeHealth verifies cipher, detects corruption, retries encryption, and never leaks secrets', async () => {
+  const dir = makeTempDir('rjmm-vault-probe-');
+  try {
+    const vaultFile = path.join(dir, 'vault.json');
+    let osAvailable = false;
+    const cipher = {
+      available: async () => osAvailable,
+      encrypt: async (v) => Buffer.from(`enc:${v}`, 'utf8'),
+      decrypt: async (b) => {
+        const s = b.toString('utf8');
+        if (!s.startsWith('enc:')) throw new Error('bad cipher blob');
+        return { result: s.slice(4) };
+      }
+    };
+    const vault = new AsyncVault(vaultFile, cipher, 'mock-os');
+    await vault.init();
+    await vault.set('api:super-secret-ref', 'sk-live-do-not-leak-12345');
+
+    const plainReport = await vault.probeHealth();
+    assert.equal(plainReport.ok, true);
+    assert.equal(plainReport.level, 'plain');
+    assert.equal(plainReport.plainCount, 1);
+    assert.equal(plainReport.encryptedCount, 0);
+    assert.equal(plainReport.unreadableRefs, 0);
+    assert.equal(plainReport.canWrite, true);
+    assert.equal(JSON.stringify(plainReport).includes('sk-live-do-not-leak-12345'), false);
+    assert.equal(JSON.stringify(plainReport).includes('api:super-secret-ref'), false);
+
+    // Upgrade plain entry once OS encryption becomes available.
+    osAvailable = true;
+    const upgradedReport = await vault.probeHealth({ retryEncryptPlain: true });
+    assert.equal(upgradedReport.ok, true);
+    assert.equal(upgradedReport.level, 'os');
+    assert.equal(upgradedReport.upgradedCount, 1);
+    assert.equal(upgradedReport.encryptedCount, 1);
+    assert.equal(upgradedReport.plainCount, 0);
+    assert.equal(upgradedReport.cipherRoundTripOk, true);
+    assert.equal(await vault.get('api:super-secret-ref'), 'sk-live-do-not-leak-12345');
+
+    // Corrupt entry and unknown format are detected without throwing or leaking keys/values.
+    fs.writeFileSync(
+      vaultFile,
+      JSON.stringify({
+        'broken:ref': 'dpapi:' + Buffer.from('garbage', 'utf8').toString('base64'),
+        'unknown:ref': 'legacy:abc'
+      }),
+      'utf8'
+    );
+    const badVault = new AsyncVault(vaultFile, cipher, 'mock-os');
+    await badVault.init();
+    const badReport = await badVault.probeHealth();
+    assert.equal(badReport.ok, false);
+    assert.equal(badReport.unreadableRefs, 1);
+    assert.equal(badReport.unknownFormatRefs, 1);
+    assert.equal(JSON.stringify(badReport).includes('broken:ref'), false);
+    assert.equal(JSON.stringify(badReport).includes('unknown:ref'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('5.1 M-70: recoverDatabaseFromLatestBackup dry-runs and restores latest valid backup while preserving corrupt DB', () => {
+  const dir = makeTempDir('rjmm-recover-');
+  try {
+    const dbFile = path.join(dir, 'store.sqlite3');
+    const backupDir = path.join(dir, 'backups');
+
+    assert.deepEqual(
+      recoverDatabaseFromLatestBackup(sqlite, dbFile, backupDir, { dryRun: true }),
+      { available: false, restored: false }
+    );
+
+    const init = openDatabase(sqlite, dbFile, backupDir);
+    init.db.prepare('INSERT INTO settings(key, value) VALUES(?, ?)').run('marker', 'saved');
+    const backupPath = dailyBackup(init.db, backupDir);
+    init.db.close();
+
+    fs.writeFileSync(dbFile, 'corrupted bytes', 'utf8');
+    const dry = recoverDatabaseFromLatestBackup(sqlite, dbFile, backupDir, { dryRun: true });
+    assert.equal(dry.available, true);
+    assert.equal(dry.restored, false);
+    assert.equal(dry.backupPath, backupPath);
+
+    const res = recoverDatabaseFromLatestBackup(sqlite, dbFile, backupDir, { now: 123456 });
+    assert.equal(res.available, true);
+    assert.equal(res.restored, true);
+    assert.equal(fs.readFileSync(res.keptPath, 'utf8'), 'corrupted bytes');
+
+    const reopened = openDatabase(sqlite, dbFile, backupDir);
+    try {
+      const row = reopened.db.prepare("SELECT value FROM settings WHERE key='marker'").get();
+      assert.equal(row.value, 'saved');
+    } finally {
+      reopened.db.close();
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

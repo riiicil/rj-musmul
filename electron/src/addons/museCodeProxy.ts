@@ -8,6 +8,7 @@ import type { SqliteDatabase } from '../storage/db';
 import type { AsyncVault } from '../storage/vault';
 import {
   MUSE_CODE_MAX_MODELS,
+  MUSE_CODE_MAX_MODEL_META_KEYS,
   MUSE_CODE_PRESETS,
   applyProviderAt,
   hasBaseUrlOriginChanged,
@@ -15,6 +16,7 @@ import {
   isMuseCodePresetKind,
   maskApiKey,
   normalizeBaseUrl,
+  parseModelMetaCache,
   readStatusAt,
   restoreBackupAt,
   settingsFilePath,
@@ -22,6 +24,7 @@ import {
   validateHttpBaseUrl,
   type MuseCodeAuthMode,
   type MuseCodeModelMeta,
+  type MuseCodeModelMetaSnapshot,
   type MuseCodePreset,
   type MuseCodePresetKind,
   type MuseCodeProviderRecord,
@@ -39,6 +42,8 @@ export const MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024;
 export const MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024;
 export const MAX_PROXY_ERROR_BODY_BYTES = 256 * 1024;
 export const MAX_SSE_ESTIMATE_BYTES = 256 * 1024;
+export const MAX_SSE_TOTAL_BYTES = 64 * 1024 * 1024;
+export const MAX_SSE_TOTAL_DURATION_MS = 10 * 60 * 1000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 300_000;
 
 export const MUSE_CODE_SETTING_KEYS = {
@@ -46,7 +51,8 @@ export const MUSE_CODE_SETTING_KEYS = {
   proxyPort: 'muse_code_proxy_port',
   proxyAuthEnabled: 'muse_code_proxy_auth_enabled',
   forceModel: 'muse_code_force_model',
-  activeProviderId: 'muse_code_active_provider_id'
+  activeProviderId: 'muse_code_active_provider_id',
+  modelMetaCache: 'muse_code_model_meta_cache'
 } as const;
 
 export const MUSE_CODE_VAULT_KEYS = {
@@ -73,6 +79,10 @@ export interface MuseCodeProxyServerOptions {
   onChange?: () => void;
   fetchImpl?: typeof fetch;
   upstreamTimeoutMs?: number;
+  maxSseBytes?: number;
+  maxSseDurationMs?: number;
+  loadModelMeta?: () => MuseCodeModelMetaSnapshot | null | undefined;
+  saveModelMeta?: (snapshot: MuseCodeModelMetaSnapshot) => void;
 }
 
 export interface MuseCodeVaultLike {
@@ -119,6 +129,8 @@ export interface MuseCodeControllerOptions {
   onChange?: (status: MuseCodeStatus) => void;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  loadModelMeta?: () => MuseCodeModelMetaSnapshot | null | undefined;
+  saveModelMeta?: (snapshot: MuseCodeModelMetaSnapshot) => void;
 }
 
 interface ProviderDbRow {
@@ -447,10 +459,48 @@ function isClientDisconnect(
     return true;
   }
   const reason = ac.signal.reason;
-  if (reason instanceof Error && reason.message.startsWith('Upstream timed out')) {
+  if (
+    reason instanceof Error &&
+    (reason.message.startsWith('Upstream timed out') ||
+      reason.message.startsWith('Upstream SSE stream exceeded'))
+  ) {
     return false;
   }
   return res.destroyed || (res.closed && !res.writableEnded);
+}
+
+function waitForDrain(res: http.ServerResponse, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted || res.destroyed || res.writableEnded) {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    const cleanup = (): void => {
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+      res.off('error', onError);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onDrain = (): void => {
+      cleanup();
+      resolve(!signal.aborted && !res.destroyed && !res.writableEnded);
+    };
+    const onClose = (): void => {
+      cleanup();
+      resolve(false);
+    };
+    const onError = (): void => {
+      cleanup();
+      resolve(false);
+    };
+    const onAbort = (): void => {
+      cleanup();
+      resolve(false);
+    };
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+    res.once('error', onError);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 // ------------------------------------------------------------------ 3-Layer Payload Sanitizer
@@ -560,6 +610,7 @@ export function sanitizeChatPayload(
   const hasL1 = Array.isArray(ctx.supportedParameters) && ctx.supportedParameters.length > 0;
   let supportsMaxTokens = false;
   let supportsMaxCompletion = false;
+  let supportsTemperature = false;
   if (hasL1) {
     const supported = new Set(
       ctx.supportedParameters!
@@ -568,6 +619,7 @@ export function sanitizeChatPayload(
     );
     supportsMaxTokens = supported.has('max_tokens');
     supportsMaxCompletion = supported.has('max_completion_tokens');
+    supportsTemperature = supported.has('temperature');
 
     for (const param of L1_OPTIONAL_PARAMS) {
       if (!supported.has(param)) {
@@ -608,7 +660,9 @@ export function sanitizeChatPayload(
     if (!hasL1 || !supportsMaxTokens || supportsMaxCompletion) {
       remapKey('max_tokens', 'max_completion_tokens');
     }
-    stripKey('temperature');
+    if (!hasL1 || !supportsTemperature) {
+      stripKey('temperature');
+    }
     stripKey('top_p');
     stripKey('presence_penalty');
     stripKey('frequency_penalty');
@@ -683,34 +737,118 @@ export function sanitizeChatPayload(
   };
 }
 
+const VALUE_RANGE_OR_MODEL_ERROR_RE =
+  /\b(?:must|should)\s+be\s+(?:between|at\s+least|at\s+most|greater\s+than|less\s+than|>=|<=|>|<|in\s+the\s+range|in\s*[\[\(]|a\s+valid\s+(?:number|integer|float|positive)|positive|non-negative)\b|\bout\s+of\s+range\b|\b(?:exceeds?|greater\s+than|less\s+than|above|below)\s+(?:the\s+)?(?:max(?:imum)?|min(?:imum)?|limit|allowed|supported)\b|\btoo\s+(?:large|small|high|low|long|many)\b|\b(?:value\s+error|invalid\s+value\s+for|expected\s+(?:a|an)\s+(?:number|integer|float|string|boolean|array|object)|minimum\s+(?:value|is)|maximum\s+(?:value|is)|range\s*[:\[])\b|\b(?:model\s+(?:not\s+found|does\s+not\s+exist|is\s+not\s+available|unavailable)|unknown\s+model|no\s+such\s+model|invalid\s+model|model_not_found)\b|\b(?:context\s+(?:length|window)|maximum\s+context|quota|rate\s+limit|insufficient\s+(?:balance|credits|quota))\b/i;
+
+const EXPLICIT_UNSUPPORTED_CODE_RE =
+  /^(?:unsupported_parameter|unknown_parameter|extra_forbidden|unrecognized_parameter|disallowed_parameter)$/i;
+
+const NON_UNSUPPORTED_CODE_RE =
+  /^(?:model_not_found|invalid_model|context_length_exceeded|rate_limit_exceeded|insufficient_quota|value_error|greater_than_equal|less_than_equal|greater_than|less_than|int_parsing|float_parsing|string_type|bool_type|missing)$/i;
+
+const EXPLICIT_UNSUPPORTED_TEXT_RE =
+  /\b(?:unsupported\s+(?:param(?:eter)?|field|argument|option)|unknown\s+(?:param(?:eter)?|field|argument|option)|unexpected\s+(?:keyword|param(?:eter)?|field|argument)|unrecognized\s+(?:request\s+argument|param(?:eter)?|field|option)|extra\s+(?:inputs?|fields?)\s+(?:are\s+)?not\s+permitted|not\s+supported|not\s+allowed|not\s+permitted|disallowed|forbidden\s+(?:param(?:eter)?|field)|does\s+not\s+support\s+(?:the\s+)?(?:param(?:eter)?|field|argument)|does\s+not\s+accept|cannot\s+be\s+used|instead\s+of|replaced\s+by|deprecated)\b/i;
+
+function isParamRejectionMessage(message: string, code: string): boolean {
+  const cleanCode = code.trim().toLowerCase();
+  if (cleanCode && NON_UNSUPPORTED_CODE_RE.test(cleanCode)) {
+    return false;
+  }
+  if (cleanCode && EXPLICIT_UNSUPPORTED_CODE_RE.test(cleanCode)) {
+    return true;
+  }
+  const cleanMsg = message.trim();
+  if (!cleanMsg) {
+    return Boolean(cleanCode && EXPLICIT_UNSUPPORTED_CODE_RE.test(cleanCode));
+  }
+  if (VALUE_RANGE_OR_MODEL_ERROR_RE.test(cleanMsg)) {
+    return false;
+  }
+  return EXPLICIT_UNSUPPORTED_TEXT_RE.test(cleanMsg);
+}
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesParamRejectionInText(text: string, param: string): boolean {
+  if (VALUE_RANGE_OR_MODEL_ERROR_RE.test(text)) {
+    return false;
+  }
+  const p = escapeRegexLiteral(param);
+  // Require strict non-identifier / non-hyphen / non-slash boundaries so model names like `gpt-5-temperature` never match.
+  const lead = '(?:^|[\\s\'"`(,:\\[{])';
+  const trail = '(?:$|[\\s\'"`),:;.\\]}])';
+  const beforeRe = new RegExp(
+    `(?:unsupported|unknown|unexpected|unrecognized|disallowed|forbidden|extra|invalid)\\s+(?:parameter|param|field|argument|key|property|option|input)?[^.\\n]{0,48}${lead}${p}${trail}`,
+    'i'
+  );
+  const afterRe = new RegExp(
+    `${lead}${p}${trail}[^.\\n]{0,48}(?:unsupported|not\\s+supported|not\\s+allowed|not\\s+permitted|unknown|unexpected|unrecognized|forbidden|disallowed|does\\s+not\\s+accept|cannot\\s+be\\s+used|deprecated)`,
+    'i'
+  );
+  const insteadRe = new RegExp(
+    `(?:instead\\s+of|replaced\\s+by)\\s+[^.\\n]{0,24}${lead}${p}${trail}|${lead}${p}${trail}[^.\\n]{0,36}(?:use\\s+['"\`]?[a-z0-9_]+['"\`]?\\s+instead)`,
+    'i'
+  );
+  return beforeRe.test(text) || afterRe.test(text) || insteadRe.test(text);
+}
+
 export function detectRejectedParams(
   errorText: string,
   sentPayload: Record<string, unknown>
 ): string[] {
   const found = new Set<string>();
   const detectableSet = new Set<string>(REACTIVE_DETECTABLE_PARAMS);
+  let textToScan = errorText;
+  let parsedStructured = false;
 
   // 1. Check structured JSON error fields (e.g., error.param, detail[].loc).
   try {
     const parsed = JSON.parse(errorText) as unknown;
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      parsedStructured = true;
       const obj = parsed as Record<string, unknown>;
       const errObj =
         obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
           ? (obj.error as Record<string, unknown>)
           : null;
-      if (errObj && typeof errObj.param === 'string') {
-        const p = errObj.param.trim().toLowerCase();
-        if (detectableSet.has(p) && sentPayload[p] !== undefined) {
-          found.add(p);
+      const messageParts: string[] = [];
+      if (errObj) {
+        const errMsg = typeof errObj.message === 'string' ? errObj.message : '';
+        const errCode =
+          typeof errObj.code === 'string'
+            ? errObj.code
+            : typeof errObj.type === 'string'
+              ? errObj.type
+              : '';
+        if (errMsg) messageParts.push(errMsg);
+        if (typeof errObj.param === 'string') {
+          const p = errObj.param.trim().toLowerCase();
+          if (detectableSet.has(p) && sentPayload[p] !== undefined && isParamRejectionMessage(errMsg, errCode)) {
+            found.add(p);
+          }
+        }
+        if (errMsg && isParamRejectionMessage(errMsg, errCode)) {
+          for (const param of REACTIVE_DETECTABLE_PARAMS) {
+            if (sentPayload[param] !== undefined && !found.has(param) && matchesParamRejectionInText(errMsg, param)) {
+              found.add(param);
+            }
+          }
         }
       }
       if (Array.isArray(obj.detail)) {
         for (const item of obj.detail) {
           if (item && typeof item === 'object' && !Array.isArray(item)) {
-            const loc = (item as { loc?: unknown }).loc;
-            if (Array.isArray(loc)) {
-              for (const seg of loc) {
+            const rec = item as { loc?: unknown; msg?: unknown; type?: unknown };
+            const msg = typeof rec.msg === 'string' ? rec.msg : '';
+            const typeCode = typeof rec.type === 'string' ? rec.type : '';
+            if (msg) messageParts.push(msg);
+            if (!isParamRejectionMessage(msg, typeCode)) {
+              continue;
+            }
+            if (Array.isArray(rec.loc)) {
+              for (const seg of rec.loc) {
                 if (typeof seg === 'string') {
                   const p = seg.trim().toLowerCase();
                   if (detectableSet.has(p) && sentPayload[p] !== undefined) {
@@ -722,34 +860,34 @@ export function detectRejectedParams(
           }
         }
       }
+      if (messageParts.length > 0) {
+        textToScan = messageParts.join('\n');
+      } else if (typeof obj.message === 'string') {
+        textToScan = obj.message;
+      } else {
+        textToScan = '';
+      }
     }
   } catch {
-    // Non-JSON error body: fall through to regex inspection.
+    // Non-JSON error body: fall through to text inspection.
   }
 
-  // 2. Inspect error text for known parameter names present in sentPayload.
-  const lower = errorText.toLowerCase();
-  for (const param of REACTIVE_DETECTABLE_PARAMS) {
-    if (sentPayload[param] === undefined || found.has(param)) {
-      continue;
-    }
-    if (param === 'stop') {
-      const quotedStop = /['"`]stop['"`]/.test(lower);
-      const paramStop =
-        /(?:parameter|param|field|argument|key|property|unsupported|unknown|unexpected|invalid|disallowed|forbidden|extra)[^.\n]{0,40}(?:^|[^a-z0-9_])stop(?:$|[^a-z0-9_])/.test(
-          lower
-        ) ||
-        /(?:^|[^a-z0-9_])stop(?:$|[^a-z0-9_])[^.\n]{0,40}(?:unsupported|not supported|not allowed|unknown|unexpected|invalid|forbidden|unrecognized|extra)/.test(
-          lower
-        );
-      if (quotedStop || paramStop) {
-        found.add('stop');
+  // 2. Inspect error message lines for explicit parameter-rejection phrases (skipping value-range and model errors).
+  if (!parsedStructured || found.size === 0) {
+    const segments = textToScan.split(/\r?\n/);
+    for (const seg of segments) {
+      const trimmed = seg.trim();
+      if (!trimmed || VALUE_RANGE_OR_MODEL_ERROR_RE.test(trimmed)) {
+        continue;
       }
-      continue;
-    }
-    const re = new RegExp(`(?:^|[^a-z0-9_])${param}(?:$|[^a-z0-9_])`);
-    if (re.test(lower)) {
-      found.add(param);
+      for (const param of REACTIVE_DETECTABLE_PARAMS) {
+        if (sentPayload[param] === undefined || found.has(param)) {
+          continue;
+        }
+        if (matchesParamRejectionInText(trimmed, param)) {
+          found.add(param);
+        }
+      }
     }
   }
 
@@ -874,7 +1012,7 @@ async function readBoundedResponseBuffer(
 
 export class MuseCodeProxyServer {
   private static readonly MAX_LEARNED_CACHE_KEYS = 500;
-  private static readonly MAX_MODEL_META_CACHE_KEYS = 4000;
+  private static readonly MAX_MODEL_META_CACHE_KEYS = MUSE_CODE_MAX_MODEL_META_KEYS;
   private server: http.Server | null = null;
   private readonly sockets = new Set<net.Socket>();
   private enabled = false;
@@ -889,7 +1027,11 @@ export class MuseCodeProxyServer {
   private readonly learnedUnsupported = new Map<string, Set<string>>();
   private readonly fetchImpl: typeof fetch;
   private readonly upstreamTimeoutMs: number;
+  private readonly maxSseBytes: number;
+  private readonly maxSseDurationMs: number;
   private readonly onChange?: () => void;
+  private readonly loadModelMetaFn?: () => MuseCodeModelMetaSnapshot | null | undefined;
+  private readonly saveModelMetaFn?: (snapshot: MuseCodeModelMetaSnapshot) => void;
 
   constructor(
     private readonly usage: UsageTracker,
@@ -898,35 +1040,91 @@ export class MuseCodeProxyServer {
     this.onChange = opts.onChange;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.upstreamTimeoutMs = opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+    this.maxSseBytes =
+      typeof opts.maxSseBytes === 'number' && Number.isFinite(opts.maxSseBytes) && opts.maxSseBytes > 0
+        ? Math.trunc(opts.maxSseBytes)
+        : MAX_SSE_TOTAL_BYTES;
+    this.maxSseDurationMs =
+      typeof opts.maxSseDurationMs === 'number' &&
+      Number.isFinite(opts.maxSseDurationMs) &&
+      opts.maxSseDurationMs > 0
+        ? Math.trunc(opts.maxSseDurationMs)
+        : MAX_SSE_TOTAL_DURATION_MS;
+    this.loadModelMetaFn = opts.loadModelMeta;
+    this.saveModelMetaFn = opts.saveModelMeta;
+    this.reloadModelMeta();
   }
 
   private cacheKey(providerId: string, model: string): string {
     return `${providerId}:${model.trim().toLowerCase()}`;
   }
 
+  exportModelMeta(): MuseCodeModelMetaSnapshot {
+    const out: MuseCodeModelMetaSnapshot = {};
+    for (const [k, v] of this.modelMetaCache.entries()) {
+      out[k] = {
+        ...(v.supported_parameters ? { supported_parameters: [...v.supported_parameters] } : {}),
+        ...(v.context_length !== undefined ? { context_length: v.context_length } : {}),
+        ...(v.mode !== undefined ? { mode: v.mode } : {})
+      };
+    }
+    return out;
+  }
+
+  reloadModelMeta(): void {
+    if (!this.loadModelMetaFn) return;
+    try {
+      const raw = this.loadModelMetaFn();
+      if (!raw) return;
+      const sanitized = parseModelMetaCache(raw, MuseCodeProxyServer.MAX_MODEL_META_CACHE_KEYS);
+      this.modelMetaCache.clear();
+      for (const [k, v] of Object.entries(sanitized)) {
+        this.modelMetaCache.set(k, v);
+      }
+    } catch {
+      // Ignore corrupt persisted model metadata on boot.
+    }
+  }
+
+  private persistModelMeta(): void {
+    if (!this.saveModelMetaFn) return;
+    try {
+      this.saveModelMetaFn(this.exportModelMeta());
+    } catch {
+      // Keep proxy functional if persistence callback fails.
+    }
+  }
+
   setProviderModelMeta(
     providerId: string,
     modelMeta: Record<string, MuseCodeModelMeta> | undefined
   ): void {
+    let mutated = false;
     const prefix = `${providerId}:`;
     for (const k of [...this.modelMetaCache.keys()]) {
       if (k.startsWith(prefix)) {
         this.modelMetaCache.delete(k);
+        mutated = true;
       }
     }
-    if (!modelMeta) return;
-    for (const [model, meta] of Object.entries(modelMeta)) {
-      const key = this.cacheKey(providerId, model);
-      if (
-        !this.modelMetaCache.has(key) &&
-        this.modelMetaCache.size >= MuseCodeProxyServer.MAX_MODEL_META_CACHE_KEYS
-      ) {
-        const oldest = this.modelMetaCache.keys().next().value;
-        if (oldest !== undefined) {
-          this.modelMetaCache.delete(oldest);
+    if (modelMeta) {
+      for (const [model, meta] of Object.entries(modelMeta)) {
+        const key = this.cacheKey(providerId, model);
+        if (
+          !this.modelMetaCache.has(key) &&
+          this.modelMetaCache.size >= MuseCodeProxyServer.MAX_MODEL_META_CACHE_KEYS
+        ) {
+          const oldest = this.modelMetaCache.keys().next().value;
+          if (oldest !== undefined) {
+            this.modelMetaCache.delete(oldest);
+          }
         }
+        this.modelMetaCache.set(key, meta);
+        mutated = true;
       }
-      this.modelMetaCache.set(key, meta);
+    }
+    if (mutated) {
+      this.persistModelMeta();
     }
   }
 
@@ -966,15 +1164,20 @@ export class MuseCodeProxyServer {
 
   clearProviderCaches(providerId: string): void {
     const prefix = `${providerId}:`;
+    let metaMutated = false;
     for (const k of [...this.modelMetaCache.keys()]) {
       if (k.startsWith(prefix)) {
         this.modelMetaCache.delete(k);
+        metaMutated = true;
       }
     }
     for (const k of [...this.learnedUnsupported.keys()]) {
       if (k.startsWith(prefix)) {
         this.learnedUnsupported.delete(k);
       }
+    }
+    if (metaMutated) {
+      this.persistModelMeta();
     }
   }
 
@@ -1570,6 +1773,19 @@ export class MuseCodeProxyServer {
       ac.signal.addEventListener('abort', onSseAbort, { once: true });
       res.once('close', onSseResClose);
 
+      const sseStartedAt = Date.now();
+      let totalForwardedBytes = 0;
+      const maxSseTimer = setTimeout(() => {
+        if (!ac.signal.aborted) {
+          ac.abort(
+            new Error(
+              `Upstream SSE stream exceeded maximum duration of ${this.maxSseDurationMs}ms.`
+            )
+          );
+        }
+      }, this.maxSseDurationMs);
+      maxSseTimer.unref?.();
+
       try {
         if (ac.signal.aborted || res.destroyed || (res.closed && !res.writableEnded)) {
           if (!ac.signal.aborted) {
@@ -1596,8 +1812,39 @@ export class MuseCodeProxyServer {
           if (done) break;
           armUpstreamTimer();
           if (!value || value.byteLength === 0) continue;
+          totalForwardedBytes += value.byteLength;
+          if (totalForwardedBytes > this.maxSseBytes) {
+            const capErr = new Error(
+              `Upstream SSE stream exceeded maximum size of ${this.maxSseBytes} bytes.`
+            );
+            ac.abort(capErr);
+            cancelReader();
+            throw capErr;
+          }
+          if (Date.now() - sseStartedAt > this.maxSseDurationMs) {
+            const durErr = new Error(
+              `Upstream SSE stream exceeded maximum duration of ${this.maxSseDurationMs}ms.`
+            );
+            ac.abort(durErr);
+            cancelReader();
+            throw durErr;
+          }
           if (!res.destroyed && !res.writableEnded) {
-            res.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+            const canContinue = res.write(
+              Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+            );
+            if (!canContinue) {
+              const drained = await waitForDrain(res, ac.signal);
+              if (!drained) {
+                if (!ac.signal.aborted && (res.destroyed || (res.closed && !res.writableEnded))) {
+                  ac.abort(new ClientDisconnectError());
+                }
+                cancelReader();
+                throw ac.signal.reason instanceof Error
+                  ? ac.signal.reason
+                  : new Error('SSE stream drain aborted.');
+              }
+            }
           }
           feedText(decoder.decode(value, { stream: true }));
         }
@@ -1616,6 +1863,7 @@ export class MuseCodeProxyServer {
         }
         return;
       } finally {
+        clearTimeout(maxSseTimer);
         ac.signal.removeEventListener('abort', onSseAbort);
         res.off('close', onSseResClose);
         try {
@@ -1796,9 +2044,30 @@ export class MuseCodeController {
   constructor(private readonly opts: MuseCodeControllerOptions) {
     this.settingsPath = opts.settingsPath ?? settingsFilePath();
     this.now = opts.now ?? Date.now;
+    const loadModelMeta =
+      opts.loadModelMeta ??
+      (() => {
+        try {
+          const raw = this.getSetting(MUSE_CODE_SETTING_KEYS.modelMetaCache, '');
+          return raw ? parseModelMetaCache(raw) : undefined;
+        } catch {
+          return undefined;
+        }
+      });
+    const saveModelMeta =
+      opts.saveModelMeta ??
+      ((snapshot: MuseCodeModelMetaSnapshot) => {
+        try {
+          this.setSetting(MUSE_CODE_SETTING_KEYS.modelMetaCache, JSON.stringify(snapshot));
+        } catch {
+          // Keep proxy running if persisting model metadata fails.
+        }
+      });
     this.proxy = new MuseCodeProxyServer(opts.usage, {
       fetchImpl: opts.fetchImpl,
-      onChange: () => this.emitChange()
+      onChange: () => this.emitChange(),
+      loadModelMeta,
+      saveModelMeta
     });
   }
 
@@ -1934,6 +2203,7 @@ export class MuseCodeController {
 
   async init(): Promise<void> {
     this.stopped = false;
+    this.proxy.reloadModelMeta();
     const rows = this.queryProviderRows();
     for (const row of rows) {
       await this.refreshKeyMeta(row.id);
@@ -2264,65 +2534,117 @@ export class MuseCodeController {
       throw new Error('Proxy config patch must be an object.');
     }
 
-    let enabled = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, '0') === '1';
-    let port = this.readProxyPortSetting();
-    let requireLocalAuth =
+    const prevEnabled = this.getSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, '0') === '1';
+    const prevPort = this.readProxyPortSetting();
+    const prevRequireLocalAuth =
       this.getSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, '0') === '1';
+    const prevForceModel = this.getSetting(MUSE_CODE_SETTING_KEYS.forceModel, '0') === '1';
+
+    let nextEnabled = prevEnabled;
+    let nextPort = prevPort;
+    let nextRequireLocalAuth = prevRequireLocalAuth;
+    let nextForceModel = prevForceModel;
     let portChanged = false;
 
     if (patch.enabled !== undefined) {
       if (typeof patch.enabled !== 'boolean') {
         throw new Error('`enabled` must be a boolean.');
       }
-      enabled = patch.enabled;
-      this.setSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, enabled ? '1' : '0');
+      nextEnabled = patch.enabled;
     }
 
     if (patch.port !== undefined) {
       const validPort = validateProxyPort(patch.port);
-      portChanged = validPort !== port;
-      port = validPort;
-      this.setSetting(MUSE_CODE_SETTING_KEYS.proxyPort, String(port));
+      portChanged = validPort !== prevPort;
+      nextPort = validPort;
     }
 
     if (patch.requireLocalAuth !== undefined) {
       if (typeof patch.requireLocalAuth !== 'boolean') {
         throw new Error('`requireLocalAuth` must be a boolean.');
       }
-      requireLocalAuth = patch.requireLocalAuth;
-      this.setSetting(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled, requireLocalAuth ? '1' : '0');
+      nextRequireLocalAuth = patch.requireLocalAuth;
     }
 
     if (patch.forceProviderModel !== undefined) {
       if (typeof patch.forceProviderModel !== 'boolean') {
         throw new Error('`forceProviderModel` must be a boolean.');
       }
-      this.setSetting(MUSE_CODE_SETTING_KEYS.forceModel, patch.forceProviderModel ? '1' : '0');
-      this.proxy.setForceProviderModel(patch.forceProviderModel);
+      nextForceModel = patch.forceProviderModel;
     }
 
-    let localBearerToken: string | null = null;
-    if (requireLocalAuth) {
-      const token = await this.ensureLocalBearerToken(patch.rotateToken === true);
-      this.proxy.setLocalBearerToken(token);
-      localBearerToken = token;
-    } else {
-      if (patch.rotateToken === true) {
-        await this.ensureLocalBearerToken(true);
-      }
-      this.proxy.setLocalBearerToken(null);
-    }
+    // M-95: Bind/start (or stop) the proxy listener BEFORE persisting enabled/port settings
+    // so a busy-port failure never leaves persisted state stuck enabled on a dead port.
+    const prevLocalToken = prevRequireLocalAuth
+      ? (await this.safeVaultGet(MUSE_CODE_VAULT_KEYS.proxyToken))?.trim() || null
+      : null;
 
-    if (!enabled) {
+    let localBearerToken: string | null = prevLocalToken;
+    let tokenMutated = false;
+
+    if (!nextEnabled) {
       await this.proxy.stop();
+      if (nextRequireLocalAuth) {
+        localBearerToken = await this.ensureLocalBearerToken(patch.rotateToken === true);
+        this.proxy.setLocalBearerToken(localBearerToken);
+      } else {
+        if (patch.rotateToken === true) {
+          await this.ensureLocalBearerToken(true);
+        }
+        localBearerToken = null;
+        this.proxy.setLocalBearerToken(null);
+      }
+      this.proxy.setForceProviderModel(nextForceModel);
     } else {
       const cur = this.proxy.status();
+      if (nextRequireLocalAuth && !patch.rotateToken) {
+        localBearerToken = await this.ensureLocalBearerToken(false);
+        this.proxy.setLocalBearerToken(localBearerToken);
+        tokenMutated = true;
+      } else if (!nextRequireLocalAuth) {
+        localBearerToken = null;
+        this.proxy.setLocalBearerToken(null);
+        tokenMutated = true;
+      }
+
       if (!cur.running || portChanged) {
-        const boundPort = await this.proxy.start(port);
-        if (port !== 0 && boundPort !== port) {
-          this.setSetting(MUSE_CODE_SETTING_KEYS.proxyPort, String(boundPort));
+        try {
+          const boundPort = await this.proxy.start(nextPort);
+          if (nextPort !== 0 && boundPort !== nextPort) {
+            nextPort = boundPort;
+          }
+        } catch (err) {
+          if (tokenMutated) {
+            this.proxy.setLocalBearerToken(prevLocalToken);
+          }
+          throw err;
         }
       }
+
+      if (patch.rotateToken === true) {
+        const rotated = await this.ensureLocalBearerToken(true);
+        if (nextRequireLocalAuth) {
+          localBearerToken = rotated;
+          this.proxy.setLocalBearerToken(localBearerToken);
+        }
+      }
+      this.proxy.setForceProviderModel(nextForceModel);
+    }
+
+    if (patch.enabled !== undefined) {
+      this.setSetting(MUSE_CODE_SETTING_KEYS.proxyEnabled, nextEnabled ? '1' : '0');
+    }
+    if (patch.port !== undefined) {
+      this.setSetting(MUSE_CODE_SETTING_KEYS.proxyPort, String(nextPort));
+    }
+    if (patch.requireLocalAuth !== undefined) {
+      this.setSetting(
+        MUSE_CODE_SETTING_KEYS.proxyAuthEnabled,
+        nextRequireLocalAuth ? '1' : '0'
+      );
+    }
+    if (patch.forceProviderModel !== undefined) {
+      this.setSetting(MUSE_CODE_SETTING_KEYS.forceModel, nextForceModel ? '1' : '0');
     }
 
     const activeProviderId = this.getSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '').trim();
@@ -2330,7 +2652,7 @@ export class MuseCodeController {
       const secret = await this.loadProviderSecret(activeProviderId);
       if (secret) {
         this.proxy.setActiveProvider(secret);
-        if (enabled) {
+        if (nextEnabled) {
           const proxyStatus = this.proxy.status();
           const effectivePort = proxyStatus.running ? proxyStatus.port : this.readProxyPortSetting();
           applyProviderAt(this.settingsPath, secret, {

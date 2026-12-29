@@ -4,6 +4,7 @@ export interface AppStatusPayload {
   version: string;
   platform: string;
   dataDir: string;
+  logsDir?: string;
   dbSchemaVersion: number;
   dbMode: string;
   vault: {
@@ -38,6 +39,13 @@ contextBridge.exposeInMainWorld('rjMusmul', {
   getVersion: () => ipcRenderer.invoke('app:getVersion') as Promise<string>,
   getPlatform: () => ipcRenderer.invoke('app:getPlatform') as Promise<string>,
   getAppStatus: () => ipcRenderer.invoke('app:getStatus') as Promise<AppStatusPayload>,
+  getAppInfo: () => ipcRenderer.invoke('app:getInfo'),
+  openLogsDir: () =>
+    ipcRenderer.invoke('app:openLogsDir') as Promise<{
+      ok: boolean;
+      path: string;
+      error?: string;
+    }>,
   setOverlayOpen: (open: boolean, seq?: number) =>
     ipcRenderer.invoke('deck:setOverlayOpen', Boolean(open), seq) as Promise<boolean>,
   setRoute: (route: string) =>
@@ -179,7 +187,8 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     createJobs: (input: unknown) => ipcRenderer.invoke('studio:createJobs', input),
     createChatJob: (input: unknown) => ipcRenderer.invoke('studio:createChatJob', input),
     queryJobs: (query?: unknown) => ipcRenderer.invoke('studio:queryJobs', query),
-    getJobDetail: (jobId: string) => ipcRenderer.invoke('studio:getJobDetail', jobId),
+    getJobDetail: (jobId: string, opts?: { attemptsLimit?: number; attemptsOffset?: number }) =>
+      ipcRenderer.invoke('studio:getJobDetail', jobId, opts),
     jobStateCounts: (batchId?: string | null, search?: string) =>
       ipcRenderer.invoke('studio:jobStateCounts', batchId, search),
     cancelJob: (jobId: string, opts?: unknown) =>
@@ -316,6 +325,10 @@ contextBridge.exposeInMainWorld('rjMusmul', {
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
     update: (patch: unknown) => ipcRenderer.invoke('settings:update', patch)
+  },
+  vault: {
+    probeHealth: (opts?: { retryEncryptPlain?: boolean }) =>
+      ipcRenderer.invoke('vault:probeHealth', opts)
   },
   backup: {
     export: (opts: unknown) => ipcRenderer.invoke('backup:export', opts),

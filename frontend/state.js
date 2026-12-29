@@ -65,7 +65,7 @@ const PERSISTED_STATE_PREFS = Object.freeze({
   settingsTab: {
     key: 'rjmm:settingsTab',
     fallback: 'network',
-    normalize: makeEnumNormalizer(['network', 'privacy', 'workspace', 'backup'])
+    normalize: makeEnumNormalizer(['network', 'privacy', 'workspace', 'backup', 'about'])
   },
   workforceSelectedEmployeeId: {
     key: 'rjmm:workforceSelectedId',

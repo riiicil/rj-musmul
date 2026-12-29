@@ -14,6 +14,7 @@ const { openDatabase } = require('../../electron/dist/storage/db.js');
 const { FakeHttpChannel } = require('../../electron/dist/gateway/fakeGateway.js');
 const { AccountLeaseCoordinator } = require('../../electron/dist/workforce/lease.js');
 const { StudioCommandError } = require('../../electron/dist/workforce/studioRules.js');
+const { WorkforceCommandError } = require('../../electron/dist/workforce/employeeRules.js');
 const { StudioMediaStore } = require('../../electron/dist/workforce/studioMedia.js');
 const { StudioStore } = require('../../electron/dist/workforce/studioStore.js');
 const {
@@ -29,8 +30,10 @@ const { McpHandler } = require('../../electron/dist/api/mcp.js');
 const {
   API_BUCKETS,
   API_MAX_REQUESTS_PER_SOCKET,
+  API_OPEN_TASKS_PER_KEY,
   RateLimiter,
   SELFCHECK_HEADER,
+  checkHost,
   generateApiKey,
   sha256Hex,
   signDownloadToken
@@ -902,8 +905,7 @@ test('P3B-08: non-loopback peer spoofing public/domain Host + CF-Connecting-IP/X
   const h = await createApiHarness({
     policyOverride: () => ({
       access: 'lan',
-      publicHosts: ['tunnel.example.test'],
-      domainHosts: ['domain.example.test']
+      publicHosts: ['tunnel.example.test']
     })
   });
   try {
@@ -1078,8 +1080,7 @@ test('M-20: per-IP authfail bucket checked before sleep, global failed-auth cap,
         port: 47821,
         localNames: ['127.0.0.1'],
         machineName: null,
-        publicHosts: ['tunnel.example.test'],
-        domainHosts: []
+        publicHosts: ['tunnel.example.test']
       })
     });
     try {
@@ -1205,6 +1206,279 @@ test('P2-01: POST /v1/jobs (202) includes warnings when zero Muse accounts exist
     assert.deepEqual(res.json.warnings, [
       'No ready Muse account is currently available to execute this job.'
     ]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('M-19: unauthenticated /v1/health and /v1/openapi.json are rate-limited, noisy logs sampled, and ApiStore prunes by count window', async () => {
+  const fixedNow = 1_750_000_000_000;
+  const h = await createApiHarness({
+    buckets: {
+      ...API_BUCKETS,
+      publicRead: { capacity: 3, perMinute: 3 }
+    },
+    now: () => fixedNow
+  });
+  try {
+    // 1. publicRead limits /v1/health and /v1/openapi.json (3 ok, 4th -> 429)
+    const r1 = await rawRequest(h.port, { path: '/v1/health' });
+    const r2 = await rawRequest(h.port, { path: '/v1/openapi.json' });
+    const r3 = await rawRequest(h.port, { path: '/v1/health' });
+    const r4 = await rawRequest(h.port, { path: '/v1/openapi.json' });
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r3.status, 200);
+    assert.equal(r4.status, 429);
+    assert.equal(r4.json.code, 'rate_limited');
+
+    // Valid SELFCHECK_HEADER bypasses rate limit AND logging
+    const selfRes = await rawRequest(h.port, {
+      path: '/v1/health',
+      headers: { [SELFCHECK_HEADER]: h.selfCheckToken }
+    });
+    assert.equal(selfRes.status, 200);
+
+    // 2. Sampling: 25x 421 responses log only 2 rows (index 0 and index 20)
+    const before421 = h.apiStore.recentRequests(100).filter((r) => r.status === 421).length;
+    for (let i = 0; i < 25; i += 1) {
+      const bad = await rawRequest(h.port, {
+        path: '/v1/health',
+        headers: { Host: 'evil.example.test' }
+      });
+      assert.equal(bad.status, 421);
+    }
+    const after421 = h.apiStore.recentRequests(100).filter((r) => r.status === 421).length;
+    assert.equal(after421 - before421, 2);
+
+    // 3. ApiStore count-window pruning caps rows without external timer
+    const boundedStore = new ApiStore(h.db, { maxLogRows: 5, logPruneInterval: 3 });
+    h.db.exec('DELETE FROM api_requests');
+    for (let i = 0; i < 9; i += 1) {
+      boundedStore.insertRequest({
+        ts: fixedNow + i,
+        keyId: null,
+        method: 'GET',
+        route: `/v1/test-${i}`,
+        status: 200,
+        durationMs: 1,
+        code: null,
+        ipMasked: '127.0.***.*1',
+        via: 'local'
+      });
+    }
+    assert.equal(boundedStore.countRequests(), 5);
+  } finally {
+    await h.close();
+  }
+});
+
+test('M-80: checkHost matches machineName strictly and rejects suffix-spoofed domains', () => {
+  const policy = {
+    port: 47821,
+    local: ['127.0.0.1', 'localhost'],
+    public: ['tunnel.example.test'],
+    machineName: 'DESKTOP-ABC'
+  };
+  assert.deepEqual(checkHost('desktop-abc:47821', policy), { ok: true, via: 'local' });
+  assert.deepEqual(checkHost('desktop-abc.local:47821', policy), { ok: true, via: 'local' });
+  assert.deepEqual(checkHost('desktop-abc.evil.com:47821', policy), { ok: false });
+  assert.deepEqual(checkHost('desktop-abc.local.evil.com:47821', policy), { ok: false });
+});
+
+test('M-82: ApiStore enforces TTL and size cap pruning on api_replies idempotency cache', async () => {
+  const h = await createApiHarness();
+  try {
+    const store = new ApiStore(h.db, {
+      maxReplies: 3,
+      replyPruneInterval: 2,
+      replyTtlMs: 1_000
+    });
+    const t0 = 1_750_000_000_000;
+    store.saveReply('k1', '{"id":"1"}', t0);
+    assert.equal(store.getReply('k1', t0 + 500), '{"id":"1"}');
+    assert.equal(store.getReply('k1', t0 + 1_500), null);
+    assert.equal(store.countReplies(), 0);
+    // Reset prune counter before testing the exact 2-insert count-window cycle across 6 saves.
+    store.pruneReplies(t0 + 1_500);
+
+    for (let i = 0; i < 6; i += 1) {
+      store.saveReply(`r-${i}`, `{"i":${i}}`, t0 + 2_000 + i);
+    }
+    assert.equal(store.countReplies(), 3);
+    assert.equal(store.getReply('r-0', t0 + 2_010), null);
+    assert.equal(store.getReply('r-2', t0 + 2_010), null);
+    assert.equal(store.getReply('r-5', t0 + 2_010), '{"i":5}');
+  } finally {
+    await h.close();
+  }
+});
+
+test('M-86: CF-Connecting-IP validated with net.isIP(), dead domain branch removed, and RateLimiter caps buckets', async () => {
+  const fixedNow = 1_750_000_000_000;
+  // 1. RateLimiter cap fails closed without evicting active buckets
+  const capped = new RateLimiter(API_BUCKETS, 2);
+  assert.equal(capped.take('a', 'read', fixedNow).ok, true);
+  assert.equal(capped.take('b', 'read', fixedNow).ok, true);
+  assert.equal(capped.size, 2);
+  const refused = capped.take('c', 'read', fixedNow);
+  assert.equal(refused.ok, false);
+  assert.equal(capped.size, 2);
+  // After refill, sweep frees slots and 'c' succeeds
+  assert.equal(capped.take('c', 'read', fixedNow + 60_000).ok, true);
+
+  // 2. Server ignores invalid CF-Connecting-IP and rejects dead domain Host even from loopback
+  const { EventEmitter } = await import('node:events');
+  const h = await createApiHarness({
+    buckets: {
+      ...API_BUCKETS,
+      publicRead: { capacity: 1, perMinute: 1 }
+    },
+    now: () => fixedNow,
+    policyOverride: () => ({
+      access: 'local',
+      publicHosts: ['tunnel.example.test']
+    })
+  });
+  try {
+    const invoke = (headers) =>
+      new Promise((resolve) => {
+        const req = new EventEmitter();
+        req.method = 'GET';
+        req.url = '/v1/health';
+        req.headers = headers;
+        req.socket = { remoteAddress: '127.0.0.1', destroyed: false };
+        req.resume = () => undefined;
+        req.pause = () => undefined;
+        const res = new EventEmitter();
+        const resHeaders = {};
+        const chunks = [];
+        res.statusCode = 200;
+        res.headersSent = false;
+        res.writableEnded = false;
+        res.writableFinished = false;
+        res.destroyed = false;
+        res.socket = req.socket;
+        res.setHeader = (k, v) => { resHeaders[String(k).toLowerCase()] = v; };
+        res.writeHead = (s, hdrs = {}) => {
+          res.statusCode = s;
+          for (const [k, v] of Object.entries(hdrs)) resHeaders[String(k).toLowerCase()] = v;
+          res.headersSent = true;
+        };
+        res.end = (d) => {
+          if (d) chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d)));
+          res.writableEnded = true;
+          res.writableFinished = true;
+          res.emit('finish');
+          resolve({ status: res.statusCode, headers: resHeaders });
+        };
+        res.destroy = () => { res.destroyed = true; res.emit('close'); };
+        h.server.server.emit('request', req, res);
+      });
+
+    // Dead domain host rejected even from loopback
+    const domainRes = await invoke({ host: 'domain.example.test', 'x-forwarded-for': '203.0.113.10' });
+    assert.equal(domainRes.status, 421);
+
+    // Invalid CF-Connecting-IP falls back to loopback bucket (1st ok, 2nd distinct garbage IP hits same loopback 429)
+    const badCf1 = await invoke({ host: 'tunnel.example.test', 'cf-connecting-ip': 'not-an-ip;1' });
+    const badCf2 = await invoke({ host: 'tunnel.example.test', 'cf-connecting-ip': '999.999.999.999' });
+    assert.equal(badCf1.status, 200);
+    assert.equal(badCf2.status, 429);
+
+    // Valid IPv4-mapped IPv6 CF-Connecting-IP normalizes to same IPv4 bucket
+    const mapped1 = await invoke({ host: 'tunnel.example.test', 'cf-connecting-ip': '::ffff:203.0.113.9' });
+    const mapped2 = await invoke({ host: 'tunnel.example.test', 'cf-connecting-ip': '203.0.113.9' });
+    assert.equal(mapped1.status, 200);
+    assert.equal(mapped2.status, 429);
+  } finally {
+    await h.close();
+  }
+});
+
+test('M-87: OpenAPI documents ?wait= on the 4 POST routes and application/octet-stream on /v1/references', () => {
+  const doc = openApiDocument('0.1.0', true);
+  for (const [route, expectedMax] of [
+    ['/v1/jobs', 50],
+    ['/v1/assets/{id}/extend', 50],
+    ['/v1/conversations/{id}/extend', 50],
+    ['/v1/tasks', 120]
+  ]) {
+    const params = doc.paths[route].post.parameters ?? [];
+    const waitParam = params.find((p) => p.name === 'wait' && p.in === 'query');
+    assert.ok(waitParam, `missing ?wait= param on POST ${route}`);
+    assert.equal(waitParam.schema.maximum, expectedMax);
+  }
+  assert.ok(doc.paths['/v1/references'].post.requestBody.content['application/octet-stream']);
+});
+
+test('M-88: StaffApi.createTask passes maxOpen atomically to tasks.assignOnce and maps queue_full to 429', async () => {
+  const h = await createApiHarness();
+  try {
+    let seenMaxOpen = null;
+    let cancelCalls = 0;
+    let removeCalls = 0;
+    const staff = new StaffApi({
+      employees: {},
+      tasks: {
+        assignOnce: (input) => {
+          seenMaxOpen = input.maxOpen;
+          throw new WorkforceCommandError('Key already has 400 open tasks.', 'queue_full');
+        },
+        cancel: () => { cancelCalls += 1; },
+        remove: () => { removeCalls += 1; }
+      },
+      studio: h.studio,
+      accounts: () => [],
+      signingSecret: () => h.signingSecret,
+      isKeyActive: () => true,
+      subject: () => ({ scope: 'generate' })
+    });
+    const ctx = { id: 'k-m88', name: 'M88', scope: 'generate', via: 'key', base: 'http://127.0.0.1:1' };
+    await assert.rejects(
+      () => staff.createTask(ctx, { employee: 'analyst', prompt: 'work' }),
+      (err) => err.status === 429 && err.code === 'queue_full' && err.retryAfter === 60
+    );
+    assert.equal(seenMaxOpen, API_OPEN_TASKS_PER_KEY);
+    assert.equal(cancelCalls, 0);
+    assert.equal(removeCalls, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('M-90: empty ?sig= returns 403 download_expired immediately without auth-fail delay', async () => {
+  let staffRef = null;
+  const h = await createApiHarness({
+    failDelayMs: 80,
+    staff: {
+      exportZip: (...args) => staffRef.exportZip(...args)
+    }
+  });
+  try {
+    staffRef = new StaffApi({
+      employees: { resolve: () => null },
+      tasks: {},
+      studio: h.studio,
+      accounts: () => [],
+      signingSecret: () => h.signingSecret,
+      isKeyActive: () => false,
+      subject: () => null
+    });
+
+    const t0 = Date.now();
+    const assetRes = await rawRequest(h.port, { path: '/v1/assets/as_1/content?sig=' });
+    const elapsedAsset = Date.now() - t0;
+    assert.equal(assetRes.status, 403);
+    assert.equal(assetRes.json.code, 'download_expired');
+    assert.ok(elapsedAsset < 50, `empty ?sig= must not incur failDelayMs (took ${elapsedAsset}ms)`);
+
+    const t1 = Date.now();
+    const exportRes = await rawRequest(h.port, { path: '/v1/employees/em_1/export?sig=' });
+    const elapsedExport = Date.now() - t1;
+    assert.equal(exportRes.status, 403);
+    assert.equal(exportRes.json.code, 'download_expired');
+    assert.ok(elapsedExport < 50, `empty export ?sig= must not incur failDelayMs (took ${elapsedExport}ms)`);
   } finally {
     await h.close();
   }

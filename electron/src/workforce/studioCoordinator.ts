@@ -32,6 +32,7 @@ import {
   CHAT_ATTACH_MAX,
   CHAT_ATTACH_TOTAL_MAX,
   CHAT_OUTPUT_FILE_MAX_BYTES,
+  CHAT_OUTPUT_TURN_MAX_BYTES,
   DEFAULT_GLOBAL_CONCURRENCY,
   DISK_PAUSE_BYTES,
   DISK_WARN_BYTES,
@@ -115,18 +116,20 @@ import {
   type StudioJobMode,
   type StudioJobState
 } from './studioRules';
-import type {
-  AssetQuery,
-  AssetRecord,
-  AttemptRow,
-  ChainRow,
-  JobOrigin,
-  JobQuery,
-  JobRow,
-  MuseSourceRef,
-  OriginFilter,
-  RefRow,
-  StudioStore
+import {
+  DEFAULT_JOB_ATTEMPTS_LIMIT,
+  MAX_JOB_ATTEMPTS_LIMIT,
+  type AssetQuery,
+  type AssetRecord,
+  type AttemptRow,
+  type ChainRow,
+  type JobOrigin,
+  type JobQuery,
+  type JobRow,
+  type MuseSourceRef,
+  type OriginFilter,
+  type RefRow,
+  type StudioStore
 } from './studioStore';
 import type { TaskAssetRecord, TaskJobRecord } from './taskService';
 import type { WorkforceAccount } from './employeeRules';
@@ -148,6 +151,7 @@ const SIGNAL_CLASS: Record<string, ErrorClass> = {
   checkpoint: 'CHECKPOINT',
   quota: 'QUOTA_LIMIT',
   anomaly: 'ANOMALY_REPORTED',
+  daemon_startup: 'PRE_SUBMIT_TRANSIENT',
   proxy: 'PROXY_FAILED'
 };
 const TECH_CLASS: Record<string, ErrorClass> = {
@@ -256,6 +260,21 @@ export interface ChainStepView {
   assetId: string | null;
   durationMs: number | null;
   at: number;
+}
+
+export interface JobDetailOptions {
+  attemptsLimit?: number;
+  attemptsOffset?: number;
+}
+
+export interface JobDetailResult {
+  job: Omit<JobRow, 'remoteSessionId' | 'baselineUserMsgs'>;
+  attempts: AttemptRow[];
+  attemptsTotal: number;
+  attemptsLimit: number;
+  attemptsOffset: number;
+  attemptsTruncated: boolean;
+  assets: AssetRecord[];
 }
 
 export interface StudioSnapshot {
@@ -429,6 +448,48 @@ export function rerootLibraryAssetPath(storedPath: string, libraryDir: string): 
   return isPathInsideDir(candidate, base) ? candidate : null;
 }
 
+export function rerootRefPath(storedPath: string, refsDir: string): string | null {
+  if (typeof storedPath !== 'string' || typeof refsDir !== 'string') return null;
+  const trimmed = storedPath.trim();
+  const base = refsDir.trim();
+  if (!trimmed || !base || trimmed.includes('\0')) return null;
+
+  const normalized = trimmed.replace(/\\/g, '/');
+  const lower = normalized.toLowerCase();
+  const marker = '/refs/';
+  const markerIdx = lower.lastIndexOf(marker);
+
+  let tail: string;
+  if (markerIdx !== -1) {
+    tail = normalized.slice(markerIdx + marker.length);
+  } else if (lower.startsWith('refs/')) {
+    tail = normalized.slice('refs/'.length);
+  } else {
+    if (
+      normalized.startsWith('/') ||
+      /^[a-zA-Z]:/.test(normalized) ||
+      path.isAbsolute(trimmed) ||
+      path.win32.isAbsolute(trimmed)
+    ) {
+      return null;
+    }
+    tail = normalized;
+  }
+
+  if (!tail || tail.startsWith('/') || /^[a-zA-Z]:/.test(tail)) return null;
+  const rawSegments = tail.split('/');
+  const segments: string[] = [];
+  for (const seg of rawSegments) {
+    if (!seg || seg === '..' || /^[a-zA-Z]:/.test(seg)) return null;
+    if (seg === '.') continue;
+    segments.push(seg);
+  }
+  if (!segments.length) return null;
+
+  const candidate = path.join(base, ...segments);
+  return isPathInsideDir(candidate, base) ? candidate : null;
+}
+
 export function attachmentName(ref: { filename?: string | null; sha256: string; mime: string }): string {
   // eslint-disable-next-line no-control-regex
   const given = (ref.filename ?? '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().slice(0, 120);
@@ -508,6 +569,8 @@ export class StudioCoordinator {
   private compat: 'ok' | 'incompatible' | 'unknown' = 'unknown';
 
   private readonly listeners = new Map<string, Map<string, Set<Listener>>>();
+  private readonly subscribedByChannel = new WeakMap<HttpChannel, Set<string>>();
+  private readonly subscribingByChannel = new WeakMap<HttpChannel, Map<string, Promise<void>>>();
   private readonly pumps = new Map<string, Promise<void>>();
   private readonly connecting = new Map<string, Promise<void>>();
   private readonly sendGate = new Map<string, Promise<void>>();
@@ -772,6 +835,8 @@ export class StudioCoordinator {
         for (let i = 0; i <= this.timings.reconnectDelaysMs.length; i += 1) {
           try {
             await ch.connect(signal);
+            this.subscribedByChannel.delete(ch);
+            this.subscribingByChannel.delete(ch);
             await this.resubscribeAll(accountId, ch);
             return;
           } catch (err) {
@@ -871,7 +936,9 @@ export class StudioCoordinator {
       byAcc.set(sessionId, set);
     }
     set.add(listener);
-    void this.subscribe(accountId, sessionId);
+    if (!this.subscribedByChannel.get(this.d.channelFor(accountId))?.has(sessionId)) {
+      void this.subscribe(accountId, sessionId);
+    }
     if (!this.pumps.has(accountId)) {
       const p = this.pumpChannel(accountId).finally(() => {
         this.pumps.delete(accountId);
@@ -887,20 +954,50 @@ export class StudioCoordinator {
   private async resubscribeAll(accountId: string, ch: HttpChannel): Promise<void> {
     for (const sid of [...(this.listeners.get(accountId)?.keys() ?? [])]) {
       try {
-        await ch.subscribe(sid);
+        await this.subscribe(accountId, sid, ch);
+        if (!ch.isOpen()) return;
       } catch {
         return;
       }
     }
   }
 
-  private async subscribe(accountId: string, sessionId: string): Promise<void> {
-    try {
-      const ch = this.d.channelFor(accountId);
-      if (ch.isOpen()) await ch.subscribe(sessionId);
-    } catch {
-      // Pump will resubscribe on reconnect.
+  private async subscribe(
+    accountId: string,
+    sessionId: string,
+    channel?: HttpChannel
+  ): Promise<void> {
+    const ch = channel ?? this.d.channelFor(accountId);
+    if (!ch.isOpen()) return;
+    if (this.subscribedByChannel.get(ch)?.has(sessionId)) return;
+    let inFlight = this.subscribingByChannel.get(ch);
+    const existing = inFlight?.get(sessionId);
+    if (existing) return existing;
+    const p = (async () => {
+      try {
+        await ch.subscribe(sessionId);
+        let done = this.subscribedByChannel.get(ch);
+        if (!done) {
+          done = new Set();
+          this.subscribedByChannel.set(ch, done);
+        }
+        done.add(sessionId);
+      } catch {
+        // Pump will resubscribe on reconnect.
+      }
+    })().finally(() => {
+      const cur = this.subscribingByChannel.get(ch);
+      if (cur?.get(sessionId) === p) {
+        cur.delete(sessionId);
+        if (!cur.size) this.subscribingByChannel.delete(ch);
+      }
+    });
+    if (!inFlight) {
+      inFlight = new Map();
+      this.subscribingByChannel.set(ch, inFlight);
     }
+    inFlight.set(sessionId, p);
+    return p;
   }
 
   private emitChannelEvent(
@@ -930,7 +1027,10 @@ export class StudioCoordinator {
         }
         idleSince ??= Date.now();
         if (Date.now() - idleSince >= this.timings.idleCloseMs) {
-          this.d.channelFor(accountId).close();
+          const idleCh = this.d.channelFor(accountId);
+          this.subscribedByChannel.delete(idleCh);
+          this.subscribingByChannel.delete(idleCh);
+          idleCh.close();
           return;
         }
         await sleep(Math.min(this.timings.pollMs * 5, this.timings.idleCloseMs)).catch(
@@ -950,9 +1050,13 @@ export class StudioCoordinator {
           if (ev.sess) this.emitChannelEvent(accountId, ev, ev.sess);
         }
         if (!r.open) {
+          this.subscribedByChannel.delete(ch);
+          this.subscribingByChannel.delete(ch);
           this.emitChannelEvent(accountId, { kind: 'channel', open: false });
         }
       } catch {
+        this.subscribedByChannel.delete(ch);
+        this.subscribingByChannel.delete(ch);
         this.emitChannelEvent(accountId, { kind: 'channel', open: false });
         await sleep(
           this.timings.reconnectDelaysMs[this.timings.reconnectDelaysMs.length - 1] ?? 10_000
@@ -1302,6 +1406,10 @@ export class StudioCoordinator {
         try {
           stream = await ch.send(sessionId, items);
         } catch (err) {
+          if (err instanceof ChannelError && err.reason === 'daemon_startup') {
+            this.retryPreSubmit(job.id, attemptId, err.message, Boolean(source));
+            return;
+          }
           if (err instanceof ChannelError && (SIGNAL_CLASS[err.reason] || err.reason === 'proxy')) {
             throw err;
           }
@@ -1329,6 +1437,10 @@ export class StudioCoordinator {
             ack.ack?.error?.message ?? null
           );
           const msg = ack.ack?.error?.message ?? `Muse rejected turn (HTTP ${ack.status}).`;
+          if (signal === 'daemon_startup') {
+            this.retryPreSubmit(job.id, attemptId, msg, Boolean(source));
+            return;
+          }
           if (signal) {
             throw new TurnFailedError(SIGNAL_CLASS[signal], msg);
           }
@@ -1432,6 +1544,45 @@ export class StudioCoordinator {
     }
   }
 
+  private retryPreSubmit(
+    jobId: string,
+    attemptId: string,
+    note: string,
+    clearUnresolved: boolean
+  ): void {
+    const job = this.store.getJob(jobId);
+    if (!job) return;
+    if (clearUnresolved) {
+      this.store.clearMuseUnresolved(job.id);
+    }
+    const failures = job.preSubmitFailures + 1;
+    const delay = preSubmitRetryDelay(failures);
+    const msg = note.slice(0, 300) || ERROR_LABEL.PRE_SUBMIT_TRANSIENT;
+    this.store.endAttempt(attemptId, {
+      endedAt: this.now(),
+      outcome: 'not_sent',
+      errorClass: 'PRE_SUBMIT_TRANSIENT',
+      note: msg
+    });
+    const resetPatch = {
+      accountId: null,
+      submitIntentAt: null,
+      baselineUserMsgs: null,
+      remoteSessionId: job.conversationId ? job.remoteSessionId : null,
+      errorClass: 'PRE_SUBMIT_TRANSIENT' as const,
+      errorMessage: msg,
+      preSubmitFailures: failures
+    };
+    if (delay === null) {
+      this.setJob(job, 'failed', resetPatch);
+    } else {
+      this.setJob(job, 'retry_wait', {
+        ...resetPatch,
+        stateUntil: this.now() + delay
+      });
+    }
+  }
+
   private handleBeforeSend(
     jobId: string,
     _accountId: string,
@@ -1443,6 +1594,20 @@ export class StudioCoordinator {
       this.store.endAttempt(attemptId, { endedAt: this.now(), outcome: 'aborted' });
       const cur = this.store.getJob(jobId);
       if (cur && cur.state === 'preparing') this.setJob(cur, 'queued', { accountId: null });
+      return;
+    }
+    if (err instanceof ChannelError && err.reason === 'daemon_startup') {
+      const cur = this.store.getJob(jobId);
+      if (!cur || (cur.state !== 'preparing' && cur.state !== 'submitting')) {
+        this.store.endAttempt(attemptId, {
+          endedAt: this.now(),
+          outcome: 'not_sent',
+          errorClass: 'PRE_SUBMIT_TRANSIENT',
+          note: err.message
+        });
+        return;
+      }
+      this.retryPreSubmit(jobId, attemptId, err.message, false);
       return;
     }
     const reason: HttpReason =
@@ -1507,7 +1672,11 @@ export class StudioCoordinator {
       if (!ref) {
         throw new TurnFailedError('UNKNOWN', 'Reference file is no longer available on disk.');
       }
-      const bytes = new Uint8Array(fs.readFileSync(ref.path));
+      const refPath = this.resolveRefPath(ref.path);
+      if (!refPath) {
+        throw new TurnFailedError('UNKNOWN', 'Reference file is no longer available on disk.');
+      }
+      const bytes = new Uint8Array(fs.readFileSync(refPath));
       const filename = attachmentName(ref);
       if (ref.kind === 'image') {
         if (bytes.length > IMAGE_INLINE_MAX_BYTES) {
@@ -1954,15 +2123,20 @@ export class StudioCoordinator {
     const candidates = files
       .filter((f) => !earlier.has(f.path) || priorShas.size > 0)
       .sort((a, b) => Number(earlier.has(a.path)) - Number(earlier.has(b.path)));
-    const { kept, truncated } = limitOutputs(candidates);
+    const replyBytes = cut.truncated ? new TextEncoder().encode(text) : null;
+    const { kept, truncated: listTruncated } = limitOutputs(candidates, {
+      initialBytes: replyBytes?.length ?? 0
+    });
+    let truncated = listTruncated;
+    let totalBytes = 0;
     const shas: string[] = [];
     let n = 0;
-    if (cut.truncated) {
+    if (replyBytes) {
       n += 1;
       const stored = await this.media.storeChatOutput({
         jobId,
         n,
-        bytes: new TextEncoder().encode(text),
+        bytes: replyBytes,
         declaredName: 'full-reply.md',
         declaredMime: 'text/markdown',
         declaredBytes: null,
@@ -1971,11 +2145,16 @@ export class StudioCoordinator {
       });
       if (!('duplicateOf' in stored)) {
         shas.push(stored.sha256);
+        totalBytes += stored.bytes;
         this.insertStoredOutput(job, accountId, stored);
       }
     }
     for (const f of kept) {
       throwIfAborted(signal);
+      if (totalBytes >= CHAT_OUTPUT_TURN_MAX_BYTES) {
+        truncated = true;
+        break;
+      }
       n += 1;
       const bytes = await this.fetchWithRetry(
         job,
@@ -1988,6 +2167,13 @@ export class StudioCoordinator {
       if (!bytes) return;
       throwIfAborted(signal);
       if (earlier.has(f.path) && priorShas.has(createHash('sha256').update(bytes).digest('hex'))) {
+        continue;
+      }
+      if (
+        bytes.length > CHAT_OUTPUT_FILE_MAX_BYTES ||
+        totalBytes + bytes.length > CHAT_OUTPUT_TURN_MAX_BYTES
+      ) {
+        truncated = true;
         continue;
       }
       try {
@@ -2003,6 +2189,7 @@ export class StudioCoordinator {
         });
         if ('duplicateOf' in stored) continue;
         shas.push(stored.sha256);
+        totalBytes += stored.bytes;
         this.insertStoredOutput(job, accountId, stored);
       } catch (err) {
         if (!(err instanceof InvalidMediaError)) throw err;
@@ -3132,15 +3319,30 @@ export class StudioCoordinator {
     return out;
   }
 
-  getJobDetail(jobId: string): {
-    job: Omit<JobRow, 'remoteSessionId' | 'baselineUserMsgs'>;
-    attempts: AttemptRow[];
-    assets: AssetRecord[];
-  } {
+  getJobDetail(jobId: string, opts: JobDetailOptions = {}): JobDetailResult {
     const j = this.mustJob(jobId);
+    const rawLimit = opts.attemptsLimit;
+    const rawOffset = opts.attemptsOffset;
+    const attemptsLimit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.min(MAX_JOB_ATTEMPTS_LIMIT, Math.max(1, Math.floor(rawLimit)))
+        : DEFAULT_JOB_ATTEMPTS_LIMIT;
+    const attemptsOffset =
+      typeof rawOffset === 'number' && Number.isFinite(rawOffset)
+        ? Math.max(0, Math.floor(rawOffset))
+        : 0;
+    const attemptsTotal = this.store.countAttemptsForJob(jobId);
+    const attempts = this.store.attemptsForJob(jobId, {
+      limit: attemptsLimit,
+      offset: attemptsOffset
+    });
     return {
       job: publicJob(j),
-      attempts: this.store.attemptsForJob(jobId),
+      attempts,
+      attemptsTotal,
+      attemptsLimit,
+      attemptsOffset,
+      attemptsTruncated: attempts.length < attemptsTotal,
       assets: this.store.assetsForJob(jobId)
     };
   }
@@ -3219,7 +3421,7 @@ export class StudioCoordinator {
     return this.store.assetsForJob(jobId).map((a) => ({
       id: a.id,
       filename: a.filename,
-      path: a.path,
+      path: this.resolveAssetPath(a) ?? a.path,
       mime: a.mime,
       bytes: a.bytes,
       kind: a.kind,
@@ -3271,7 +3473,7 @@ export class StudioCoordinator {
     if (existing) return existing;
     return this.store.insertRef({
       sha256: imported.sha256,
-      path: imported.path,
+      path: this.media.toStoredRefPath(imported.path),
       kind: imported.mime.startsWith('video/') ? 'video' : 'image',
       mime: imported.mime,
       filename: name,
@@ -3320,7 +3522,7 @@ export class StudioCoordinator {
     if (existing) return existing;
     return this.store.insertRef({
       sha256: doc.sha256,
-      path: doc.path,
+      path: this.media.toStoredRefPath(doc.path),
       kind: 'document',
       mime: doc.mime,
       filename: doc.filename,
@@ -3406,6 +3608,51 @@ export class StudioCoordinator {
     ) {
       throw new StudioCommandError('Invalid batch draft payload.', 'validation');
     }
+    const settings = input.settings as Record<string, unknown>;
+    if (
+      (settings.kind !== 'image' && settings.kind !== 'video') ||
+      (settings.mode !== 'text' && settings.mode !== 'reference') ||
+      typeof settings.accountPref !== 'string' ||
+      !settings.accountPref.trim() ||
+      typeof settings.repeat !== 'number' ||
+      !Number.isInteger(settings.repeat) ||
+      settings.repeat < REPEAT_MIN ||
+      settings.repeat > REPEAT_MAX
+    ) {
+      throw new StudioCommandError('Invalid batch settings.', 'validation');
+    }
+    for (const rawRow of input.rows) {
+      if (!isPlainObject(rawRow) || typeof rawRow.prompt !== 'string') {
+        throw new StudioCommandError('Invalid batch row payload.', 'validation');
+      }
+      if (rawRow.line !== undefined && (typeof rawRow.line !== 'number' || !Number.isInteger(rawRow.line) || rawRow.line < 1)) {
+        throw new StudioCommandError('Batch row line must be a positive integer.', 'validation');
+      }
+      if (
+        rawRow.repeat !== undefined &&
+        (typeof rawRow.repeat !== 'number' ||
+          !Number.isInteger(rawRow.repeat) ||
+          rawRow.repeat < REPEAT_MIN ||
+          rawRow.repeat > REPEAT_MAX)
+      ) {
+        throw new StudioCommandError(
+          `Batch row repeat must be an integer between ${REPEAT_MIN} and ${REPEAT_MAX}.`,
+          'validation'
+        );
+      }
+      if (rawRow.kind !== undefined && rawRow.kind !== 'image' && rawRow.kind !== 'video') {
+        throw new StudioCommandError('Batch row kind must be image or video.', 'validation');
+      }
+      if (rawRow.mode !== undefined && rawRow.mode !== 'text' && rawRow.mode !== 'reference') {
+        throw new StudioCommandError('Batch row mode must be text or reference.', 'validation');
+      }
+      if (rawRow.reference !== undefined && rawRow.reference !== null && typeof rawRow.reference !== 'string') {
+        throw new StudioCommandError('Batch row reference must be a string or null.', 'validation');
+      }
+      if (rawRow.error !== undefined && rawRow.error !== null && typeof rawRow.error !== 'string') {
+        throw new StudioCommandError('Batch row error must be a string or null.', 'validation');
+      }
+    }
     const name =
       (input.name ?? '').trim() || `Batch ${new Date(this.now()).toISOString().slice(0, 10)}`;
     if (input.id) {
@@ -3440,8 +3687,16 @@ export class StudioCoordinator {
     const summary = summarizeBatch(b.rows);
     if (summary.batchError) throw new StudioCommandError(summary.batchError, 'validation');
     const valid = b.rows.filter((r) => !r.error);
-    if (!valid.length) {
+    if (!valid.length || summary.totalJobs <= 0) {
       throw new StudioCommandError('Batch has no valid rows to run.', 'validation');
+    }
+    for (const r of valid) {
+      if (!Number.isInteger(r.repeat) || r.repeat < REPEAT_MIN || r.repeat > REPEAT_MAX) {
+        throw new StudioCommandError(
+          `Row ${r.line}: repeat count must be an integer between ${REPEAT_MIN} and ${REPEAT_MAX}.`,
+          'validation'
+        );
+      }
     }
 
     const refMap = providedRefMap ? new Map(providedRefMap) : new Map<string, string>();
@@ -3712,6 +3967,23 @@ export class StudioCoordinator {
     }
     const rerooted = rerootLibraryAssetPath(a.path, libDir);
     if (rerooted && isPathInsideDir(rerooted, libDir) && fs.existsSync(rerooted)) {
+      return rerooted;
+    }
+    return null;
+  }
+
+  resolveRefPath(storedPath: string): string | null {
+    const refsDir = this.media.refsDir();
+    if (
+      storedPath &&
+      path.isAbsolute(storedPath) &&
+      isPathInsideDir(storedPath, refsDir) &&
+      fs.existsSync(storedPath)
+    ) {
+      return storedPath;
+    }
+    const rerooted = rerootRefPath(storedPath, refsDir);
+    if (rerooted && isPathInsideDir(rerooted, refsDir) && fs.existsSync(rerooted)) {
       return rerooted;
     }
     return null;

@@ -147,7 +147,7 @@ export function updateHud(status) {
       }
     }
     let viewsTip =
-      'Simultaneously awake Muse views (total accounts unlimited; inactive unpinned views auto-sleep via LRU; pinned accounts bypass LRU).';
+      'Simultaneously awake Muse views (total accounts unlimited; inactive unpinned views auto-sleep to save memory; pinned accounts stay awake).';
     if (active > max) {
       viewsTip += ' Pinned accounts currently exceed the default awake cap.';
     }
@@ -270,7 +270,7 @@ function bindNavigation() {
   if (routePill && boundRoutePill !== routePill) {
     boundRoutePill = routePill;
     routePill.classList.add('status-pill--interactive');
-    routePill.setAttribute('title', 'Open Network Route Drawer');
+    routePill.setAttribute('title', 'Open Network Drawer');
     routePill.addEventListener('click', () => {
       openNetworkDrawerModal(getState().deckSnapshot);
     });

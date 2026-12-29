@@ -32,6 +32,28 @@ const EMPLOYEE_STATUS_META = {
   }
 };
 
+function resolveEmployeeStatusMeta(emp) {
+  const base = EMPLOYEE_STATUS_META[emp?.status] || EMPLOYEE_STATUS_META.idle;
+  if (emp?.status === 'working' || emp?.status === 'syncing' || emp?.status === 'swapping') {
+    return base;
+  }
+  if (emp?.syncError) {
+    return {
+      label: 'Sync Error',
+      dot: 'status-dot status-dot--err',
+      badge: 'badge badge--err'
+    };
+  }
+  if (emp?.currentTask?.state === 'waiting_account') {
+    return {
+      label: 'Waiting',
+      dot: 'status-dot status-dot--warn',
+      badge: 'badge badge--warn'
+    };
+  }
+  return base;
+}
+
 const TASK_STATE_META = {
   queued: { label: 'Queued', badge: 'badge' },
   running: { label: 'Running', badge: 'badge badge--warn' },
@@ -438,7 +460,7 @@ function openCreateEmployeeModal() {
     title: 'Create AI Employee',
     size: 'md',
     submitLabel: 'Create Employee',
-    submittingLabel: 'Creating...',
+    submittingLabel: 'Creating\u2026',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
       const seg = document.createElement('div');
@@ -545,7 +567,7 @@ function openCreateEmployeeModal() {
         blankBtn.classList.toggle('is-active', mode === 'blank');
         adoptBtn.classList.toggle('is-active', mode === 'adopt');
         accGroup.hidden = mode !== 'adopt';
-        ctx.setSubmittingLabel?.(mode === 'adopt' ? 'Adopting...' : 'Creating...');
+        ctx.setSubmittingLabel?.(mode === 'adopt' ? 'Adopting\u2026' : 'Creating\u2026');
       };
       blankBtn.addEventListener('click', () => setMode('blank'));
       adoptBtn.addEventListener('click', () => setMode('adopt'));
@@ -593,7 +615,7 @@ function openSwapAccountModal(emp, presetToAccountId = null) {
     title: `${isAttach ? 'Attach Account' : 'Swap Account'} - ${emp.name}`,
     size: 'md',
     submitLabel: isAttach ? 'Attach Account' : 'Start Verified Swap',
-    submittingLabel: isAttach ? 'Attaching...' : 'Swapping...',
+    submittingLabel: isAttach ? 'Attaching\u2026' : 'Swapping\u2026',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
       const desc = document.createElement('p');
@@ -686,14 +708,36 @@ function openSwapAccountModal(emp, presetToAccountId = null) {
         if (!toAccountId) return;
         previewBtn.disabled = true;
         previewBox.hidden = false;
-        previewBox.textContent = 'Computing transfer plan...';
+        previewBox.textContent = 'Computing transfer plan\u2026';
         try {
           const plan = await workforceApi.previewSwap(emp.id, toAccountId, modeSel.value);
           if (ctx.isClosed()) return;
           previewBox.innerHTML = '';
           const summary = document.createElement('div');
-          summary.className = 'wf-preview-summary tabular-nums';
-          summary.textContent = `Write: ${plan.written} | Delete: ${plan.deleted} | Match: ${plan.matched} | Keep: ${plan.kept}`;
+          summary.className = 'wf-preview-summary wf-preview-metrics tabular-nums';
+          const buildMetricChip = (label, value, tone = '') => {
+            const chip = document.createElement('span');
+            chip.className = tone ? `wf-metric-chip wf-metric-chip--${tone}` : 'wf-metric-chip';
+            const lbl = document.createElement('span');
+            lbl.className = 'wf-metric-label';
+            lbl.textContent = label;
+            const val = document.createElement('span');
+            val.className = 'wf-metric-val';
+            val.textContent = String(value);
+            chip.appendChild(lbl);
+            chip.appendChild(val);
+            return chip;
+          };
+          summary.appendChild(
+            buildMetricChip('Write', plan.written, plan.written > 0 ? 'accent' : '')
+          );
+          summary.appendChild(
+            buildMetricChip('Delete', plan.deleted, plan.deleted > 0 ? 'err' : '')
+          );
+          summary.appendChild(
+            buildMetricChip('Match', plan.matched, plan.matched > 0 ? 'ok' : '')
+          );
+          summary.appendChild(buildMetricChip('Keep', plan.kept));
           previewBox.appendChild(summary);
           if (Array.isArray(plan.deletePaths) && plan.deletePaths.length > 0) {
             const warn = document.createElement('div');
@@ -744,7 +788,7 @@ function openDeleteEmployeeConfirm(emp) {
     title: `Delete ${emp.name}`,
     size: 'sm',
     submitLabel: 'Delete Permanently',
-    submittingLabel: 'Deleting...',
+    submittingLabel: 'Deleting\u2026',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
       const copy = document.createElement('p');
@@ -785,13 +829,13 @@ function openEmployeeOptionsModal(emp) {
     title: `Options - ${emp.name}`,
     size: 'md',
     submitLabel: 'Save Changes',
-    submittingLabel: 'Saving...',
+    submittingLabel: 'Saving\u2026',
     onOpenChange: overlayHook,
     renderFooterLeft: (left, close) => {
       if (emp.accountId) {
         const detachBtn = document.createElement('button');
         detachBtn.type = 'button';
-        detachBtn.className = 'btn btn--sm';
+        detachBtn.className = 'btn';
         detachBtn.id = 'wfDetachBtn';
         detachBtn.textContent = 'Detach Account';
         detachBtn.addEventListener('click', async () => {
@@ -810,7 +854,7 @@ function openEmployeeOptionsModal(emp) {
       }
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'btn btn--danger-quiet btn--sm';
+      delBtn.className = 'btn btn--danger-quiet';
       delBtn.id = 'wfDeleteEmployeeBtn';
       delBtn.textContent = 'Delete Employee';
       delBtn.addEventListener('click', () => {
@@ -884,7 +928,7 @@ function openFileEditorModal(emp, filePath, isNewSkill = false, opts = {}) {
     title: isNewSkill ? 'New Skill' : `${readOnly ? 'View' : 'Edit'} ${filePath}`,
     size: 'lg',
     submitLabel: isNewSkill ? 'Create Skill' : 'Save File',
-    submittingLabel: isNewSkill ? 'Creating...' : 'Saving...',
+    submittingLabel: isNewSkill ? 'Creating\u2026' : 'Saving\u2026',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
       if (readOnly) {
@@ -931,7 +975,7 @@ function openFileEditorModal(emp, filePath, isNewSkill = false, opts = {}) {
         ? 'field-textarea field-textarea--code wf-textarea-no-resize wf-readonly-viewer'
         : 'field-textarea field-textarea--code wf-textarea-no-resize';
       contentEl.id = 'wfModalFileText';
-      contentEl.value = 'Loading...';
+      contentEl.value = 'Loading\u2026';
       contentEl.disabled = !readOnly;
       if (readOnly) {
         contentEl.readOnly = true;
@@ -1017,9 +1061,11 @@ function renderEmployeeList(container, st) {
       e.name,
       e.handle,
       e.status,
+      e.syncError || '',
       e.accountAlias,
       e.syncedAt,
       e.currentTask?.code,
+      e.currentTask?.state || '',
       e.progress?.kind,
       e.progress?.done,
       e.progress?.total,
@@ -1042,7 +1088,7 @@ function renderEmployeeList(container, st) {
   }
 
   for (const emp of filtered) {
-    const meta = EMPLOYEE_STATUS_META[emp.status] || EMPLOYEE_STATUS_META.idle;
+    const meta = resolveEmployeeStatusMeta(emp);
     const row = document.createElement('div');
     row.className = 'wf-emp-row';
     if (emp.id === selectedId) {
@@ -1238,7 +1284,7 @@ function renderTaskDetailPanel(container, detail) {
         title: `Delete ${task.code}`,
         body: `Delete task "${task.title}" and its turn history?`,
         confirmLabel: 'Delete Task',
-        submittingLabel: 'Deleting...',
+        submittingLabel: 'Deleting\u2026',
         danger: true,
         onOpenChange: overlayHook,
         onConfirm: async () => {
@@ -1439,6 +1485,9 @@ function renderTaskList(container, st) {
     row.setAttribute('role', 'button');
     row.setAttribute('tabindex', '0');
 
+    const mainGroup = document.createElement('div');
+    mainGroup.className = 'wf-task-row-main';
+
     const code = document.createElement('span');
     code.className = 'wf-task-code tabular-nums';
     code.textContent = task.code;
@@ -1446,6 +1495,12 @@ function renderTaskList(container, st) {
     const title = document.createElement('span');
     title.className = 'wf-task-title';
     title.textContent = task.title;
+
+    mainGroup.appendChild(code);
+    mainGroup.appendChild(title);
+
+    const metaGroup = document.createElement('div');
+    metaGroup.className = 'wf-task-row-meta';
 
     const badge = document.createElement('span');
     badge.className = meta.badge;
@@ -1455,10 +1510,11 @@ function renderTaskList(container, st) {
     time.className = 'wf-task-time tabular-nums';
     time.textContent = formatRelativeTime(task.updatedAt);
 
-    row.appendChild(code);
-    row.appendChild(title);
-    row.appendChild(badge);
-    row.appendChild(time);
+    metaGroup.appendChild(badge);
+    metaGroup.appendChild(time);
+
+    row.appendChild(mainGroup);
+    row.appendChild(metaGroup);
 
     const open = () => {
       void loadSelectedTaskDetail(task.code);
@@ -1504,7 +1560,7 @@ async function ensureMarkdownLoaded(empId, filePath, detail = null, { force = fa
 
   const hasDetail = Boolean(detail && detail.employee?.id === empId && Array.isArray(detail.files));
   if (!hasDetail && !force && detailFetchFailedForId !== empId) {
-    if (statusEl) statusEl.textContent = 'Checking profile...';
+    if (statusEl) statusEl.textContent = 'Checking profile\u2026';
     return;
   }
 
@@ -1519,7 +1575,7 @@ async function ensureMarkdownLoaded(empId, filePath, detail = null, { force = fa
 
   editorLoading = true;
   loadedEditorKey = key;
-  if (statusEl) statusEl.textContent = 'Loading...';
+  if (statusEl) statusEl.textContent = 'Loading\u2026';
   try {
     const res = await workforceApi.readEmployeeFile(empId, filePath);
     if (getState().workforceSelectedEmployeeId !== empId || getWorkforceDraft(empId, filePath)?.dirty) {
@@ -1805,7 +1861,7 @@ function renderBackupsPane(pane, emp, detail) {
           title: 'Restore Snapshot',
           body: `Restore "${snap.reason}" (${snap.fileCount} files) to ${emp.name}?`,
           confirmLabel: 'Restore',
-          submittingLabel: 'Restoring...',
+          submittingLabel: 'Restoring\u2026',
           onOpenChange: overlayHook,
           onConfirm: async () => {
             await workforceApi.restoreSnapshot(emp.id, snap.id);
@@ -1920,7 +1976,7 @@ function renderBackupsPane(pane, emp, detail) {
             title: 'Undo Account Swap',
             body: `Revert swap to ${sw.toAlias}? External edits made after the swap are preserved.`,
             confirmLabel: 'Undo Swap',
-            submittingLabel: 'Undoing...',
+            submittingLabel: 'Undoing\u2026',
             onOpenChange: overlayHook,
             onConfirm: async () => {
               await workforceApi.undoSwap(sw.id);
@@ -1987,7 +2043,7 @@ function renderMainHeader(headerEl, emp) {
   syncBtn.id = 'wfSyncBtn';
   if (isSyncing) {
     syncBtn.setAttribute('aria-busy', 'true');
-    syncBtn.innerHTML = `<span class="rc-btn-spinner" aria-hidden="true">${ICONS.loader}</span><span class="rc-btn-label">Syncing...</span>`;
+    syncBtn.innerHTML = `<span class="rc-btn-spinner" aria-hidden="true">${ICONS.loader}</span><span class="rc-btn-label">Syncing\u2026</span>`;
   } else {
     syncBtn.innerHTML = `${ICONS.reload}<span>Sync</span>`;
   }
@@ -2004,7 +2060,7 @@ function renderMainHeader(headerEl, emp) {
     syncBtn.disabled = true;
     syncBtn.classList.add('is-submitting');
     syncBtn.setAttribute('aria-busy', 'true');
-    syncBtn.innerHTML = `<span class="rc-btn-spinner" aria-hidden="true">${ICONS.loader}</span><span class="rc-btn-label">Syncing...</span>`;
+    syncBtn.innerHTML = `<span class="rc-btn-spinner" aria-hidden="true">${ICONS.loader}</span><span class="rc-btn-label">Syncing\u2026</span>`;
     try {
       const r = await workforceApi.syncEmployee(emp.id);
       showToast(formatSyncToast(r.files, r.changedFiles), 'ok');
@@ -2103,7 +2159,9 @@ function renderActiveTabContent(root, emp, detail, st) {
     const isActive = btn.getAttribute('data-wf-tab') === tab;
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    btn.setAttribute('tabindex', isActive ? '0' : '-1');
   }
+  pane.setAttribute('aria-labelledby', `wfTab_${tab}`);
 
   if (tab === 'tasks') {
     let tasksWrap = pane.querySelector('#wfTasksPane');
@@ -2377,6 +2435,15 @@ export function patchWorkforceLive(state = getState()) {
   if (countEl) {
     countEl.textContent = `EMPLOYEES (${employees.length})`;
   }
+  const searchEl = activeRoot.querySelector('#wfSearchInput');
+  if (searchEl) {
+    searchEl.disabled = employees.length === 0;
+    if (employees.length === 0) {
+      searchEl.title = 'Create or import an employee to search';
+    } else {
+      searchEl.removeAttribute('title');
+    }
+  }
   renderEmployeeList(activeRoot.querySelector('#wfEmployeeList'), state);
 
   const mainEl = activeRoot.querySelector('#wfMain');
@@ -2420,7 +2487,7 @@ export function patchWorkforceLive(state = getState()) {
 
       const hint = document.createElement('p');
       hint.className = 'field-hint';
-      hint.textContent = 'Have a backup ZIP? Use the Import button in the sidebar header.';
+      hint.textContent = 'Have a backup ZIP? Use Import in the sidebar header.';
       card.appendChild(hint);
     }
     empty.appendChild(card);
@@ -2453,13 +2520,31 @@ export function patchWorkforceLive(state = getState()) {
       ['skills', 'Skills'],
       ['backups', 'Backups']
     ];
+    const wfTabBtns = [];
     for (const [id, label] of tabs) {
       const btn = document.createElement('button');
       btn.type = 'button';
+      btn.id = `wfTab_${id}`;
       btn.className = 'rc-settings-tab-btn';
       btn.setAttribute('role', 'tab');
       btn.setAttribute('data-wf-tab', id);
+      btn.setAttribute('aria-controls', 'wfTabBody');
       btn.textContent = label;
+      btn.addEventListener('keydown', (event) => {
+        const idx = wfTabBtns.indexOf(btn);
+        if (idx === -1) return;
+        let nextIdx = -1;
+        if (event.key === 'ArrowRight') nextIdx = (idx + 1) % wfTabBtns.length;
+        else if (event.key === 'ArrowLeft')
+          nextIdx = (idx - 1 + wfTabBtns.length) % wfTabBtns.length;
+        else if (event.key === 'Home') nextIdx = 0;
+        else if (event.key === 'End') nextIdx = wfTabBtns.length - 1;
+        if (nextIdx !== -1) {
+          event.preventDefault?.();
+          wfTabBtns[nextIdx]?.focus?.();
+          wfTabBtns[nextIdx]?.click?.();
+        }
+      });
       btn.addEventListener('click', () => {
         const cur = getState();
         if (cur.workforceTab === id) return;
@@ -2489,6 +2574,7 @@ export function patchWorkforceLive(state = getState()) {
         }
         doSwitch();
       });
+      wfTabBtns.push(btn);
       tabBar.appendChild(btn);
     }
     header.appendChild(tabBar);
@@ -2509,6 +2595,8 @@ export function patchWorkforceLive(state = getState()) {
     const body = document.createElement('div');
     body.id = 'wfTabBody';
     body.className = 'wf-tab-body';
+    body.setAttribute('role', 'tabpanel');
+    body.setAttribute('aria-labelledby', `wfTab_${state.workforceTab || 'tasks'}`);
     shell.appendChild(body);
     mainEl.appendChild(shell);
   }
@@ -2570,6 +2658,10 @@ export function renderWorkforcePage(container, state = getState()) {
 
   const layout = document.createElement('div');
   layout.className = 'wf-layout';
+  const wfHeading = document.createElement('h1');
+  wfHeading.className = 'sr-only';
+  wfHeading.textContent = 'Workforce';
+  layout.appendChild(wfHeading);
 
   const sidebar = document.createElement('aside');
   sidebar.className = 'wf-sidebar';
@@ -2605,10 +2697,10 @@ export function renderWorkforcePage(container, state = getState()) {
   const importBtn = document.createElement('button');
   importBtn.type = 'button';
   importBtn.id = 'wfImportZipBtn';
-  importBtn.className = 'btn btn--icon wf-import-btn';
+  importBtn.className = 'btn btn--sm wf-import-btn';
   importBtn.title = 'Import Employee ZIP';
   importBtn.setAttribute('aria-label', 'Import Employee ZIP');
-  importBtn.innerHTML = ICONS.upload;
+  importBtn.innerHTML = `${ICONS.upload}<span>Import</span>`;
   importBtn.addEventListener('click', () => importInput.click?.());
 
   const createBtn = document.createElement('button');
@@ -2630,6 +2722,7 @@ export function renderWorkforcePage(container, state = getState()) {
   searchBox.className = 'deck-search-wrap';
   const searchIcon = document.createElement('span');
   searchIcon.className = 'deck-search-icon';
+  searchIcon.setAttribute('aria-hidden', 'true');
   searchIcon.innerHTML = ICONS.search;
   const searchInput = document.createElement('input');
   searchInput.type = 'text';
@@ -2638,6 +2731,10 @@ export function renderWorkforcePage(container, state = getState()) {
   searchInput.placeholder = 'Search employees';
   searchInput.setAttribute('aria-label', 'Search employees');
   searchInput.value = state.workforceSearch || '';
+  searchInput.disabled = (state.workforceEmployees || []).length === 0;
+  if (searchInput.disabled) {
+    searchInput.title = 'Create or import an employee to search';
+  }
   searchInput.addEventListener('input', () => {
     setState({ workforceSearch: searchInput.value });
     renderEmployeeList(layout.querySelector('#wfEmployeeList'), getState());

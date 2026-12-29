@@ -15,6 +15,7 @@ const { AsyncVault } = require('../../electron/dist/storage/vault.js');
 const { UsageTracker } = require('../../electron/dist/addons/usageTracker.js');
 const {
   MUSE_CODE_MAX_MODELS,
+  MUSE_CODE_MAX_MODEL_META_KEYS,
   MUSE_CODE_PRESETS,
   MUSE_CODE_TEST_MAX_BODY_BYTES,
   applyProviderAt,
@@ -22,6 +23,7 @@ const {
   hasBaseUrlOriginChanged,
   maskAuthValue,
   normalizeBaseUrl,
+  parseModelMetaCache,
   readStatusAt,
   restoreBackupAt,
   testProvider,
@@ -29,6 +31,8 @@ const {
 } = require('../../electron/dist/addons/museCodeConfig.js');
 const {
   MAX_PROXY_ERROR_BODY_BYTES,
+  MAX_SSE_TOTAL_BYTES,
+  MAX_SSE_TOTAL_DURATION_MS,
   MUSE_CODE_SETTING_KEYS,
   MUSE_CODE_VAULT_KEYS,
   MuseCodeController,
@@ -2275,5 +2279,587 @@ test('P1-01 & P1-02: empty Bearer key fails fast in testProvider, controller, an
     await ctrl.stop();
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ 14. Phase 5.1 Residuals (3.6 A/B, M-84, M-94, M-95, M-96, M-97)
+
+test('3.6 Residual A: L1 supportedParameters overrides L2 temperature strip on reasoning models', () => {
+  const overridden = sanitizeChatPayload(
+    {
+      model: 'openai/gpt-5.4',
+      temperature: 0.4,
+      top_p: 0.9,
+      max_tokens: 512,
+      messages: [{ role: 'user', content: 'hi' }]
+    },
+    {
+      baseUrl: 'https://openrouter.ai/api/v1',
+      preset: 'openrouter',
+      supportedParameters: ['temperature', 'max_tokens']
+    }
+  );
+  assert.equal(overridden.payload.temperature, 0.4);
+  assert.equal(overridden.payload.max_tokens, 512);
+  assert.equal(overridden.payload.max_completion_tokens, undefined);
+  assert.equal(overridden.payload.top_p, undefined);
+
+  // Without 'temperature' in L1, temperature is still stripped.
+  const withoutTemp = sanitizeChatPayload(
+    {
+      model: 'openai/o3',
+      temperature: 0.4,
+      max_tokens: 512
+    },
+    {
+      baseUrl: 'https://openrouter.ai/api/v1',
+      preset: 'openrouter',
+      supportedParameters: ['max_completion_tokens']
+    }
+  );
+  assert.equal(withoutTemp.payload.temperature, undefined);
+  assert.equal(withoutTemp.payload.max_completion_tokens, 512);
+
+  // Without L1 metadata, L2 still strips temperature on reasoning models.
+  const noL1 = sanitizeChatPayload(
+    { model: 'gpt-5.4', temperature: 0.4, max_tokens: 512 },
+    { baseUrl: 'https://api.openai.com/v1', preset: 'openai' }
+  );
+  assert.equal(noL1.payload.temperature, undefined);
+  assert.equal(noL1.payload.max_completion_tokens, 512);
+
+  // L3 learnedUnsupported still overrides L1 if provider actually rejects temperature at runtime.
+  const learnedStrip = sanitizeChatPayload(
+    { model: 'openai/gpt-5.4', temperature: 0.4, max_tokens: 512 },
+    {
+      baseUrl: 'https://openrouter.ai/api/v1',
+      supportedParameters: ['temperature', 'max_tokens'],
+      learnedUnsupported: new Set(['temperature'])
+    }
+  );
+  assert.equal(learnedStrip.payload.temperature, undefined);
+});
+
+test('3.6 Residual B: modelMetaCache persists across controller restarts and supports load/save callbacks', async () => {
+  assert.equal(MUSE_CODE_MAX_MODEL_META_KEYS, 4000);
+  const parsed = parseModelMetaCache(
+    JSON.stringify({
+      'p1:openai/gpt-5.4': {
+        supported_parameters: ['TEMPERATURE', 'max_tokens', 'temperature'],
+        context_length: 256000,
+        mode: 'CHAT'
+      },
+      '__proto__:bad': { supported_parameters: ['temperature'] },
+      'no-colon': { supported_parameters: ['temperature'] },
+      'p1:empty': {}
+    })
+  );
+  assert.deepEqual(parsed, {
+    'p1:openai/gpt-5.4': {
+      supported_parameters: ['temperature', 'max_tokens'],
+      context_length: 256000,
+      mode: 'chat'
+    }
+  });
+  assert.deepEqual(parseModelMetaCache('{corrupt json'), {});
+
+  // Direct MuseCodeProxyServer loadModelMeta / saveModelMeta callbacks
+  const savedSnapshots = [];
+  const dir = makeTempDir('rjmm-mc-meta-');
+  const db = openTestDb(dir);
+  const vault = makePlainAsyncVault(dir);
+  await vault.init();
+  const usage = new UsageTracker(db);
+  const settingsPath = path.join(dir, 'settings.json');
+  const directProxy = new MuseCodeProxyServer(usage, {
+    loadModelMeta: () => ({
+      'prov-cb:model-x': { supported_parameters: ['temperature'], context_length: 32000 }
+    }),
+    saveModelMeta: (snap) => savedSnapshots.push(snap)
+  });
+  assert.deepEqual(directProxy.getModelMeta('prov-cb', 'model-x'), {
+    supported_parameters: ['temperature'],
+    context_length: 32000
+  });
+  directProxy.setProviderModelMeta('prov-cb', {
+    'model-y': { supported_parameters: ['max_tokens'] }
+  });
+  assert.equal(savedSnapshots.length, 1);
+  assert.deepEqual(savedSnapshots[0], {
+    'prov-cb:model-y': { supported_parameters: ['max_tokens'] }
+  });
+
+  // MuseCodeController default SQLite settings persistence across restart
+  const ctrl1 = new MuseCodeController({ db, vault, usage, settingsPath });
+  const ctrl2 = new MuseCodeController({ db, vault, usage, settingsPath });
+  try {
+    await ctrl1.init();
+    const p = await ctrl1.saveProvider({
+      name: 'Persist Meta',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-5.4',
+      modelMeta: {
+        'openai/gpt-5.4': {
+          supported_parameters: ['temperature', 'max_completion_tokens'],
+          context_length: 128000,
+          mode: 'chat'
+        }
+      }
+    });
+    const rawSetting = db
+      .prepare('SELECT value FROM settings WHERE key=?')
+      .get(MUSE_CODE_SETTING_KEYS.modelMetaCache);
+    assert.ok(rawSetting && rawSetting.value.includes('openai/gpt-5.4'));
+
+    await ctrl2.init();
+    assert.deepEqual(ctrl2.proxy.getModelMeta(p.id, 'openai/gpt-5.4'), {
+      supported_parameters: ['temperature', 'max_completion_tokens'],
+      context_length: 128000,
+      mode: 'chat'
+    });
+
+    // Deleting provider removes entries from persisted cache too
+    await ctrl2.deleteProvider(p.id);
+    const afterDelete = db
+      .prepare('SELECT value FROM settings WHERE key=?')
+      .get(MUSE_CODE_SETTING_KEYS.modelMetaCache);
+    assert.deepEqual(JSON.parse(afterDelete.value), {});
+  } finally {
+    await ctrl1.stop();
+    await ctrl2.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M-84: SSE forwarding honors res.write() backpressure drain and enforces total byte/time caps', async () => {
+  assert.equal(MAX_SSE_TOTAL_BYTES, 64 * 1024 * 1024);
+  assert.equal(MAX_SSE_TOTAL_DURATION_MS, 10 * 60 * 1000);
+
+  const dir = makeTempDir('rjmm-mc-m84-');
+  const db = openTestDb(dir);
+  const usage = new UsageTracker(db);
+  const { EventEmitter } = require('node:events');
+
+  // 1. Unit test backpressure drain waiting on ServerResponse.write() === false
+  let drainEventsAttached = 0;
+  let chunksWritten = 0;
+  const fakeRes = new EventEmitter();
+  fakeRes.destroyed = false;
+  fakeRes.closed = false;
+  fakeRes.writableEnded = false;
+  fakeRes.headersSent = false;
+  fakeRes.writeHead = () => {
+    fakeRes.headersSent = true;
+  };
+  fakeRes.flushHeaders = () => {};
+  fakeRes.write = () => {
+    chunksWritten += 1;
+    if (chunksWritten === 1) {
+      setTimeout(() => fakeRes.emit('drain'), 20);
+      return false;
+    }
+    return true;
+  };
+  fakeRes.end = () => {
+    fakeRes.writableEnded = true;
+  };
+  fakeRes.destroy = () => {
+    fakeRes.destroyed = true;
+  };
+  const origOnce = fakeRes.once.bind(fakeRes);
+  fakeRes.once = (ev, fn) => {
+    if (ev === 'drain') drainEventsAttached += 1;
+    return origOnce(ev, fn);
+  };
+
+  let chunkIdx = 0;
+  const bpProxy = new MuseCodeProxyServer(usage, {
+    fetchImpl: async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            chunkIdx += 1;
+            if (chunkIdx > 2) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(
+              new TextEncoder().encode(
+                `data: {"choices":[{"delta":{"content":"part${chunkIdx}"}}]}\n\n`
+              )
+            );
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      )
+  });
+  bpProxy.setActiveProvider({
+    id: 'p-bp',
+    name: 'BP',
+    preset: 'custom',
+    baseUrl: 'https://api.example.test/v1',
+    model: 'm1',
+    authMode: 'none',
+    hasApiKey: false,
+    maskedApiKey: null,
+    lastLatencyMs: null,
+    availableModels: [],
+    createdAt: 1,
+    updatedAt: 1,
+    apiKey: ''
+  });
+  const fakeReq = new EventEmitter();
+  fakeReq.headers = { host: `127.0.0.1:${bpProxy.status().port}` };
+  fakeReq.method = 'POST';
+  fakeReq.url = '/v1/chat/completions';
+  fakeReq.resume = () => {};
+  fakeReq.pause = () => {};
+  const handlePromise = bpProxy.handleRequest(fakeReq, fakeRes);
+  fakeReq.emit(
+    'data',
+    Buffer.from(JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'bp' }] }))
+  );
+  fakeReq.emit('end');
+  await handlePromise;
+  assert.equal(drainEventsAttached, 1, 'SSE forwarder must wait on drain when write returns false');
+  assert.equal(chunksWritten, 2);
+  assert.equal(fakeRes.writableEnded, true);
+
+  // 2. Total SSE byte cap terminates oversized stream and records lastError
+  let byteStreamCancelled = false;
+  const byteCapProxy = new MuseCodeProxyServer(usage, {
+    maxSseBytes: 120,
+    fetchImpl: async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(`data: {"text":"${'A'.repeat(80)}"}\n\n`)
+            );
+          },
+          cancel() {
+            byteStreamCancelled = true;
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      )
+  });
+  byteCapProxy.setActiveProvider({
+    id: 'p-cap',
+    name: 'Cap',
+    preset: 'custom',
+    baseUrl: 'https://api.example.test/v1',
+    model: 'm1',
+    authMode: 'none',
+    hasApiKey: false,
+    maskedApiKey: null,
+    lastLatencyMs: null,
+    availableModels: [],
+    createdAt: 1,
+    updatedAt: 1,
+    apiKey: ''
+  });
+
+  // 3. Total SSE duration cap aborts slow-drip stream
+  let durStreamAborted = false;
+  const durCapProxy = new MuseCodeProxyServer(usage, {
+    maxSseDurationMs: 60,
+    upstreamTimeoutMs: 5_000,
+    fetchImpl: async (_url, init) => {
+      init?.signal?.addEventListener('abort', () => {
+        durStreamAborted = true;
+      });
+      let sent = 0;
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            sent += 1;
+            if (sent === 1) {
+              controller.enqueue(new TextEncoder().encode('data: {"ok":1}\n\n'));
+              return;
+            }
+            return new Promise(() => {});
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
+  });
+  durCapProxy.setActiveProvider({
+    id: 'p-dur',
+    name: 'Dur',
+    preset: 'custom',
+    baseUrl: 'https://api.example.test/v1',
+    model: 'm1',
+    authMode: 'none',
+    hasApiKey: false,
+    maskedApiKey: null,
+    lastLatencyMs: null,
+    availableModels: [],
+    createdAt: 1,
+    updatedAt: 1,
+    apiKey: ''
+  });
+
+  try {
+    const capPort = await byteCapProxy.start(0);
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      const payload = Buffer.from(JSON.stringify({ stream: true, messages: [] }));
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: capPort,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: {
+            Host: `127.0.0.1:${capPort}`,
+            'Content-Type': 'application/json',
+            'Content-Length': String(payload.length)
+          }
+        },
+        (res) => {
+          res.on('data', () => undefined);
+          res.on('end', finish);
+          res.on('close', finish);
+          res.on('error', finish);
+        }
+      );
+      req.on('error', finish);
+      req.write(payload);
+      req.end();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(byteStreamCancelled, true);
+    assert.match(byteCapProxy.status().lastError ?? '', /maximum size/i);
+
+    const durPort = await durCapProxy.start(0);
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      const payload = Buffer.from(JSON.stringify({ stream: true, messages: [] }));
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: durPort,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: {
+            Host: `127.0.0.1:${durPort}`,
+            'Content-Type': 'application/json',
+            'Content-Length': String(payload.length)
+          }
+        },
+        (res) => {
+          res.on('data', () => undefined);
+          res.on('end', finish);
+          res.on('close', finish);
+          res.on('error', finish);
+        }
+      );
+      req.on('error', finish);
+      req.write(payload);
+      req.end();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(durStreamAborted, true);
+    assert.match(durCapProxy.status().lastError ?? '', /maximum duration/i);
+  } finally {
+    await byteCapProxy.stop();
+    await durCapProxy.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M-94: detectRejectedParams ignores value-range and model-name errors while keeping genuine rejections', () => {
+  const sent = {
+    model: 'gpt-5-temperature-preview',
+    temperature: 2.5,
+    top_p: 1.5,
+    max_tokens: 999999,
+    stop: ['END'],
+    seed: 7,
+    stream_options: { include_usage: true }
+  };
+
+  // Value-range & model-name false positives MUST return []
+  const falsePositives = [
+    JSON.stringify({
+      error: { param: 'temperature', message: 'Invalid value for temperature: must be between 0 and 2.' }
+    }),
+    JSON.stringify({
+      error: { param: 'max_tokens', message: 'max_tokens value 999999 exceeds the maximum limit of 4096.' }
+    }),
+    JSON.stringify({
+      error: { param: 'top_p', code: 'value_error', message: 'top_p must be <= 1.0' }
+    }),
+    JSON.stringify({
+      error: { code: 'model_not_found', message: "The model 'gpt-5-temperature-preview' does not exist." }
+    }),
+    "Model 'o3-stop-preview' not found; check the model name and max_tokens range [1, 4096].",
+    JSON.stringify({
+      detail: [{ loc: ['body', 'temperature'], type: 'less_than_equal', msg: 'Input should be less than or equal to 2' }]
+    })
+  ];
+  for (const body of falsePositives) {
+    assert.deepEqual(detectRejectedParams(body, sent), [], `must not learn param from: ${body}`);
+  }
+
+  // Genuine unsupported/unknown rejections MUST still be detected
+  assert.deepEqual(
+    detectRejectedParams(
+      JSON.stringify({ error: { param: 'temperature', message: 'Unsupported parameter: temperature' } }),
+      sent
+    ),
+    ['temperature']
+  );
+  assert.deepEqual(
+    detectRejectedParams(
+      JSON.stringify({ error: { param: 'seed', code: 'unsupported_parameter' } }),
+      sent
+    ),
+    ['seed']
+  );
+  assert.deepEqual(
+    detectRejectedParams(
+      JSON.stringify({ detail: [{ loc: ['body', 'max_tokens'], msg: 'Use max_completion_tokens instead of max_tokens' }] }),
+      sent
+    ),
+    ['max_tokens']
+  );
+  assert.deepEqual(
+    detectRejectedParams('Unsupported parameter: stream_options is not supported by this provider', sent),
+    ['stream_options']
+  );
+  assert.deepEqual(
+    detectRejectedParams("Unknown field 'stop' is not allowed for this model.", sent),
+    ['stop']
+  );
+});
+
+test('M-95: updateProxyConfig binds proxy before persisting enabled=1 or busy port', async () => {
+  const dir = makeTempDir('rjmm-mc-m95-');
+  const db = openTestDb(dir);
+  const vault = makePlainAsyncVault(dir);
+  await vault.init();
+  const usage = new UsageTracker(db);
+  const settingsPath = path.join(dir, 'settings.json');
+  const blocker = await startMockServer((_req, res) => {
+    res.writeHead(200);
+    res.end('busy');
+  });
+  const ctrl = new MuseCodeController({ db, vault, usage, settingsPath });
+
+  try {
+    await ctrl.init();
+    const beforePort = ctrl.getStatus().proxy.port;
+
+    await assert.rejects(() =>
+      ctrl.updateProxyConfig({ enabled: true, port: blocker.port, requireLocalAuth: true })
+    );
+
+    assert.equal(ctrl.proxy.status().running, false);
+    assert.equal(ctrl.getStatus().proxy.enabled, false);
+    assert.equal(ctrl.getStatus().proxy.port, beforePort);
+    const enabledRow = db
+      .prepare('SELECT value FROM settings WHERE key=?')
+      .get(MUSE_CODE_SETTING_KEYS.proxyEnabled);
+    const portRow = db
+      .prepare('SELECT value FROM settings WHERE key=?')
+      .get(MUSE_CODE_SETTING_KEYS.proxyPort);
+    const authRow = db
+      .prepare('SELECT value FROM settings WHERE key=?')
+      .get(MUSE_CODE_SETTING_KEYS.proxyAuthEnabled);
+    assert.equal(enabledRow?.value ?? '0', '0');
+    assert.equal(portRow, undefined);
+    assert.equal(authRow?.value ?? '0', '0');
+  } finally {
+    await ctrl.stop();
+    await blocker.close();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M-96: applyProviderAt writes 0600 backup without leftover temp files or delete-then-rename race', () => {
+  const dir = makeTempDir('rjmm-mc-m96-');
+  try {
+    const settingsPath = path.join(dir, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({ theme: 'dark' }), { mode: 0o644 });
+    const provider = {
+      id: 'p-m96',
+      name: 'OpenAI',
+      preset: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-5.4',
+      authMode: 'bearer',
+      hasApiKey: true,
+      maskedApiKey: '****1234',
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: 'sk-m96-1234'
+    };
+
+    applyProviderAt(settingsPath, provider, null);
+    const backupPath = backupFilePathFor(settingsPath);
+    assert.equal(fs.existsSync(backupPath), true);
+    const entries = fs.readdirSync(dir);
+    assert.equal(entries.some((name) => name.endsWith('.rjmusmul.tmp')), false);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(backupPath).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(settingsPath).mode & 0o777, 0o600);
+    }
+
+    // Rename failure against a directory must not wipe target or leak temp files
+    const dirTarget = path.join(dir, 'dir-as-settings');
+    fs.mkdirSync(dirTarget);
+    assert.throws(() => applyProviderAt(dirTarget, provider, null));
+    assert.equal(fs.statSync(dirTarget).isDirectory(), true);
+    assert.equal(fs.readdirSync(dir).some((name) => name.endsWith('.rjmusmul.tmp')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M-97: validateHttpBaseUrl allows HTTPS and loopback HTTP, blocks remote HTTP, link-local, metadata, and credentials', () => {
+  // Allowed
+  assert.equal(validateHttpBaseUrl('https://openrouter.ai/api/v1'), 'https://openrouter.ai/api/v1');
+  assert.equal(validateHttpBaseUrl('http://127.0.0.1:11434/v1'), 'http://127.0.0.1:11434/v1');
+  assert.equal(validateHttpBaseUrl('http://localhost:3425/v1'), 'http://localhost:3425/v1');
+  assert.equal(validateHttpBaseUrl('http://[::1]:11434/v1'), 'http://[::1]:11434/v1');
+  assert.equal(validateHttpBaseUrl('http://[::ffff:127.0.0.1]:11434/v1'), 'http://[::ffff:127.0.0.1]:11434/v1');
+
+  // Blocked
+  const blocked = [
+    'http://api.openai.com/v1',
+    'http://192.168.1.50:11434/v1',
+    'http://169.254.169.254/latest/meta-data',
+    'https://169.254.169.254/v1',
+    'https://[::ffff:169.254.169.254]/v1',
+    'https://[fe80::1]/v1',
+    'http://[fe80::1]/v1',
+    'https://[febf::abcd]/v1',
+    'https://0.0.0.0/v1',
+    'http://[::]/v1',
+    'https://metadata.google.internal/computeMetadata/v1',
+    'https://user:pass@openrouter.ai/api/v1',
+    'http://user@127.0.0.1:11434/v1'
+  ];
+  for (const url of blocked) {
+    assert.throws(() => validateHttpBaseUrl(url), `expected validateHttpBaseUrl to reject: ${url}`);
   }
 });

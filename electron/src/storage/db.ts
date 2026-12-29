@@ -1010,3 +1010,23 @@ export function restoreFromBackup(
   fs.copyFileSync(backupPath, file);
   return kept;
 }
+
+export function recoverDatabaseFromLatestBackup(
+  sqlite: SqliteModule,
+  file: string,
+  backupDir: string,
+  opts?: { dryRun?: boolean; now?: number }
+):
+  | { available: false; restored: false }
+  | { available: true; restored: false; backupPath: string }
+  | { available: true; restored: true; backupPath: string; keptPath: string } {
+  const candidate = latestGoodBackup(sqlite, backupDir);
+  if (!candidate) {
+    return { available: false, restored: false };
+  }
+  if (opts?.dryRun) {
+    return { available: true, restored: false, backupPath: candidate.path };
+  }
+  const keptPath = restoreFromBackup(file, candidate.path, opts?.now ?? Date.now());
+  return { available: true, restored: true, backupPath: candidate.path, keptPath };
+}

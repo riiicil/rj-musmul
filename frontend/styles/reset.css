@@ -54,9 +54,27 @@
     touch-action: manipulation;
   }
 
+  ::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
+  }
+
   button {
     background: none;
     border: none;
+    cursor: pointer;
+  }
+
+  button:disabled,
+  input:disabled,
+  select:disabled,
+  textarea:disabled,
+  [aria-disabled='true'] {
+    cursor: not-allowed;
+  }
+
+  a[href],
+  [role='button']:not([aria-disabled='true']) {
     cursor: pointer;
   }
 
@@ -64,6 +82,18 @@
   textarea {
     user-select: text;
     caret-color: var(--accent-bright);
+  }
+
+  pre,
+  code,
+  .kv-value,
+  .field-error,
+  .wf-turn-prompt,
+  .wf-turn-answer,
+  .wf-readonly-viewer,
+  .gc-message-body,
+  .gc-msg-body {
+    user-select: text;
   }
 
   button:focus-visible,
@@ -103,16 +133,18 @@
     background: var(--border-strong);
   }
 
+  svg {
+    display: block;
+    flex-shrink: 0;
+  }
+}
+
+@layer utilities {
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
 
   .mono {
     font-family: var(--font-mono);
-  }
-
-  svg {
-    display: block;
-    flex-shrink: 0;
   }
 }

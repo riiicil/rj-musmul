@@ -484,12 +484,17 @@ export interface DeclaredFile {
   path: string;
   mime: string | null;
   byteLen: number | null;
+  actualBytes?: number | null;
   name?: string | null;
 }
 
-export function limitOutputs<T extends DeclaredFile>(files: T[]): { kept: T[]; truncated: boolean } {
+export function limitOutputs<T extends DeclaredFile>(
+  files: T[],
+  opts?: { initialBytes?: number }
+): { kept: T[]; truncated: boolean } {
   const kept: T[] = [];
-  let total = 0;
+  const initRaw = opts?.initialBytes ?? 0;
+  let total = Number.isFinite(initRaw) && initRaw > 0 ? initRaw : 0;
   let truncated = false;
   const seen = new Set<string>();
   for (const f of files) {
@@ -499,7 +504,12 @@ export function limitOutputs<T extends DeclaredFile>(files: T[]): { kept: T[]; t
       truncated = true;
       continue;
     }
-    const size = f.byteLen ?? 0;
+    const rawSize = f.actualBytes !== undefined ? f.actualBytes : f.byteLen;
+    if (rawSize !== null && (!Number.isFinite(rawSize) || rawSize < 0)) {
+      truncated = true;
+      continue;
+    }
+    const size = rawSize ?? 0;
     if (size > CHAT_OUTPUT_FILE_MAX_BYTES || total + size > CHAT_OUTPUT_TURN_MAX_BYTES) {
       truncated = true;
       continue;

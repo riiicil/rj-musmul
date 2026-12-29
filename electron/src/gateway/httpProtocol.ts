@@ -30,11 +30,12 @@ export const GW_POLL_MS = 1_000;
 /** History fallback interval while waiting for completion events. */
 export const GW_HISTORY_FALLBACK_MS = 20_000;
 
-export type GatewaySignal = 'anomaly' | 'checkpoint' | 'needs_login' | 'quota';
+export type GatewaySignal = 'anomaly' | 'checkpoint' | 'needs_login' | 'quota' | 'daemon_startup';
 
 const ANOMALY =
   /unusual (activity|traffic|behaviou?r)|suspicious|temporarily (blocked|restricted|locked|limited|suspended)|account (has been |is |was )?(restricted|locked|suspended|disabled|banned)|automated (behaviou?r|requests|activity|queries)|we(?:'|\u2019)ve (restricted|limited|blocked)/i;
 const CHECKPOINT = /checkpoint|muse is disconnected|verify (your|that it(?:'|\u2019)?s you)|confirm (your|it(?:'|\u2019)s) (identity|you)|security check/i;
+const DAEMON_STARTUP = /daemon startup|not available until daemon/i;
 const LOGIN = /log ?in again|sign ?in again|session (has )?expired|not (logged|signed) in|unauthori[sz]ed|authentication required/i;
 const QUOTA = /rate.?limit|too many requests|usage limit|limit (has been )?reached|out of (credits|quota)|quota exceeded/i;
 
@@ -46,6 +47,7 @@ export function classifyGatewaySignal(status: number | null, code: string | null
   const text = `${code ?? ''} ${message ?? ''}`;
   if (ANOMALY.test(text)) return 'anomaly';
   if (CHECKPOINT.test(text)) return 'checkpoint';
+  if (DAEMON_STARTUP.test(text)) return 'daemon_startup';
   if (status === 429 || QUOTA.test(text)) return 'quota';
   if (status === 401 || status === 403 || LOGIN.test(text)) return 'needs_login';
   return null;

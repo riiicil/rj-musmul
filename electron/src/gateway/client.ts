@@ -305,17 +305,35 @@ export class GatewayClient {
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
     await new Promise<void>((res, rej) => {
+      let settled = false;
+      const fail = (err: GatewayError): void => {
+        if (settled) return;
+        settled = true;
+        ws.onopen = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.onmessage = null;
+        if (this.ws === ws) this.ws = null;
+        try {
+          ws.close();
+        } catch {
+          /* ignore */
+        }
+        rej(err);
+      };
       const t = this.env.setTimeout(
-        () => rej(new GatewayError('Timed out while opening connection to Muse.', 'connect_failed', { step: 'socket' })),
+        () => fail(new GatewayError('Timed out while opening connection to Muse.', 'connect_failed', { step: 'socket' })),
         socketMs
       );
       ws.onopen = () => {
+        if (settled) return;
+        settled = true;
         this.env.clearTimeout(t);
         res();
       };
       ws.onerror = () => {
         this.env.clearTimeout(t);
-        rej(new GatewayError('Could not open connection to Muse.', 'connect_failed', { step: 'socket' }));
+        fail(new GatewayError('Could not open connection to Muse.', 'connect_failed', { step: 'socket' }));
       };
     });
     ws.onclose = (e) => {
@@ -382,6 +400,8 @@ export class GatewayClient {
       }
     }
     this.failAll('closed');
+    this.assembling.clear();
+    this.streams.clear();
   }
 
   private failAll(reason: string): void {
@@ -411,12 +431,19 @@ export class GatewayClient {
     let whole = payload;
     if (total !== 1) {
       if (total > 100_000 || idx >= total) throw new ProtoError('bad chunk index');
-      const a = this.assembling.get(cid) ?? { parts: new Map<number, Uint8Array>(), total };
+      const existing = this.assembling.get(cid);
+      if (existing && existing.total !== total) {
+        this.assembling.delete(cid);
+        throw new ProtoError('mismatched chunk total');
+      }
+      const a = existing ?? { parts: new Map<number, Uint8Array>(), total };
       a.parts.set(idx, payload.slice());
       this.assembling.set(cid, a);
-      if (a.parts.size < total) return;
+      if (a.parts.size < a.total) return;
       this.assembling.delete(cid);
-      whole = concat(...Array.from({ length: total }, (_, i) => a.parts.get(i) ?? new Uint8Array(0)));
+      whole = concat(...Array.from({ length: a.total }, (_, i) => a.parts.get(i) ?? new Uint8Array(0)));
+    } else if (this.assembling.has(cid)) {
+      this.assembling.delete(cid);
     }
     const sr = decodeFields(whole);
     const inner = bytes(sr, 1);

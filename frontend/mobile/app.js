@@ -493,6 +493,9 @@ function mountAppShell(root) {
   threadSection.appendChild(topCard);
 
   const threadEl = el('div', 'm-thread');
+  threadEl.setAttribute('role', 'log');
+  threadEl.setAttribute('aria-live', 'polite');
+  threadEl.setAttribute('aria-relevant', 'additions text');
   threadEl.id = 'mThreadMessages';
   threadSection.appendChild(threadEl);
   main.appendChild(threadSection);
@@ -1098,10 +1101,14 @@ function patchComposer() {
   }
   const showComposer = appState.tab === 'chats' && Boolean(appState.activeChatId);
   dom.composer.hidden = !showComposer;
-  dom.composerInput.disabled = appState.sending;
-  dom.composerSendBtn.disabled = appState.sending;
+  const chatRunning = Boolean(
+    appState.activeChatDetail?.activeRunId || appState.activeChatDetail?.running
+  );
+  const blocked = Boolean(appState.sending || chatRunning);
+  dom.composerInput.disabled = blocked;
+  dom.composerSendBtn.disabled = blocked;
   const labelSpan = dom.composerSendBtn.querySelector('span');
-  const nextLabel = appState.sending ? 'Sending...' : 'Send';
+  const nextLabel = appState.sending ? 'Sending...' : chatRunning ? 'Running...' : 'Send';
   if (labelSpan && labelSpan.textContent !== nextLabel) {
     labelSpan.textContent = nextLabel;
   }

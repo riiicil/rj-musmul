@@ -6,7 +6,7 @@
  */
 import { ICONS } from './icons.js';
 
-const AUTO_OVERLAY_SELECTOR = '.rc-modal, .rc-modal-body, .studio-pagination-dock, .rc-ac-pagination, .rc-settings-scroll';
+const AUTO_OVERLAY_SELECTOR = '.rc-modal, .rc-modal-body, .studio-composer-card, .studio-pagination-dock, .rc-ac-pagination, .rc-settings-scroll';
 const VIEWPORT_MARGIN = 8;
 const MAX_DROPDOWN_HEIGHT = 220;
 const MIN_DROPDOWN_HEIGHT = 96;
@@ -79,7 +79,13 @@ function shouldUseViewportOverlay(instance) {
 }
 
 function clearTimers(instance) {
-  if (!instance || !instance._timers) return;
+  if (!instance) return;
+  if (instance._typeaheadTimer) {
+    clearTimeout(instance._typeaheadTimer);
+    instance._typeaheadTimer = null;
+  }
+  instance._typeahead = '';
+  if (!instance._timers) return;
   for (const id of instance._timers) {
     clearTimeout(id);
   }
@@ -155,6 +161,7 @@ function clearDropdownInlineStyles(instance) {
       dropdown.style.bottom = '';
       dropdown.style.left = '';
       dropdown.style.right = '';
+      dropdown.style.width = '';
       dropdown.style.minWidth = '';
       dropdown.style.maxWidth = '';
       dropdown.style.maxHeight = '';
@@ -306,15 +313,19 @@ export class CustomSelect {
 
     selectEl.style.display = 'none';
 
+    const uid = nextInstanceUid++;
     const wrapper = document.createElement('div');
     wrapper.className = 'rj-select-wrapper';
     if (selectEl.disabled) wrapper.classList.add('disabled');
 
     const trigger = document.createElement('button');
     trigger.type = 'button';
+    trigger.id = `rj-select-trigger-${uid}`;
     trigger.className = 'rj-select-trigger';
+    trigger.setAttribute('role', 'combobox');
     trigger.setAttribute('aria-haspopup', 'listbox');
     trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', `rj-select-listbox-${uid}`);
     syncTriggerLabel(selectEl, trigger);
     if (selectEl.disabled) trigger.disabled = true;
 
@@ -323,6 +334,7 @@ export class CustomSelect {
 
     const arrow = document.createElement('span');
     arrow.className = 'rj-select-arrow';
+    arrow.setAttribute('aria-hidden', 'true');
     arrow.innerHTML = ICONS.chevronDown;
 
     trigger.appendChild(triggerText);
@@ -330,6 +342,7 @@ export class CustomSelect {
     wrapper.appendChild(trigger);
 
     const dropdown = document.createElement('div');
+    dropdown.id = `rj-select-listbox-${uid}`;
     dropdown.className = 'rj-select-dropdown';
     dropdown.setAttribute('role', 'listbox');
     wrapper.appendChild(dropdown);
@@ -337,7 +350,7 @@ export class CustomSelect {
     selectEl.parentNode.insertBefore(wrapper, selectEl);
 
     const instance = {
-      uid: nextInstanceUid++,
+      uid,
       selectEl,
       wrapper,
       trigger,
@@ -351,6 +364,8 @@ export class CustomSelect {
       dropup: Boolean(opts.dropup),
       align: typeof opts.align === 'string' ? opts.align : 'auto',
       _timers: new Set(),
+      _typeahead: '',
+      _typeaheadTimer: null,
       _onScroll: null,
       _onResize: null,
       onOpenChange: typeof opts.onOpenChange === 'function' ? opts.onOpenChange : null
@@ -413,10 +428,73 @@ export class CustomSelect {
         e.preventDefault?.();
         e.stopPropagation?.();
         CustomSelect.toggle(selectEl);
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        const isHome = e.key === 'Home';
+        if (instance.isOpen) {
+          const visible = getVisibleOptionEls(instance);
+          setHighlight(instance, visible.length > 0 ? (isHome ? 0 : visible.length - 1) : -1, { scroll: true });
+        } else {
+          const options = getSelectOptions(selectEl);
+          const enabledIdx = [];
+          options.forEach((o, idx) => {
+            if (!o.disabled && !o.hasAttribute?.('disabled')) enabledIdx.push(idx);
+          });
+          if (enabledIdx.length > 0) {
+            const targetIdx = isHome ? enabledIdx[0] : enabledIdx[enabledIdx.length - 1];
+            selectEl.selectedIndex = targetIdx;
+            selectEl.value = getOptionValue(options[targetIdx]);
+            dispatchDomEvent(selectEl, 'change');
+            updateSelectedVisual(instance, targetIdx, options);
+          }
+        }
+      } else if (e.key === 'Tab' && instance.isOpen) {
+        CustomSelect.close(selectEl);
       } else if (e.key === 'Escape' && instance.isOpen) {
         e.preventDefault?.();
         e.stopPropagation?.();
         CustomSelect.close(selectEl);
+      } else if (
+        typeof e.key === 'string' &&
+        e.key.length === 1 &&
+        e.key !== ' ' &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey
+      ) {
+        if (instance._typeaheadTimer) {
+          clearTimeout(instance._typeaheadTimer);
+        }
+        instance._typeahead = `${instance._typeahead || ''}${e.key.toLowerCase()}`;
+        instance._typeaheadTimer = setTimeout(() => {
+          instance._typeahead = '';
+          instance._typeaheadTimer = null;
+        }, 500);
+        const query = instance._typeahead;
+        if (instance.isOpen) {
+          const visible = getVisibleOptionEls(instance);
+          const matchIdx = visible.findIndex((el) =>
+            String(el.textContent || '').trim().toLowerCase().startsWith(query)
+          );
+          if (matchIdx >= 0) {
+            setHighlight(instance, matchIdx, { scroll: true });
+          }
+        } else {
+          const options = getSelectOptions(selectEl);
+          const matchIdx = options.findIndex(
+            (o) =>
+              !o.disabled &&
+              !o.hasAttribute?.('disabled') &&
+              getOptionText(o).trim().toLowerCase().startsWith(query)
+          );
+          if (matchIdx >= 0) {
+            selectEl.selectedIndex = matchIdx;
+            selectEl.value = getOptionValue(options[matchIdx]);
+            dispatchDomEvent(selectEl, 'change');
+            updateSelectedVisual(instance, matchIdx, options);
+          }
+        }
       }
     });
 
@@ -468,6 +546,10 @@ export class CustomSelect {
           }
           return;
         }
+        if (e.key === 'Tab') {
+          CustomSelect.close(selectEl);
+          return;
+        }
         if (e.key === 'Escape') {
           e.preventDefault?.();
           e.stopPropagation?.();
@@ -507,6 +589,7 @@ export class CustomSelect {
 
       const checkWrap = document.createElement('span');
       checkWrap.className = 'rj-select-check';
+      checkWrap.setAttribute('aria-hidden', 'true');
       checkWrap.innerHTML = ICONS.check;
       optEl.appendChild(checkWrap);
 
@@ -625,39 +708,58 @@ export class CustomSelect {
         const ddWidth = ddRect && Number(ddRect.width) > 0
           ? Number(ddRect.width)
           : Number(dropdown.offsetWidth) || 0;
-        const shouldAlignRight =
-          instance.align === 'right' ||
-          (instance.align !== 'left' &&
-            ddWidth > 0 &&
-            Number(rect.left) + ddWidth > viewportWidth - VIEWPORT_MARGIN &&
-            Number(rect.right) >= ddWidth + VIEWPORT_MARGIN);
+        const triggerWidth = Number(rect.width) || 0;
+        const triggerRight = Number.isFinite(Number(rect.right)) && Number(rect.right) > Number(rect.left)
+          ? Number(rect.right)
+          : Number(rect.left) + triggerWidth;
+        const isCompactTrigger = triggerWidth > 0 && triggerWidth < 120;
+        const maxViewportWidth = Math.max(80, viewportWidth - VIEWPORT_MARGIN * 2);
+
+        let shouldAlignRight = instance.align === 'right';
+        if (isOverlay && isCompactTrigger) {
+          const compactMaxW = Math.min(maxViewportWidth, Math.max(triggerWidth, 320));
+          const compactDesiredW = Math.min(compactMaxW, Math.max(triggerWidth, ddWidth));
+          shouldAlignRight =
+            shouldAlignRight ||
+            (instance.align !== 'left' &&
+              compactDesiredW > 0 &&
+              Number(rect.left) + compactDesiredW > viewportWidth - VIEWPORT_MARGIN &&
+              triggerRight >= compactDesiredW + VIEWPORT_MARGIN);
+        }
 
         dropdown.classList.toggle('align-right', shouldAlignRight);
 
         if (isOverlay) {
-          const triggerWidth = Number(rect.width) || 0;
-          const maxW = Math.max(
-            120,
-            Math.min(viewportWidth - VIEWPORT_MARGIN * 2, Math.max(triggerWidth, 340))
-          );
-          const desiredWidth = Math.min(
-            maxW,
-            Math.max(triggerWidth, Math.min(ddWidth, 320))
-          );
+          const maxW = isCompactTrigger
+            ? Math.min(maxViewportWidth, Math.max(triggerWidth, 320))
+            : (triggerWidth > 0
+              ? Math.min(maxViewportWidth, triggerWidth)
+              : Math.min(maxViewportWidth, 320));
+          const desiredWidth = isCompactTrigger
+            ? Math.min(maxW, Math.ceil(Math.max(triggerWidth, ddWidth)))
+            : (triggerWidth > 0 ? maxW : Math.min(maxW, ddWidth));
           const rawLeft = shouldAlignRight
-            ? Number(rect.right) - desiredWidth
+            ? triggerRight - desiredWidth
             : Number(rect.left);
           const clampedLeft = Math.max(
             VIEWPORT_MARGIN,
             Math.min(rawLeft, Math.max(VIEWPORT_MARGIN, viewportWidth - desiredWidth - VIEWPORT_MARGIN))
           );
 
-          dropdown.style.left = `${Math.round(clampedLeft)}px`;
+          dropdown.style.left = isCompactTrigger
+            ? `${Math.round(clampedLeft)}px`
+            : `${Math.round(clampedLeft * 100) / 100}px`;
           dropdown.style.right = 'auto';
-          if (desiredWidth > 0) {
-            dropdown.style.minWidth = `${Math.round(desiredWidth)}px`;
+          if (isCompactTrigger) {
+            dropdown.style.width = `${Math.round(desiredWidth)}px`;
+            dropdown.style.minWidth = `${Math.round(triggerWidth)}px`;
+            dropdown.style.maxWidth = `${Math.round(maxW)}px`;
+          } else if (desiredWidth > 0) {
+            const exactW = `${Math.round(desiredWidth * 100) / 100}px`;
+            dropdown.style.width = exactW;
+            dropdown.style.minWidth = exactW;
+            dropdown.style.maxWidth = exactW;
           }
-          dropdown.style.maxWidth = `${Math.round(maxW)}px`;
 
           if (shouldDropup) {
             const clampedBottom = Math.max(

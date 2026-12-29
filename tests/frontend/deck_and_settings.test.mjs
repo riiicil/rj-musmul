@@ -354,8 +354,9 @@ test('Deck page renders folders/accounts, filters, projects tab, modals with ove
 
   // Open Network Drawer and close.
   doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
-  assert.ok(doc.body.textContent.includes('Network Route Drawer'));
+  assert.ok(doc.body.textContent.includes('Network Drawer'));
   assert.ok(doc.body.textContent.includes('SG Proton'));
+  assert.equal(doc.body.textContent.includes('Network Route Drawer'), false);
   doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
 
   // Open Decision Inbox modal and verify clean copy without U-02 [UNVERIFIED] prefix.
@@ -418,7 +419,7 @@ test('Settings page renders tabbed preferences, auto-save, network profiles, bac
   const tabIds = doc
     .querySelectorAll('[data-settings-tab]')
     .map((el) => el.getAttribute('data-settings-tab'));
-  assert.deepEqual(tabIds, ['network', 'privacy', 'workspace', 'backup']);
+  assert.deepEqual(tabIds, ['network', 'privacy', 'workspace', 'backup', 'about']);
 
   assert.ok(doc.getElementById('settingsProfileList').textContent.includes('SG Proton'));
   assert.equal(doc.getElementById('diagDb').textContent, 'WAL / v2');
@@ -444,7 +445,7 @@ test('Settings page renders tabbed preferences, auto-save, network profiles, bac
   // Debounced auto-save persists isolation edits
   doc.getElementById('isoGeo').value = 'fake';
   doc.getElementById('isoGeo').dispatchEvent({ type: 'change' });
-  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Unsaved changes...');
+  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Unsaved changes\u2026');
   await new Promise((r) => setTimeout(r, 480));
   assert.equal(getSavedSettings().defaultIsolation.geolocation, 'fake');
   assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Saved');
@@ -809,7 +810,7 @@ test('2.0c concurrency: fetchSeq rejects stale snapshots, live modals update & g
   connectBtn.dispatchEvent({ type: 'click' });
   const liveConnectBtn = doc.querySelector('[data-connect]');
   assert.equal(liveConnectBtn.disabled, true);
-  assert.equal(liveConnectBtn.textContent, 'Connecting...');
+  assert.equal(liveConnectBtn.textContent, 'Connecting\u2026');
   resolveSuperseded();
   await new Promise((r) => setTimeout(r, 15));
   assert.ok(doc.querySelector('.rc-modal-backdrop'), 'Superseded call should not close drawer');
@@ -1120,7 +1121,8 @@ test('2.0d visual craft & animation fixes: easing split, drawer, keyed tabs/chev
     settingsTab: 'network'
   });
   navigateTo('settings');
-  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+  assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, false);
+  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Auto-save on');
   assert.equal(doc.getElementById('settingsGlobalDisconnectWrap'), null);
   assert.ok(doc.querySelector('.profile-row.is-connected'));
   assert.ok(doc.querySelector('.profile-row.is-connected [data-disconnect]'));
@@ -1177,7 +1179,7 @@ test('2.1 UI polish: calibrated CTA tokens, read-only drawer card, split empty s
   assert.ok(compCss.includes('.rc-modal-footer--split'));
   assert.ok(pagesCss.includes('margin-left: 11px;'));
   assert.ok(pagesCss.includes('border-left: 1px solid var(--rc-border-subtle);'));
-  assert.ok(pagesCss.includes('box-shadow: inset 2px 0 0 var(--accent-bright);'));
+  assert.ok(pagesCss.includes('.deck-account-row.is-active::before'));
   assert.ok(pagesCss.includes('opacity: 0.85;'));
   assert.equal(doc.getElementById('deckAddAccountBtn').classList.contains('btn--accent-soft'), true);
 
@@ -2572,7 +2574,7 @@ test('Phase 4.6 M-08/M-11/M-29/M-30/M-41/M-43: stacked modal Tab trap, openFormM
   const pagesCss2 = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
   assert.ok(compCss2.includes('.field-input:disabled'));
   assert.ok(compCss2.includes('.field-textarea:disabled'));
-  assert.ok(compCss2.includes('min-width: 252px;'));
+  assert.ok(compCss2.includes('min-width: 224px;'));
   assert.ok(compCss2.includes('white-space: nowrap;'));
   assert.ok(pagesCss2.includes('.studio-prompt-header'));
   assert.ok(pagesCss2.includes('grid-template-columns: minmax(0, 1fr) 110px;'));
@@ -2784,5 +2786,329 @@ test('Batch 4 UP-01 & UP-04: autoApproveApi.setEnabled mode forwarding, Account 
     globalThis.rjMusmul.autoApprove.setEnabled = origSetEnabled;
     globalThis.rjMusmul.autoApprove.saveConfig = origSaveConfig;
     globalThis.rjMusmul.autoApprove.getConfig = origGetConfig;
+  }
+});
+
+test('Phase 5.1 Tier A/B Deck & Settings: sr-only h1, shared switches, Create Project/Folder labels, clean copy, and ARIA tabs', async () => {
+  const { doc } = setupDom();
+  const { renderDeckPage } = await import('../../frontend/pages/deck.js');
+  const { renderSettingsPage } = await import('../../frontend/pages/settings.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const stage = doc.getElementById('pageStage');
+
+  const cleanupDeck = renderDeckPage(stage);
+  const deckH1 = stage.querySelector('h1.sr-only');
+  assert.ok(deckH1 && deckH1.textContent === 'Deck');
+  assert.equal(doc.body.textContent.includes('127.0.0.1:9'), false);
+  assert.equal(doc.body.textContent.includes('Native WebContentsView'), false);
+
+  // Create Folder submit label
+  doc.getElementById('deckAddFolderBtn').dispatchEvent({ type: 'click' });
+  assert.equal(doc.querySelector('[data-action="submit"]').textContent, 'Create Folder');
+  closeAllModals({ immediate: true });
+
+  // Switch to Projects via ArrowRight on Deck tablist and verify Create Project submit label
+  const accTab = doc.getElementById('deckTabAccounts');
+  assert.equal(accTab.getAttribute('aria-controls'), 'deckListRegion');
+  accTab.dispatchEvent({ type: 'keydown', key: 'ArrowRight', preventDefault() {} });
+  assert.equal(doc.getElementById('deckTabProjects').getAttribute('aria-selected'), 'true');
+  assert.equal(doc.getElementById('deckTabProjects').getAttribute('tabindex'), '0');
+  assert.equal(accTab.getAttribute('tabindex'), '-1');
+  doc.getElementById('deckAddProjectBtn').dispatchEvent({ type: 'click' });
+  assert.equal(doc.querySelector('[data-action="submit"]').textContent, 'Create Project');
+  closeAllModals({ immediate: true });
+  cleanupDeck?.();
+
+  // Settings: sr-only h1, shared makeSwitchControl on #setAutoConnectRoute & #isoWebrtc, ARIA tabpanels
+  stage.innerHTML = '';
+  const cleanupSettings = renderSettingsPage(stage);
+  const setH1 = stage.querySelector('h1.sr-only');
+  assert.ok(setH1 && setH1.textContent === 'Settings');
+  for (const id of ['setAutoConnectRoute', 'isoWebrtc']) {
+    const chk = doc.getElementById(id);
+    assert.ok(chk, `Expected #${id}`);
+    assert.ok(chk.getAttribute('aria-label'), `Expected aria-label on #${id}`);
+    assert.ok(chk.parentNode?.classList?.contains('rj-switch'));
+    assert.equal(chk.parentNode.querySelector('.rj-switch-track')?.getAttribute('aria-hidden'), 'true');
+  }
+  const setTabNet = doc.getElementById('settingsTab_network');
+  assert.equal(setTabNet.getAttribute('aria-controls'), 'settingsPane_network');
+  assert.equal(doc.getElementById('settingsPane_network').getAttribute('aria-labelledby'), 'settingsTab_network');
+  cleanupSettings?.();
+});
+
+test('Sub-Phase 5.3 B1/A3/A4/A5/A9: Decision Inbox renders auto-approve log rows safely without focusing Clear Logs, and CSS invariants hold', async () => {
+  const { doc } = setupDom();
+  const { renderDeckPage } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const stage = doc.getElementById('pageStage');
+
+  const cleanupDeck = renderDeckPage(stage);
+  const baseSnap = getState().deckSnapshot;
+  const olderTs = 1_735_400_000;
+  const newerTs = 1_735_400_120;
+
+  setState({
+    deckSnapshot: {
+      ...baseSnap,
+      activeAccountId: null,
+      pendingDecisions: [],
+      autoApproveLogs: [
+        {
+          ts: olderTs,
+          accountId: 'a1',
+          site: 'docs.example.com',
+          category: 'open-site',
+          chat: '/thread/one',
+          summary: 'Allowed docs navigation',
+          matchedBy: 'site'
+        },
+        {
+          ts: newerTs,
+          accountId: 'a2',
+          site: 'cdn.example.org',
+          category: 'download',
+          chat: '/thread/two',
+          summary: 'Allowed asset download',
+          matchedBy: 'smart'
+        }
+      ]
+    }
+  });
+
+  doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
+  const clearBtn = doc.getElementById('inboxClearLogsBtn');
+  assert.ok(clearBtn, 'Expected Clear Logs button when logs exist');
+  assert.notEqual(
+    doc.activeElement,
+    clearBtn,
+    'Decision Inbox must not auto-focus destructive Clear Logs button'
+  );
+
+  const logRows = doc.querySelectorAll('#inboxLogsRegion .inbox-log-row');
+  assert.equal(logRows.length, 2, 'Expected both auto-approve log entries rendered');
+  assert.equal(logRows[0].querySelector('.inbox-log-target')?.textContent, 'cdn.example.org');
+  assert.ok(logRows[0].textContent.includes('Smart'));
+  assert.ok(logRows[0].textContent.includes('Download'));
+  assert.ok(logRows[0].textContent.includes('Allowed asset download'));
+  assert.ok(logRows[0].textContent.includes('@designer'));
+  assert.ok(logRows[0].textContent.includes('/thread/two'));
+  assert.ok(logRows[0].querySelector('.inbox-log-time')?.textContent.length > 0);
+  assert.equal(logRows[1].querySelector('.inbox-log-target')?.textContent, 'docs.example.com');
+  assert.ok(logRows[1].textContent.includes('Open Site'));
+
+  // Updating entry content at the same logs.length must refresh rendered rows.
+  setState({
+    deckSnapshot: {
+      ...baseSnap,
+      activeAccountId: null,
+      pendingDecisions: [],
+      autoApproveLogs: [
+        {
+          ts: olderTs + 10,
+          accountId: 'a1',
+          site: 'docs.example.com',
+          category: 'open-site',
+          chat: '/thread/one',
+          summary: 'Updated log entry summary',
+          matchedBy: 'category'
+        },
+        {
+          ts: newerTs + 10,
+          accountId: 'a2',
+          site: 'news.example.net',
+          category: 'open-site',
+          chat: '/thread/three',
+          summary: 'Allowed news check',
+          matchedBy: 'all'
+        }
+      ]
+    }
+  });
+  const updatedRows = doc.querySelectorAll('#inboxLogsRegion .inbox-log-row');
+  assert.equal(updatedRows[0].querySelector('.inbox-log-target')?.textContent, 'news.example.net');
+  assert.ok(updatedRows[1].textContent.includes('Updated log entry summary'));
+
+  closeAllModals({ immediate: true });
+  setState({ deckSnapshot: baseSnap });
+  cleanupDeck?.();
+
+  // CSS invariants: A3, A4, A5, A9
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  const compCss = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  const resetCss = fs.readFileSync(path.resolve('frontend/styles/reset.css'), 'utf8');
+
+  for (const sel of ['.deck-search-input:focus-visible', '.wf-composer-title:focus-visible', '.wf-composer-input:focus-visible']) {
+    const idx = pagesCss.indexOf(sel);
+    assert.ok(idx >= 0, `Expected ${sel} rule`);
+    const block = pagesCss.slice(idx, pagesCss.indexOf('}', idx) + 1);
+    assert.ok(block.includes('outline: none;'), `${sel} must use outline: none`);
+    assert.equal(block.includes('outline: 2px solid var(--accent-bright)'), false, `${sel} must not use harsh cyan outline`);
+  }
+
+  for (const sel of ['.deck-account-row.is-active', '.wf-emp-row.is-active', '.wf-task-row.is-active']) {
+    const idx = pagesCss.indexOf(`${sel} {`);
+    assert.ok(idx >= 0, `Expected ${sel} rule`);
+    const block = pagesCss.slice(idx, pagesCss.indexOf('}', idx) + 1);
+    assert.equal(block.includes('box-shadow: inset 2px 0 0'), false, `${sel} must not use curved inset box-shadow`);
+    assert.ok(pagesCss.includes(`${sel}::before`), `Expected ${sel}::before vertical bar`);
+  }
+
+  assert.ok(/\.connect-cli-menu\s*\{[\s\S]*?min-width:\s*176px;[\s\S]*?width:\s*max-content;/.test(pagesCss));
+  assert.ok(/\.rj-action-menu-item:focus-visible\s*\{[\s\S]*?outline:\s*none;/.test(compCss));
+  const utilIdx = resetCss.indexOf('@layer utilities');
+  assert.ok(utilIdx >= 0, 'Expected @layer utilities in reset.css');
+  assert.ok(resetCss.indexOf('.mono {', utilIdx) > utilIdx, 'Expected .mono inside @layer utilities');
+  assert.ok(resetCss.indexOf('.tabular-nums {', utilIdx) > utilIdx, 'Expected .tabular-nums inside @layer utilities');
+});
+
+test('Sub-Phase 5.4 2.3/2.4/2.5/B5/B12/B13/C4/A11: Network Drawer auto-connect, Open Logs Folder, About tab + Copy System Info, Deck Projects search & Note tag, sidecar pills, clean timezone, and Decision Inbox dirty submit', async () => {
+  const { doc, getSavedSettings } = setupDom();
+  let openLogsCalls = 0;
+  let copiedText = '';
+  globalThis.rjMusmul.openLogsDir = async () => {
+    openLogsCalls += 1;
+    return { ok: true };
+  };
+  globalThis.rjMusmul.getAppInfo = async () => ({
+    version: '0.1.0',
+    electronVersion: '45.0.0',
+    chromeVersion: '132.0.0',
+    nodeVersion: '22.14.0',
+    dbSchemaVersion: 2,
+    dbMode: 'WAL',
+    platform: 'win32',
+    arch: 'x64',
+    dataDir: 'C:\\Users\\test\\AppData\\Local\\.rjmusmul',
+    logsDir: 'C:\\Users\\test\\AppData\\Local\\.rjmusmul\\logs'
+  });
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async (txt) => {
+          copiedText = String(txt || '');
+        }
+      }
+    }
+  });
+
+  try {
+    const { setState } = await import('../../frontend/state.js');
+    const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+    const { bootstrapApp } = await import('../../frontend/app.js');
+    const { navigateTo } = await import('../../frontend/router.js');
+    setState({ settingsTab: 'network', deckSidebarTab: 'accounts', deckSearch: '' });
+    await bootstrapApp();
+    await new Promise((r) => setTimeout(r, 30));
+    navigateTo('deck');
+    await new Promise((r) => setTimeout(r, 30));
+
+    // B5: Dynamic search placeholder & Note tag on Decision Notes
+    const deckSearchEl = doc.getElementById('deckSearchInput');
+    assert.equal(deckSearchEl.placeholder || deckSearchEl.getAttribute('placeholder'), 'Search accounts');
+    doc.getElementById('deckTabProjects').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(deckSearchEl.placeholder, 'Search projects & notes');
+    assert.equal(deckSearchEl.getAttribute('aria-label'), 'Search projects and notes');
+    const noteRow = doc.querySelector('.deck-note-row');
+    assert.ok(noteRow);
+    assert.ok(noteRow.querySelector('.deck-note-tag')?.textContent.includes('Note'));
+
+    // 2.3: Network Drawer Auto-Connect toggle saves via updateSettings
+    doc.getElementById('deckOpenNetworkBtn').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 25));
+    const drawerAuto = doc.getElementById('drawerAutoConnectRoute');
+    assert.ok(drawerAuto, 'Expected #drawerAutoConnectRoute in Network Drawer');
+    assert.equal(drawerAuto.checked, false);
+    drawerAuto.checked = true;
+    drawerAuto.dispatchEvent({ type: 'change' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(getSavedSettings().autoConnectRoute, true);
+    closeAllModals({ immediate: true });
+
+    // C4: Decision Inbox footer keeps Close + Save Auto-Approve Rules; submit stays disabled & neutral until dirty
+    doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 25));
+    const inboxSubmit = doc.querySelector('.rc-modal [data-action="submit"]');
+    const inboxCancel = doc.querySelector('.rc-modal [data-action="cancel"]');
+    assert.ok(inboxCancel && inboxSubmit);
+    assert.equal(inboxSubmit.disabled, true);
+    assert.equal(inboxSubmit.classList.contains('btn--primary'), false);
+    closeAllModals({ immediate: true });
+
+    // A11: Account Options Delete Account button drops btn--sm
+    const optBtn = doc.querySelector('.deck-account-row [data-account-options], #btnAccountOptions, [aria-label*="options" i]');
+    if (optBtn) {
+      optBtn.dispatchEvent({ type: 'click' });
+      await new Promise((r) => setTimeout(r, 20));
+      const delBtn = doc.getElementById('deleteAccBtn');
+      if (delBtn) assert.equal(delBtn.classList.contains('btn--sm'), false);
+      closeAllModals({ immediate: true });
+    }
+
+    // B12, B13, 2.4, 2.5: Settings sidecar pills, clean IANA timezone, Open Logs Folder, About tab + Copy System Info
+    navigateTo('settings');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(doc.querySelectorAll('.settings-sidecar-pill').length >= 2);
+
+    doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    const tzOpts = doc.getElementById('isoCustomTz').options.map((o) => o.textContent);
+    assert.ok(tzOpts.includes('Asia/Singapore'));
+    assert.equal(tzOpts.some((t) => t.includes('(en-SG)')), false);
+
+    doc.querySelector('[data-settings-tab="backup"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+    const backupPane = doc.getElementById('settingsPane_backup');
+    assert.ok(doc.getElementById('settingsDiagGrid').classList.contains('rc-diag-grid'));
+    assert.equal(doc.getElementById('diagVersion'), null);
+    assert.equal(doc.getElementById('diagPlatform'), null);
+    assert.ok(doc.getElementById('diagDb'));
+    assert.ok(doc.getElementById('diagVault'));
+    assert.ok(doc.getElementById('diagDataDir'));
+    assert.ok(doc.getElementById('diagLogsDir'));
+    assert.equal(backupPane.textContent.includes('App Version'), false);
+    assert.equal(backupPane.textContent.includes('Platform'), false);
+    assert.ok(backupPane.textContent.includes('SQLite Mode / Schema'));
+    assert.ok(backupPane.textContent.includes('Vault Protection'));
+    const backupOpenLogs = doc.getElementById('backupOpenLogsBtn');
+    assert.ok(backupOpenLogs);
+    backupOpenLogs.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(openLogsCalls, 1);
+
+    doc.querySelector('[data-settings-tab="about"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 30));
+    const aboutPane = doc.getElementById('settingsPane_about');
+    assert.ok(aboutPane.classList.contains('is-active'));
+    assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+    const aboutLogo = doc.querySelector('.about-logo');
+    assert.equal(aboutLogo?.getAttribute('src'), 'assets/app_icon.png');
+    assert.equal(aboutLogo?.getAttribute('alt'), 'Musmul');
+    assert.equal(doc.querySelector('.about-wordmark')?.textContent, 'Musmul');
+    assert.ok(doc.getElementById('aboutVersionBadge')?.textContent.startsWith('v'));
+    assert.ok(aboutPane.textContent.includes('Zero Telemetry & License'));
+    assert.ok(doc.getElementById('aboutRuntimeGrid').classList.contains('rc-diag-grid'));
+    assert.ok(aboutPane.textContent.includes('SQLite Mode / Schema'));
+    assert.equal(aboutPane.textContent.includes('SQLite Schema / Mode'), false);
+    assert.equal(doc.getElementById('aboutElectron')?.textContent, '45.0.0');
+    assert.equal(aboutPane.textContent.includes('Local Paths'), false);
+    assert.equal(doc.getElementById('aboutDataDir'), null);
+    assert.equal(doc.getElementById('aboutLogsDir'), null);
+    assert.equal(doc.getElementById('aboutOpenLogsBtn'), null);
+    assert.equal(openLogsCalls, 1);
+
+    doc.getElementById('aboutCopyInfoBtn').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(copiedText.includes('Musmul'));
+    assert.equal(copiedText.includes('C:\\Users\\test'), false, 'Copy System Info must omit user paths');
+  } finally {
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    }
   }
 });

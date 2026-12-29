@@ -4,13 +4,17 @@ import {
   dialog,
   globalShortcut,
   ipcMain,
+  Menu,
+  nativeImage,
   protocol,
   safeStorage,
   session,
-  shell
+  shell,
+  Tray
 } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { ApiController, type ApiConfigPatch } from './api/controller';
@@ -50,6 +54,7 @@ import {
   type MobileRelayConfigPatch,
   type RelayPairingMode
 } from './addons/mobileRelay';
+import { DailyLogger, resolveLogsDir } from './lifecycle/dailyLogger';
 import { runBoundedTeardown } from './lifecycle/teardown';
 import {
   AUTO_APPROVE_MODES,
@@ -164,6 +169,7 @@ import {
   optionalNullableString,
   optionalString,
   readSchemaVersion,
+  recoverDatabaseFromLatestBackup,
   requireNonEmptyString,
   requireOneOf,
   requirePlainObject,
@@ -171,11 +177,19 @@ import {
   type SqliteDatabase
 } from './storage/db';
 import {
+  migrateLegacyUserDataIfNeeded,
+  resolveAppDataLayout,
   resolveExtraResourcesDir,
   resolveFrontendDir,
-  resolveIconPath
+  resolveIconPath,
+  resolveTrayIconCandidates,
+  type AppDataLayout,
+  type MigrateLegacyUserDataResult
 } from './paths';
-import { AsyncVault } from './storage/vault';
+import { AsyncVault, type VaultHealthReport } from './storage/vault';
+
+export const APP_SHELL_CSP =
+  "default-src 'self' app://rjmm; img-src 'self' app://rjmm data: blob:; style-src 'self' app://rjmm 'unsafe-inline'; script-src 'self' app://rjmm; font-src 'self' app://rjmm data:; object-src 'none'; base-uri 'self';";
 import { AccountLeaseCoordinator } from './workforce/lease';
 
 export const APP_PROTOCOL_SCHEME = 'app';
@@ -194,6 +208,7 @@ const VALID_ROUTE_MODES = new Set<string>(['global_vpn', 'account_proxy', 'direc
 const VALID_USAGE_RANGES = new Set<UsageRange>(['24h', 'today', '7d', '30d', 'all']);
 const VALID_USAGE_SCOPES = new Set<'all' | 'muse' | 'byok'>(['all', 'muse', 'byok']);
 const STUDIO_SOUND_ENABLED_KEY = 'studio_sound_enabled';
+const CLOSE_TO_TRAY_KEY = 'close_to_tray';
 const MAX_BACKUP_IMPORT_BYTES = 16 * 1024 * 1024;
 const MAX_BASE64_WORKFORCE_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_BASE64_WORKFORCE_ZIP_BYTES = 32 * 1024 * 1024;
@@ -320,6 +335,10 @@ interface ProfileDbRow {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let dailyLogger: DailyLogger | null = null;
+let appDataLayout: AppDataLayout | null = null;
+let legacyMigrationResult: MigrateLegacyUserDataResult | null = null;
 let database: SqliteDatabase | null = null;
 let vault: AsyncVault | null = null;
 let sidecarManager: SidecarManager | null = null;
@@ -354,9 +373,12 @@ let lastOverlaySeq = 0;
 let dataDirPath = '';
 let runtimeDirPath = '';
 let localToolsDirPath = '';
+let lastVaultHealth: VaultHealthReport | null = null;
 let registeredHotkey = 'ctrl+alt+v';
 let orphanCleanupComplete = false;
 let workforceReady = false;
+let windowHiddenInTray = false;
+let quitRequested = false;
 let isQuitting = false;
 let healthTimer: ReturnType<typeof setInterval> | null = null;
 let autoSleepTimer: ReturnType<typeof setInterval> | null = null;
@@ -366,12 +388,19 @@ let xrayInstallPromise: Promise<{ version: string; exe: string; sha256: string; 
   null;
 
 function resolveDataDir(): string {
-  const override = (process.env.RJ_MUSMUL_DATA_DIR || '').trim();
-  if (override) {
-    return path.resolve(override);
+  if (appDataLayout) {
+    return appDataLayout.dataDir;
   }
-  const base = process.env.LOCALAPPDATA || app.getPath('userData');
-  return path.join(base, '.rjmusmul');
+  return resolveAppDataLayout({
+    isPackaged: app.isPackaged,
+    env: process.env,
+    fallbackBaseDir: app.getPath('appData'),
+    appDataDir: app.getPath('appData')
+  }).dataDir;
+}
+
+function getCurrentLogsDir(): string {
+  return dailyLogger?.logsDir || resolveLogsDir(dataDirPath || resolveDataDir());
 }
 
 function getExtraResourcesDir(): string | undefined {
@@ -533,11 +562,17 @@ async function autoConnectSavedGlobalRoute(profileId?: string): Promise<void> {
     emitRouteGlobal: () => emitDeckChanged('route-global'),
     onError: (err, id) => {
       console.error(`[network:auto-connect] failed for profile ${id}`, err);
+      dailyLogger?.log('network:auto-connect', `failed for profile ${id}`, err);
     }
   });
 }
 
 function syncActiveAccountViewport(): void {
+  if (windowHiddenInTray) {
+    boundsController?.detachAll();
+    deckManager?.syncDeckLease();
+    return;
+  }
   const activeId = deckManager?.getActiveAccountId();
   if (!activeId || !database || !deckManager) {
     boundsController?.setActiveView(null);
@@ -796,6 +831,7 @@ async function initWorkforceServices(): Promise<void> {
     log: (level, scope, msg, data) => {
       if (level === 'error') {
         console.error(`[studio:${scope}] ${msg}`, data ?? '');
+        dailyLogger?.log(`studio:${scope}`, msg, data);
       }
     }
   });
@@ -831,6 +867,7 @@ async function initWorkforceServices(): Promise<void> {
     log: (level, scope, msg, data) => {
       if (level === 'error') {
         console.error(`[workforce:${scope}] ${msg}`, data ?? '');
+        dailyLogger?.log(`workforce:${scope}`, msg, data);
       }
     }
   });
@@ -878,11 +915,13 @@ async function initWorkforceServices(): Promise<void> {
     log: (level, scope, msg, data) => {
       if (level === 'error') {
         console.error(`[workforce:${scope}] ${msg}`, data ?? '');
+        dailyLogger?.log(`workforce:${scope}`, msg, data);
       }
     }
   });
   void sc.init().catch((err) => {
     console.error('[studio:init] failed', err);
+    dailyLogger?.log('studio:init', 'failed', err);
   });
   employeeService.recover();
   taskService.recover();
@@ -907,6 +946,7 @@ async function initWorkforceServices(): Promise<void> {
       log: (level, scope, msg, data) => {
         if (level === 'error') {
           console.error(`[api:${scope}] ${msg}`, data ?? '');
+          dailyLogger?.log(`api:${scope}`, msg, data);
         }
       }
     });
@@ -1126,6 +1166,7 @@ async function initWorkforceServices(): Promise<void> {
       log: (level, msg) => {
         if (level === 'error') {
           console.error(`[mobileRelay] ${msg}`);
+          dailyLogger?.log('mobileRelay', msg);
         }
       }
     });
@@ -1140,6 +1181,142 @@ async function initWorkforceServices(): Promise<void> {
   workforceReady = true;
 }
 
+function formatTrayVpnLabel(hud: HudRouteSummary | null): string {
+  if (!hud || hud.globalPhase === 'off' || hud.globalPhase === 'failed') {
+    return 'VPN: Blocked';
+  }
+  if (hud.globalPhase === 'connecting') {
+    return 'VPN: Connecting...';
+  }
+  const label = hud.countryHint || hud.globalLabel || 'Connected';
+  const ipPart = hud.exitIp ? ` (${hud.exitIp})` : '';
+  return `VPN: Connected - ${label}${ipPart}`;
+}
+
+const TRAY_FALLBACK_ICON_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAQAAAC1+jfqAAAAE0lEQVR42mNk+M9Qz0AEYBxVSFUAAP4CEQGqQ3xGAAAAAElFTkSuQmCC';
+
+function isCloseToTrayEnabled(): boolean {
+  return getSetting(CLOSE_TO_TRAY_KEY, '0') === '1';
+}
+
+function shouldKeepAliveInTray(): boolean {
+  return (
+    !isQuitting &&
+    !quitRequested &&
+    process.env.RJ_MUSMUL_HEADLESS_SMOKE !== '1' &&
+    Boolean(tray) &&
+    isCloseToTrayEnabled()
+  );
+}
+
+function createTrayImage(): Electron.NativeImage {
+  const candidates = resolveTrayIconCandidates({
+    baseDir: __dirname,
+    resourcesPath: process.resourcesPath
+  });
+  for (const candidate of candidates) {
+    try {
+      const img = nativeImage.createFromPath(candidate);
+      if (!img.isEmpty()) {
+        return process.platform === 'win32' ? img.resize({ width: 16, height: 16 }) : img;
+      }
+    } catch {
+      // Try next tray icon candidate.
+    }
+  }
+  dailyLogger?.log('tray', 'App icon missing or empty; using fallback tray icon');
+  return nativeImage.createFromDataURL(TRAY_FALLBACK_ICON_DATA_URL);
+}
+
+function hideToTray(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  windowHiddenInTray = true;
+  mainWindow.setSkipTaskbar(true);
+  mainWindow.hide();
+  boundsController?.detachAll();
+  deckManager?.syncDeckLease();
+}
+
+function showFromTray(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  windowHiddenInTray = false;
+  mainWindow.setSkipTaskbar(false);
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  mainWindow.focus();
+  syncActiveAccountViewport();
+  boundsController?.syncBounds();
+  deckManager?.syncDeckLease();
+}
+
+function rebuildTrayMenu(): void {
+  if (!tray) {
+    return;
+  }
+  try {
+    const vpnLabel = formatTrayVpnLabel(hybridRouter ? hybridRouter.getHudSummary() : null);
+    tray.setToolTip(`Musmul - ${vpnLabel}`);
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: 'Show Musmul', click: () => showFromTray() },
+        { label: vpnLabel, enabled: false },
+        { type: 'separator' },
+        {
+          label: 'Quit Musmul',
+          click: () => {
+            quitRequested = true;
+            app.quit();
+          }
+        }
+      ])
+    );
+  } catch (err) {
+    dailyLogger?.log('tray', 'Failed to update tray menu', err);
+  }
+}
+
+function initTray(): boolean {
+  if (tray) {
+    return true;
+  }
+  if (process.env.RJ_MUSMUL_HEADLESS_SMOKE === '1') {
+    return false;
+  }
+  try {
+    const trayImage = createTrayImage();
+    tray = new Tray(trayImage);
+    tray.on('click', () => showFromTray());
+    tray.on('double-click', () => showFromTray());
+    rebuildTrayMenu();
+    return true;
+  } catch (err) {
+    tray = null;
+    dailyLogger?.log('tray', 'Failed to create system tray', err);
+    return false;
+  }
+}
+
+function destroyTray(): void {
+  if (!tray) {
+    return;
+  }
+  try {
+    tray.destroy();
+  } catch {
+    // Ignore tray teardown errors during exit.
+  }
+  tray = null;
+}
+
 function toggleWindowFromHotkey(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
@@ -1147,11 +1324,7 @@ function toggleWindowFromHotkey(): void {
   if (mainWindow.isVisible() && mainWindow.isFocused()) {
     mainWindow.minimize();
   } else {
-    if (mainWindow.isMinimized()) {
-      mainWindow.restore();
-    }
-    mainWindow.show();
-    mainWindow.focus();
+    showFromTray();
   }
 }
 
@@ -1330,11 +1503,13 @@ function buildAppStatus() {
     version: resolveAppVersion(),
     platform: process.platform,
     dataDir: dataDirPath,
+    logsDir: getCurrentLogsDir(),
     dbSchemaVersion: database ? readSchemaVersion(database) : 0,
     dbMode: database ? 'WAL' : 'offline',
     vault: vault
       ? vault.status()
       : { level: 'plain' as const, backend: 'unavailable', unreadable: 0, entryCount: 0 },
+    vaultHealth: lastVaultHealth,
     routeLabel: formatRouteLabel(hud),
     routePhase: hud?.globalPhase ?? 'off',
     routeExitIp: hud?.exitIp ?? null,
@@ -1456,9 +1631,12 @@ function getSettingsSnapshot() {
     globalHotkey: registeredHotkey,
     autoSleepMinutes: Number(getSetting('auto_sleep_minutes', '0')) || 0,
     autoConnectRoute: getSetting(AUTO_CONNECT_ROUTE_KEY, '0') === '1',
+    closeToTray: getSetting(CLOSE_TO_TRAY_KEY, '0') === '1',
     studioSoundEnabled: getSetting(STUDIO_SOUND_ENABLED_KEY, '0') === '1',
     lastGlobalProfileId: lastGlobalProfileId || null,
+    logsDir: getCurrentLogsDir(),
     defaultIsolation: getDefaultIsolation(),
+    vaultHealth: lastVaultHealth,
     places: PLACES.map((p) => ({ timezone: p.timezone, language: p.language })),
     sidecars: {
       wireproxy: {
@@ -1615,7 +1793,8 @@ function registerAppProtocol(frontendRoot: string): void {
           'Content-Type': mediaMime,
           'Accept-Ranges': 'bytes',
           'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff'
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'"
         };
         const method = (request.method || 'GET').toUpperCase();
         const range = parseHttpByteRange(request.headers.get('range'), totalSize);
@@ -1671,7 +1850,8 @@ function registerAppProtocol(frontendRoot: string): void {
         headers: {
           'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
           'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff'
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': APP_SHELL_CSP
         }
       });
     } catch {
@@ -1705,6 +1885,21 @@ async function initStorage(): Promise<void> {
   );
   await vault.init();
   await vault.protectPlain();
+  lastVaultHealth = await vault.probeHealth();
+  if (!lastVaultHealth.ok) {
+    const msg = `check failed (level=${lastVaultHealth.level}, unreadable=${lastVaultHealth.unreadableRefs}, unknown=${lastVaultHealth.unknownFormatRefs}, canWrite=${lastVaultHealth.canWrite}, roundTrip=${lastVaultHealth.cipherRoundTripOk}): ${lastVaultHealth.error ?? 'inspect vault'}`;
+    console.warn(`[vault:health] ${msg}`);
+    dailyLogger?.log('vault:health', msg);
+  } else if (lastVaultHealth.level === 'plain') {
+    const msg = `OS encryption unavailable; ${lastVaultHealth.plainCount} secret(s) stored in plain fallback mode.`;
+    console.warn(`[vault:health] ${msg}`);
+    dailyLogger?.log('vault:health', msg);
+  } else {
+    dailyLogger?.log(
+      'vault:health',
+      `ok (level=${lastVaultHealth.level}, backend=${lastVaultHealth.backend}, entries=${lastVaultHealth.entryCount})`
+    );
+  }
 }
 
 function startBackgroundTimers(): void {
@@ -1800,10 +1995,38 @@ function startBackgroundTimers(): void {
   sideChatTimer.unref?.();
 }
 
+function buildAppInfo() {
+  return {
+    version: resolveAppVersion(),
+    platform: process.platform,
+    dataDir: dataDirPath || resolveDataDir(),
+    userDataDir: app.getPath('userData'),
+    logsDir: getCurrentLogsDir(),
+    electronVersion: process.versions.electron || '',
+    chromeVersion: process.versions.chrome || '',
+    nodeVersion: process.versions.node || '',
+    osArch: process.arch,
+    osRelease: os.release(),
+    dbSchemaVersion: database ? readSchemaVersion(database) : 0,
+    dbMode: database ? 'WAL' : 'offline'
+  };
+}
+
 function registerIpcHandlers(): void {
   handleTrustedIpc('app:getVersion', () => resolveAppVersion());
   handleTrustedIpc('app:getPlatform', () => process.platform);
   handleTrustedIpc('app:getStatus', () => buildAppStatus());
+  handleTrustedIpc('app:getInfo', () => buildAppInfo());
+  handleTrustedIpc('app:openLogsDir', async () => {
+    const logsDir = getCurrentLogsDir();
+    fs.mkdirSync(logsDir, { recursive: true });
+    const openErr = await shell.openPath(logsDir);
+    if (openErr) {
+      dailyLogger?.log('app', 'Failed to open logs directory', openErr);
+      return { ok: false, path: logsDir, error: openErr };
+    }
+    return { ok: true, path: logsDir };
+  });
 
   handleTrustedIpc('deck:setOverlayOpen', (_event, open: boolean, seq?: number) => {
     if (typeof seq === 'number' && Number.isFinite(seq)) {
@@ -2012,11 +2235,13 @@ function registerIpcHandlers(): void {
       await accountSession.clearStorageData();
     } catch (err) {
       console.error(`[account:delete] failed to clear storage data for ${id}`, err);
+      dailyLogger?.log('account:delete', `failed to clear storage data for ${id}`, err);
     }
     try {
       await accountSession.clearCache();
     } catch (err) {
       console.error(`[account:delete] failed to clear cache for ${id}`, err);
+      dailyLogger?.log('account:delete', `failed to clear cache for ${id}`, err);
     }
     lastReportedUrls.delete(id);
     radarTracker?.forget(id);
@@ -2767,9 +2992,14 @@ function registerIpcHandlers(): void {
 
   handleTrustedIpc('network:installXray', async () => {
     if (!xrayInstallPromise) {
-      xrayInstallPromise = installXrayBinary(localToolsDirPath).finally(() => {
-        xrayInstallPromise = null;
-      });
+      xrayInstallPromise = installXrayBinary(localToolsDirPath)
+        .catch((err) => {
+          dailyLogger?.log('sidecar:xray', 'Failed to install xray binary', err);
+          throw err;
+        })
+        .finally(() => {
+          xrayInstallPromise = null;
+        });
     }
     const res = await xrayInstallPromise;
     emitDeckChanged('sidecar-installed');
@@ -2882,6 +3112,7 @@ function registerIpcHandlers(): void {
         globalHotkey?: string;
         autoSleepMinutes?: number;
         autoConnectRoute?: boolean;
+        closeToTray?: boolean | '0' | '1';
         studioSoundEnabled?: boolean;
         defaultIsolation?: Partial<IsolationSettings>;
       }
@@ -2904,6 +3135,18 @@ function registerIpcHandlers(): void {
         }
         setSetting(AUTO_CONNECT_ROUTE_KEY, obj.autoConnectRoute ? '1' : '0');
       }
+      if (obj.closeToTray !== undefined) {
+        if (typeof obj.closeToTray === 'boolean') {
+          setSetting(CLOSE_TO_TRAY_KEY, obj.closeToTray ? '1' : '0');
+        } else if (obj.closeToTray === '0' || obj.closeToTray === '1') {
+          setSetting(CLOSE_TO_TRAY_KEY, obj.closeToTray);
+        } else {
+          throw new Error('Close to tray must be a boolean or "0"/"1".');
+        }
+        if (isCloseToTrayEnabled()) {
+          initTray();
+        }
+      }
       if (obj.studioSoundEnabled !== undefined) {
         if (typeof obj.studioSoundEnabled !== 'boolean') {
           throw new Error('Studio sound enabled must be a boolean.');
@@ -2923,6 +3166,30 @@ function registerIpcHandlers(): void {
     }
   );
 
+  handleTrustedIpc(
+    'vault:probeHealth',
+    async (_event, opts?: { retryEncryptPlain?: boolean }) => {
+      if (!vault) {
+        throw new Error('Vault is not ready.');
+      }
+      const cleanOpts =
+        opts !== undefined && opts !== null
+          ? requirePlainObject(opts, 'Vault health options')
+          : {};
+      const retryEncryptPlain = cleanOpts.retryEncryptPlain === true;
+      lastVaultHealth = await vault.probeHealth({ retryEncryptPlain });
+      if (!lastVaultHealth.ok) {
+        dailyLogger?.log(
+          'vault:health',
+          `probe failed (level=${lastVaultHealth.level}, unreadable=${lastVaultHealth.unreadableRefs})`,
+          lastVaultHealth.error
+        );
+      }
+      emitDeckChanged('vault-health');
+      return lastVaultHealth;
+    }
+  );
+
   // Direct gateway status (read-only)
   handleTrustedIpc('gateway:probe', async (_event, accountId: string) => {
     if (!database || !gatewayManager) {
@@ -2938,7 +3205,15 @@ function registerIpcHandlers(): void {
     if (!isRowRouteOpen(row)) {
       return { ok: false, reason: 'proxy', message: 'Account route is blocked.' };
     }
-    return gatewayManager.probeAccount(id);
+    const probeRes = await gatewayManager.probeAccount(id);
+    if (!probeRes.ok) {
+      dailyLogger?.log(
+        'gateway:probe',
+        `account=${id} reason=${probeRes.reason}`,
+        probeRes.message
+      );
+    }
+    return probeRes;
   });
 
   handleTrustedIpc('gateway:getState', (_event, accountId: string) => {
@@ -3251,11 +3526,31 @@ function registerIpcHandlers(): void {
     }
     return studioCoordinator.queryJobs(q);
   });
-  handleTrustedIpc('studio:getJobDetail', (_event, jobId: string) => {
-    if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    const id = requireNonEmptyString(jobId, 'Job ID');
-    return studioCoordinator.getJobDetail(id);
-  });
+  handleTrustedIpc(
+    'studio:getJobDetail',
+    (_event, jobId: string, opts?: { attemptsLimit?: number; attemptsOffset?: number }) => {
+      if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+      const id = requireNonEmptyString(jobId, 'Job ID');
+      if (opts === undefined || opts === null) {
+        return studioCoordinator.getJobDetail(id);
+      }
+      const optObj = requirePlainObject(opts, 'Job detail options');
+      const cleanOpts: { attemptsLimit?: number; attemptsOffset?: number } = {};
+      if (optObj.attemptsLimit !== undefined) {
+        if (typeof optObj.attemptsLimit !== 'number' || !Number.isFinite(optObj.attemptsLimit)) {
+          throw new StudioCommandError('attemptsLimit must be a finite number.', 'validation');
+        }
+        cleanOpts.attemptsLimit = Math.trunc(optObj.attemptsLimit);
+      }
+      if (optObj.attemptsOffset !== undefined) {
+        if (typeof optObj.attemptsOffset !== 'number' || !Number.isFinite(optObj.attemptsOffset)) {
+          throw new StudioCommandError('attemptsOffset must be a finite number.', 'validation');
+        }
+        cleanOpts.attemptsOffset = Math.trunc(optObj.attemptsOffset);
+      }
+      return studioCoordinator.getJobDetail(id, cleanOpts);
+    }
+  );
   handleTrustedIpc('studio:jobStateCounts', (_event, batchId?: string | null, search?: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const safeBatchId = optionalNullableString(batchId, 'Batch ID') ?? null;
@@ -4077,6 +4372,23 @@ function createMainWindow(): BrowserWindow {
   win.on('enter-full-screen', () => boundsController?.syncBounds());
   win.on('leave-full-screen', () => boundsController?.syncBounds());
 
+  win.on('close', (event) => {
+    if (
+      !isQuitting &&
+      !quitRequested &&
+      process.env.RJ_MUSMUL_HEADLESS_SMOKE !== '1' &&
+      isCloseToTrayEnabled()
+    ) {
+      if (!tray) {
+        initTray();
+      }
+      if (Boolean(tray)) {
+        event.preventDefault();
+        hideToTray();
+      }
+    }
+  });
+
   win.on('closed', () => {
     boundsController?.setHost(null);
     mainWindow = null;
@@ -4093,46 +4405,132 @@ function createMainWindow(): BrowserWindow {
 
 app.setAppUserModelId(APP_USER_MODEL_ID);
 
-// Isolate Electron userData per RJ_MUSMUL_DATA_DIR when --user-data-dir is not explicitly passed,
-// so isolated smoke/CDP runs get their own single-instance lock without colliding with a live install,
-// while duplicate launches targeting the same data directory still serialize via requestSingleInstanceLock().
-const envDataDirOverride = (process.env.RJ_MUSMUL_DATA_DIR || '').trim();
+// Unify Electron userData/sessionData under %LOCALAPPDATA%\.rjmusmul:
+// - RJ_MUSMUL_DATA_DIR override -> <override>\user-data (isolated smoke/CDP runs)
+// - Packaged -> %LOCALAPPDATA%\.rjmusmul\electron-session (one-time migration from legacy %APPDATA%\@rj-musmul\electron)
+// - Dev -> %LOCALAPPDATA%\.rjmusmul\dev + electron-session-dev (isolates DPAPI os_crypt & vault.json from packaged builds)
 const hasExplicitUserDataArg = process.argv.some(
   (arg) => arg === '--user-data-dir' || arg.startsWith('--user-data-dir=')
 );
-if (envDataDirOverride && !hasExplicitUserDataArg) {
-  const isolatedUserData = path.join(path.resolve(envDataDirOverride), 'user-data');
-  fs.mkdirSync(isolatedUserData, { recursive: true });
-  app.setPath('userData', isolatedUserData);
+const initialAppDataDir = app.getPath('appData');
+appDataLayout = resolveAppDataLayout({
+  isPackaged: app.isPackaged,
+  env: process.env,
+  fallbackBaseDir: initialAppDataDir,
+  appDataDir: initialAppDataDir,
+  hasExplicitUserDataArg
+});
+if (appDataLayout.shouldApplyUserDataPath) {
+  fs.mkdirSync(appDataLayout.userDataDir, { recursive: true });
+  if (appDataLayout.legacyUserDataDir) {
+    legacyMigrationResult = migrateLegacyUserDataIfNeeded({
+      legacyDir: appDataLayout.legacyUserDataDir,
+      targetDir: appDataLayout.userDataDir
+    });
+  }
+  app.setPath('userData', appDataLayout.userDataDir);
+  app.setPath('sessionData', appDataLayout.sessionDataDir);
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
+  dailyLogger = new DailyLogger({ logsDir: resolveLogsDir(appDataLayout.dataDir) });
+  dailyLogger.init();
+  dailyLogger.log(
+    'app:startup',
+    `version=${resolveAppVersion()} mode=${appDataLayout.mode} platform=${process.platform} dataDir=${appDataLayout.dataDir} userData=${app.getPath('userData')} logsDir=${dailyLogger.logsDir}`
+  );
+  if (legacyMigrationResult && (legacyMigrationResult.migrated || legacyMigrationResult.error)) {
+    dailyLogger.log(
+      'session:migrate',
+      `reason=${legacyMigrationResult.reason} copied=${legacyMigrationResult.copiedEntries} skipped=${legacyMigrationResult.skippedEntries.length}`,
+      legacyMigrationResult.error
+    );
+  }
+
+  process.on('uncaughtException', (err) => {
+    dailyLogger?.log('process', 'uncaughtException', err);
+    console.error('[process] uncaughtException', err);
+  });
+  process.on('unhandledRejection', (reason) => {
+    dailyLogger?.log('process', 'unhandledRejection', reason);
+    console.error('[process] unhandledRejection', reason);
+  });
+
   app.on('second-instance', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore();
-      }
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showFromTray();
   });
 
 app.whenReady().then(async () => {
   try {
     await initStorage();
   } catch (err) {
-    dialog.showMessageBoxSync({
-      type: 'error',
-      title: 'RJ Musmul',
-      message: 'Failed to open local storage.',
-      detail: String((err as Error)?.message ?? err),
-      buttons: ['Exit']
-    });
-    app.exit(1);
-    return;
+    const initialErrMsg = String((err as Error)?.message ?? err);
+    const recoverDir = resolveDataDir();
+    const recoverDbPath = path.join(recoverDir, 'store.sqlite3');
+    const recoverBackupDir = path.join(recoverDir, 'backups');
+    let recovered = false;
+
+    if (process.env.RJ_MUSMUL_HEADLESS_SMOKE !== '1') {
+      try {
+        const sqlite = loadNodeSqlite();
+        const candidate = recoverDatabaseFromLatestBackup(sqlite, recoverDbPath, recoverBackupDir, {
+          dryRun: true
+        });
+        if (!candidate.available) {
+          dialog.showMessageBoxSync({
+            type: 'error',
+            title: 'RJ Musmul',
+            message: 'Failed to open local storage.',
+            detail: `${initialErrMsg}\n\nNo valid backup was found in ${recoverBackupDir}.`,
+            buttons: ['Exit']
+          });
+        } else {
+          const choice = dialog.showMessageBoxSync({
+            type: 'error',
+            title: 'RJ Musmul',
+            message: 'Failed to open local storage.',
+            detail: `${initialErrMsg}\n\nA verified backup is available (${path.basename(candidate.backupPath)}). Restore it while preserving the damaged database file?`,
+            buttons: ['Restore Latest Backup', 'Exit'],
+            defaultId: 1,
+            cancelId: 1
+          });
+          if (choice === 0) {
+            const outcome = recoverDatabaseFromLatestBackup(sqlite, recoverDbPath, recoverBackupDir);
+            if (outcome.restored) {
+              await initStorage();
+              recovered = true;
+              dialog.showMessageBoxSync({
+                type: 'info',
+                title: 'RJ Musmul',
+                message: 'Local storage restored from backup.',
+                detail: `Restored ${path.basename(outcome.backupPath)}. Previous file preserved at ${path.basename(outcome.keptPath)}.`,
+                buttons: ['Continue']
+              });
+            }
+          }
+        }
+      } catch (recoveryErr) {
+        dialog.showMessageBoxSync({
+          type: 'error',
+          title: 'RJ Musmul',
+          message: 'Failed to restore local storage from backup.',
+          detail: String((recoveryErr as Error)?.message ?? recoveryErr),
+          buttons: ['Exit']
+        });
+      }
+    }
+
+    if (!recovered) {
+      dailyLogger?.log('storage:init', `failed: ${initialErrMsg}`);
+      if (process.env.RJ_MUSMUL_HEADLESS_SMOKE === '1') {
+        console.error(`[storage:init] failed: ${initialErrMsg}`);
+      }
+      app.exit(1);
+      return;
+    }
   }
 
   // Wait for orphan sidecar reaping and stale config cleanup before accepting network IPC.
@@ -4157,6 +4555,11 @@ app.whenReady().then(async () => {
   });
 
   hybridRouter.onStatusChange((status) => {
+    dailyLogger?.log(
+      'router',
+      `${status.scopeId} -> ${status.phase} (${status.kind}: ${status.label})${status.exitIp ? ` exitIp=${status.exitIp}` : ''}`,
+      status.error || undefined
+    );
     if (status.scopeId === GLOBAL_SCOPE_ID && status.phase !== 'connected' && database) {
       const ids = globalVpnAccountIds();
       deckManager?.markScopeViewsNeedReload(ids);
@@ -4169,6 +4572,7 @@ app.whenReady().then(async () => {
       deckManager?.markScopeViewsNeedReload([status.scopeId]);
       gatewayManager?.closeAccounts([status.scopeId]);
     }
+    rebuildTrayMenu();
     syncActiveAccountViewport();
     studioCoordinator?.onAccountChanged();
     taskService?.onAccount();
@@ -4190,6 +4594,7 @@ app.whenReady().then(async () => {
   );
   registerIpcHandlers();
   mainWindow = createMainWindow();
+  initTray();
 
   radarTracker = new RadarTracker();
   decisionInbox = new DecisionInbox();
@@ -4467,6 +4872,9 @@ app.on('before-quit', (event) => {
   }
   event.preventDefault();
   isQuitting = true;
+  quitRequested = true;
+  dailyLogger?.log('app:teardown', 'starting bounded teardown');
+  destroyTray();
   if (healthTimer) {
     clearInterval(healthTimer);
     healthTimer = null;
@@ -4524,15 +4932,17 @@ app.on('before-quit', (event) => {
           }
         }
       ],
-      2500
+      2500,
+      3800
     );
     for (const res of results) {
       if (!res.ok) {
-        console.error(
-          `[teardown:${res.name}] ${res.timedOut ? 'timed out' : 'failed'} (${res.durationMs}ms): ${res.error ?? 'unknown error'}`
-        );
+        const msg = `${res.timedOut ? 'timed out' : 'failed'} (${res.durationMs}ms): ${res.error ?? 'unknown error'}`;
+        console.error(`[teardown:${res.name}] ${msg}`);
+        dailyLogger?.log(`teardown:${res.name}`, msg);
       }
     }
+    dailyLogger?.log('app:teardown', `complete (${results.length} step(s))`);
     for (const win of BrowserWindow.getAllWindows()) {
       try {
         if (!win.isDestroyed()) {
@@ -4547,6 +4957,8 @@ app.on('before-quit', (event) => {
 });
 
 app.on('window-all-closed', () => {
-  app.quit();
+  if (process.platform !== 'darwin' && !shouldKeepAliveInTray()) {
+    app.quit();
+  }
 });
 }

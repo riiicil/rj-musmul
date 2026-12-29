@@ -17,6 +17,8 @@ const { WorkforceCommandError } = require('../../electron/dist/workforce/employe
 const { MuseFiles } = require('../../electron/dist/workforce/museFiles.js');
 const { TaskService } = require('../../electron/dist/workforce/taskService.js');
 const {
+  CHAT_OUTPUT_FILE_MAX_BYTES,
+  CHAT_OUTPUT_TURN_MAX_BYTES,
   HTTP_MEDIA_GRACE_MS,
   HTTP_VIDEO_MEDIA_GRACE_MS,
   IMAGE_INLINE_MAX_BYTES,
@@ -27,6 +29,7 @@ const {
   fittedName,
   isInProgressMediaAck,
   isRetryableError,
+  limitOutputs,
   looksLikeSegment,
   museSandboxLocator,
   nextMuseChainStep,
@@ -35,12 +38,14 @@ const {
   stripHatchWidgetTokens,
   validateMuseExtend
 } = require('../../electron/dist/workforce/studioRules.js');
-const { StudioMediaStore } = require('../../electron/dist/workforce/studioMedia.js');
+const { classifyGatewaySignal } = require('../../electron/dist/gateway/httpProtocol.js');
+const { StudioMediaStore, thumbResizeDims } = require('../../electron/dist/workforce/studioMedia.js');
 const { StudioStore } = require('../../electron/dist/workforce/studioStore.js');
 const {
   StudioCoordinator,
   isPathInsideDir,
-  rerootLibraryAssetPath
+  rerootLibraryAssetPath,
+  rerootRefPath
 } = require('../../electron/dist/workforce/studioCoordinator.js');
 
 const PNG_1PX = Buffer.from(
@@ -2213,6 +2218,361 @@ test('P2-15: stripHatchWidgetTokens cleans resultText and errorMessage on region
     assert.equal(vidJob.errorClass, 'REGION_UNAVAILABLE');
     assert.equal(vidJob.errorMessage.includes('[[hatch_widget:'), false);
     assert.equal(vidJob.resultText.includes('[[hatch_widget:'), false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('5.1 P2-LIVE-01: daemon startup ack error retries as PRE_SUBMIT_TRANSIENT with 30s/120s backoff', async () => {
+  assert.equal(
+    classifyGatewaySignal(503, null, 'chat.stream is not available until daemon startup completes'),
+    'daemon_startup'
+  );
+  assert.equal(
+    classifyGatewaySignal(200, null, 'Waiting for Daemon Startup'),
+    'daemon_startup'
+  );
+
+  let fakeNow = 1_000_000;
+  const h = makeHarness({
+    now: () => fakeNow,
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 10,
+        script: [
+          {
+            phase: 'ack',
+            ackError: {
+              status: 503,
+              code: 'daemon_starting',
+              message: 'chat.stream is not available until daemon startup completes'
+            }
+          },
+          {
+            phase: 'ack',
+            ackError: {
+              status: 503,
+              code: 'daemon_starting',
+              message: 'chat.stream is not available until daemon startup completes'
+            }
+          }
+        ]
+      }
+    }
+  });
+  try {
+    const [jobId] = h.coord.createJobs({ kind: 'image', mode: 'text', prompt: 'Warmup retry test' });
+    await waitFor(
+      () => h.coord.getJobDetail(jobId).job.state === 'retry_wait',
+      4_000,
+      'first daemon startup error enters retry_wait'
+    );
+    const first = h.coord.getJobDetail(jobId).job;
+    assert.equal(first.errorClass, 'PRE_SUBMIT_TRANSIENT');
+    assert.equal(first.preSubmitFailures, 1);
+    assert.equal(first.submitIntentAt, null);
+    assert.equal(first.stateUntil, fakeNow + 30_000);
+
+    // Advance past 30s backoff -> second daemon startup error gets 120s backoff.
+    fakeNow += 30_000;
+    h.coord.tick();
+    await waitFor(
+      () => {
+        const j = h.coord.getJobDetail(jobId).job;
+        return j.state === 'retry_wait' && j.preSubmitFailures === 2;
+      },
+      4_000,
+      'second daemon startup error enters 120s retry_wait'
+    );
+    const second = h.coord.getJobDetail(jobId).job;
+    assert.equal(second.errorClass, 'PRE_SUBMIT_TRANSIENT');
+    assert.equal(second.stateUntil, fakeNow + 120_000);
+
+    // Advance past 120s backoff -> third attempt succeeds cleanly.
+    fakeNow += 120_000;
+    h.coord.tick();
+    await waitFor(
+      () => h.coord.getJobDetail(jobId).job.state === 'completed',
+      4_000,
+      'job succeeds after VM daemon finishes starting'
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('5.1 R2:M-3: thumbResizeDims preserves aspect ratio <= 320px and WebP JPEG thumb caching works', async () => {
+  assert.deepEqual(thumbResizeDims(1280, 720), { width: 320, height: 180 });
+  assert.deepEqual(thumbResizeDims(720, 1280), { width: 180, height: 320 });
+  assert.deepEqual(thumbResizeDims(64, 64), { width: 64, height: 64 });
+  assert.deepEqual(thumbResizeDims(1000, 1000, 384), { width: 384, height: 384 });
+
+  const imgFitSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'electron/src/workforce/imageFitElectron.ts'),
+    'utf8'
+  );
+  assert.match(imgFitSrc, /extractImageThumbnail/);
+  assert.match(imgFitSrc, /thumbResizeDims/);
+  assert.match(imgFitSrc, /force_original_aspect_ratio=decrease/);
+
+  const fakeThumb = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9]);
+  const h = makeHarness({
+    probe: async (_filePath, mime) => ({
+      width: mime === 'image/webp' ? 2048 : 64,
+      height: mime === 'image/webp' ? 1024 : 64,
+      durationMs: null,
+      thumbnail: mime === 'image/webp' ? fakeThumb : null
+    }),
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 10,
+        reply: () => ({
+          text: 'WebP ready',
+          files: [{ name: 'big.webp', mime: 'image/webp', bytes: makeWebp(99, 2048, 1024) }]
+        })
+      }
+    }
+  });
+  try {
+    const [jobId] = h.coord.createJobs({ kind: 'image', mode: 'text', prompt: 'WEBP_THUMB' });
+    await waitFor(
+      () => h.coord.getJobDetail(jobId).job.state === 'completed',
+      4_000,
+      'webp job completes'
+    );
+    const asset = h.coord.getJobDetail(jobId).assets[0];
+    const served = await h.coord.getAssetThumbPath(asset.id);
+    assert.equal(served, h.media.thumbPath(asset.sha256));
+    assert.ok(served.endsWith('.jpg'));
+    assert.equal(fs.existsSync(served), true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('5.1 R2:L-8: getJobDetail caps and paginates attempt rows with totals metadata', async () => {
+  const h = makeHarness();
+  try {
+    const now = Date.now();
+    const job = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      origin: 'studio',
+      mode: 'text',
+      prompt: 'Many attempts',
+      referenceIds: [],
+      accountPref: 'auto',
+      state: 'failed',
+      priority: 1,
+      clientRequestId: null,
+      now
+    });
+    for (let i = 0; i < 65; i += 1) {
+      h.studioStore.insertAttempt({
+        jobId: job.id,
+        accountId: 'acc-1',
+        phase: 'generate',
+        path: 'http',
+        startedAt: now + i
+      });
+    }
+
+    const def = h.coord.getJobDetail(job.id);
+    assert.equal(def.attempts.length, 50);
+    assert.equal(def.attemptsTotal, 65);
+    assert.equal(def.attemptsLimit, 50);
+    assert.equal(def.attemptsOffset, 0);
+    assert.equal(def.attemptsTruncated, true);
+
+    const page2 = h.coord.getJobDetail(job.id, { attemptsLimit: 50, attemptsOffset: 50 });
+    assert.equal(page2.attempts.length, 15);
+    assert.equal(page2.attemptsTotal, 65);
+    assert.equal(page2.attemptsOffset, 50);
+    assert.equal(page2.attemptsTruncated, true);
+
+    const full = h.coord.getJobDetail(job.id, { attemptsLimit: 100, attemptsOffset: 0 });
+    assert.equal(full.attempts.length, 65);
+    assert.equal(full.attemptsTruncated, false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('5.1 M-73: markFailedSeen scopes to studio origins and preserves non-studio unseen failures', async () => {
+  const h = makeHarness();
+  try {
+    const now = Date.now();
+    const origins = ['studio', 'direct_chat', 'group_chat', 'workforce'];
+    const ids = {};
+    for (const origin of origins) {
+      const j = h.studioStore.insertJob({
+        batchId: null,
+        kind: origin === 'studio' ? 'image' : 'chat',
+        origin,
+        mode: 'text',
+        prompt: `Fail ${origin}`,
+        referenceIds: [],
+        accountPref: 'auto',
+        state: 'failed',
+        priority: 1,
+        clientRequestId: null,
+        now
+      });
+      h.studioStore.updateJob(j.id, { seen: false }, now);
+      ids[origin] = j.id;
+    }
+
+    assert.equal(h.studioStore.countFailedUnseen(), 4);
+    h.coord.markFailedSeen();
+    assert.equal(h.studioStore.getJob(ids.studio).seen, true);
+    assert.equal(h.studioStore.getJob(ids.direct_chat).seen, false);
+    assert.equal(h.studioStore.getJob(ids.group_chat).seen, false);
+    assert.equal(h.studioStore.getJob(ids.workforce).seen, false);
+    assert.equal(h.studioStore.countFailedUnseen(), 3);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('5.1 M-77 & M-78: getAssetsForJob reroutes assets and refs persist relative paths with legacy relocation', async () => {
+  const h = makeHarness();
+  const relocatedLib = makeTempDir('rjmm-reloc-lib-');
+  try {
+    const now = Date.now();
+    const job = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      origin: 'studio',
+      mode: 'text',
+      prompt: 'Relocate test',
+      referenceIds: [],
+      accountPref: 'auto',
+      state: 'completed',
+      priority: 1,
+      clientRequestId: null,
+      now
+    });
+
+    // M-77: getAssetsForJob resolves moved library asset path.
+    const movedFile = path.join(h.media.libraryDir(), '2026-12', 'Single', 'moved.png');
+    fs.mkdirSync(path.dirname(movedFile), { recursive: true });
+    fs.writeFileSync(movedFile, makePng(7));
+    const oldAbsAsset = path.join(relocatedLib, 'library', '2026-12', 'Single', 'moved.png');
+    h.studioStore.insertAsset({
+      jobId: job.id,
+      batchId: null,
+      path: oldAbsAsset,
+      sha256: 'sha-moved',
+      kind: 'image',
+      mime: 'image/png',
+      filename: 'moved.png',
+      width: 1,
+      height: 1,
+      durationMs: null,
+      bytes: 10,
+      accountAlias: '@one',
+      prompt: 'Relocate test',
+      createdAt: now
+    });
+    const jobAssets = h.coord.getAssetsForJob(job.id);
+    assert.equal(jobAssets.length, 1);
+    assert.equal(jobAssets[0].path, movedFile);
+
+    // M-78: addReferenceBytes persists relative refs/<sha>.<ext>, and rerootRefPath rejects traversal.
+    const ref = await h.coord.addReferenceBytes(makePng(12), 'ref.png');
+    assert.match(ref.path, /^refs\/[0-9a-f]{64}\.png$/);
+    assert.equal(h.coord.resolveRefPath(ref.path), path.join(h.media.refsDir(), ref.path.slice('refs/'.length)));
+
+    const legacyAbs = `C:\\old-data\\refs\\${ref.sha256}.png`;
+    assert.equal(rerootRefPath(legacyAbs, h.media.refsDir()), path.join(h.media.refsDir(), `${ref.sha256}.png`));
+    assert.equal(h.coord.resolveRefPath(legacyAbs), path.join(h.media.refsDir(), `${ref.sha256}.png`));
+    assert.equal(rerootRefPath('refs/../../secret.txt', h.media.refsDir()), null);
+    assert.equal(rerootRefPath('C:\\Windows\\System32\\cmd.exe', h.media.refsDir()), null);
+  } finally {
+    fs.rmSync(relocatedLib, { recursive: true, force: true });
+    await h.cleanup();
+  }
+});
+
+test('5.1 M-79b, M-79c, M-79d: subscribe dedupe, limitOutputs byte validation, and batch draft/start guards', async () => {
+  // M-79c: limitOutputs rejects negative/NaN/Infinity and honors actualBytes & initialBytes.
+  {
+    const bad = limitOutputs([
+      { path: '/a', mime: 'text/plain', byteLen: -5 },
+      { path: '/b', mime: 'text/plain', byteLen: Number.NaN },
+      { path: '/c', mime: 'text/plain', byteLen: Number.POSITIVE_INFINITY },
+      { path: '/d', mime: 'text/plain', byteLen: 10, actualBytes: CHAT_OUTPUT_FILE_MAX_BYTES + 1 },
+      { path: '/ok', mime: 'text/plain', byteLen: 128 }
+    ]);
+    assert.deepEqual(bad.kept.map((x) => x.path), ['/ok']);
+    assert.equal(bad.truncated, true);
+
+    const turnCap = limitOutputs(
+      [{ path: '/e', mime: 'text/plain', byteLen: null, actualBytes: 100 }],
+      { initialBytes: CHAT_OUTPUT_TURN_MAX_BYTES - 50 }
+    );
+    assert.equal(turnCap.kept.length, 0);
+    assert.equal(turnCap.truncated, true);
+  }
+
+  const h = makeHarness();
+  try {
+    // M-79b: /chat/subscribe deduplicates per open channel across repeated listeners.
+    const ch = h.channelFor('acc-1');
+    await ch.connect();
+    let subCalls = 0;
+    const origSub = ch.subscribe.bind(ch);
+    ch.subscribe = async (sid) => {
+      subCalls += 1;
+      return origSub(sid);
+    };
+    const u1 = h.coord.track('acc-1', 'sess-dedupe', () => undefined);
+    const u2 = h.coord.track('acc-1', 'sess-dedupe', () => undefined);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(subCalls, 1);
+    u1();
+    u2();
+    const u3 = h.coord.track('acc-1', 'sess-dedupe', () => undefined);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(subCalls, 1);
+    u3();
+
+    // M-79d: saveBatchDraft validates numeric/enum fields & startBatch rejects zero-job drafts.
+    assert.throws(
+      () =>
+        h.coord.saveBatchDraft({
+          name: 'Bad repeat',
+          settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 0 },
+          rows: []
+        }),
+      StudioCommandError
+    );
+    assert.throws(
+      () =>
+        h.coord.saveBatchDraft({
+          name: 'Bad row repeat',
+          settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+          rows: [{ line: 1, prompt: 'hi', kind: 'image', mode: 'text', reference: null, repeat: 99, error: null }]
+        }),
+      StudioCommandError
+    );
+    const emptyDraft = h.coord.saveBatchDraft({
+      name: 'Empty Draft',
+      settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: []
+    });
+    await assert.rejects(() => h.coord.startBatch(emptyDraft.id), StudioCommandError);
+
+    const corruptDraft = h.studioStore.insertBatch({
+      name: 'Zero Job Corrupt',
+      state: 'draft',
+      settings: { kind: 'image', mode: 'text', accountPref: 'auto', repeat: 1 },
+      rows: [{ line: 1, prompt: 'hi', kind: 'image', mode: 'text', reference: null, repeat: 0, error: null }],
+      now: Date.now()
+    });
+    await assert.rejects(() => h.coord.startBatch(corruptDraft.id), StudioCommandError);
   } finally {
     await h.cleanup();
   }

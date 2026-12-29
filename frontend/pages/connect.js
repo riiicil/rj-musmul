@@ -392,18 +392,23 @@ function formatDiskBadge(diskState) {
   return { cls: 'badge--ok', text: 'Disk: OK' };
 }
 
-function formatPresetSubtitle(preset) {
+function parsePresetSubtitle(preset) {
   const authLabel = preset?.authMode === 'none' ? 'No Auth' : 'Bearer';
   const rawUrl = String(preset?.baseUrl || '').trim();
   if (!rawUrl) {
-    return `Custom URL | ${authLabel}`;
+    return { host: 'Custom URL', authLabel };
   }
   try {
     const parsed = new URL(rawUrl);
-    return `${parsed.host} | ${authLabel}`;
+    return { host: parsed.host, authLabel };
   } catch {
-    return `${rawUrl} | ${authLabel}`;
+    return { host: rawUrl, authLabel };
   }
+}
+
+function formatPresetSubtitle(preset) {
+  const { host, authLabel } = parsePresetSubtitle(preset);
+  return `${host} \u00b7 ${authLabel}`;
 }
 
 function normalizeModelMetaMap(rawMeta) {
@@ -1365,6 +1370,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
         const chosen = effectivePresets.find((p) => p.preset === presetSelect.value);
         if (!chosen) return;
         if (!isEdit) {
+          ctx.setTitle?.(`Add Provider (${chosen.label})`);
           if (nameInput && !nameInput.dataset.userEdited) nameInput.value = chosen.defaultName || '';
           if (baseUrlInput) baseUrlInput.value = chosen.baseUrl || '';
           if (modelInput) modelInput.value = chosen.defaultModel || '';
@@ -2160,7 +2166,7 @@ function renderApiPane(paneEl, st) {
     hostSaveBtn.id = 'connectTunnelHostSaveBtn';
     hostSaveBtn.className = 'btn btn--sm';
     hostSaveBtn.disabled = busyAction === 'tunnelHost';
-    hostSaveBtn.textContent = 'Save';
+    hostSaveBtn.textContent = 'Apply';
     const submitTunnelHost = async ({ fromEnter = false } = {}) => {
       if (busyAction === 'tunnelHost') return;
       busyAction = 'tunnelHost';
@@ -2232,7 +2238,7 @@ function renderApiPane(paneEl, st) {
           title: 'Clear Tunnel Token?',
           body: 'This removes the saved named-tunnel token from OS Vault. The named tunnel will stop and remain unavailable until a new token is set.',
           confirmLabel: 'Clear Token',
-          submittingLabel: 'Clearing...',
+          submittingLabel: 'Clearing\u2026',
           danger: true,
           onOpenChange: overlayHook,
           onConfirm: async () => {
@@ -2517,6 +2523,7 @@ function renderProxyPane(paneEl, st) {
   appendAll(cliMenu, officialBtn, restoreBtn);
   appendAll(cliMenuWrap, cliMenuBtn, cliMenu);
 
+  const cliMenuItems = [officialBtn, restoreBtn];
   let cliMenuOpen = false;
   const setCliMenuOpen = (nextOpen) => {
     const open = Boolean(nextOpen);
@@ -2528,9 +2535,58 @@ function renderProxyPane(paneEl, st) {
     void setModalOverlayDelta(open ? 1 : -1);
   };
 
+  const focusEnabledCliItem = (startIdx, dir = 1) => {
+    const enabled = cliMenuItems.filter((el) => el && !el.disabled);
+    if (enabled.length === 0) return;
+    if (startIdx === 'first') {
+      enabled[0].focus?.();
+      return;
+    }
+    if (startIdx === 'last') {
+      enabled[enabled.length - 1].focus?.();
+      return;
+    }
+    const cur = enabled.indexOf(document.activeElement);
+    const next = cur === -1 ? 0 : (cur + dir + enabled.length) % enabled.length;
+    enabled[next].focus?.();
+  };
+
   cliMenuBtn.addEventListener('click', (event) => {
     event?.stopPropagation?.();
     setCliMenuOpen(!cliMenuOpen);
+  });
+
+  cliMenuBtn.addEventListener('keydown', (event) => {
+    if (event?.key === 'ArrowDown') {
+      event.preventDefault?.();
+      setCliMenuOpen(true);
+      focusEnabledCliItem('first');
+    } else if (event?.key === 'ArrowUp') {
+      event.preventDefault?.();
+      setCliMenuOpen(true);
+      focusEnabledCliItem('last');
+    }
+  });
+
+  cliMenu.addEventListener('keydown', (event) => {
+    if (event?.key === 'ArrowDown') {
+      event.preventDefault?.();
+      focusEnabledCliItem(0, 1);
+    } else if (event?.key === 'ArrowUp') {
+      event.preventDefault?.();
+      focusEnabledCliItem(0, -1);
+    } else if (event?.key === 'Home') {
+      event.preventDefault?.();
+      focusEnabledCliItem('first');
+    } else if (event?.key === 'End') {
+      event.preventDefault?.();
+      focusEnabledCliItem('last');
+    } else if (event?.key === 'Escape') {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      setCliMenuOpen(false);
+      cliMenuBtn.focus?.();
+    }
   });
 
   const onDocClickCliMenu = (event) => {
@@ -2869,7 +2925,7 @@ function renderProxyPane(paneEl, st) {
       title: 'Rotate Local Proxy Token?',
       body: 'Rotating the local bearer token immediately invalidates the current token for active clients. When proxy mode is enabled, Muse Code settings.json is updated with the new token.',
       confirmLabel: 'Rotate Token',
-      submittingLabel: 'Rotating...',
+      submittingLabel: 'Rotating…',
       danger: true,
       onOpenChange: overlayHook,
       onConfirm: async () => {
@@ -2899,7 +2955,7 @@ function renderProxyPane(paneEl, st) {
       }
     });
   });
-  appendAll(authControls, authSwitchLabel, rotateBtn);
+  appendAll(authControls, rotateBtn, authSwitchLabel);
   appendAll(authRow, authCopy, authControls);
 
   // Row 3: Force active provider model (M36-01)
@@ -2985,9 +3041,23 @@ function renderProxyPane(paneEl, st) {
     const lbl = document.createElement('span');
     lbl.className = 'connect-preset-label';
     lbl.textContent = preset.label;
+    if (preset?.baseUrl) {
+      btn.title = `${preset.label} (${preset.baseUrl})`;
+    }
+    const subParts = parsePresetSubtitle(preset);
     const hint = document.createElement('span');
-    hint.className = 'connect-preset-hint mono';
-    hint.textContent = formatPresetSubtitle(preset);
+    hint.className = 'connect-preset-hint';
+    const hostSpan = document.createElement('span');
+    hostSpan.className = 'connect-preset-host mono';
+    hostSpan.textContent = subParts.host;
+    const sepSpan = document.createElement('span');
+    sepSpan.className = 'connect-preset-sep';
+    sepSpan.setAttribute('aria-hidden', 'true');
+    sepSpan.textContent = '\u00b7';
+    const authSpan = document.createElement('span');
+    authSpan.className = 'connect-preset-auth';
+    authSpan.textContent = subParts.authLabel;
+    appendAll(hint, hostSpan, sepSpan, authSpan);
     appendAll(btn, lbl, hint);
     btn.addEventListener('click', () => openProviderModal({ preset, presets }));
     presetGrid.appendChild(btn);
@@ -3246,9 +3316,10 @@ function buildUsageTrendSvg(summary, range) {
       : '';
 
     return `
-      <g class="connect-chart-bar-group" aria-label="${escapeHtml(tip)}" title="${escapeHtml(tip)}">
-        ${byokDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${byokY.toFixed(1)}" width="${barW.toFixed(1)}" height="${byokDrawH.toFixed(1)}" rx="2" fill="#57c1ff" />` : ''}
-        ${museDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${museY.toFixed(1)}" width="${barW.toFixed(1)}" height="${museDrawH.toFixed(1)}" rx="2" fill="#14b8a6" />` : ''}
+      <g class="connect-chart-bar-group" aria-label="${escapeHtml(tip)}">
+        <title>${escapeHtml(tip)}</title>
+        ${byokDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${byokY.toFixed(1)}" width="${barW.toFixed(1)}" height="${byokDrawH.toFixed(1)}" rx="2" fill="var(--accent-blue)" />` : ''}
+        ${museDrawH > 0 ? `<rect x="${x.toFixed(1)}" y="${museY.toFixed(1)}" width="${barW.toFixed(1)}" height="${museDrawH.toFixed(1)}" rx="2" fill="var(--accent-bright)" />` : ''}
         ${labelEl}
       </g>
     `;
@@ -3529,9 +3600,9 @@ function renderAnalyticsPane(paneEl, st) {
           : '';
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td class="connect-cell-truncate"${cellTitle}>
-          <span>${escapeHtml(row.providerName)}</span>
-          <span class="connect-list-meta mono"> ${escapeHtml(row.model)}</span>
+        <td class="connect-cell-stacked"${cellTitle}>
+          <span class="connect-cell-primary">${escapeHtml(row.providerName)}</span>
+          <span class="connect-cell-sub mono">${escapeHtml(row.model)}</span>
         </td>
         <td class="mono tabular-nums">${formatNumber(row.requests)}</td>
         <td class="mono tabular-nums">${formatNumber(row.totalTokens)}</td>
@@ -3723,9 +3794,16 @@ function openMobilePairModal({ relayStatus, onPaired }) {
     title: 'Pair Mobile Device',
     size: 'md',
     submitLabel: 'Generate QR',
-    submittingLabel: 'Generating...',
+    submittingLabel: 'Generating…',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
+      ctx.onClose?.(() => {
+        pairResult = null;
+        const qrImg = body.querySelector('#mobileRelayQrImg');
+        if (qrImg) {
+          qrImg.removeAttribute?.('src');
+        }
+      });
       body.innerHTML = `
         <div class="notice-banner" id="mobilePairLoopbackWarning" role="alert" hidden>
           Loopback only (this machine): 127.0.0.1 cannot be reached by phones on Wi-Fi. Pick a LAN or Tailscale interface in LAN Listener to pair from a phone.
@@ -3876,7 +3954,7 @@ function renderRelayPane(paneEl) {
   const statusBadge = document.createElement('span');
   statusBadge.className = 'badge';
   statusBadge.id = 'mobileRelayStatusBadge';
-  statusBadge.textContent = 'Loading...';
+  statusBadge.textContent = 'Loading…';
   appendAll(titleWrap, title, statusBadge);
 
   const headActions = document.createElement('div');
@@ -3906,7 +3984,7 @@ function renderRelayPane(paneEl) {
   const statusDesc = document.createElement('p');
   statusDesc.className = 'field-hint';
   statusDesc.id = 'mobileRelayStatusDesc';
-  statusDesc.textContent = 'Loading Mobile Companion status...';
+  statusDesc.textContent = 'Loading Mobile Companion status\u2026';
   card.appendChild(statusDesc);
 
   const rows = document.createElement('div');
@@ -4013,21 +4091,25 @@ function renderRelayPane(paneEl) {
   workerInput.setAttribute('aria-label', 'Self-Hosted Worker URL');
   workerInput.setAttribute('aria-describedby', 'mobileRelayWorkerHint');
 
+  const workerActions = document.createElement('div');
+  workerActions.className = 'mobile-relay-worker-actions';
+
   const testBtn = document.createElement('button');
   testBtn.type = 'button';
   testBtn.className = 'btn btn--sm';
   testBtn.id = 'mobileRelayTestWorkerBtn';
   testBtn.disabled = true;
-  testBtn.innerHTML = `${ICONS.activity} Test`;
+  testBtn.textContent = 'Test';
 
   const saveWorkerBtn = document.createElement('button');
   saveWorkerBtn.type = 'button';
   saveWorkerBtn.className = 'btn btn--sm';
   saveWorkerBtn.id = 'mobileRelaySaveWorkerBtn';
   saveWorkerBtn.disabled = true;
-  saveWorkerBtn.innerHTML = `${ICONS.check} Apply`;
+  saveWorkerBtn.textContent = 'Apply';
 
-  appendAll(workerInputRow, workerInput, testBtn, saveWorkerBtn);
+  appendAll(workerActions, testBtn, saveWorkerBtn);
+  appendAll(workerInputRow, workerInput, workerActions);
 
   const WORKER_SECRET_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,256}$/;
 
@@ -4063,6 +4145,9 @@ function renderRelayPane(paneEl) {
   secretInput.setAttribute('aria-label', 'Relay Secret');
   secretInput.setAttribute('aria-describedby', 'mobileRelayWorkerSecretHint');
 
+  const secretActions = document.createElement('div');
+  secretActions.className = 'mobile-relay-worker-actions';
+
   const applySecretBtn = document.createElement('button');
   applySecretBtn.type = 'button';
   applySecretBtn.className = 'btn btn--sm';
@@ -4077,7 +4162,8 @@ function renderRelayPane(paneEl) {
   clearSecretBtn.disabled = true;
   clearSecretBtn.textContent = 'Clear';
 
-  appendAll(secretRow, secretInput, applySecretBtn, clearSecretBtn);
+  appendAll(secretActions, applySecretBtn, clearSecretBtn);
+  appendAll(secretRow, secretInput, secretActions);
 
   const secretHint = document.createElement('div');
   secretHint.className = 'field-hint';
@@ -4102,7 +4188,7 @@ function renderRelayPane(paneEl) {
   const pairingsMeta = document.createElement('span');
   pairingsMeta.className = 'rc-toggle-desc';
   pairingsMeta.id = 'mobileRelayPairingsMeta';
-  pairingsMeta.textContent = 'Loading...';
+  pairingsMeta.textContent = 'Loading…';
   appendAll(pairHead, pairTitle, pairingsMeta);
 
   const pairingsList = document.createElement('div');
@@ -4110,7 +4196,7 @@ function renderRelayPane(paneEl) {
   pairingsList.id = 'mobileRelayPairingsList';
   const loadingMsg = document.createElement('div');
   loadingMsg.className = 'field-hint';
-  loadingMsg.textContent = 'Loading paired devices...';
+  loadingMsg.textContent = 'Loading paired devices\u2026';
   pairingsList.appendChild(loadingMsg);
 
   appendAll(pairCard, pairHead, pairingsList);
@@ -4245,7 +4331,7 @@ function renderRelayPane(paneEl) {
       );
     pairBtn.disabled = !canPair;
     if (locked) {
-      pairBtn.setAttribute('title', 'Loading Mobile Relay status...');
+      pairBtn.setAttribute('title', 'Loading Mobile Relay status\u2026');
     } else if (!canPair) {
       pairBtn.setAttribute('title', 'Enable Mobile Companion Relay to pair a device.');
     } else {
@@ -4283,7 +4369,7 @@ function renderRelayPane(paneEl) {
 
   const renderMobileRelayPairings = (pairings) => {
     if (mobileRelayLoading) {
-      pairingsMeta.textContent = 'Loading...';
+      pairingsMeta.textContent = 'Loading…';
       return;
     }
     const rowsList = Array.isArray(pairings) ? pairings : [];
@@ -4369,7 +4455,7 @@ function renderRelayPane(paneEl) {
     if (!enableChk._saving) {
       enableChk.checked = Boolean(mobileRelayState.enabled);
     }
-    enableText.textContent = mobileRelayState.enabled ? 'Enabled' : 'Disabled';
+    enableText.textContent = mobileRelayState.enabled ? 'Active' : 'Off';
 
     if (mobileRelayState.lanError || mobileRelayState.workerError) {
       statusBadge.className = 'badge badge--err';
@@ -4385,10 +4471,10 @@ function renderRelayPane(paneEl) {
       statusBadge.textContent = `Worker (${mobileRelayState.workerPeers || 0})`;
     } else if (mobileRelayState.enabled) {
       statusBadge.className = 'badge badge--warn';
-      statusBadge.textContent = 'Starting...';
+      statusBadge.textContent = 'Starting…';
     } else {
       statusBadge.className = 'badge';
-      statusBadge.textContent = 'Off';
+      statusBadge.textContent = 'Stopped';
     }
 
     if (mobileRelayState.lanError) {
@@ -4399,11 +4485,11 @@ function renderRelayPane(paneEl) {
       const extra = mobileRelayState.workerConfigured
         ? mobileRelayState.workerConnected
           ? ' | Worker connected'
-          : ' | Worker connecting...'
+          : ' | Worker connecting…'
         : '';
       statusDesc.textContent = `Listening on ${mobileRelayState.lanUrl || `${mobileRelayState.bindHost}:${mobileRelayState.port}`}${extra}`;
     } else if (mobileRelayState.enabled) {
-      statusDesc.textContent = 'Starting relay...';
+      statusDesc.textContent = 'Starting relay\u2026';
     } else {
       statusDesc.textContent = 'Relay stopped. Enable to accept paired devices.';
     }
@@ -4619,6 +4705,30 @@ function renderRelayPane(paneEl) {
 
   saveWorkerBtn.addEventListener('click', () => {
     const url = String(workerInput.value || '').trim();
+    if (url) {
+      let validationError = '';
+      if (/\s/.test(url)) {
+        validationError = 'Worker URL must not contain whitespace.';
+      } else {
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol !== 'https:') {
+            validationError = 'Worker URL must use HTTPS.';
+          } else if (parsed.username || parsed.password || parsed.hash) {
+            validationError = 'Worker URL must not include credentials or fragments.';
+          }
+        } catch {
+          validationError = 'Enter a valid HTTPS Worker URL.';
+        }
+      }
+      if (validationError) {
+        workerDraftDirty = true;
+        workerTempExpanded = true;
+        setWorkerHint('error', validationError);
+        syncWorkerCollapse();
+        return;
+      }
+    }
     void saveMobileRelayConfig(
       { workerBaseUrl: url },
       url ? 'Worker URL saved.' : 'Worker URL cleared (LAN-only).',
@@ -4684,7 +4794,7 @@ function renderRelayPane(paneEl) {
     }
     testBtn._busy = true;
     syncControlDisabledState();
-    setWorkerHint('', 'Testing worker /health endpoint...');
+    setWorkerHint('', 'Testing worker /health endpoint\u2026');
     try {
       const res = await mobileRelayApi.testWorker({ url });
       if (isDisposed) return;
@@ -4765,7 +4875,9 @@ export function patchConnectLive(st = getState(), { force = false, ignoreFocus =
     const isActive = btn.getAttribute('data-connect-tab') === tab;
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    btn.setAttribute('tabindex', isActive ? '0' : '-1');
   }
+  pane.setAttribute('aria-labelledby', `connectTab_${tab}`);
   if (tab === 'relay') {
     if (!force && activeRelayController && activeRelayController.host === pane) {
       return true;
@@ -4812,6 +4924,10 @@ export function renderConnectPage(container, initialState = getState()) {
 
   const shell = document.createElement('div');
   shell.className = 'connect-shell';
+  const connectHeading = document.createElement('h1');
+  connectHeading.className = 'sr-only';
+  connectHeading.textContent = 'Connect';
+  shell.appendChild(connectHeading);
 
   const topbar = document.createElement('div');
   topbar.className = 'connect-topbar';
@@ -4858,6 +4974,8 @@ export function renderConnectPage(container, initialState = getState()) {
   const pane = document.createElement('div');
   pane.id = 'connectPaneHost';
   pane.className = 'connect-pane';
+  pane.setAttribute('role', 'tabpanel');
+  pane.setAttribute('aria-labelledby', `connectTab_${activeTab}`);
   body.appendChild(pane);
 
   const connectTabButtons = [];
@@ -4868,7 +4986,9 @@ export function renderConnectPage(container, initialState = getState()) {
     btn.className = `rc-settings-tab-btn${tab.id === activeTab ? ' active' : ''}`;
     btn.setAttribute('role', 'tab');
     btn.setAttribute('data-connect-tab', tab.id);
+    btn.setAttribute('aria-controls', 'connectPaneHost');
     btn.setAttribute('aria-selected', tab.id === activeTab ? 'true' : 'false');
+    btn.setAttribute('tabindex', tab.id === activeTab ? '0' : '-1');
     btn.innerHTML = `${ICONS[tab.icon] || ''}<span>${tab.label}</span>`;
     btn.addEventListener('keydown', (event) => {
       const idx = connectTabButtons.indexOf(btn);

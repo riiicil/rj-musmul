@@ -692,7 +692,7 @@ export class TaskService {
   }
 
   openCountOf(ownerId: string): number {
-    return this.store.listTasks({ ownerId, states: [...TASK_OPEN], limit: 1000 }).length;
+    return this.store.countOpenTasksForOwner(ownerId);
   }
 
   // ------------------------------------------------------------------ mutations
@@ -715,6 +715,7 @@ export class TaskService {
     autonomous?: unknown;
     by?: Giver | null;
     idempotencyKey?: string | null;
+    maxOpen?: number;
   }): { task: Task; replayed: boolean } {
     const e = this.employees.resolve(input.employee);
     if (!e) throw new WorkforceCommandError(NO_EMPLOYEE, 'not_found');
@@ -722,6 +723,12 @@ export class TaskService {
     if (!v.ok) throw new WorkforceCommandError(v.reason, 'validation');
     if (input.autonomous !== undefined && typeof input.autonomous !== 'boolean') {
       throw new WorkforceCommandError('Invalid autonomous flag.', 'validation');
+    }
+    if (
+      input.maxOpen !== undefined &&
+      (!Number.isInteger(input.maxOpen) || input.maxOpen < 1)
+    ) {
+      throw new WorkforceCommandError('Invalid open task limit.', 'validation');
     }
     const autonomous = input.autonomous === true;
     const by = input.by ?? null;
@@ -737,20 +744,31 @@ export class TaskService {
       fingerprint = sha256Hex(
         Buffer.from(JSON.stringify([e.id, v.value.prompt, givenTitle, autonomous]), 'utf8')
       );
-      const prior = this.store.taskByClientRequest(clientRequestId);
-      if (prior) {
-        if (prior.fingerprint !== fingerprint) {
-          throw new WorkforceCommandError(
-            'Idempotency key was already used for a different task request.',
-            'idempotency_conflict'
-          );
-        }
-        return { task: prior.task, replayed: true };
-      }
     }
 
     const now = this.now();
-    const task = this.store.tx(() => {
+    const outcome = this.store.tx((): { task: Task; replayed: boolean } => {
+      if (clientRequestId) {
+        const prior = this.store.taskByClientRequest(clientRequestId);
+        if (prior) {
+          if (prior.fingerprint !== fingerprint) {
+            throw new WorkforceCommandError(
+              'Idempotency key was already used for a different task request.',
+              'idempotency_conflict'
+            );
+          }
+          return { task: prior.task, replayed: true };
+        }
+      }
+      if (input.maxOpen !== undefined && by?.id) {
+        const openCount = this.store.countOpenTasksForOwner(by.id);
+        if (openCount >= input.maxOpen) {
+          throw new WorkforceCommandError(
+            `Key already has ${input.maxOpen} open tasks; wait for some to finish before assigning more.`,
+            'queue_full'
+          );
+        }
+      }
       const t = this.store.insertTask(
         {
           employeeId: e.id,
@@ -768,12 +786,13 @@ export class TaskService {
       );
       this.store.insertTurn(t.seq, v.value.prompt, now);
       this.store.addEvent(t.seq, 'assigned', { by: by?.label ?? null }, now);
-      return this.store.getTask(t.seq)!;
+      return { task: this.store.getTask(t.seq)!, replayed: false };
     });
-    this.logged(task.seq);
-    this.changed(task);
+    if (outcome.replayed) return outcome;
+    this.logged(outcome.task.seq);
+    this.changed(outcome.task);
     this.kick();
-    return { task, replayed: false };
+    return outcome;
   }
 
   reply(

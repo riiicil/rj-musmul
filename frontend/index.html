@@ -17,6 +17,7 @@
   </head>
   <body>
     <div class="app-shell" id="appShell">
+      <a class="skip-link" href="#pageStage">Skip to main content</a>
       <header class="titlebar" id="titlebar">
         <div class="titlebar-left">
           <div class="titlebar-brand">
@@ -127,16 +128,16 @@
           </div>
         </aside>
 
-        <main class="page-stage" id="pageStage"></main>
+        <main class="page-stage" id="pageStage" tabindex="-1"></main>
       </div>
 
       <footer class="hud-footer" id="hudFooter" aria-label="Status bar">
         <div class="hud-group" id="hudLeftPills">
-          <button type="button" class="status-pill status-pill--interactive" id="hudRoutePill" title="Open Network Route Drawer">
+          <button type="button" class="status-pill status-pill--interactive" id="hudRoutePill" title="Open Network Drawer">
             <span class="status-dot status-dot--err" id="hudRouteDot" aria-hidden="true"></span>
             <span id="hudRouteText">Route: Blocked</span>
           </button>
-          <span class="status-pill tabular-nums" id="hudViewsPill" title="Simultaneously awake Muse views (total accounts unlimited; inactive unpinned views auto-sleep via LRU; pinned accounts bypass LRU).">
+          <span class="status-pill tabular-nums" id="hudViewsPill" title="Simultaneously awake Muse views (total accounts unlimited; inactive unpinned views auto-sleep to save memory; pinned accounts stay awake).">
             <span id="hudViewsText">Awake: 0/8</span>
           </span>
         </div>

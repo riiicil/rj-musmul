@@ -1316,13 +1316,14 @@ export class ApiService {
         throw new ApiError(404, 'not_found', 'Output asset not found for this key.');
       }
       keyId = auth.ctx.id;
-    } else if (auth.sig) {
+    } else if (auth.sig !== undefined) {
       const bad = (): ApiError =>
         new ApiError(
           403,
           'download_expired',
           'Download link is invalid or expired; request the job or task again for a fresh link.'
         );
+      if (!auth.sig) throw bad();
       const payload = verifyDownloadToken(
         this.d.signingSecret(),
         auth.sig,
@@ -1785,7 +1786,7 @@ export class ApiService {
     if (existing.some((j) => j.apiKeyId !== ctx.id || j.apiFingerprint !== fp)) {
       throw this.idempotencyConflict();
     }
-    const saved = this.d.store.getReply(crid);
+    const saved = this.d.store.getReply(crid, this.now());
     if (saved) {
       try {
         return JSON.parse(saved) as ApiJob[];
@@ -1806,7 +1807,7 @@ export class ApiService {
     if (existing.apiKeyId !== ctx.id || existing.apiFingerprint !== fp) {
       throw this.idempotencyConflict();
     }
-    const saved = this.d.store.getReply(crid);
+    const saved = this.d.store.getReply(crid, this.now());
     if (saved) {
       try {
         return { replayed: true, ...(JSON.parse(saved) as { chain: ApiChain; jobs: ApiJob[] }) };
@@ -2011,6 +2012,8 @@ export function mapStaffError(e: unknown): ApiError | null {
       return new ApiError(409, 'conflict', m);
     case 'idempotency_conflict':
       return new ApiError(409, 'idempotency_conflict', m);
+    case 'queue_full':
+      return new ApiError(429, 'queue_full', m, { retryAfter: 60 });
     case 'no_account':
       return new ApiError(409, 'no_account', m);
     case 'account':
@@ -2637,13 +2640,14 @@ export class StaffApi {
       this.need(auth.ctx, 'staff');
       id = this.employeeId(ref);
       keyId = auth.ctx.id;
-    } else if (auth.sig) {
+    } else if (auth.sig !== undefined) {
       const bad = (): ApiError =>
         new ApiError(
           403,
           'download_expired',
           'Export download link is invalid or expired; request a new export link.'
         );
+      if (!auth.sig) throw bad();
       const payload = verifyDownloadToken(
         this.d.signingSecret(),
         auth.sig,
@@ -2813,25 +2817,15 @@ export class StaffApi {
     const waitS = clampWait(waitSec, TASK_WAIT_MAX_S);
 
     const created = this.run(() => {
-      const before = this.d.tasks.openCountOf(ctx.id);
       const r = this.d.tasks.assignOnce({
         employee,
         prompt,
         title,
         autonomous,
         by: this.giver(ctx),
-        idempotencyKey: idem
+        idempotencyKey: idem,
+        maxOpen: API_OPEN_TASKS_PER_KEY
       });
-      if (!r.replayed && before + 1 > API_OPEN_TASKS_PER_KEY) {
-        this.d.tasks.cancel(r.task.code, { by: this.giver(ctx), viewer: this.viewer(ctx) });
-        this.d.tasks.remove(r.task.code, this.viewer(ctx));
-        throw new ApiError(
-          429,
-          'queue_full',
-          `Key already has ${API_OPEN_TASKS_PER_KEY} open tasks; wait for some to finish before assigning more.`,
-          { retryAfter: 60 }
-        );
-      }
       return { task: this.fullTask(r.task.code, ctx), replayed: r.replayed };
     });
 

@@ -1,3 +1,4 @@
+import { makeSwitchControl } from '../components/custom_controls.js';
 import { CustomSelect } from '../components/custom_select.js';
 import { openConfirmModal, openFormModal } from '../components/dialog_modal.js';
 import { ICONS } from '../components/icons.js';
@@ -15,6 +16,7 @@ import {
   createAccount,
   deleteAccount,
   fetchDeckSnapshot,
+  fetchSettings,
   formatIpcError,
   navigateAccount,
   networkApi,
@@ -22,6 +24,7 @@ import {
   setStageInsets,
   sleepAccount,
   updateAccount,
+  updateSettings,
   zoomAccount
 } from '../services/ipc_bridge.js';
 import {
@@ -573,7 +576,7 @@ export function openNetworkDrawerModal(snapshotInput) {
   const quickExpandedDefault = (initSnapForDrawer.profiles || []).length === 0;
 
   openFormModal({
-    title: 'Network Route Drawer',
+    title: 'Network Drawer',
     variant: 'drawer',
     submitLabel: 'Save WireGuard Profile',
     hideFooter: !quickExpandedDefault,
@@ -811,7 +814,7 @@ export function openNetworkDrawerModal(snapshotInput) {
                     : 'btn btn--sm';
                 connectBtn.setAttribute('data-connect', escapeText(prof.id));
                 connectBtn.disabled = busyAction !== null;
-                connectBtn.textContent = isConnectingThis ? 'Connecting...' : 'Connect Global';
+                connectBtn.textContent = isConnectingThis ? 'Connecting…' : 'Connect Global';
                 connectBtn.addEventListener('click', async () => {
                   if (busyAction !== null || ctx.isClosed()) {
                     return;
@@ -858,6 +861,74 @@ export function openNetworkDrawerModal(snapshotInput) {
       body.appendChild(drawerErrorEl);
       body.appendChild(profilesRegion);
       renderLiveSections(initialSnap);
+
+      const autoConnectCard = document.createElement('div');
+      autoConnectCard.className = 'drawer-autoconnect-card';
+      const autoConnectRow = document.createElement('label');
+      autoConnectRow.className = 'drawer-autoconnect-row rc-settings-row-clickable';
+      const autoConnectCopy = document.createElement('span');
+      autoConnectCopy.className = 'rc-toggle-copy';
+      const autoConnectTitle = document.createElement('span');
+      autoConnectTitle.className = 'rc-toggle-title';
+      autoConnectTitle.textContent = 'Auto-connect last global route on launch';
+      const autoConnectDesc = document.createElement('span');
+      autoConnectDesc.className = 'rc-toggle-desc';
+      autoConnectDesc.textContent = 'Starts Blocked until exit IP is verified. Explicit Disconnect clears the saved launch route.';
+      autoConnectCopy.appendChild(autoConnectTitle);
+      autoConnectCopy.appendChild(autoConnectDesc);
+      const autoConnectSwitch = makeSwitchControl(
+        'drawerAutoConnectRoute',
+        getState().settingsData?.autoConnectRoute === true,
+        { ariaLabel: 'Auto-connect last global route on launch' }
+      );
+      autoConnectRow.appendChild(autoConnectCopy);
+      autoConnectRow.appendChild(autoConnectSwitch.wrap);
+      autoConnectCard.appendChild(autoConnectRow);
+      body.appendChild(autoConnectCard);
+
+      const autoConnectChk = autoConnectSwitch.input;
+      if (autoConnectChk) {
+        autoConnectChk.addEventListener('change', async () => {
+          const nextValue = Boolean(autoConnectChk.checked);
+          autoConnectChk._saving = true;
+          autoConnectChk.disabled = true;
+          autoConnectSwitch.wrap.classList.add('disabled');
+          try {
+            const seq = nextSliceSeq('settingsData');
+            const updated = await updateSettings({ autoConnectRoute: nextValue });
+            commitSliceIfCurrent('settingsData', seq, updated);
+            if (!ctx.isClosed() && updated && typeof updated.autoConnectRoute === 'boolean') {
+              autoConnectChk.checked = updated.autoConnectRoute;
+            }
+          } catch (err) {
+            if (!ctx.isClosed()) {
+              autoConnectChk.checked = !nextValue;
+              showToast(formatIpcError(err, 'Failed to update auto-connect setting.'), 'err');
+            }
+          } finally {
+            autoConnectChk._saving = false;
+            if (!ctx.isClosed()) {
+              autoConnectChk.disabled = false;
+              autoConnectSwitch.wrap.classList.remove('disabled');
+            }
+          }
+        });
+      }
+
+      if (!getState().settingsData) {
+        const initSettingsSeq = nextSliceSeq('settingsData');
+        void fetchSettings()
+          .then((loaded) => {
+            if (ctx.isClosed() || !loaded) {
+              return;
+            }
+            commitSliceIfCurrent('settingsData', initSettingsSeq, loaded);
+            if (autoConnectChk && !autoConnectChk._saving) {
+              autoConnectChk.checked = loaded.autoConnectRoute === true;
+            }
+          })
+          .catch(() => {});
+      }
 
       const quickCard = document.createElement('div');
       quickCard.className = 'drawer-quick-card mt-sm';
@@ -932,12 +1003,21 @@ export function openNetworkDrawerModal(snapshotInput) {
       body.appendChild(quickCard);
 
       let lastRenderedSnap = initialSnap;
+      let lastRenderedSettings = getState().settingsData;
       const unsub = subscribe((st) => {
-        if (ctx.isClosed() || st.deckSnapshot === lastRenderedSnap) {
+        if (ctx.isClosed()) {
           return;
         }
-        lastRenderedSnap = st.deckSnapshot;
-        renderLiveSections(st.deckSnapshot);
+        if (st.deckSnapshot !== lastRenderedSnap) {
+          lastRenderedSnap = st.deckSnapshot;
+          renderLiveSections(st.deckSnapshot);
+        }
+        if (st.settingsData !== lastRenderedSettings) {
+          lastRenderedSettings = st.settingsData;
+          if (autoConnectChk && !autoConnectChk._saving) {
+            autoConnectChk.checked = st.settingsData?.autoConnectRoute === true;
+          }
+        }
       });
       ctx.onClose(unsub);
     },
@@ -1086,7 +1166,7 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
     renderFooterLeft: (leftEl, close) => {
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'btn btn--danger-quiet btn--sm';
+      delBtn.className = 'btn btn--danger-quiet';
       delBtn.id = 'deleteAccBtn';
       delBtn.textContent = 'Delete Account';
       delBtn.addEventListener('click', () => {
@@ -1334,6 +1414,41 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
   });
 }
 
+function formatAutoApproveLogTime(ts) {
+  const raw = Number(ts);
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return '';
+  }
+  const ms = raw < 1e12 ? raw * 1000 : raw;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) {
+    return '';
+  }
+  const pad = (n) => String(n).padStart(2, '0');
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  if (sameDay) {
+    return time;
+  }
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
+}
+
+function formatAutoApproveTokenLabel(raw) {
+  const s = String(raw || '').trim();
+  if (!s) {
+    return '';
+  }
+  return s
+    .split('-')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
 function openDecisionInboxModal(snapshotInput) {
   const outerSnap = getState().deckSnapshot || snapshotInput || {};
   const activeId = outerSnap.activeAccountId || null;
@@ -1348,6 +1463,11 @@ function openDecisionInboxModal(snapshotInput) {
     trustedChats: []
   };
 
+  const origEnabled = Boolean(activeCfg.enabled);
+  const origMode = resolveAutoApproveMode(activeCfg, activeAccount);
+  const origWarned = Boolean(activeCfg.warned);
+  let checkInboxDirty = () => false;
+
   openFormModal({
     title: 'Decision Inbox & Auto-Approve',
     size: 'lg',
@@ -1356,6 +1476,14 @@ function openDecisionInboxModal(snapshotInput) {
     renderContent: (body, _close, ctx) => {
       const initSnap = getState().deckSnapshot || snapshotInput || {};
 
+      ctx.cancelBtn.textContent = 'Close';
+      const setSubmitState = (dirty) => {
+        const canSave = Boolean(activeId && dirty);
+        ctx.submitBtn.disabled = !canSave;
+        ctx.submitBtn.classList.toggle('btn--primary', canSave);
+      };
+      setSubmitState(false);
+
       const notice = document.createElement('div');
       notice.className = activeCfg.warned ? 'field-hint inbox-notice-quiet' : 'notice-banner';
       notice.textContent =
@@ -1363,8 +1491,6 @@ function openDecisionInboxModal(snapshotInput) {
       body.appendChild(notice);
 
       if (activeId) {
-        const initMode = resolveAutoApproveMode(activeCfg, activeAccount);
-        const initEnabled = Boolean(activeCfg.enabled);
         const cfgCard = document.createElement('div');
         cfgCard.className = 'inbox-item';
         cfgCard.innerHTML = `
@@ -1372,10 +1498,10 @@ function openDecisionInboxModal(snapshotInput) {
             <span id="aaEnabledLabel"></span>
             <span class="rj-switch"><input type="checkbox" id="aaEnabledChk" /><span class="rj-switch-track"></span></span>
           </label>
-          <div class="aa-mode-group" id="aaModeGroup"${initEnabled ? '' : ' hidden'}>
+          <div class="aa-mode-group" id="aaModeGroup"${origEnabled ? '' : ' hidden'}>
             <label class="field-label" for="aaModeSelect">Auto-Approve Mode</label>
             <select class="field-select rj-select" id="aaModeSelect">
-              ${buildAutoApproveModeOptionsHtml(initMode)}
+              ${buildAutoApproveModeOptionsHtml(origMode)}
             </select>
             <div class="field-hint">${AUTO_APPROVE_MODE_NOTE}</div>
           </div>
@@ -1388,14 +1514,27 @@ function openDecisionInboxModal(snapshotInput) {
         const enabledChk = cfgCard.querySelector('#aaEnabledChk');
         const modeGroup = cfgCard.querySelector('#aaModeGroup');
         const modeSel = cfgCard.querySelector('#aaModeSelect');
-        enabledChk.checked = initEnabled;
-        modeSel.value = initMode;
-        cfgCard.querySelector('#aaWarnedChk').checked = Boolean(activeCfg.warned);
+        const warnedChk = cfgCard.querySelector('#aaWarnedChk');
+        enabledChk.checked = origEnabled;
+        modeSel.value = origMode;
+        warnedChk.checked = origWarned;
+
+        checkInboxDirty = () => {
+          const curEnabled = Boolean(enabledChk.checked);
+          const curMode = normalizeAutoApproveMode(modeSel.value);
+          const curWarned = Boolean(warnedChk.checked);
+          return curEnabled !== origEnabled || curMode !== origMode || curWarned !== origWarned;
+        };
+        const syncDirty = () => setSubmitState(checkInboxDirty());
+
         enabledChk.addEventListener('change', () => {
           if (modeGroup) {
             modeGroup.hidden = !enabledChk.checked;
           }
+          syncDirty();
         });
+        modeSel.addEventListener('change', syncDirty);
+        warnedChk.addEventListener('change', syncDirty);
         CustomSelect.initAll(cfgCard, { onOpenChange: overlayHook });
         body.appendChild(cfgCard);
       }
@@ -1592,7 +1731,17 @@ function openDecisionInboxModal(snapshotInput) {
           }
         }
 
-        const logsKey = JSON.stringify(logs.length);
+        const logsKey = JSON.stringify(
+          logs.map((e) => [
+            e?.ts ?? 0,
+            e?.accountId ?? '',
+            e?.site ?? '',
+            e?.category ?? '',
+            e?.chat ?? '',
+            e?.summary ?? '',
+            e?.matchedBy ?? ''
+          ])
+        );
         if (logsRegion._lastKey !== logsKey) {
           logsRegion._lastKey = logsKey;
           logsRegion.innerHTML = '';
@@ -1634,6 +1783,76 @@ function openDecisionInboxModal(snapshotInput) {
             noLog.className = 'field-hint';
             noLog.textContent = 'No auto-approved clicks recorded.';
             logsRegion.appendChild(noLog);
+          } else {
+            const accountNames = new Map(
+              (snap.accounts || []).map((a) => [a.id, a.name || a.id])
+            );
+            const listEl = document.createElement('div');
+            listEl.className = 'inbox-log-list';
+            for (const entry of logs.slice().reverse()) {
+              const row = document.createElement('div');
+              row.className = 'inbox-log-row';
+
+              const top = document.createElement('div');
+              top.className = 'inbox-log-top';
+
+              const accName = entry?.accountId
+                ? accountNames.get(entry.accountId) || entry.accountId
+                : '';
+              const target = document.createElement('span');
+              target.className = 'inbox-log-target';
+              target.textContent =
+                entry?.site || entry?.chat || accName || 'Auto-approved action';
+              top.appendChild(target);
+
+              const badges = document.createElement('div');
+              badges.className = 'inbox-log-badges';
+              if (entry?.matchedBy) {
+                const ruleBadge = document.createElement('span');
+                ruleBadge.className = 'badge badge--accent';
+                ruleBadge.textContent = formatAutoApproveTokenLabel(entry.matchedBy);
+                badges.appendChild(ruleBadge);
+              }
+              if (entry?.category) {
+                const catBadge = document.createElement('span');
+                catBadge.className = 'badge';
+                catBadge.textContent = formatAutoApproveTokenLabel(entry.category);
+                badges.appendChild(catBadge);
+              }
+              const timeStr = formatAutoApproveLogTime(entry?.ts);
+              if (timeStr) {
+                const timeEl = document.createElement('span');
+                timeEl.className = 'inbox-log-time tabular-nums';
+                timeEl.textContent = timeStr;
+                badges.appendChild(timeEl);
+              }
+              top.appendChild(badges);
+              row.appendChild(top);
+
+              if (entry?.summary) {
+                const sumEl = document.createElement('div');
+                sumEl.className = 'inbox-log-summary';
+                sumEl.textContent = entry.summary;
+                row.appendChild(sumEl);
+              }
+
+              const metaParts = [];
+              if (accName && accName !== target.textContent) {
+                metaParts.push(accName);
+              }
+              if (entry?.chat && entry.chat !== target.textContent) {
+                metaParts.push(entry.chat);
+              }
+              if (metaParts.length > 0) {
+                const metaEl = document.createElement('div');
+                metaEl.className = 'inbox-log-meta';
+                metaEl.textContent = metaParts.join(' · ');
+                row.appendChild(metaEl);
+              }
+
+              listEl.appendChild(row);
+            }
+            logsRegion.appendChild(listEl);
           }
         }
       };
@@ -1649,31 +1868,53 @@ function openDecisionInboxModal(snapshotInput) {
       });
       ctx.onClose(unsub);
     },
-    onSubmit: activeId
-      ? async (body, _close, ctx) => {
-          const latestCfg = getState().deckSnapshot?.autoApproveConfig || activeCfg;
-          const mode = normalizeAutoApproveMode(body.querySelector('#aaModeSelect')?.value);
-          const nextCfg = {
-            ...latestCfg,
-            enabled: body.querySelector('#aaEnabledChk').checked,
-            mode,
-            smart: mode === 'smart',
-            warned: body.querySelector('#aaWarnedChk').checked
-          };
-          if (nextCfg.enabled && !nextCfg.warned) {
-            throw new Error('Acknowledge the heuristic selector warning before enabling auto-approve.');
-          }
-          await autoApproveApi.saveConfig(activeId, nextCfg);
-          if (ctx.isClosed()) {
-            await refreshDeck();
-            return false;
-          }
-          showToast('Auto-approve rules saved.', 'ok');
-          await refreshDeck();
-          return true;
-        }
-      : undefined
+    onSubmit: async (body, _close, ctx) => {
+      if (!activeId || !checkInboxDirty()) {
+        return false;
+      }
+      const latestCfg = getState().deckSnapshot?.autoApproveConfig || activeCfg;
+      const mode = normalizeAutoApproveMode(body.querySelector('#aaModeSelect')?.value);
+      const nextCfg = {
+        ...latestCfg,
+        enabled: body.querySelector('#aaEnabledChk').checked,
+        mode,
+        smart: mode === 'smart',
+        warned: body.querySelector('#aaWarnedChk').checked
+      };
+      if (nextCfg.enabled && !nextCfg.warned) {
+        throw new Error('Acknowledge the heuristic selector warning before enabling auto-approve.');
+      }
+      await autoApproveApi.saveConfig(activeId, nextCfg);
+      if (ctx.isClosed()) {
+        await refreshDeck();
+        return false;
+      }
+      showToast('Auto-approve rules saved.', 'ok');
+      await refreshDeck();
+      return true;
+    }
   });
+
+  if (typeof document !== 'undefined') {
+    const active = document.activeElement;
+    if (active && active.id === 'inboxClearLogsBtn') {
+      const modalPanel = active.closest?.('.rc-modal');
+      const safeTarget =
+        modalPanel?.querySelector?.('[data-action="cancel"]') ||
+        modalPanel?.querySelector?.('.rc-modal-close') ||
+        modalPanel;
+      if (safeTarget) {
+        if (safeTarget === modalPanel && !safeTarget.hasAttribute?.('tabindex')) {
+          safeTarget.setAttribute?.('tabindex', '-1');
+        }
+        try {
+          safeTarget.focus?.({ preventScroll: true });
+        } catch {
+          safeTarget.focus?.();
+        }
+      }
+    }
+  }
 }
 
 function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
@@ -1702,6 +1943,11 @@ function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
   }
   if (hasUsage) {
     labelParts.push(`${account.weeklyUsedPct}% weekly`);
+  }
+  if (account.active) {
+    row.setAttribute('aria-current', 'true');
+  } else {
+    row.removeAttribute('aria-current');
   }
   row.setAttribute('aria-label', labelParts.join(' - '));
   row.removeAttribute('title');
@@ -2103,9 +2349,31 @@ function reconcileAccountsTab(listEl, snap, state) {
   }
 }
 
-function reconcileProjectsTab(listEl, snap) {
+function reconcileProjectsTab(listEl, snap, state) {
+  const query = String(state?.deckSearch || '').trim().toLowerCase();
   const projects = snap.projects || [];
   const accounts = snap.accounts || [];
+
+  const filteredProjects = query
+    ? projects
+        .map((proj) => {
+          const projMatches = String(proj.name || '').toLowerCase().includes(query);
+          if (projMatches) {
+            return proj;
+          }
+          const matchedChats = (proj.chats || []).filter((c) =>
+            String(c.title || '').toLowerCase().includes(query)
+          );
+          const matchedNotes = (proj.decisions || []).filter((d) =>
+            String(d.text || '').toLowerCase().includes(query)
+          );
+          if (matchedChats.length === 0 && matchedNotes.length === 0) {
+            return null;
+          }
+          return { ...proj, chats: matchedChats, decisions: matchedNotes };
+        })
+        .filter(Boolean)
+    : projects;
 
   if (listEl._renderedTab !== 'projects') {
     listEl.innerHTML = '';
@@ -2135,7 +2403,7 @@ function reconcileProjectsTab(listEl, snap) {
     banner = null;
   }
 
-  if (projects.length === 0) {
+  if (filteredProjects.length === 0) {
     for (const child of Array.from(listEl.children)) {
       if (child !== banner && child !== existingEmpty) {
         child.remove();
@@ -2148,8 +2416,13 @@ function reconcileProjectsTab(listEl, snap) {
       const empty = document.createElement('div');
       empty.className = 'field-hint list-empty';
       empty.setAttribute('data-empty', 'projects');
-      empty.textContent = 'No projects yet. Group saved side chats and decision notes by project.';
       listEl.appendChild(empty);
+    }
+    const targetEmpty = listEl.querySelector('[data-empty="projects"]');
+    if (targetEmpty) {
+      targetEmpty.textContent = projects.length === 0
+        ? 'No projects yet. Group saved side chats and decision notes by project.'
+        : 'No projects or notes match your current search.';
     }
     return;
   }
@@ -2166,7 +2439,7 @@ function reconcileProjectsTab(listEl, snap) {
   const keptNodes = [];
   if (banner) keptNodes.push(banner);
 
-  for (const proj of projects) {
+  for (const proj of filteredProjects) {
     let block = existingProjects.get(proj.id);
     if (!block) {
       block = document.createElement('div');
@@ -2211,7 +2484,7 @@ function reconcileProjectsTab(listEl, snap) {
               </div>
               <div class="field-group">
                 <label class="field-label" for="scUrl">https://muse.ai URL (optional if tracking new)</label>
-                <input class="field-input" id="scUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://muse.ai/thread/..." />
+                <input class="field-input" id="scUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://muse.ai/thread/id" />
               </div>
               <div class="field-group">
                 <label class="field-label" for="scAcc">Account</label>
@@ -2383,8 +2656,16 @@ function reconcileProjectsTab(listEl, snap) {
       for (const note of proj.decisions || []) {
         const noteRow = document.createElement('div');
         noteRow.className = 'deck-note-row';
+        const content = document.createElement('div');
+        content.className = 'deck-note-content';
+        const tag = document.createElement('span');
+        tag.className = 'deck-note-tag';
+        tag.innerHTML = `${ICONS.fileText}<span>Note</span>`;
         const text = document.createElement('span');
+        text.className = 'deck-note-text';
         text.textContent = note.text;
+        content.appendChild(tag);
+        content.appendChild(text);
         const delNote = document.createElement('button');
         delNote.type = 'button';
         delNote.className = 'btn btn--ghost btn--icon';
@@ -2395,7 +2676,7 @@ function reconcileProjectsTab(listEl, snap) {
           await organizeApi.deleteDecision(note.id);
           await refreshDeck();
         });
-        noteRow.appendChild(text);
+        noteRow.appendChild(content);
         noteRow.appendChild(delNote);
         itemsWrap.appendChild(noteRow);
       }
@@ -2462,7 +2743,7 @@ function renderDeckListRegion(listEl, snap, st) {
   listEl._lastRenderKey = renderKey;
   const prevScrollTop = listEl.scrollTop || 0;
   if (st.deckSidebarTab === 'projects') {
-    reconcileProjectsTab(listEl, snap);
+    reconcileProjectsTab(listEl, snap, st);
   } else {
     reconcileAccountsTab(listEl, snap, st);
   }
@@ -2486,7 +2767,7 @@ function renderDeckSidebarFooter(footer, isProjectsTab, snap) {
       openFormModal({
         title: 'Create Project',
         size: 'sm',
-        submitLabel: 'Create',
+        submitLabel: 'Create Project',
         onOpenChange: overlayHook,
         renderContent: (body) => {
           body.innerHTML = `
@@ -2514,7 +2795,7 @@ function renderDeckSidebarFooter(footer, isProjectsTab, snap) {
       openFormModal({
         title: 'Create Folder',
         size: 'sm',
-        submitLabel: 'Create',
+        submitLabel: 'Create Folder',
         onOpenChange: overlayHook,
         renderContent: (body) => {
           body.innerHTML = `
@@ -2673,7 +2954,7 @@ function renderDeckViewport(viewport, snap) {
         <strong>Route Blocked (Fail-Closed)</strong>
       </div>
       <p class="vp-card-copy">
-        Traffic for this account is pinned to 127.0.0.1:9 so your real IP cannot leak.
+        Traffic for this account is blocked at a local dead-end so your real IP cannot leak.
         Connect a verified VPN or proxy profile, or explicitly opt into Direct mode.
       </p>
       <div class="vp-card-actions">
@@ -2729,8 +3010,8 @@ function renderDeckViewport(viewport, snap) {
         <strong id="vpReadyTitle"></strong>
       </div>
       <p class="vp-card-copy">
-        Verified route active. Native WebContentsView overlays this region and automatically
-        detaches whenever any modal, drawer, or non-Deck route opens.
+        Verified route active. This isolated Muse session displays here and pauses
+        automatically whenever a modal, drawer, or another page opens.
       </p>
     `;
     card.querySelector('#vpReadyTitle').textContent = `${activeAccount.name} active`;
@@ -2884,6 +3165,10 @@ export function renderDeckPage(container, stateInput) {
   // Left sidebar (260px)
   const sidebar = document.createElement('aside');
   sidebar.className = 'deck-sidebar';
+  const deckHeading = document.createElement('h1');
+  deckHeading.className = 'sr-only';
+  deckHeading.textContent = 'Deck';
+  sidebar.appendChild(deckHeading);
 
   const routeMeta = globalPhaseMeta(snap.routeGlobal);
   const routeCard = document.createElement('div');
@@ -2910,24 +3195,26 @@ export function renderDeckPage(container, stateInput) {
   sidebar.appendChild(routeCard);
 
   const isProjectsTab = st.deckSidebarTab === 'projects';
+  const searchPlaceholder = isProjectsTab ? 'Search projects & notes' : 'Search accounts';
+  const searchAriaLabel = isProjectsTab ? 'Search projects and notes' : 'Search accounts';
   const controls = document.createElement('div');
   controls.className = 'deck-controls';
   controls.innerHTML = `
     <div class="deck-search-wrap">
       <span class="deck-search-icon" aria-hidden="true">${ICONS.search}</span>
-      <input type="text" class="field-input deck-search-input" id="deckSearchInput" aria-label="Search accounts" autocomplete="off" spellcheck="false" placeholder="Search accounts" />
+      <input type="text" class="field-input deck-search-input" id="deckSearchInput" aria-label="${searchAriaLabel}" autocomplete="off" spellcheck="false" placeholder="${searchPlaceholder}" />
     </div>
     <div class="deck-tabs">
       <div class="rj-segment-group" role="tablist" aria-label="Deck view">
-        <button type="button" role="tab" class="rj-segment-btn ${!isProjectsTab ? 'active is-active' : ''}" id="deckTabAccounts" aria-selected="${!isProjectsTab ? 'true' : 'false'}">Accounts</button>
-        <button type="button" role="tab" class="rj-segment-btn ${isProjectsTab ? 'active is-active' : ''}" id="deckTabProjects" aria-selected="${isProjectsTab ? 'true' : 'false'}">Projects</button>
+        <button type="button" role="tab" class="rj-segment-btn ${!isProjectsTab ? 'active is-active' : ''}" id="deckTabAccounts" aria-controls="deckListRegion" aria-selected="${!isProjectsTab ? 'true' : 'false'}" tabindex="${!isProjectsTab ? '0' : '-1'}">Accounts</button>
+        <button type="button" role="tab" class="rj-segment-btn ${isProjectsTab ? 'active is-active' : ''}" id="deckTabProjects" aria-controls="deckListRegion" aria-selected="${isProjectsTab ? 'true' : 'false'}" tabindex="${isProjectsTab ? '0' : '-1'}">Projects</button>
       </div>
     </div>
     <div class="deck-filter-row" id="deckFilterRow">
-      <button type="button" class="pill-tab ${st.deckFilter === 'all' ? 'is-active' : ''}" data-filter="all">All</button>
-      <button type="button" class="pill-tab ${st.deckFilter === 'active' ? 'is-active' : ''}" data-filter="active">On</button>
-      <button type="button" class="pill-tab ${st.deckFilter === 'sleeping' ? 'is-active' : ''}" data-filter="sleeping">Sleep</button>
-      <button type="button" class="pill-tab ${st.deckFilter === 'pinned' ? 'is-active' : ''}" data-filter="pinned">Pin</button>
+      <button type="button" class="pill-tab ${st.deckFilter === 'all' ? 'is-active' : ''}" data-filter="all" aria-pressed="${st.deckFilter === 'all' ? 'true' : 'false'}">All</button>
+      <button type="button" class="pill-tab ${st.deckFilter === 'active' ? 'is-active' : ''}" data-filter="active" aria-pressed="${st.deckFilter === 'active' ? 'true' : 'false'}">On</button>
+      <button type="button" class="pill-tab ${st.deckFilter === 'sleeping' ? 'is-active' : ''}" data-filter="sleeping" aria-pressed="${st.deckFilter === 'sleeping' ? 'true' : 'false'}">Sleep</button>
+      <button type="button" class="pill-tab ${st.deckFilter === 'pinned' ? 'is-active' : ''}" data-filter="pinned" aria-pressed="${st.deckFilter === 'pinned' ? 'true' : 'false'}">Pin</button>
     </div>
   `;
   const searchInput = controls.querySelector('#deckSearchInput');
@@ -2961,10 +3248,17 @@ export function renderDeckPage(container, stateInput) {
     accTabBtn.classList.toggle('active', !nextIsProjects);
     accTabBtn.classList.toggle('is-active', !nextIsProjects);
     accTabBtn.setAttribute('aria-selected', nextIsProjects ? 'false' : 'true');
+    accTabBtn.setAttribute('tabindex', nextIsProjects ? '-1' : '0');
     projTabBtn.classList.toggle('active', nextIsProjects);
     projTabBtn.classList.toggle('is-active', nextIsProjects);
     projTabBtn.setAttribute('aria-selected', nextIsProjects ? 'true' : 'false');
+    projTabBtn.setAttribute('tabindex', nextIsProjects ? '0' : '-1');
     filterRow.hidden = nextIsProjects;
+    searchInput.placeholder = nextIsProjects ? 'Search projects & notes' : 'Search accounts';
+    searchInput.setAttribute(
+      'aria-label',
+      nextIsProjects ? 'Search projects and notes' : 'Search accounts'
+    );
     const latest = getState();
     renderDeckListRegion(listEl, latest.deckSnapshot || snap, latest);
     renderDeckSidebarFooter(footer, nextIsProjects, latest.deckSnapshot || snap);
@@ -2972,13 +3266,30 @@ export function renderDeckPage(container, stateInput) {
 
   accTabBtn.addEventListener('click', () => switchDeckTab('accounts'));
   projTabBtn.addEventListener('click', () => switchDeckTab('projects'));
+  const deckTabButtons = [accTabBtn, projTabBtn];
+  deckTabButtons.forEach((tBtn, idx) => {
+    tBtn.addEventListener('keydown', (event) => {
+      let nextIdx = -1;
+      if (event.key === 'ArrowRight') nextIdx = (idx + 1) % deckTabButtons.length;
+      else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + deckTabButtons.length) % deckTabButtons.length;
+      else if (event.key === 'Home') nextIdx = 0;
+      else if (event.key === 'End') nextIdx = deckTabButtons.length - 1;
+      if (nextIdx !== -1) {
+        event.preventDefault?.();
+        deckTabButtons[nextIdx]?.focus?.();
+        switchDeckTab(nextIdx === 0 ? 'accounts' : 'projects');
+      }
+    });
+  });
 
   for (const btn of controls.querySelectorAll('[data-filter]')) {
     btn.addEventListener('click', () => {
       const nextFilter = btn.getAttribute('data-filter') || 'all';
       setState({ deckFilter: nextFilter });
       for (const peer of controls.querySelectorAll('[data-filter]')) {
-        peer.classList.toggle('is-active', peer.getAttribute('data-filter') === nextFilter);
+        const active = peer.getAttribute('data-filter') === nextFilter;
+        peer.classList.toggle('is-active', active);
+        peer.setAttribute('aria-pressed', active ? 'true' : 'false');
       }
       const latest = getState();
       renderDeckListRegion(listEl, latest.deckSnapshot || snap, latest);

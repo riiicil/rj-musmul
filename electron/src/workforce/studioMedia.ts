@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import {
+  CHAT_OUTPUT_FILE_MAX_BYTES,
   DOCUMENT_EXT,
   MIME_EXT,
   ZONE_IDENTIFIER,
@@ -250,6 +251,27 @@ function writeAndSync(filePath: string, bytes: Uint8Array): void {
   }
 }
 
+export const THUMB_MAX_EDGE = 320;
+
+export function thumbResizeDims(
+  width: number,
+  height: number,
+  maxEdge = THUMB_MAX_EDGE
+): { width: number; height: number } {
+  const cap = Math.max(1, Math.floor(maxEdge));
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  const longest = Math.max(w, h);
+  if (longest <= cap) {
+    return { width: w, height: h };
+  }
+  const scale = cap / longest;
+  return {
+    width: Math.max(1, Math.round(w * scale)),
+    height: Math.max(1, Math.round(h * scale))
+  };
+}
+
 export class StudioMediaStore {
   constructor(
     private readonly opts: {
@@ -266,6 +288,20 @@ export class StudioMediaStore {
 
   libraryDir(): string {
     return this.opts.libraryDir();
+  }
+
+  refsDir(): string {
+    return this.opts.refsDir;
+  }
+
+  toStoredRefPath(filePath: string): string {
+    const resolvedRefs = path.resolve(this.opts.refsDir);
+    const resolvedFile = path.resolve(filePath);
+    const rel = path.relative(resolvedRefs, resolvedFile);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      return filePath;
+    }
+    return `refs/${rel.replace(/\\/g, '/')}`;
   }
 
   stagingRoot(): string {
@@ -292,6 +328,11 @@ export class StudioMediaStore {
   }): Promise<StoredMedia | { duplicateOf: string }> {
     if (!opts.bytes || opts.bytes.length === 0) {
       throw new InvalidMediaError('Downloaded file is empty.');
+    }
+    if (opts.bytes.length > CHAT_OUTPUT_FILE_MAX_BYTES) {
+      throw new InvalidMediaError(
+        `Output file exceeds ${CHAT_OUTPUT_FILE_MAX_BYTES} bytes limit.`
+      );
     }
     const mime = sniffMediaMime(opts.bytes);
     if (!mime) {
@@ -379,6 +420,11 @@ export class StudioMediaStore {
   }): Promise<StoredOutput | { duplicateOf: string }> {
     if (!opts.bytes || opts.bytes.length === 0) {
       throw new InvalidMediaError('Downloaded file is empty.');
+    }
+    if (opts.bytes.length > CHAT_OUTPUT_FILE_MAX_BYTES) {
+      throw new InvalidMediaError(
+        `Output file exceeds ${CHAT_OUTPUT_FILE_MAX_BYTES} bytes limit.`
+      );
     }
     if (opts.declaredBytes !== null && opts.declaredBytes !== opts.bytes.length) {
       throw new InvalidMediaError(

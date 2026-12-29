@@ -33,6 +33,10 @@ function failure(err: unknown) {
   return { ok: false as const, reason: 'protocol_mismatch' as const, step: null, status: null, message: String(err).slice(0, 300) };
 }
 
+if (typeof location !== 'undefined' && String(location?.origin ?? '') !== ORIGIN) {
+  throw new Error(`Refused to bootstrap gateway page on unexpected origin: ${String(location?.origin ?? '')}`);
+}
+
 if (!w.__msg) {
   const env: GatewayEnv = {
     fetch: (url, init) => fetch(url.startsWith('/') ? ORIGIN + url : url, { ...init, credentials: 'include' }) as never,

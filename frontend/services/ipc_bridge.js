@@ -75,6 +75,8 @@ function defaultSettingsSnapshot() {
   return {
     globalHotkey: 'ctrl+alt+v',
     autoSleepMinutes: 0,
+    autoConnectRoute: false,
+    closeToTray: false,
     studioSoundEnabled: false,
     defaultIsolation: {
       timezoneMode: 'auto',
@@ -107,6 +109,7 @@ export async function fetchAppStatus() {
       version: '0.1.0-dev.0',
       platform: 'browser',
       dataDir: 'unavailable',
+      logsDir: 'unavailable',
       dbSchemaVersion: 0,
       dbMode: 'offline',
       vault: { level: 'plain', backend: 'unavailable', unreadable: 0, entryCount: 0 },
@@ -121,6 +124,22 @@ export async function fetchAppStatus() {
     };
   }
   return bridge.getAppStatus();
+}
+
+export async function openLogsDir() {
+  const bridge = getBridge();
+  if (bridge && typeof bridge.openLogsDir === 'function') {
+    return bridge.openLogsDir();
+  }
+  throw new Error('Desktop backend is unavailable.');
+}
+
+export async function fetchAppInfo() {
+  const bridge = getBridge();
+  if (bridge && typeof bridge.getAppInfo === 'function') {
+    return bridge.getAppInfo();
+  }
+  return null;
 }
 
 export async function notifyOverlayOpen(open, seq) {

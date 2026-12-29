@@ -755,7 +755,11 @@ test('Workforce page renders employees, guards dirty markdown on push, edits ski
   doc.getElementById('wfSwapBtn').dispatchEvent({ type: 'click' });
   doc.getElementById('wfPreviewSwapBtn').dispatchEvent({ type: 'click' });
   await flush();
-  assert.ok(doc.getElementById('wfSwapPreviewResult').textContent.includes('Write: 2'));
+  const swapSummary = doc.getElementById('wfSwapPreviewResult').querySelector('.wf-preview-metrics');
+  assert.ok(swapSummary, 'Expected metric chips in Swap Account preview');
+  assert.ok(swapSummary.textContent.includes('Write'));
+  assert.ok(swapSummary.textContent.includes('2'));
+  assert.equal(swapSummary.textContent.includes('|'), false);
   doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
   await flush();
   assert.equal(calls.swapAccount.length, 1);
@@ -856,7 +860,11 @@ test('Studio page handles 4 tabs, composer + merged queue actions, batches, chai
   doc.getElementById('studioBatchText').value = 'Prompt A\nPrompt B';
   doc.getElementById('studioParseBatchBtn').dispatchEvent({ type: 'click' });
   await flush();
-  assert.ok(doc.getElementById('studioBatchPreview').textContent.includes('Valid: 2'));
+  const batchSummary = doc.getElementById('studioBatchPreview').querySelector('.wf-preview-metrics');
+  assert.ok(batchSummary, 'Expected metric chips in New Batch preview');
+  assert.ok(batchSummary.textContent.includes('Valid'));
+  assert.ok(batchSummary.textContent.includes('2'));
+  assert.equal(batchSummary.textContent.includes('|'), false);
   doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
   await flush();
   assert.equal(calls.saveBatchDraft.length, 1);
@@ -903,7 +911,7 @@ test('2.7 Workforce guards blocked accounts in pickers and handles missing emplo
   const { doc } = setupDom();
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
-  const { setState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
   const blockedAccounts = [
     { id: 'acc-b1', name: '@blocked-one', routeMode: 'global_vpn', routeOpen: false, sleeping: false, pinned: false, radarStatus: 'idle', active: false, awake: false },
@@ -1213,7 +1221,7 @@ test('2.8 Workforce & Studio UI craft: CustomSelect/switch wrappers, Studio cent
     adoptSubmit.dispatchEvent({ type: 'click' });
     assert.ok(adoptSubmit.classList.contains('is-submitting'));
     assert.ok(adoptSubmit.querySelector('.rc-btn-spinner svg'));
-    assert.equal(adoptSubmit.querySelector('.rc-btn-label').textContent, 'Adopting...');
+    assert.equal(adoptSubmit.querySelector('.rc-btn-label').textContent, 'Adopting\u2026');
     releaseAdopt();
     await flush();
     closeAllModals({ immediate: true });
@@ -1528,7 +1536,7 @@ test('CP2 Studio & Workforce refinements: Job Details Muse Reply, Library lightb
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
   const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
-  const { setState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
   const origGetJobDetail = globalThis.rjMusmul.studio.getJobDetail;
   globalThis.rjMusmul.studio.getJobDetail = async (id) => ({
@@ -1615,7 +1623,7 @@ test('Studio UX: compact Queue rows + popover menu actions, Clear Finished confi
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
   const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
-  const { setState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
 
   const origStudioSnap = globalThis.rjMusmul.studio.getSnapshot;
   const origQueryJobs = globalThis.rjMusmul.studio.queryJobs;
@@ -2181,7 +2189,7 @@ test('Phase 4.6 M-01/M-24/M-41/M-45: Studio hides Delete on workforce jobs, Clea
   const { doc, calls } = setupDom();
   const { bootstrapApp } = await import('../../frontend/app.js');
   const { navigateTo } = await import('../../frontend/router.js');
-  const { setState } = await import('../../frontend/state.js');
+  const { getState, setState } = await import('../../frontend/state.js');
   const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
 
   const flush = () => new Promise((r) => setTimeout(r, 20));
@@ -2505,4 +2513,313 @@ test('Batch 2 P1-07 & P2-04: Studio and Workforce submit preconditions disable r
   briefInp.value = 'Resume task';
   briefInp.dispatchEvent({ type: 'input' });
   assert.equal(assignBtn.disabled, false);
+});
+
+test('Phase 5.1 Tier A/B Studio & Workforce: sr-only h1, btn--accent-soft batch Start, keyboard asset preview, img width/height, and attempt cap', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { patchStudioLive } = await import('../../frontend/pages/studio.js');
+  const flush = () => new Promise((r) => setTimeout(r, 20));
+
+  const manyAttempts = Array.from({ length: 25 }, (_, i) => ({
+    phase: `phase_${i + 1}`,
+    outcome: 'ok',
+    accountId: 'acc_1',
+    note: ''
+  }));
+  const origDetail = globalThis.rjMusmul.studio.getJobDetail;
+  const origQueryJobs = globalThis.rjMusmul.studio.queryJobs;
+  const mockJob = { id: 'j_many', kind: 'image', state: 'completed', prompt: 'cap test', accountId: 'acc_1', updatedAt: Date.now() };
+  globalThis.rjMusmul.studio.queryJobs = async () => ({ items: [mockJob], total: 1 });
+  globalThis.rjMusmul.studio.getJobDetail = async () => ({
+    job: { id: 'j_many', kind: 'image', state: 'completed', prompt: 'cap test', resultText: '' },
+    attempts: manyAttempts,
+    assets: []
+  });
+
+  try {
+    await bootstrapApp();
+    navigateTo('workforce');
+    await flush();
+    const wfH1 = doc.querySelector('#pageStage h1.sr-only');
+    assert.ok(wfH1 && wfH1.textContent === 'Workforce');
+    const wfSearchIcon = doc.querySelector('.wf-search-wrap .deck-search-icon');
+    assert.equal(wfSearchIcon?.getAttribute('aria-hidden'), 'true');
+
+    navigateTo('studio');
+    await flush();
+    setState({
+      studioTab: 'batches',
+      studioSnapshot: {
+        rev: 10,
+        counts: { unfinished: 1, running: 0, review: 0, failed: 0, completed: 1, assets: 1 },
+        jobs: [{ id: 'j_many', kind: 'image', state: 'completed', prompt: 'cap test', accountId: 'acc_1', updatedAt: Date.now() }],
+        batches: [{ id: 'b_draft', name: 'Draft Batch', state: 'draft', totalCount: 1, counts: { queued: 0, running: 0, completed: 0, failed: 0, cancelled: 0 }, createdAt: Date.now(), updatedAt: Date.now() }],
+        chains: []
+      },
+      studioAssets: {
+        items: [{ id: 'a_prev', kind: 'image', filename: 'img.png', prompt: 'sunset', width: 640, height: 360, bytes: 1024, missing: false }],
+        total: 1
+      }
+    });
+    patchStudioLive(getState());
+    await flush();
+
+    const stH1 = doc.querySelector('#pageStage h1.sr-only');
+    assert.ok(stH1 && stH1.textContent === 'Studio');
+    const batchStart = doc.querySelector('[data-studio-batch-id="b_draft"] .studio-batch-actions button');
+    assert.ok(batchStart);
+    assert.equal(batchStart.textContent, 'Start');
+    assert.equal(batchStart.classList.contains('btn--accent-soft'), true);
+    assert.equal(batchStart.classList.contains('btn--primary'), false);
+
+    // Library thumbnail keyboard preview + explicit img width/height
+    setState({ studioTab: 'library' });
+    patchStudioLive(getState());
+    await flush();
+    const thumb = doc.querySelector('.studio-asset-thumb');
+    assert.equal(thumb.getAttribute('role'), 'button');
+    assert.equal(thumb.getAttribute('tabindex'), '0');
+    const img = thumb.querySelector('img');
+    assert.equal(img.getAttribute('width'), '640');
+    assert.equal(img.getAttribute('height'), '360');
+    thumb.dispatchEvent({ type: 'keydown', key: 'Enter', target: thumb, preventDefault() {} });
+    await flush();
+    assert.equal(doc.querySelector('.rc-modal-title')?.textContent, 'img.png');
+    const lbImg = doc.querySelector('.studio-lightbox-img');
+    assert.equal(lbImg?.getAttribute('width'), '640');
+    assert.equal(lbImg?.getAttribute('height'), '360');
+    closeAllModals({ immediate: true });
+
+    // Composer Job Details attempt cap (>20 renders Show all 25 attempts)
+    setState({ studioTab: 'composer', studioQueueFilter: 'all', studioQueueSearch: '' });
+    patchStudioLive(getState());
+    await flush();
+    const row = doc.querySelector('[data-studio-job-id="j_many"]');
+    assert.ok(row);
+    row.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click' });
+    doc.querySelectorAll('#studioRowMenu .studio-row-menu-item').find((b) => b.textContent.trim() === 'Details').dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(doc.querySelectorAll('.wf-item-card--compact').length, 20);
+    const showAllBtn = doc.querySelectorAll('.rc-modal-body button').find((b) => b.textContent === 'Show all 25 attempts');
+    assert.ok(showAllBtn);
+    showAllBtn.dispatchEvent({ type: 'click' });
+    assert.equal(doc.querySelectorAll('.wf-item-card--compact').length, 25);
+    closeAllModals({ immediate: true });
+  } finally {
+    globalThis.rjMusmul.studio.getJobDetail = origDetail;
+    globalThis.rjMusmul.studio.queryJobs = origQueryJobs;
+  }
+});
+
+test('Sub-Phase 5.3 A2/B2/B3/B4: Studio overlay select, framed Library video actions, Review badge class, and responsive Workforce task rows', async () => {
+  const { doc } = setupDom();
+  const { setState, getState } = await import('../../frontend/state.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { renderStudioPage, patchStudioLive } = await import('../../frontend/pages/studio.js');
+  const { renderWorkforcePage, patchWorkforceLive } = await import('../../frontend/pages/workforce.js');
+  const stage = doc.getElementById('pageStage');
+
+  // Studio: A2 overlay select, B4 Review warning pill classes, B2 framed Library video actions
+  setState({
+    studioTab: 'composer',
+    studioSnapshot: {
+      diskState: 'ok',
+      compat: 'ok',
+      counts: { unfinished: 1, running: 0, review: 1, failed: 0, completed: 1, assets: 1 },
+      jobs: [],
+      batches: [],
+      chains: []
+    },
+    studioAssets: {
+      items: [
+        {
+          id: 'vid_1',
+          kind: 'video',
+          filename: 'clip.mp4',
+          prompt: 'ocean waves',
+          width: 1280,
+          height: 720,
+          durationMs: 5000,
+          bytes: 204800,
+          favorite: true,
+          missing: false
+        }
+      ],
+      total: 1
+    }
+  });
+  const cleanupStudio = renderStudioPage(stage);
+  await flush();
+
+  const accSel = doc.getElementById('studioAccountSelect');
+  assert.ok(accSel, 'Expected #studioAccountSelect');
+  const accInst = CustomSelect.instances.get(accSel);
+  assert.ok(accInst && accInst.overlay === true, 'Expected #studioAccountSelect to enable overlay: true');
+
+  const warnings = stage.querySelector('.studio-topbar-warnings');
+  assert.ok(warnings, 'Expected .studio-topbar-warnings');
+  assert.equal(warnings.classList.contains('has-only-review'), true);
+  assert.ok(warnings.querySelector('.studio-topbar-review-badge[data-studio-warning="review"]'));
+
+  setState({ studioTab: 'library' });
+  patchStudioLive(getState());
+  await flush();
+
+  const acts = stage.querySelector('.studio-asset-actions');
+  assert.ok(acts, 'Expected .studio-asset-actions');
+  const primaryGroup = acts.querySelector('.studio-asset-actions-primary');
+  const iconGroup = acts.querySelector('.studio-asset-actions-icons');
+  assert.ok(primaryGroup && iconGroup, 'Expected primary and icon action groups');
+  const primaryBtns = primaryGroup.querySelectorAll('button');
+  assert.equal(primaryBtns.length, 2, 'Expected Ref and Extend buttons on video card');
+  assert.equal(primaryBtns[0].textContent, 'Ref');
+  assert.equal(primaryBtns[0].classList.contains('btn--ghost'), false);
+  assert.equal(primaryBtns[0].classList.contains('btn--sm'), true);
+  assert.equal(primaryBtns[1].textContent, 'Extend');
+  assert.equal(primaryBtns[1].classList.contains('btn--ghost'), false);
+  assert.equal(primaryBtns[1].classList.contains('btn--sm'), true);
+  const iconBtns = iconGroup.querySelectorAll('button.studio-asset-icon-btn');
+  assert.equal(iconBtns.length, 4, 'Expected star, open, reveal, and trash icon buttons');
+  assert.equal(iconBtns[0].classList.contains('is-active'), true);
+  cleanupStudio?.();
+
+  // Workforce: B3 structured 2-line task row DOM + CSS invariants
+  stage.innerHTML = '';
+  const cleanupWf = renderWorkforcePage(stage);
+  await flush();
+  patchWorkforceLive(getState());
+  await flush();
+  const taskRow = stage.querySelector('.wf-task-row');
+  assert.ok(taskRow, 'Expected at least one .wf-task-row');
+  assert.ok(taskRow.querySelector('.wf-task-row-main .wf-task-code'));
+  assert.ok(taskRow.querySelector('.wf-task-row-main .wf-task-title'));
+  assert.ok(taskRow.querySelector('.wf-task-row-meta .badge'));
+  assert.ok(taskRow.querySelector('.wf-task-row-meta .wf-task-time'));
+  cleanupWf?.();
+
+  const customSelectSrc = fs.readFileSync(path.resolve('frontend/components/custom_select.js'), 'utf8');
+  assert.ok(customSelectSrc.includes('.studio-composer-card'));
+
+  const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  assert.ok(/\.studio-library-grid\s*\{[\s\S]*?minmax\(240px,\s*1fr\)/.test(pagesCss));
+  assert.ok(/\.wf-task-code\s*\{[\s\S]*?white-space:\s*nowrap;[\s\S]*?flex-shrink:\s*0;/.test(pagesCss));
+  assert.ok(pagesCss.includes('@media (max-width: 1040px)'));
+  assert.ok(pagesCss.includes('.studio-topbar-review-badge'));
+  assert.ok(pagesCss.includes('.studio-topbar-warnings.has-only-review'));
+});
+
+test('Sub-Phase 5.4 A7/A11/B8/B10/C6/C7: Studio metric chips, non-code Prompts textarea, 32px modal footer left buttons, framed Clear Finished/Details, pluralization, Workforce status priority & empty search disable', async () => {
+  const { doc } = setupDom();
+  const { setState, getState } = await import('../../frontend/state.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { renderWorkforcePage, patchWorkforceLive } = await import('../../frontend/pages/workforce.js');
+  const { renderStudioPage } = await import('../../frontend/pages/studio.js');
+  const stage = doc.getElementById('pageStage');
+
+  // C6: Workforce empty state disables search and labels Import button clearly
+  setState({ workforceEmployees: [], workforceSelectedEmployeeId: null });
+  const cleanupWfEmpty = renderWorkforcePage(stage, getState());
+  await flush();
+  assert.equal(doc.getElementById('wfSearchInput').disabled, true);
+  assert.ok(doc.getElementById('wfImportZipBtn').textContent.includes('Import'));
+  assert.equal(doc.getElementById('wfImportZipBtn').classList.contains('btn--icon'), false);
+
+  // B10: Sync Error and Waiting badges override Idle; A11: Employee Options footer left buttons drop btn--sm
+  setState({
+    workforceEmployees: [
+      { id: 'e-err', name: 'ErrBot', status: 'idle', syncError: 'Disk full', accountId: 'a1', accountAlias: '@a1' },
+      { id: 'e-wait', name: 'WaitBot', status: 'idle', syncError: null, currentTask: { code: 'V-1', state: 'waiting_account' }, accountId: 'a1', accountAlias: '@a1' }
+    ],
+    workforceSelectedEmployeeId: 'e-err'
+  });
+  patchWorkforceLive(getState());
+  await flush();
+  assert.equal(doc.getElementById('wfSearchInput').disabled, false);
+  assert.equal(doc.querySelector('[data-wf-emp-id="e-err"] .badge').textContent, 'Sync Error');
+  assert.equal(doc.querySelector('[data-wf-emp-id="e-wait"] .badge').textContent, 'Waiting');
+  const optBtn = doc.getElementById('wfOptionsBtn');
+  if (optBtn) {
+    optBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const detachBtn = doc.getElementById('wfDetachBtn');
+    const delBtn = doc.getElementById('wfDeleteEmployeeBtn');
+    if (detachBtn) assert.equal(detachBtn.classList.contains('btn--sm'), false);
+    if (delBtn) assert.equal(delBtn.classList.contains('btn--sm'), false);
+    closeAllModals({ immediate: true });
+  }
+  cleanupWfEmpty?.();
+
+  // Studio: A7 non-code Prompts textarea, A11 32px Save Draft button, B8 framed Clear Finished & Details + step pluralization, C7 job pluralization
+  const origCreateJobs = globalThis.rjMusmul.studio.createJobs;
+  const origGetSnapshot = globalThis.rjMusmul.studio.getSnapshot;
+  const mockSnap = {
+    jobs: [
+      { id: 'jb-done', kind: 'image', mode: 'text', prompt: 'Done', state: 'completed', createdAt: Date.now() }
+    ],
+    batches: [],
+    chains: [
+      { id: 'ch-p1', status: 'running', mode: 'auto', stepsDone: 1, maxSteps: 1, plan: { type: 'steps', value: 1 }, lastDurationMs: 1000 },
+      { id: 'ch-p4', status: 'running', mode: 'auto', stepsDone: 2, maxSteps: 4, plan: { type: 'steps', value: 4 }, lastDurationMs: 2000 }
+    ],
+    assets: [],
+    counts: { queued: 0, running: 0, waiting: 0, review: 0, failedUnseen: 0 }
+  };
+  globalThis.rjMusmul.studio.createJobs = async () => ['jb-new-1'];
+  globalThis.rjMusmul.studio.getSnapshot = async () => mockSnap;
+  setState({
+    studioTab: 'composer',
+    studioComposerKind: 'image',
+    deckSnapshot: {
+      ...(getState().deckSnapshot || {}),
+      accounts: [{ id: 'a1', name: '@ready', routeOpen: true, sleeping: false }]
+    },
+    studioSnapshot: mockSnap
+  });
+  const cleanupSt = renderStudioPage(stage, getState());
+  await flush();
+
+  // B8: Clear Finished is bordered .btn.btn--sm (not .btn--ghost)
+  assert.equal(doc.getElementById('studioClearFinishedBtn').classList.contains('btn--ghost'), false);
+  assert.equal(doc.getElementById('studioClearFinishedBtn').classList.contains('btn--sm'), true);
+
+  // C7: Queued 1 image job (no "(s)")
+  const promptEl = doc.getElementById('studioPromptInput');
+  promptEl.value = 'obsidian cube';
+  promptEl.dispatchEvent({ type: 'input' });
+  const genBtn = doc.getElementById('studioGenerateBtn');
+  assert.equal(genBtn.disabled, false);
+  genBtn.dispatchEvent({ type: 'click' });
+  await flush();
+  const toastText = doc.getElementById('toastRegion')?.textContent || '';
+  assert.ok(toastText.includes('Queued 1 image job'), `Expected toast with singular job, got: ${toastText}`);
+  assert.equal(toastText.includes('job(s)'), false);
+  globalThis.rjMusmul.studio.createJobs = origCreateJobs;
+
+  // B8: Chains Details button bordered + proper singular/plural steps
+  doc.querySelector('[data-studio-tab="chains"]').dispatchEvent({ type: 'click' });
+  await flush();
+  const chain1 = doc.querySelector('[data-studio-chain-id="ch-p1"]');
+  const chain4 = doc.querySelector('[data-studio-chain-id="ch-p4"]');
+  assert.ok(chain1.textContent.includes('1/1 step'));
+  assert.equal(chain1.textContent.includes('step(s)'), false);
+  assert.ok(chain4.textContent.includes('2/4 steps'));
+  const detBtn = chain1.querySelector('button');
+  assert.equal(detBtn.classList.contains('btn--ghost'), false);
+  assert.equal(detBtn.classList.contains('btn--sm'), true);
+
+  // A7 & A11: New Batch modal Prompts textarea has no field-textarea--code & Save Draft drops btn--sm
+  doc.querySelector('[data-studio-tab="batches"]').dispatchEvent({ type: 'click' });
+  await flush();
+  doc.getElementById('studioNewBatchBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(doc.getElementById('studioBatchText').classList.contains('field-textarea--code'), false);
+  assert.equal(doc.getElementById('studioSaveBatchDraftBtn').classList.contains('btn--sm'), false);
+  closeAllModals({ immediate: true });
+
+  globalThis.rjMusmul.studio.getSnapshot = origGetSnapshot;
+  cleanupSt?.();
 });

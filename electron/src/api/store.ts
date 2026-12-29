@@ -6,7 +6,11 @@ import type { SqliteDatabase } from '../storage/db';
 import { TERMINAL, type StudioJobState } from '../workforce/studioRules';
 import {
   API_LOG_MAX_ROWS,
+  API_LOG_PRUNE_INTERVAL,
   API_LOG_RETENTION_DAYS,
+  API_REPLIES_MAX_ROWS,
+  API_REPLIES_PRUNE_INTERVAL,
+  API_REPLIES_TTL_MS,
   DUMMY_HASH,
   keyPrefix,
   parseApiScope,
@@ -17,6 +21,14 @@ import {
   type ApiRequestLog,
   type ApiScope
 } from './types';
+
+export interface ApiStoreOptions {
+  maxLogRows?: number;
+  logPruneInterval?: number;
+  maxReplies?: number;
+  replyPruneInterval?: number;
+  replyTtlMs?: number;
+}
 
 export interface ApiKeyRow {
   id: string;
@@ -75,7 +87,24 @@ function normalizeNameKey(name: string): string {
 }
 
 export class ApiStore {
-  constructor(private readonly db: SqliteDatabase) {}
+  private readonly maxLogRows: number;
+  private readonly logPruneInterval: number;
+  private readonly maxReplies: number;
+  private readonly replyPruneInterval: number;
+  private readonly replyTtlMs: number;
+  private logsSincePrune = 0;
+  private repliesSincePrune = 0;
+
+  constructor(
+    private readonly db: SqliteDatabase,
+    opts: ApiStoreOptions = {}
+  ) {
+    this.maxLogRows = opts.maxLogRows ?? API_LOG_MAX_ROWS;
+    this.logPruneInterval = opts.logPruneInterval ?? API_LOG_PRUNE_INTERVAL;
+    this.maxReplies = opts.maxReplies ?? API_REPLIES_MAX_ROWS;
+    this.replyPruneInterval = opts.replyPruneInterval ?? API_REPLIES_PRUNE_INTERVAL;
+    this.replyTtlMs = opts.replyTtlMs ?? API_REPLIES_TTL_MS;
+  }
 
   keyView(k: ApiKeyRow): ApiKeyView {
     return keyView(k);
@@ -159,6 +188,11 @@ export class ApiStore {
         r.ipMasked,
         r.via
       );
+    this.logsSincePrune += 1;
+    if (this.logsSincePrune >= this.logPruneInterval) {
+      this.logsSincePrune = 0;
+      this.pruneRequests(r.ts);
+    }
   }
 
   recentRequests(limit = 50): ApiRequestLog[] {
@@ -192,12 +226,13 @@ export class ApiStore {
   }
 
   pruneRequests(now: number): number {
+    this.logsSincePrune = 0;
     const cutoff = now - API_LOG_RETENTION_DAYS * 86_400_000;
     const oldRes = this.db
       .prepare('DELETE FROM api_requests WHERE ts < ?')
       .run(cutoff) as { changes?: number };
     let removed = Number(oldRes?.changes ?? 0);
-    const extra = this.countRequests() - API_LOG_MAX_ROWS;
+    const extra = this.countRequests() - this.maxLogRows;
     if (extra > 0) {
       const capRes = this.db
         .prepare(
@@ -211,19 +246,53 @@ export class ApiStore {
 
   // ------------------------------------------------------------------ idempotent replies
 
+  countReplies(): number {
+    const r = this.db.prepare('SELECT COUNT(*) AS n FROM api_replies').get() as Row;
+    return Number(r.n ?? 0);
+  }
+
+  pruneReplies(now: number): number {
+    this.repliesSincePrune = 0;
+    const cutoff = now - this.replyTtlMs;
+    const oldRes = this.db
+      .prepare('DELETE FROM api_replies WHERE created_at < ?')
+      .run(cutoff) as { changes?: number };
+    let removed = Number(oldRes?.changes ?? 0);
+    const extra = this.countReplies() - this.maxReplies;
+    if (extra > 0) {
+      const capRes = this.db
+        .prepare(
+          'DELETE FROM api_replies WHERE rowid IN (SELECT rowid FROM api_replies ORDER BY created_at ASC, rowid ASC LIMIT ?)'
+        )
+        .run(extra) as { changes?: number };
+      removed += Number(capRes?.changes ?? 0);
+    }
+    return removed;
+  }
+
   saveReply(clientRequestId: string, body: string, now: number): void {
     this.db
       .prepare(
         'INSERT OR IGNORE INTO api_replies(client_request_id, body, created_at) VALUES(?, ?, ?)'
       )
       .run(clientRequestId, body, now);
+    this.repliesSincePrune += 1;
+    if (this.repliesSincePrune >= this.replyPruneInterval) {
+      this.repliesSincePrune = 0;
+      this.pruneReplies(now);
+    }
   }
 
-  getReply(clientRequestId: string): string | null {
+  getReply(clientRequestId: string, now?: number): string | null {
     const r = this.db
-      .prepare('SELECT body FROM api_replies WHERE client_request_id=?')
+      .prepare('SELECT body, created_at FROM api_replies WHERE client_request_id=?')
       .get(clientRequestId) as Row | undefined;
-    return r ? String(r.body) : null;
+    if (!r) return null;
+    if (now !== undefined && Number(r.created_at) < now - this.replyTtlMs) {
+      this.db.prepare('DELETE FROM api_replies WHERE client_request_id=?').run(clientRequestId);
+      return null;
+    }
+    return String(r.body);
   }
 
   // ------------------------------------------------------------------ ownership & pagination

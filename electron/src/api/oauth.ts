@@ -23,6 +23,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { SqliteDatabase } from '../storage/db';
 import {
   API_SCOPE_LABEL,
+  ApiError,
   scopeAllows,
   sha256Hex,
   timingSafeStringEqual,
@@ -671,7 +672,7 @@ export class OAuthStore {
   staleClient(now: number, before: number): OAuthClientRow | null {
     const r = this.db
       .prepare(
-        `SELECT * FROM oauth_clients c WHERE c.revoked_at IS NULL AND c.created_at < ?
+        `SELECT * FROM oauth_clients c WHERE c.revoked_at IS NULL AND COALESCE(c.last_used_at, c.created_at) < ?
            AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id=c.id AND t.revoked_at IS NULL AND t.expires_at > ?)
            AND NOT EXISTS (SELECT 1 FROM oauth_consents k WHERE k.client_id=c.id AND k.decided_at IS NULL AND k.expires_at > ?)
            AND NOT EXISTS (SELECT 1 FROM oauth_codes d WHERE d.client_id=c.id AND d.used_at IS NULL AND d.expires_at > ?)
@@ -893,6 +894,18 @@ export class OAuthStore {
         .run(now)
     );
     n += changesCount(this.db.prepare('DELETE FROM oauth_tokens WHERE expires_at < ?').run(now));
+    const unusedCutoff = now - OAUTH_CLIENT_IDLE_S * 1000;
+    n += changesCount(
+      this.db
+        .prepare(
+          `DELETE FROM oauth_clients AS c
+            WHERE (c.revoked_at IS NOT NULL OR COALESCE(c.last_used_at, c.created_at) < ?)
+              AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id=c.id AND t.revoked_at IS NULL AND t.expires_at > ?)
+              AND NOT EXISTS (SELECT 1 FROM oauth_consents k WHERE k.client_id=c.id AND k.decided_at IS NULL AND k.expires_at > ?)
+              AND NOT EXISTS (SELECT 1 FROM oauth_codes d WHERE d.client_id=c.id AND d.used_at IS NULL AND d.expires_at > ?)`
+        )
+        .run(unusedCutoff, now, now, now)
+    );
     return n;
   }
 }
@@ -945,6 +958,7 @@ export interface ClientView {
   createdAt: number;
   lastUsedAt: number | null;
   activeTokens: number;
+  pending?: boolean;
 }
 
 export interface VerifiedAccessToken {
@@ -1035,6 +1049,18 @@ export class OAuthService {
       );
     }
 
+    const rawScope = typeof obj.scope === 'string' ? obj.scope : null;
+    if (rawScope !== null) {
+      const badScopes = unknownOAuthScopes(rawScope);
+      if (badScopes.length > 0) {
+        fail(
+          400,
+          'invalid_client_metadata',
+          `Unsupported scope(s): ${badScopes.join(', ')}. Allowed: read, generate, staff.`
+        );
+      }
+    }
+
     const now = this.now();
     if (this.d.store.activeClientCount() >= OAUTH_CLIENT_MAX) {
       const stale = this.d.store.staleClient(now, now - OAUTH_CLIENT_IDLE_S * 1000);
@@ -1057,7 +1083,7 @@ export class OAuthService {
       id,
       name: cleanClientName(typeof obj.client_name === 'string' ? obj.client_name : null),
       redirectUris: uris,
-      scope: parseOAuthScopes(typeof obj.scope === 'string' ? obj.scope : null),
+      scope: parseOAuthScopes(rawScope),
       grantTypes,
       now
     });
@@ -1092,6 +1118,14 @@ export class OAuthService {
       );
     }
 
+    if (!client.grantTypes.includes('authorization_code')) {
+      fail(
+        400,
+        'unauthorized_client',
+        'Client is not registered for the authorization_code grant type.'
+      );
+    }
+
     const responseType = params.get('response_type');
     if (responseType !== 'code') {
       fail(
@@ -1123,7 +1157,25 @@ export class OAuthService {
       fail(400, 'invalid_scope', `Unsupported scope(s): ${badScopes.join(', ')}. Allowed: read, generate, staff.`);
     }
     const parsedScopes = parseOAuthScopes(rawScope);
-    const scopes: OAuthScope[] = parsedScopes.length > 0 ? parsedScopes : ['read'];
+    const registeredScopes = client.scope.filter((s): s is OAuthScope =>
+      (OAUTH_SCOPES as readonly string[]).includes(s)
+    );
+    const scopes: OAuthScope[] =
+      parsedScopes.length > 0
+        ? parsedScopes
+        : registeredScopes.length > 0 && !registeredScopes.includes('read')
+          ? registeredScopes
+          : ['read'];
+    if (registeredScopes.length > 0) {
+      const outside = scopes.filter((s) => !registeredScopes.includes(s));
+      if (outside.length > 0) {
+        fail(
+          400,
+          'invalid_scope',
+          `Requested scope(s) exceed client registration: ${outside.join(', ')}.`
+        );
+      }
+    }
 
     const now = this.now();
     const consentId = `cs_${opaqueToken(12)}`;
@@ -1341,6 +1393,13 @@ export class OAuthService {
     if (!client || client.revokedAt !== null) {
       fail(400, 'invalid_grant', 'Client is unknown or revoked.');
     }
+    if (!client.grantTypes.includes('authorization_code')) {
+      fail(
+        400,
+        'unauthorized_client',
+        'Client is not registered for the authorization_code grant type.'
+      );
+    }
     if (clientId !== row.clientId) {
       fail(400, 'invalid_grant', 'client_id does not match the authorization code.');
     }
@@ -1371,6 +1430,13 @@ export class OAuthService {
     const client = this.d.store.getClient(row.clientId);
     if (!client || client.revokedAt !== null) {
       fail(400, 'invalid_grant', 'Client is unknown or revoked.');
+    }
+    if (!client.grantTypes.includes('refresh_token')) {
+      fail(
+        400,
+        'unauthorized_client',
+        'Client is not registered for the refresh_token grant type.'
+      );
     }
     if ('client_id' in params && params.client_id && params.client_id !== row.clientId) {
       fail(400, 'invalid_grant', 'Refresh token belongs to a different client.');
@@ -1560,16 +1626,18 @@ export class OAuthService {
         continue;
       }
       const live = this.d.store.activeTokensForClient(c.id).filter((t) => t.expiresAt > now);
-      if (live.length === 0) {
-        continue;
-      }
+      const pending = live.length === 0;
+      const scope = pending
+        ? OAUTH_SCOPES.filter((s) => c.scope.includes(s))
+        : OAUTH_SCOPES.filter((s) => live.some((t) => t.scope.includes(s)));
       out.push({
         id: c.id,
         name: c.name,
-        scope: OAUTH_SCOPES.filter((s) => live.some((t) => t.scope.includes(s))),
+        scope,
         createdAt: c.createdAt,
         lastUsedAt: c.lastUsedAt,
-        activeTokens: live.length
+        activeTokens: live.length,
+        pending
       });
     }
     return out;
@@ -1792,7 +1860,26 @@ export class OAuthHttp {
             BASE_HEADERS
           );
         } catch (err) {
-          if (err instanceof OAuthError) {
+          if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        this.d.log?.('warn', 'OAuth request rejected.', {
+          path: pathname,
+          status: err.status,
+          code: err.code
+        });
+        if (pathname === '/oauth/authorize') {
+          return this.sendHtml(
+            res,
+            err.status,
+            messageHtml(err.status === 413 ? 'Request too large' : 'Authorization error', err.detail),
+            BASE_HEADERS
+          );
+        }
+        return this.sendJson(res, err.status, {
+          error: 'invalid_request',
+          error_description: err.detail
+        });
+      }
+      if (err instanceof OAuthError) {
             if (err.retryable) {
               const waiting = this.d.svc.getPendingConsent(id);
               if (waiting) {
@@ -1836,6 +1923,25 @@ export class OAuthHttp {
       }
       return false;
     } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        this.d.log?.('warn', 'OAuth request rejected.', {
+          path: pathname,
+          status: err.status,
+          code: err.code
+        });
+        if (pathname === '/oauth/authorize') {
+          return this.sendHtml(
+            res,
+            err.status,
+            messageHtml(err.status === 413 ? 'Request too large' : 'Authorization error', err.detail),
+            BASE_HEADERS
+          );
+        }
+        return this.sendJson(res, err.status, {
+          error: 'invalid_request',
+          error_description: err.detail
+        });
+      }
       if (err instanceof OAuthError) {
         this.d.log?.('warn', 'OAuth request refused.', { path: pathname, error: err.code });
         if (pathname === '/oauth/authorize') {
