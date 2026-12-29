@@ -80,13 +80,22 @@ test('openDatabase initializes WAL schema and quick_check cleanly', () => {
       assert.ok(tables.includes('muse_code_providers'));
       assert.ok(tables.includes('usage_daily'));
       assert.ok(tables.includes('usage_hourly'));
+      assert.ok(tables.includes('group_chats'));
+      assert.ok(tables.includes('group_chat_members'));
+      assert.ok(tables.includes('group_chat_messages'));
+      assert.ok(tables.includes('relay_pairings'));
       const indexes = res.db
         .prepare("SELECT name FROM sqlite_master WHERE type='index'")
         .all()
         .map((r) => r.name);
       assert.ok(indexes.includes('idx_usage_daily_date'));
       assert.ok(indexes.includes('idx_usage_hourly_ts'));
-      assert.equal(SCHEMA_VERSION, 6);
+      assert.ok(indexes.includes('idx_group_chat_members_group'));
+      assert.ok(indexes.includes('idx_group_chat_messages_group_seq'));
+      assert.ok(indexes.includes('idx_group_chat_messages_status'));
+      assert.ok(indexes.includes('idx_relay_pairings_mode_active'));
+      assert.ok(indexes.includes('idx_jobs_origin'));
+      assert.equal(SCHEMA_VERSION, 9);
     } finally {
       res.db.close();
     }
@@ -133,7 +142,7 @@ test('openDatabase rolls back failed migration and restores pre-upgrade backup',
   }
 });
 
-test('openDatabase upgrades v1 and v3 databases to v6 with pre-upgrade backup', () => {
+test('openDatabase upgrades v1 and v3 databases to v8 with pre-upgrade backup', () => {
   const dir = makeTempDir('rjmm-v1v4-');
   try {
     const dbFile = path.join(dir, 'store.sqlite3');
@@ -191,7 +200,11 @@ test('openDatabase upgrades v1 and v3 databases to v6 with pre-upgrade backup', 
         'oauth_consents',
         'muse_code_providers',
         'usage_daily',
-        'usage_hourly'
+        'usage_hourly',
+        'group_chats',
+        'group_chat_members',
+        'group_chat_messages',
+        'relay_pairings'
       ]) {
         assert.ok(tables.includes(name), `missing ${name}`);
       }
@@ -234,7 +247,11 @@ test('openDatabase upgrades v1 and v3 databases to v6 with pre-upgrade backup', 
         'oauth_consents',
         'muse_code_providers',
         'usage_daily',
-        'usage_hourly'
+        'usage_hourly',
+        'group_chats',
+        'group_chat_members',
+        'group_chat_messages',
+        'relay_pairings'
       ]) {
         assert.ok(v3Tables.includes(name), `missing ${name}`);
       }
@@ -534,4 +551,66 @@ test('3.7 K37-08: IPC input validators reject malformed types with readable erro
   assert.throws(() => normalizeParseBatchDefaults({ kind: 'audio' }), /Batch default kind/);
   assert.throws(() => normalizeParseBatchDefaults({ mode: 'magic' }), /Batch default mode/);
   assert.throws(() => normalizeParseBatchDefaults({ repeat: '2' }), /Batch default repeat/);
+});
+
+test('4.3 P4B-01 & P4B-08: v8->v9 migration backfills jobs.origin and deleteAccountRecords prunes group_chat_members', () => {
+  const dir = makeTempDir('rjmm-v8v9-');
+  try {
+    const dbFile = path.join(dir, 'store.sqlite3');
+    const backupDir = path.join(dir, 'backups');
+    const v8 = openDatabase(sqlite, dbFile, backupDir, { targetVersion: 8 });
+    const insert = v8.db.prepare(
+      `INSERT INTO jobs(
+        id, kind, mode, prompt, account_pref, state, client_request_id, api_key_id,
+        created_at, updated_at, rev
+      ) VALUES(?, ?, 'text', ?, 'auto', 'completed', ?, ?, 100, 100, 1)`
+    );
+    insert.run('j_gc_id', 'chat', 'Regular prompt', 'gc_run1_msg1', null);
+    insert.run('j_gc_prompt', 'chat', 'Your role in this group chat: Reviewer', 'req_other', null);
+    insert.run('j_wf', 'chat', 'Employee turn prompt', 'staff-turn:t1:1', null);
+    insert.run('j_dc', 'chat', 'Direct chat prompt', 'chat_abc123', null);
+    insert.run('j_dc_legacy', 'chat', 'Legacy direct prompt', 'custom_req', null);
+    insert.run('j_api_chat', 'chat', 'API chat prompt', 'api_req_1', 'key_1');
+    insert.run('j_media', 'image', 'Draw a cat', 'img_1', null);
+    v8.db
+      .prepare("INSERT INTO accounts(id, name, partition_key, created_at, updated_at) VALUES('acc-del', 'Del', 'acc-del', 1, 1)")
+      .run();
+    v8.db
+      .prepare("INSERT INTO accounts(id, name, partition_key, created_at, updated_at) VALUES('acc-keep', 'Keep', 'acc-keep', 1, 1)")
+      .run();
+    v8.db
+      .prepare("INSERT INTO group_chats(id, name, mode, created_at, updated_at) VALUES('g1', 'Room', 'parallel', 1, 1)")
+      .run();
+    v8.db
+      .prepare("INSERT INTO group_chat_members(id, group_id, sort_order, kind, alias, account_id, created_at, updated_at) VALUES('m1', 'g1', 0, 'muse', 'Del', 'acc-del', 1, 1)")
+      .run();
+    v8.db
+      .prepare("INSERT INTO group_chat_members(id, group_id, sort_order, kind, alias, account_id, created_at, updated_at) VALUES('m2', 'g1', 1, 'muse', 'Keep', 'acc-keep', 1, 1)")
+      .run();
+    v8.db.close();
+
+    const v9 = openDatabase(sqlite, dbFile, backupDir);
+    try {
+      assert.equal(v9.migratedFrom, 8);
+      assert.equal(readSchemaVersion(v9.db), 9);
+      const originOf = (id) => v9.db.prepare('SELECT origin FROM jobs WHERE id=?').get(id).origin;
+      assert.equal(originOf('j_gc_id'), 'group_chat');
+      assert.equal(originOf('j_gc_prompt'), 'group_chat');
+      assert.equal(originOf('j_wf'), 'workforce');
+      assert.equal(originOf('j_dc'), 'direct_chat');
+      assert.equal(originOf('j_dc_legacy'), 'direct_chat');
+      assert.equal(originOf('j_api_chat'), 'studio');
+      assert.equal(originOf('j_media'), 'studio');
+
+      deleteAccountRecords(v9.db, 'acc-del');
+      const remaining = v9.db.prepare('SELECT id, account_id FROM group_chat_members ORDER BY sort_order').all();
+      assert.equal(remaining.length, 1);
+      assert.equal(remaining[0].id, 'm2');
+      assert.equal(remaining[0].account_id, 'acc-keep');
+    } finally {
+      v9.db.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

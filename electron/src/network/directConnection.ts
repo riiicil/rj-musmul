@@ -1,6 +1,6 @@
 // Opt-in direct connection (adapted from muse4ai/desktop/src/shared/directConnection.ts):
 // an account may go out without a proxy, but only when the user chose that for this account.
-// It is off by default: the entry below does not exist until the user adds it in Settings -> Proxy,
+// It is off by default: the entry below does not exist until the user adds it in Settings -> Network & Routing,
 // and even then it is never suggested or given to an account by itself. An account with a proxy
 // never goes direct when its proxy fails, and an account with no proxy still goes nowhere.
 // Pure TypeScript, shared across main and renderer layers.

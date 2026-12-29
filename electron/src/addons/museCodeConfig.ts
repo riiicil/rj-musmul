@@ -16,6 +16,7 @@ export type MuseCodePresetKind =
   | 'custom';
 
 export const MUSE_CODE_MAX_MODELS = 2000;
+export const MUSE_CODE_TEST_MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 export interface MuseCodeModelMeta {
   supported_parameters?: string[];
@@ -52,6 +53,7 @@ export interface MuseCodeProviderRecord {
 
 export interface MuseCodeProviderSecret extends MuseCodeProviderRecord {
   apiKey: string;
+  apiKeyResetRequired?: boolean;
 }
 
 export interface MuseCodeProxyStatus {
@@ -88,6 +90,7 @@ export interface MuseCodeTestResult {
   ok: boolean;
   latencyMs: number;
   statusCode: number | null;
+  modelCount?: number;
   models: string[];
   modelMeta?: Record<string, MuseCodeModelMeta>;
   message: string;
@@ -187,6 +190,27 @@ export function normalizeBaseUrl(raw: string): string {
   return String(raw ?? '')
     .trim()
     .replace(/\/+$/, '');
+}
+
+export function baseUrlOrigin(raw: string): string | null {
+  const clean = normalizeBaseUrl(raw);
+  if (!clean) {
+    return null;
+  }
+  try {
+    return new URL(clean).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function hasBaseUrlOriginChanged(previousBaseUrl: string, nextBaseUrl: string): boolean {
+  const prevOrigin = baseUrlOrigin(previousBaseUrl);
+  const nextOrigin = baseUrlOrigin(nextBaseUrl);
+  if (!prevOrigin || !nextOrigin) {
+    return normalizeBaseUrl(previousBaseUrl) !== normalizeBaseUrl(nextBaseUrl);
+  }
+  return prevOrigin !== nextOrigin;
 }
 
 export function validateHttpBaseUrl(raw: string): string {
@@ -489,11 +513,57 @@ export function restoreBackupAt(settingsPath: string): void {
   atomicWriteFile(settingsPath, raw);
 }
 
+async function readBoundedResponseText(
+  resp: Response,
+  maxBytes: number
+): Promise<{ ok: true; text: string } | { ok: false; reason: 'too_large' }> {
+  const rawLen = resp.headers?.get?.('content-length');
+  if (rawLen !== null && rawLen !== undefined && rawLen.trim() !== '') {
+    const parsed = Number(rawLen);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      await resp.body?.cancel?.().catch(() => undefined);
+      return { ok: false, reason: 'too_large' };
+    }
+  }
+
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (!value) {
+          continue;
+        }
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false, reason: 'too_large' };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+    return { ok: true, text: Buffer.concat(chunks, total).toString('utf8') };
+  }
+
+  const text = await resp.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return { ok: false, reason: 'too_large' };
+  }
+  return { ok: true, text };
+}
+
 export async function testProvider(
   baseUrl: string,
   apiKey: string,
   authMode: MuseCodeAuthMode | string,
-  opts: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}
+  opts: { timeoutMs?: number; fetchImpl?: typeof fetch; maxBodyBytes?: number } = {}
 ): Promise<MuseCodeTestResult> {
   let cleanBase: string;
   try {
@@ -514,11 +584,27 @@ export async function testProvider(
     typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? Math.trunc(opts.timeoutMs)
       : 12_000;
+  const maxBodyBytes =
+    typeof opts.maxBodyBytes === 'number' &&
+    Number.isFinite(opts.maxBodyBytes) &&
+    opts.maxBodyBytes > 0
+      ? Math.trunc(opts.maxBodyBytes)
+      : MUSE_CODE_TEST_MAX_BODY_BYTES;
 
   const headers: Record<string, string> = {
     Accept: 'application/json'
   };
   const cleanKey = String(apiKey ?? '').trim();
+  if (authMode !== 'none' && !cleanKey) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      statusCode: null,
+      modelCount: 0,
+      models: [],
+      message: 'API key is required for Bearer authentication.'
+    };
+  }
   if (authMode !== 'none' && cleanKey) {
     headers.Authorization = `Bearer ${cleanKey}`;
   }
@@ -532,13 +618,24 @@ export async function testProvider(
     const resp = await fetchFn(target, {
       method: 'GET',
       headers,
-      signal: ac.signal
+      signal: ac.signal,
+      redirect: 'error'
     });
     const latencyMs = Math.max(1, Date.now() - start);
     const statusCode = resp.status;
     let body = '';
     try {
-      body = await resp.text();
+      const readRes = await readBoundedResponseText(resp, maxBodyBytes);
+      if (!readRes.ok) {
+        return {
+          ok: false,
+          latencyMs,
+          statusCode,
+          models: [],
+          message: 'Provider /models response exceeded the 4 MiB size limit.'
+        };
+      }
+      body = readRes.text;
     } catch {
       body = '';
     }
@@ -640,6 +737,7 @@ export async function testProvider(
       ok: true,
       latencyMs,
       statusCode,
+      modelCount: models.length,
       models,
       ...(modelMeta ? { modelMeta } : {}),
       message

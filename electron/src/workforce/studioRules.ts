@@ -35,6 +35,7 @@ export type ErrorClass =
   | 'CHECKPOINT'
   | 'QUOTA_LIMIT'
   | 'CONTENT_REFUSED'
+  | 'REGION_UNAVAILABLE'
   | 'PROVIDER_ERROR'
   | 'PROXY_FAILED'
   | 'UI_CHANGED'
@@ -119,6 +120,7 @@ export const ERROR_LABEL: Record<ErrorClass, string> = {
   CHECKPOINT: 'Account requires verification',
   QUOTA_LIMIT: 'Account reached its usage limit',
   CONTENT_REFUSED: 'Muse refused this prompt or content',
+  REGION_UNAVAILABLE: 'Feature is unavailable in this account region',
   PROVIDER_ERROR: 'Muse encountered a technical error',
   PROXY_FAILED: 'Account route or proxy failed',
   UI_CHANGED: 'Muse interface changed unexpectedly',
@@ -163,11 +165,11 @@ const TRANSITIONS: Record<StudioJobState, readonly StudioJobState[]> = {
   queued: ['preparing', 'held', 'cancelled', 'queued'],
   held: ['queued', 'cancelled'],
   preparing: ['submitting', 'retry_wait', 'queued', 'held', 'cancelled', 'failed'],
-  submitting: ['submitted', 'retry_wait', 'needs_review', 'failed', 'queued'],
+  submitting: ['submitted', 'retry_wait', 'needs_review', 'failed', 'queued', 'cancelled'],
   submitted: ['generating', 'downloading', 'needs_review', 'failed', 'cancelled'],
   generating: ['downloading', 'needs_review', 'failed', 'cancelled'],
-  downloading: ['completed', 'download_retry', 'failed', 'needs_review'],
-  download_retry: ['downloading', 'failed', 'needs_review'],
+  downloading: ['completed', 'download_retry', 'failed', 'needs_review', 'cancelled'],
+  download_retry: ['downloading', 'failed', 'needs_review', 'cancelled'],
   retry_wait: ['queued', 'cancelled', 'held'],
   needs_review: ['downloading', 'queued', 'cancelled', 'completed'],
   completed: [],
@@ -196,7 +198,7 @@ export function assertTransition(from: StudioJobState, to: StudioJobState): void
 }
 
 export function isRetryableError(e: ErrorClass | null): boolean {
-  return e !== 'CONTENT_REFUSED';
+  return e !== 'CONTENT_REFUSED' && e !== 'REGION_UNAVAILABLE';
 }
 
 export function preSubmitRetryDelay(
@@ -678,8 +680,13 @@ export function fittedName(name: string, mime: FittedImage['mime']): string {
 
 const REPLY_QUOTA_RE =
   /out of credits|usage limit|limit reached|token limit|weekly limit (?:reached|hit)|you've reached your|\u989d\u5ea6\u4e0d\u8db3|\u79ef\u5206\u4e0d\u8db3|\u8fbe\u5230\u4e0a\u9650/i;
+const REPLY_REGION_UNAVAILABLE_RE =
+  /(?:video|image|media) generation (?:still )?(?:isn(?:'|\u2019)?t|is not) available|(?:isn(?:'|\u2019)?t|is not) available in (?:your|this|its) (?:country|region)|not available (?:for this account )?in (?:its|your|this) (?:country|region)|region on this account/i;
 const REPLY_POLICY_RE =
-  /\bpolic(?:y|ies)\b|guideline|\bviolat|inappropriate|harmful|sexually|explicit content|against (?:the|our|meta)|not (?:able|allowed|permitted) to (?:create|generate|make|depict)|can(?:'|\u2019)?t (?:create|generate|make|depict) (?:that|this|images? of|videos? of|content)|blocked by (?:the |our )?safety (?:check|filter|system)|safety (?:check|filter) blocked|couldn(?:'|\u2019)?t (?:create|generate|make|depict)|(?:video|image|media) generation (?:still )?(?:isn(?:'|\u2019)?t|is not) available.*(?:country|region)|not available (?:for this account )?in (?:its|your|this) (?:country|region)/i;
+  /\bpolic(?:y|ies)\b|guideline|\bviolat|inappropriate|harmful|sexually|explicit content|against (?:the|our|meta)|not (?:able|allowed|permitted) to (?:create|generate|make|depict)|can(?:'|\u2019)?t (?:create|generate|make|depict) (?:that|this|images? of|videos? of|content)|blocked by (?:the |our )?safety (?:check|filter|system)|safety (?:check|filter) blocked|couldn(?:'|\u2019)?t (?:create|generate|make|depict)/i;
+const REPLY_IN_PROGRESS_RE =
+  /\bon it\b|\bgenerating (?:your|the|a)\b|\bworking on (?:your|the|it|this)\b|\bcreating your (?:video|image)\b|\brendering (?:your|the|a)\b|\bstarting (?:your|the) (?:video|render|generation)\b|\bputting (?:your|the) video together\b|\bwill (?:share|send|post) (?:it|the video|the image) (?:once|when|as soon as)\b/i;
+const HATCH_WIDGET_RE = /\[\[hatch_widget:[^\]]+\]\]/gi;
 const REPLY_PROVIDER_ERROR_RE =
   /\bupstream\b|\bINTERNAL\b|bad gateway|gateway time-?out|service (?:is |was )?(?:temporarily |currently )?(?:unavailable|down|overloaded)|\boverloaded\b|temporarily unavailable|internal (?:server )?error|\bserver error\b|technical (?:issue|error|problem|difficult)|unexpected (?:error|issue|problem|glitch)|(?:hit|ran into|encountered) (?:an? )?(?:unexpected |internal |technical )?(?:error|glitch|issue|problem)|something went wrong|didn(?:'|\u2019)?t (?:generate|render|finish rendering)|(?:didn(?:'|\u2019)?t|did not) get (?:a |the )?finished (?:clip|video|image|file)|(?:generation|render(?:ing)?) (?:failed|errored|timed out)|(?:error|status|http|code|returned|got)\D{0,20}\b5\d\d\b|\b5\d\d\b\D{0,12}(?:error|bad gateway|service|upstream|internal)|(?:video|image|media|generation|generator) (?:service|tool|backend|api) (?:failed|errored|returned an error|is down|timed out)/i;
 const REPLY_MEDIA_REPORT_RE =
@@ -687,15 +694,45 @@ const REPLY_MEDIA_REPORT_RE =
 const REPLY_MEDIA_OFFER_RE =
   /want me to (?:animate|bring (?:it|this) to life|turn (?:it|this) into)|\banimate (?:it|this)\b|turn (?:it|this) into a (?:short )?video/i;
 
-export type MuseReplyClass = 'quota' | 'refused' | 'provider_error' | 'media_pending' | 'unknown';
+export type MuseReplyClass =
+  | 'quota'
+  | 'region_unavailable'
+  | 'refused'
+  | 'provider_error'
+  | 'media_pending'
+  | 'unknown';
+
+export function stripHatchWidgetTokens(text: string): string {
+  return String(text ?? '')
+    .replace(HATCH_WIDGET_RE, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 export function classifyMuseReply(text: string): MuseReplyClass {
-  const t = String(text ?? '');
+  const t = stripHatchWidgetTokens(text);
   if (REPLY_QUOTA_RE.test(t)) return 'quota';
+  if (REPLY_REGION_UNAVAILABLE_RE.test(t)) return 'region_unavailable';
   if (REPLY_POLICY_RE.test(t)) return 'refused';
   if (REPLY_PROVIDER_ERROR_RE.test(t)) return 'provider_error';
   if (REPLY_MEDIA_REPORT_RE.test(t) || REPLY_MEDIA_OFFER_RE.test(t)) return 'media_pending';
   return 'unknown';
+}
+
+export function isInProgressMediaAck(text: string): boolean {
+  const t = stripHatchWidgetTokens(text);
+  if (!t) return false;
+  const cls = classifyMuseReply(t);
+  if (
+    cls === 'quota' ||
+    cls === 'region_unavailable' ||
+    cls === 'refused' ||
+    cls === 'provider_error'
+  ) {
+    return false;
+  }
+  return REPLY_IN_PROGRESS_RE.test(t);
 }
 
 export function buildMessage(
@@ -1095,6 +1132,7 @@ export const HTTP_RECONCILE_SPAN_MS = 120_000;
 export const HTTP_RECONCILE_GIVE_UP_MS = 2 * 60 * 60_000;
 export const HTTP_STABLE_READ_GAP_MS = 5_000;
 export const HTTP_MEDIA_GRACE_MS = 30_000;
+export const HTTP_VIDEO_MEDIA_GRACE_MS = 150_000;
 export const HTTP_IDLE_CLOSE_MS = 60_000;
 export const SUBMIT_GAP_MIN_MS = 400;
 export const SUBMIT_GAP_MAX_MS = 1_200;

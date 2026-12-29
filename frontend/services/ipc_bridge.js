@@ -237,6 +237,19 @@ export const organizeApi = {
 export const autoApproveApi = {
   getConfig: (accountId) => getBridge()?.autoApprove?.getConfig(accountId),
   saveConfig: (accountId, config) => getBridge()?.autoApprove?.saveConfig(accountId, config),
+  setEnabled: (accountId, enabled, acknowledgedWarning, mode) =>
+    mode !== undefined
+      ? getBridge()?.autoApprove?.setEnabled?.(
+          accountId,
+          Boolean(enabled),
+          Boolean(acknowledgedWarning),
+          mode
+        )
+      : getBridge()?.autoApprove?.setEnabled?.(
+          accountId,
+          Boolean(enabled),
+          Boolean(acknowledgedWarning)
+        ),
   addTrust: (accountId, kind, value) => getBridge()?.autoApprove?.addTrust(accountId, kind, value),
   removeTrust: (accountId, kind, value) =>
     getBridge()?.autoApprove?.removeTrust(accountId, kind, value),
@@ -479,6 +492,92 @@ export const usageApi = {
   reset: (scope) => requireBridgeFn(getBridge()?.usage?.reset)(scope)
 };
 
+export const groupChatApi = {
+  templates: async () =>
+    getBridge()?.groupChat?.templates ? getBridge().groupChat.templates() : [],
+  listCandidates: async () =>
+    getBridge()?.groupChat?.listCandidates
+      ? getBridge().groupChat.listCandidates()
+      : { muse: [], providers: [], clis: [] },
+  list: async () => (getBridge()?.groupChat?.list ? getBridge().groupChat.list() : []),
+  get: async (id) => (getBridge()?.groupChat?.get ? getBridge().groupChat.get(id) : null),
+  create: (input) => requireBridgeFn(getBridge()?.groupChat?.create)(input),
+  update: (id, patch) => requireBridgeFn(getBridge()?.groupChat?.update)(id, patch),
+  delete: (id) => requireBridgeFn(getBridge()?.groupChat?.delete)(id),
+  send: (input) => requireBridgeFn(getBridge()?.groupChat?.send)(input),
+  cancel: (groupId) => requireBridgeFn(getBridge()?.groupChat?.cancel)(groupId),
+  savePng: (input) => requireBridgeFn(getBridge()?.groupChat?.savePng)(input),
+  onChanged: (cb) => {
+    const bridge = getBridge();
+    if (bridge?.groupChat && typeof bridge.groupChat.onChanged === 'function') {
+      return bridge.groupChat.onChanged(cb);
+    }
+    if (bridge && typeof bridge.on === 'function') {
+      return bridge.on('rjmm:groupChatChanged', cb);
+    }
+    return () => {};
+  }
+};
+
+export function defaultMobileRelayStatus() {
+  return {
+    enabled: false,
+    bindHost: '127.0.0.1',
+    port: 18422,
+    workerBaseUrl: '',
+    roomId: null,
+    lanRunning: false,
+    lanUrl: null,
+    lanError: null,
+    workerConfigured: false,
+    workerConnected: false,
+    workerPeers: 0,
+    workerError: null,
+    activePairingCount: 0
+  };
+}
+
+export const mobileRelayApi = {
+  status: async () =>
+    getBridge()?.mobileRelay?.status
+      ? getBridge().mobileRelay.status()
+      : defaultMobileRelayStatus(),
+  interfaces: async () =>
+    getBridge()?.mobileRelay?.interfaces ? getBridge().mobileRelay.interfaces() : [],
+  configure: (patch) => requireBridgeFn(getBridge()?.mobileRelay?.configure)(patch),
+  start: () => requireBridgeFn(getBridge()?.mobileRelay?.start)(),
+  stop: () => requireBridgeFn(getBridge()?.mobileRelay?.stop)(),
+  pair: (input) => requireBridgeFn(getBridge()?.mobileRelay?.pair)(input),
+  listPairings: async () =>
+    getBridge()?.mobileRelay?.listPairings ? getBridge().mobileRelay.listPairings() : [],
+  revoke: (input) =>
+    requireBridgeFn(getBridge()?.mobileRelay?.revoke)(
+      typeof input === 'string' ? { pairingId: input } : input
+    ),
+  testWorker: (input) =>
+    requireBridgeFn(getBridge()?.mobileRelay?.testWorker)(
+      typeof input === 'string' ? { url: input } : input
+    ),
+  onChanged: (cb) => {
+    const bridge = getBridge();
+    if (bridge?.mobileRelay && typeof bridge.mobileRelay.onChanged === 'function') {
+      return bridge.mobileRelay.onChanged(cb);
+    }
+    if (bridge && typeof bridge.on === 'function') {
+      return bridge.on('rjmm:mobileRelayChanged', cb);
+    }
+    return () => {};
+  }
+};
+
+export async function openExternalUrl(url) {
+  const bridge = getBridge();
+  if (bridge && typeof bridge.openExternal === 'function') {
+    return bridge.openExternal(String(url || ''));
+  }
+  return false;
+}
+
 export function subscribeEvents({
   onRouteStatus,
   onDeckChanged,
@@ -486,33 +585,51 @@ export function subscribeEvents({
   onStudioChanged,
   onApiChanged,
   onMuseCodeChanged,
-  onUsageChanged
+  onUsageChanged,
+  onGroupChatChanged,
+  onMobileRelayChanged
 } = {}) {
   const bridge = getBridge();
-  if (!bridge || typeof bridge.on !== 'function') {
+  if (!bridge) {
     return () => {};
   }
   const unsubs = [];
-  if (typeof onRouteStatus === 'function') {
-    unsubs.push(bridge.on('rjmm:routeStatus', onRouteStatus));
+  if (typeof bridge.on === 'function') {
+    if (typeof onRouteStatus === 'function') {
+      unsubs.push(bridge.on('rjmm:routeStatus', onRouteStatus));
+    }
+    if (typeof onDeckChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:deckChanged', onDeckChanged));
+    }
+    if (typeof onWorkforceChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:workforceChanged', onWorkforceChanged));
+    }
+    if (typeof onStudioChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:studioChanged', onStudioChanged));
+    }
+    if (typeof onApiChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:apiChanged', onApiChanged));
+    }
+    if (typeof onMuseCodeChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:museCodeChanged', onMuseCodeChanged));
+    }
+    if (typeof onUsageChanged === 'function') {
+      unsubs.push(bridge.on('rjmm:usageChanged', onUsageChanged));
+    }
   }
-  if (typeof onDeckChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:deckChanged', onDeckChanged));
+  if (typeof onGroupChatChanged === 'function') {
+    if (bridge?.groupChat && typeof bridge.groupChat.onChanged === 'function') {
+      unsubs.push(bridge.groupChat.onChanged(onGroupChatChanged));
+    } else if (typeof bridge.on === 'function') {
+      unsubs.push(bridge.on('rjmm:groupChatChanged', onGroupChatChanged));
+    }
   }
-  if (typeof onWorkforceChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:workforceChanged', onWorkforceChanged));
-  }
-  if (typeof onStudioChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:studioChanged', onStudioChanged));
-  }
-  if (typeof onApiChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:apiChanged', onApiChanged));
-  }
-  if (typeof onMuseCodeChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:museCodeChanged', onMuseCodeChanged));
-  }
-  if (typeof onUsageChanged === 'function') {
-    unsubs.push(bridge.on('rjmm:usageChanged', onUsageChanged));
+  if (typeof onMobileRelayChanged === 'function') {
+    if (bridge?.mobileRelay && typeof bridge.mobileRelay.onChanged === 'function') {
+      unsubs.push(bridge.mobileRelay.onChanged(onMobileRelayChanged));
+    } else if (typeof bridge.on === 'function') {
+      unsubs.push(bridge.on('rjmm:mobileRelayChanged', onMobileRelayChanged));
+    }
   }
   return () => {
     for (const unsub of unsubs) {

@@ -10,6 +10,8 @@ const {
   sanitizeDownloadName,
   meaningfulFilename,
   extractUrlFilename,
+  extractDataUrlExtension,
+  isDirWritable,
   sniffMagicBytes,
   formatDownloadTimestamp,
   computeFinalName,
@@ -163,5 +165,40 @@ test('finalizeFile renames atomically without overwriting and discardPartial rem
     assert.equal(finalizer.discardPartial(renamed2), true);
     assert.equal(fs.existsSync(renamed2), false);
     assert.equal(finalizer.discardPartial(renamed2), false);
+  });
+});
+
+test('UP-03: blob/data download improvements, text-sniff guard, glued digits, and writable probe', () => {
+  // Glued digits stay meaningful; separator counters still rejected.
+  for (const kept of ['file2026.pdf', 'image1.png', 'Card final Kaggle']) {
+    assert.ok(meaningfulFilename(kept) !== null, `${kept} should be kept`);
+  }
+  assert.equal(meaningfulFilename('download__1.bin'), null);
+
+  // Text sniffing never renames meaningful .txt files into .json/.html/.svg.
+  const json = sniffMagicBytes(Buffer.from('[TODO] buy milk ]'));
+  assert.equal(computeFinalName('notes.txt', json, '20261229-121437'), null);
+  const html = sniffMagicBytes(Buffer.from('<!doctype html><html></html>'));
+  assert.equal(computeFinalName('page.txt', html, '20261229-121437'), null);
+  assert.equal(computeFinalName('download.bin', html, '20261229-121437'), 'muse-document-20261229-121437.html');
+  const png = sniffMagicBytes(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  assert.equal(computeFinalName('Card final Kaggle', png, '20261229-121437'), 'Card final Kaggle.png');
+
+  // data: URL MIME extension fallback blocks dangerous types.
+  assert.equal(extractDataUrlExtension('data:image/png;base64,iVBOR'), 'png');
+  assert.equal(extractDataUrlExtension('data:application/pdf;base64,JVBERi0='), 'pdf');
+  assert.equal(extractDataUrlExtension('data:application/x-msdownload;base64,TVqQ'), null);
+  assert.equal(extractDataUrlExtension('blob:https://muse.ai/1234'), null);
+
+  withTempDir((dir) => {
+    assert.equal(isDirWritable(dir), true);
+    const finalizer = new DownloadFinalizer();
+    const dataDest = finalizer.reserveDestination(dir, 'data:image/webp;base64,UklGR', null);
+    assert.equal(path.basename(dataDest), 'download.webp');
+    finalizer.noteRequested('blob:https://muse.ai/test-1', dataDest, 1000);
+    assert.equal(finalizer.recentDestination('blob:https://muse.ai/test-1', 1500), dataDest);
+    assert.equal(finalizer.recentDestination('blob:https://muse.ai/test-1', 2000), null);
+    assert.equal(finalizer.takeFinished('blob:https://muse.ai/test-1', null), dataDest);
+    assert.equal(finalizer.takeFinished('blob:https://muse.ai/test-1', null), null);
   });
 });

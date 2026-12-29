@@ -6,26 +6,57 @@ import {
   ipcMain,
   protocol,
   safeStorage,
+  session,
   shell
 } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { ApiController, type ApiConfigPatch } from './api/controller';
 import type { ApiAccountSummary } from './api/service';
 import type { ApiScope } from './api/types';
 import {
+  MUSE_CODE_VAULT_KEYS,
   MuseCodeController,
   type MuseCodeProviderInput,
   type MuseCodeProxyConfigPatch,
   type MuseCodeTestInput
 } from './addons/museCodeProxy';
+import type { MuseCodeProviderSecret } from './addons/museCodeConfig';
+import {
+  ALLOWED_CLI_IDS,
+  GROUP_MEMBER_KINDS,
+  GROUP_SCENARIO_TEMPLATES,
+  GROUP_WORKFLOW_MODES,
+  GroupChatEngine,
+  GroupChatError,
+  createCliMemberDispatcher,
+  createCompositeMemberDispatcher,
+  createMuseMemberDispatcher,
+  createOpenAiMemberDispatcher,
+  detectAvailableClis,
+  parseAndValidatePngDataUrl,
+  type GroupCandidates,
+  type GroupChatCreateInput,
+  type GroupChatSendInput,
+  type GroupChatUpdatePatch,
+  type GroupMemberInput
+} from './addons/groupChat';
 import { UsageTracker, type UsageRange } from './addons/usageTracker';
+import {
+  MobileRelayError,
+  MobileRelayService,
+  type MobileRelayConfigPatch,
+  type RelayPairingMode
+} from './addons/mobileRelay';
 import { runBoundedTeardown } from './lifecycle/teardown';
 import {
+  AUTO_APPROVE_MODES,
   AutoApproveStore,
   DecisionInbox,
   type AutoApproveConfig,
+  type AutoApproveMode,
   type TrustKind
 } from './deck/autoapprove';
 import {
@@ -66,7 +97,13 @@ import { MuseFiles } from './workforce/museFiles';
 import { TaskService, type TaskListQuery } from './workforce/taskService';
 import { StudioCoordinator, isPathInsideDir } from './workforce/studioCoordinator';
 import { StudioMediaStore } from './workforce/studioMedia';
-import { StudioStore, type AssetQuery, type JobQuery } from './workforce/studioStore';
+import {
+  JOB_ORIGINS,
+  StudioStore,
+  type AssetQuery,
+  type JobOrigin,
+  type JobQuery
+} from './workforce/studioStore';
 import {
   StudioCommandError,
   type BatchRow,
@@ -107,6 +144,7 @@ import { manualRouteValid } from './network/routeGate';
 import {
   SidecarManager,
   cleanupOrphanSidecars,
+  getPinnedSidecarExeSha256,
   installXrayBinary,
   resolveSidecarBinary
 } from './network/sidecarManager';
@@ -156,6 +194,69 @@ const VALID_ROUTE_MODES = new Set<string>(['global_vpn', 'account_proxy', 'direc
 const VALID_USAGE_RANGES = new Set<UsageRange>(['24h', 'today', '7d', '30d', 'all']);
 const VALID_USAGE_SCOPES = new Set<'all' | 'muse' | 'byok'>(['all', 'muse', 'byok']);
 const STUDIO_SOUND_ENABLED_KEY = 'studio_sound_enabled';
+const MAX_BACKUP_IMPORT_BYTES = 16 * 1024 * 1024;
+const MAX_BASE64_WORKFORCE_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_BASE64_WORKFORCE_ZIP_BYTES = 32 * 1024 * 1024;
+const MAX_BASE64_REFERENCE_BYTES = 50 * 1024 * 1024;
+const MAX_PNG_DATA_URL_CHARS = 12 * 1024 * 1024;
+const WORKER_SECRET_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,256}$/;
+
+function decodeBoundedBase64(raw: unknown, label: string, maxBytes: number): Uint8Array {
+  const b64 = requireString(raw, label).trim();
+  const maxEncodedChars = Math.ceil(maxBytes / 3) * 4 + 4;
+  if (b64.length > maxEncodedChars) {
+    throw new Error(
+      `${label} exceeds the maximum size limit (${Math.round(maxBytes / (1024 * 1024))} MiB).`
+    );
+  }
+  const buf = Buffer.from(b64, 'base64');
+  if (buf.length > maxBytes) {
+    throw new Error(
+      `${label} exceeds the maximum size limit (${Math.round(maxBytes / (1024 * 1024))} MiB).`
+    );
+  }
+  return new Uint8Array(buf);
+}
+
+function requireStringArray(value: unknown, label: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be an array.`);
+  }
+  return value.map((item, idx) => requireNonEmptyString(item, `${label}[${idx}]`));
+}
+
+function isTrustedIpcEvent(event: Electron.IpcMainInvokeEvent): boolean {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+  if (event.sender !== mainWindow.webContents) {
+    return false;
+  }
+  const mainFrame = mainWindow.webContents.mainFrame;
+  if (!event.senderFrame || event.senderFrame !== mainFrame) {
+    return false;
+  }
+  const rawUrl = typeof event.senderFrame.url === 'string' ? event.senderFrame.url : '';
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === `${APP_PROTOCOL_SCHEME}:` && parsed.hostname === APP_PROTOCOL_HOST;
+  } catch {
+    return false;
+  }
+}
+
+function handleTrustedIpc(
+  channel: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  handler: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown
+): void {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!isTrustedIpcEvent(event)) {
+      throw new Error(`Untrusted IPC sender rejected for channel ${channel}.`);
+    }
+    return handler(event, ...args);
+  });
+}
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -243,6 +344,8 @@ let studioCoordinator: StudioCoordinator | null = null;
 let apiController: ApiController | null = null;
 let usageTracker: UsageTracker | null = null;
 let museCodeController: MuseCodeController | null = null;
+let groupChatEngine: GroupChatEngine | null = null;
+let mobileRelayService: MobileRelayService | null = null;
 let workforceTimer: ReturnType<typeof setInterval> | null = null;
 const jobChangedListeners = new Set<(jobId: string) => void>();
 const recordedMuseTurnJobIds = new Set<string>();
@@ -473,7 +576,9 @@ function emitToRenderer(
     | 'rjmm:studioChanged'
     | 'rjmm:apiChanged'
     | 'rjmm:museCodeChanged'
-    | 'rjmm:usageChanged',
+    | 'rjmm:usageChanged'
+    | 'rjmm:groupChatChanged'
+    | 'rjmm:mobileRelayChanged',
   payload: unknown
 ): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -556,11 +661,15 @@ async function stopWorkforceServices(opts?: { fast?: boolean }): Promise<void> {
   recordedMuseTurnJobIds.clear();
   const api = apiController;
   const museCode = museCodeController;
+  const gc = groupChatEngine;
+  const mr = mobileRelayService;
   const sc = studioCoordinator;
   const empSvc = employeeService;
   const taskSvc = taskService;
   apiController = null;
   museCodeController = null;
+  groupChatEngine = null;
+  mobileRelayService = null;
   usageTracker = null;
   studioCoordinator = null;
   studioStore = null;
@@ -574,6 +683,8 @@ async function stopWorkforceServices(opts?: { fast?: boolean }): Promise<void> {
     api?.killNow();
   }
   await Promise.allSettled([
+    mr ? mr.shutdown() : Promise.resolve(),
+    gc ? gc.cancelAll() : Promise.resolve(),
     api ? (opts?.fast ? api.server.close() : api.stop()) : Promise.resolve(),
     museCode ? museCode.stop() : Promise.resolve(),
     sc ? sc.stop() : Promise.resolve(),
@@ -735,6 +846,7 @@ async function initWorkforceServices(): Promise<void> {
           accountPref: input.accountId,
           conversationId: input.conversationId,
           clientRequestId: input.clientRequestId,
+          origin: 'workforce',
           bind: true
         });
       } catch (err) {
@@ -756,7 +868,7 @@ async function initWorkforceServices(): Promise<void> {
     },
     deleteJob: (jobId) => {
       try {
-        sc.deleteJob(jobId);
+        sc.deleteJob(jobId, { allowWorkforce: true });
       } catch {
         // Ignore cleanup failures for already-removed or still-active jobs.
       }
@@ -808,6 +920,218 @@ async function initWorkforceServices(): Promise<void> {
     });
     await museCodeController.init();
   }
+
+  const resolveGroupChatProvider = async (
+    providerId: string
+  ): Promise<MuseCodeProviderSecret | null> => {
+    if (!museCodeController || !vault) return null;
+    const providers = await museCodeController.listProviders();
+    const record = providers.find((p) => p.id === providerId);
+    if (!record) return null;
+    let apiKey = '';
+    try {
+      apiKey = (await vault.get(`${MUSE_CODE_VAULT_KEYS.keyPrefix}${providerId}`))?.trim() ?? '';
+    } catch {
+      apiKey = '';
+    }
+    return { ...record, apiKey };
+  };
+
+  const listGroupChatCandidates = async (): Promise<GroupCandidates> => {
+    const muse: GroupCandidates['muse'] = [];
+    if (database) {
+      const rows = database
+        .prepare(
+          'SELECT id, name, route_mode, weekly_used_pct FROM accounts ORDER BY created_at ASC, rowid ASC'
+        )
+        .all() as Array<{
+        id: string;
+        name: string;
+        route_mode: string;
+        weekly_used_pct: number | null;
+      }>;
+      for (const row of rows) {
+        const open = isRowRouteOpen(row);
+        if (!open) {
+          muse.push({ accountId: row.id, name: row.name, ready: false, reason: 'Route blocked' });
+        } else if (row.weekly_used_pct !== null && row.weekly_used_pct >= 100) {
+          muse.push({ accountId: row.id, name: row.name, ready: false, reason: 'Quota reached' });
+        } else {
+          muse.push({ accountId: row.id, name: row.name, ready: true, reason: null });
+        }
+      }
+    }
+    const providerList = museCodeController ? await museCodeController.listProviders() : [];
+    const providers: GroupCandidates['providers'] = providerList.map((p) => ({
+      providerId: p.id,
+      name: p.name,
+      model: p.model
+    }));
+    const clis = detectAvailableClis();
+    return { muse, providers, clis };
+  };
+
+  const gcDispatcher = createCompositeMemberDispatcher({
+    muse: createMuseMemberDispatcher({
+      getStudio: () => studioCoordinator,
+      subscribeJobChanged: (listener) => {
+        jobChangedListeners.add(listener);
+        return () => {
+          jobChangedListeners.delete(listener);
+        };
+      }
+    }),
+    openai: createOpenAiMemberDispatcher({
+      resolveProvider: resolveGroupChatProvider,
+      usage: usageTracker
+    }),
+    cli: createCliMemberDispatcher()
+  });
+
+  groupChatEngine = new GroupChatEngine({
+    db: database,
+    dispatcher: gcDispatcher,
+    listCandidates: listGroupChatCandidates,
+    onChanged: (event) => emitToRenderer('rjmm:groupChatChanged', event)
+  });
+  groupChatEngine.init();
+
+  if (vault) {
+    const mobileDir = path.join(
+      resolveFrontendDir({
+        baseDir: __dirname,
+        isPackaged: app.isPackaged,
+        appPath: app.getAppPath()
+      }),
+      'mobile'
+    );
+    mobileRelayService = new MobileRelayService({
+      db: database,
+      vault,
+      mobileDir,
+      rpc: {
+        ping: () => ({
+          pong: true as const,
+          ts: Date.now(),
+          version: resolveAppVersion()
+        }),
+        status: () => {
+          const hud = hybridRouter ? hybridRouter.getHudSummary() : null;
+          const cntRow = database
+            ? (database.prepare('SELECT COUNT(*) AS cnt FROM accounts').get() as
+                | { cnt?: number }
+                | undefined)
+            : undefined;
+          return {
+            version: resolveAppVersion(),
+            accountCount: Number(cntRow?.cnt ?? 0),
+            route: {
+              phase: hud?.globalPhase ?? 'off',
+              label: formatRouteLabel(hud),
+              exitIp: hud?.exitIp ?? null,
+              countryHint: hud?.countryHint ?? null
+            }
+          };
+        },
+        listAccounts: () => {
+          if (!database) {
+            return { accounts: [] };
+          }
+          const rows = database
+            .prepare(
+              'SELECT id, name, sleeping, route_mode FROM accounts ORDER BY pinned DESC, created_at ASC'
+            )
+            .all() as Array<{
+            id: string;
+            name: string;
+            sleeping: number;
+            route_mode: string;
+          }>;
+          return {
+            accounts: rows.map((row) => {
+              const mode = (VALID_ROUTE_MODES.has(row.route_mode)
+                ? row.route_mode
+                : 'global_vpn') as AccountRouteMode;
+              return {
+                id: row.id,
+                name: row.name,
+                routeMode: mode,
+                routeOpen: hybridRouter ? hybridRouter.isAccountRouteOpen(row.id, mode) : false,
+                sleeping: Boolean(row.sleeping)
+              };
+            })
+          };
+        },
+        listGroupChats: () => {
+          const list = groupChatEngine ? groupChatEngine.list() : [];
+          return {
+            chats: list.map((g) => ({
+              id: g.id,
+              name: g.name,
+              mode: g.mode,
+              memberCount: g.members.length,
+              messageCount: g.messageCount,
+              running: g.running,
+              lastMessageAt: g.lastMessageAt
+            }))
+          };
+        },
+        getGroupChatMessages: (chatId, limit) => {
+          if (!groupChatEngine) {
+            throw new Error('Group Chat is not ready.');
+          }
+          const detail = groupChatEngine.get(chatId);
+          if (!detail) {
+            throw new Error('Group chat not found.');
+          }
+          const sliced = detail.messages.slice(-limit);
+          return {
+            chatId: detail.id,
+            name: detail.name,
+            mode: detail.mode,
+            running: detail.running,
+            messages: sliced.map((m) => ({
+              id: m.id,
+              seq: m.seq,
+              role: m.role,
+              senderAlias: m.senderAlias,
+              senderKind: m.senderKind,
+              content: m.content,
+              status: m.status,
+              errorMessage: m.errorMessage,
+              createdAt: m.createdAt
+            }))
+          };
+        },
+        sendGroupChatMessage: (chatId, text) => {
+          if (!groupChatEngine) {
+            throw new Error('Group Chat is not ready.');
+          }
+          const res = groupChatEngine.send({ groupId: chatId, text });
+          const msgRow = database
+            ? (database
+                .prepare(
+                  "SELECT id FROM group_chat_messages WHERE group_id=? AND run_id=? AND role='user' LIMIT 1"
+                )
+                .get(chatId, res.runId) as { id?: string } | undefined)
+            : undefined;
+          return {
+            chatId,
+            runId: res.runId,
+            userMessageId: msgRow?.id ?? ''
+          };
+        }
+      },
+      onChange: (status) => emitToRenderer('rjmm:mobileRelayChanged', status),
+      log: (level, msg) => {
+        if (level === 'error') {
+          console.error(`[mobileRelay] ${msg}`);
+        }
+      }
+    });
+    await mobileRelayService.init();
+  }
+
   workforceTimer = setInterval(() => {
     employeeService?.tick();
     taskService?.tick();
@@ -1049,6 +1373,7 @@ function buildDeckSnapshot() {
     const radar = radarTracker?.view(row.id, nowSecs) ?? { status: 'unknown', since: null };
     const isOpen = hybridRouter ? hybridRouter.isAccountRouteOpen(row.id, mode) : false;
     const isViewAwake = deckManager ? deckManager.hasView(row.id) : false;
+    const autoCfg = autoApproveStore ? autoApproveStore.getConfig(row.id) : null;
     return {
       id: row.id,
       name: row.name,
@@ -1063,6 +1388,9 @@ function buildDeckSnapshot() {
       routeOpen: isOpen,
       radarStatus: radar.status,
       radarSince: radar.since,
+      hasUnreadReply: radarTracker ? radarTracker.hasUnreadReply(row.id) : false,
+      autoApproveEnabled: Boolean(autoCfg?.enabled),
+      autoApproveMode: (autoCfg?.mode ?? 'trusted') as AutoApproveMode,
       weeklyUsedPct: row.weekly_used_pct,
       additionalMillions: row.additional_millions,
       lastUrl: row.last_url,
@@ -1078,10 +1406,18 @@ function buildDeckSnapshot() {
   const navState = activeId && deckManager ? deckManager.getNavigationState(activeId) : null;
   const autoApproveConfig =
     activeId && autoApproveStore ? autoApproveStore.getConfig(activeId) : null;
+  const activeLease = deckManager
+    ? deckManager.getActiveLeaseSummary()
+    : activeId && accountLeases
+      ? accountLeases.getSummary(activeId)
+      : null;
+  const accountLeasesMap = deckManager ? deckManager.getAccountLeaseMap() : {};
 
   return {
     accounts,
     activeAccountId: activeId,
+    activeLease,
+    accountLeases: accountLeasesMap,
     navigation: navState,
     folders: organizeStore ? organizeStore.listFolders() : [],
     projects: organizeStore ? organizeStore.listProjects() : [],
@@ -1148,6 +1484,71 @@ const SAFE_MEDIA_MIME: Record<string, string> = {
   '.mov': 'video/quicktime'
 };
 
+export type ParsedByteRange =
+  | { kind: 'none' }
+  | { kind: 'satisfiable'; start: number; end: number }
+  | { kind: 'unsatisfiable' };
+
+export function parseHttpByteRange(
+  rangeHeader: string | null | undefined,
+  totalSize: number
+): ParsedByteRange {
+  if (!rangeHeader) {
+    return { kind: 'none' };
+  }
+  const trimmed = rangeHeader.trim();
+  if (!trimmed) {
+    return { kind: 'none' };
+  }
+  const eqIdx = trimmed.indexOf('=');
+  if (eqIdx <= 0) {
+    return { kind: 'unsatisfiable' };
+  }
+  const unit = trimmed.slice(0, eqIdx).trim().toLowerCase();
+  if (unit !== 'bytes') {
+    return { kind: 'none' };
+  }
+  const spec = trimmed.slice(eqIdx + 1).trim();
+  if (!spec) {
+    return { kind: 'unsatisfiable' };
+  }
+  // Ignore multi-range requests and fall back to full 200 response per RFC 9110.
+  if (spec.includes(',')) {
+    return { kind: 'none' };
+  }
+  if (!Number.isInteger(totalSize) || totalSize <= 0) {
+    return { kind: 'unsatisfiable' };
+  }
+  const match = spec.match(/^(\d*)-(\d*)$/);
+  if (!match) {
+    return { kind: 'unsatisfiable' };
+  }
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) {
+    return { kind: 'unsatisfiable' };
+  }
+  if (!startStr) {
+    const suffixLen = Number(endStr);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) {
+      return { kind: 'unsatisfiable' };
+    }
+    const start = Math.max(0, totalSize - suffixLen);
+    return { kind: 'satisfiable', start, end: totalSize - 1 };
+  }
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
+    return { kind: 'unsatisfiable' };
+  }
+  if (!endStr) {
+    return { kind: 'satisfiable', start, end: totalSize - 1 };
+  }
+  const rawEnd = Number(endStr);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) {
+    return { kind: 'unsatisfiable' };
+  }
+  return { kind: 'satisfiable', start, end: Math.min(rawEnd, totalSize - 1) };
+}
+
 function registerAppProtocol(frontendRoot: string): void {
   const normalizedRoot = path.resolve(frontendRoot);
   protocol.handle(APP_PROTOCOL_SCHEME, async (request) => {
@@ -1200,18 +1601,59 @@ function registerAppProtocol(frontendRoot: string): void {
         if (!mediaMime) {
           return new Response('Forbidden', { status: 403 });
         }
-        if (!fs.existsSync(resolvedFile) || !fs.statSync(resolvedFile).isFile()) {
+        let fileStat: fs.Stats;
+        try {
+          fileStat = fs.statSync(resolvedFile);
+        } catch {
           return new Response('Not Found', { status: 404 });
         }
-        const body = fs.readFileSync(resolvedFile);
-        return new Response(body, {
-          status: 200,
-          headers: {
-            'Content-Type': mediaMime,
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff'
+        if (!fileStat.isFile()) {
+          return new Response('Not Found', { status: 404 });
+        }
+        const totalSize = fileStat.size;
+        const baseHeaders: Record<string, string> = {
+          'Content-Type': mediaMime,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff'
+        };
+        const method = (request.method || 'GET').toUpperCase();
+        const range = parseHttpByteRange(request.headers.get('range'), totalSize);
+        if (range.kind === 'unsatisfiable') {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              ...baseHeaders,
+              'Content-Range': `bytes */${totalSize}`
+            }
+          });
+        }
+        if (range.kind === 'satisfiable') {
+          const { start, end } = range;
+          const headers = {
+            ...baseHeaders,
+            'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+            'Content-Length': String(end - start + 1)
+          };
+          if (method === 'HEAD') {
+            return new Response(null, { status: 206, headers });
           }
-        });
+          const stream = Readable.toWeb(
+            fs.createReadStream(resolvedFile, { start, end })
+          ) as unknown as ReadableStream<Uint8Array>;
+          return new Response(stream, { status: 206, headers });
+        }
+        const headers = {
+          ...baseHeaders,
+          'Content-Length': String(totalSize)
+        };
+        if (method === 'HEAD' || totalSize === 0) {
+          return new Response(null, { status: 200, headers });
+        }
+        const stream = Readable.toWeb(
+          fs.createReadStream(resolvedFile)
+        ) as unknown as ReadableStream<Uint8Array>;
+        return new Response(stream, { status: 200, headers });
       }
       const rawPath = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
       const safeRelative = rawPath.replace(/^\/+/, '');
@@ -1359,11 +1801,11 @@ function startBackgroundTimers(): void {
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle('app:getVersion', () => resolveAppVersion());
-  ipcMain.handle('app:getPlatform', () => process.platform);
-  ipcMain.handle('app:getStatus', () => buildAppStatus());
+  handleTrustedIpc('app:getVersion', () => resolveAppVersion());
+  handleTrustedIpc('app:getPlatform', () => process.platform);
+  handleTrustedIpc('app:getStatus', () => buildAppStatus());
 
-  ipcMain.handle('deck:setOverlayOpen', (_event, open: boolean, seq?: number) => {
+  handleTrustedIpc('deck:setOverlayOpen', (_event, open: boolean, seq?: number) => {
     if (typeof seq === 'number' && Number.isFinite(seq)) {
       if (seq < lastOverlaySeq) {
         return overlayOpen;
@@ -1372,25 +1814,27 @@ function registerIpcHandlers(): void {
     }
     overlayOpen = Boolean(open);
     boundsController?.setOverlayOpen(overlayOpen);
+    deckManager?.syncDeckLease();
     return overlayOpen;
   });
 
-  ipcMain.handle('deck:setRoute', (_event, route: string) => {
-    boundsController?.setRoute(route);
-    return route;
+  handleTrustedIpc('deck:setRoute', (_event, route: string) => {
+    const cleanRoute = requireNonEmptyString(route, 'Route');
+    boundsController?.setRoute(cleanRoute);
+    deckManager?.syncDeckLease();
+    return cleanRoute;
   });
 
-  ipcMain.handle('deck:setInsets', (_event, insets: Partial<StageInsets>) => {
-    if (insets && typeof insets === 'object') {
-      boundsController?.setInsets(insets);
-    }
+  handleTrustedIpc('deck:setInsets', (_event, insets: Partial<StageInsets>) => {
+    const obj = requirePlainObject(insets, 'Insets') as Partial<StageInsets>;
+    boundsController?.setInsets(obj);
     return boundsController?.getState().insets ?? null;
   });
 
-  ipcMain.handle('deck:getSnapshot', () => buildDeckSnapshot());
+  handleTrustedIpc('deck:getSnapshot', () => buildDeckSnapshot());
 
   // Accounts
-  ipcMain.handle(
+  handleTrustedIpc(
     'account:create',
     (_event, input: { name: string; folderId?: string | null; email?: string | null; routeMode?: string; routeProfileId?: string | null }) => {
       if (!database) {
@@ -1430,7 +1874,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'account:update',
     async (
       _event,
@@ -1548,7 +1992,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('account:delete', async (_event, accountId: string) => {
+  handleTrustedIpc('account:delete', async (_event, accountId: string) => {
     if (!database) {
       throw new Error('Storage is not ready.');
     }
@@ -1563,6 +2007,17 @@ function registerIpcHandlers(): void {
     studioCoordinator?.accountRemoved(id);
     employeeService?.accountRemoved(id, existing?.name ?? null);
     deleteAccountRecords(database, id);
+    const accountSession = session.fromPartition(partitionForAccount(id));
+    try {
+      await accountSession.clearStorageData();
+    } catch (err) {
+      console.error(`[account:delete] failed to clear storage data for ${id}`, err);
+    }
+    try {
+      await accountSession.clearCache();
+    } catch (err) {
+      console.error(`[account:delete] failed to clear cache for ${id}`, err);
+    }
     lastReportedUrls.delete(id);
     radarTracker?.forget(id);
     decisionInbox?.forgetAccount(id);
@@ -1570,7 +2025,7 @@ function registerIpcHandlers(): void {
     return buildDeckSnapshot();
   });
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'account:activate',
     (_event, accountId: string, opts?: { wake?: boolean }) => {
       if (!database || !deckManager) {
@@ -1592,6 +2047,7 @@ function registerIpcHandlers(): void {
           routeOpen: isRowRouteOpen(row),
           wake: false
         });
+        radarTracker?.markViewed(id, Math.floor(Date.now() / 1000));
         emitDeckChanged('account-selected');
         return buildDeckSnapshot();
       }
@@ -1610,7 +2066,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('account:sleep', (_event, accountId: string) => {
+  handleTrustedIpc('account:sleep', (_event, accountId: string) => {
     if (!database || !deckManager) {
       throw new Error('Deck is not ready.');
     }
@@ -1623,7 +2079,7 @@ function registerIpcHandlers(): void {
     return buildDeckSnapshot();
   });
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'account:navigate',
     (_event, accountId: string, action: 'back' | 'forward' | 'reload' | 'url', url?: string) => {
       if (!deckManager) {
@@ -1666,7 +2122,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'account:zoom',
     (_event, accountId: string, action: 'in' | 'out' | 'reset') => {
       if (!deckManager) {
@@ -1685,53 +2141,66 @@ function registerIpcHandlers(): void {
   );
 
   // Organize (Folders & Projects)
-  ipcMain.handle('organize:createFolder', (_event, name: string) => {
+  handleTrustedIpc('organize:createFolder', (_event, name: string) => {
     if (!organizeStore) {
       throw new Error('Storage is not ready.');
     }
-    const folder = organizeStore.createFolder(name);
+    const cleanFolderName = requireNonEmptyString(name, 'Folder name');
+    const folder = organizeStore.createFolder(cleanFolderName);
     emitDeckChanged('folder-created');
     return folder;
   });
-  ipcMain.handle('organize:renameFolder', (_event, id: string, name: string) => {
+  handleTrustedIpc('organize:renameFolder', (_event, id: string, name: string) => {
     if (!organizeStore) {
       throw new Error('Storage is not ready.');
     }
-    const folder = organizeStore.renameFolder(id, name);
+    const cleanId = requireNonEmptyString(id, 'Folder ID');
+    const cleanFolderName = requireNonEmptyString(name, 'Folder name');
+    const folder = organizeStore.renameFolder(cleanId, cleanFolderName);
     emitDeckChanged('folder-renamed');
     return folder;
   });
-  ipcMain.handle('organize:setFolderCollapsed', (_event, id: string, collapsed: boolean) => {
-    organizeStore?.setFolderCollapsed(id, collapsed);
+  handleTrustedIpc('organize:setFolderCollapsed', (_event, id: string, collapsed: boolean) => {
+    const cleanId = requireNonEmptyString(id, 'Folder ID');
+    organizeStore?.setFolderCollapsed(cleanId, Boolean(collapsed));
     emitDeckChanged('folder-collapsed');
   });
-  ipcMain.handle('organize:deleteFolder', (_event, id: string) => {
-    organizeStore?.deleteFolder(id);
+  handleTrustedIpc('organize:deleteFolder', (_event, id: string) => {
+    const cleanId = requireNonEmptyString(id, 'Folder ID');
+    organizeStore?.deleteFolder(cleanId);
     emitDeckChanged('folder-deleted');
   });
 
-  ipcMain.handle('organize:createProject', (_event, name: string) => {
+  handleTrustedIpc('organize:createProject', (_event, name: string) => {
     if (!organizeStore) {
       throw new Error('Storage is not ready.');
     }
-    const project = organizeStore.createProject(name);
+    const cleanProjectName = requireNonEmptyString(name, 'Project name');
+    const project = organizeStore.createProject(cleanProjectName);
     emitDeckChanged('project-created');
     return project;
   });
-  ipcMain.handle('organize:renameProject', (_event, id: string, name: string) => {
-    organizeStore?.renameProject(id, name);
+  handleTrustedIpc('organize:renameProject', (_event, id: string, name: string) => {
+    if (!organizeStore) {
+      throw new Error('Storage is not ready.');
+    }
+    const cleanId = requireNonEmptyString(id, 'Project ID');
+    const cleanProjectName = requireNonEmptyString(name, 'Project name');
+    organizeStore.renameProject(cleanId, cleanProjectName);
     emitDeckChanged('project-renamed');
   });
-  ipcMain.handle('organize:setProjectCollapsed', (_event, id: string, collapsed: boolean) => {
-    organizeStore?.setProjectCollapsed(id, collapsed);
+  handleTrustedIpc('organize:setProjectCollapsed', (_event, id: string, collapsed: boolean) => {
+    const cleanId = requireNonEmptyString(id, 'Project ID');
+    organizeStore?.setProjectCollapsed(cleanId, Boolean(collapsed));
     emitDeckChanged('project-collapsed');
   });
-  ipcMain.handle('organize:deleteProject', (_event, id: string) => {
-    organizeStore?.deleteProject(id);
+  handleTrustedIpc('organize:deleteProject', (_event, id: string) => {
+    const cleanId = requireNonEmptyString(id, 'Project ID');
+    organizeStore?.deleteProject(cleanId);
     emitDeckChanged('project-deleted');
   });
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'organize:saveChat',
     (
       _event,
@@ -1747,12 +2216,26 @@ function registerIpcHandlers(): void {
       if (!organizeStore) {
         throw new Error('Storage is not ready.');
       }
-      const saved = organizeStore.saveChat(input);
+      const obj = requirePlainObject(input, 'Saved chat input');
+      const projectId = requireNonEmptyString(obj.projectId, 'Project ID');
+      const title = requireNonEmptyString(obj.title, 'Chat title');
+      const url = requireNonEmptyString(obj.url, 'Chat URL');
+      const accountId = requireString(obj.accountId ?? '', 'Account ID');
+      const tags = obj.tags !== undefined ? requireStringArray(obj.tags, 'Tags') : undefined;
+      const status = optionalString(obj.status, 'Chat status');
+      const saved = organizeStore.saveChat({
+        projectId,
+        title,
+        url,
+        accountId,
+        ...(tags !== undefined ? { tags } : {}),
+        ...(status !== undefined ? { status } : {})
+      });
       emitDeckChanged('chat-saved');
       return saved;
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'organize:updateChat',
     (
       _event,
@@ -1762,36 +2245,50 @@ function registerIpcHandlers(): void {
       if (!organizeStore) {
         throw new Error('Storage is not ready.');
       }
-      const updated = organizeStore.updateChat(chatId, patch);
+      const cleanId = requireNonEmptyString(chatId, 'Chat ID');
+      const obj = requirePlainObject(patch, 'Chat update patch');
+      const cleanPatch: { title?: string; url?: string; accountId?: string; tags?: string[]; status?: string } = {};
+      if (obj.title !== undefined) cleanPatch.title = requireNonEmptyString(obj.title, 'Chat title');
+      if (obj.url !== undefined) cleanPatch.url = requireNonEmptyString(obj.url, 'Chat URL');
+      if (obj.accountId !== undefined) cleanPatch.accountId = requireString(obj.accountId, 'Account ID');
+      if (obj.tags !== undefined) cleanPatch.tags = requireStringArray(obj.tags, 'Tags');
+      if (obj.status !== undefined) cleanPatch.status = requireString(obj.status, 'Chat status');
+      const updated = organizeStore.updateChat(cleanId, cleanPatch);
       emitDeckChanged('chat-updated');
       return updated;
     }
   );
-  ipcMain.handle('organize:deleteChat', (_event, chatId: string) => {
-    organizeStore?.deleteChat(chatId);
+  handleTrustedIpc('organize:deleteChat', (_event, chatId: string) => {
+    const cleanId = requireNonEmptyString(chatId, 'Chat ID');
+    organizeStore?.deleteChat(cleanId);
     emitDeckChanged('chat-deleted');
   });
-  ipcMain.handle('organize:addDecision', (_event, projectId: string, text: string) => {
+  handleTrustedIpc('organize:addDecision', (_event, projectId: string, text: string) => {
     if (!organizeStore) {
       throw new Error('Storage is not ready.');
     }
-    const note = organizeStore.addDecision(projectId, text);
+    const cleanProjectId = requireNonEmptyString(projectId, 'Project ID');
+    const cleanText = requireNonEmptyString(text, 'Decision text');
+    const note = organizeStore.addDecision(cleanProjectId, cleanText);
     emitDeckChanged('decision-added');
     return note;
   });
-  ipcMain.handle('organize:updateDecision', (_event, noteId: string, text: string) => {
+  handleTrustedIpc('organize:updateDecision', (_event, noteId: string, text: string) => {
     if (!organizeStore) {
       throw new Error('Storage is not ready.');
     }
-    const note = organizeStore.updateDecision(noteId, text);
+    const cleanNoteId = requireNonEmptyString(noteId, 'Note ID');
+    const cleanText = requireNonEmptyString(text, 'Decision text');
+    const note = organizeStore.updateDecision(cleanNoteId, cleanText);
     emitDeckChanged('decision-updated');
     return note;
   });
-  ipcMain.handle('organize:deleteDecision', (_event, noteId: string) => {
-    organizeStore?.deleteDecision(noteId);
+  handleTrustedIpc('organize:deleteDecision', (_event, noteId: string) => {
+    const cleanNoteId = requireNonEmptyString(noteId, 'Note ID');
+    organizeStore?.deleteDecision(cleanNoteId);
     emitDeckChanged('decision-deleted');
   });
-  ipcMain.handle(
+  handleTrustedIpc(
     'organize:startNewSideChat',
     (_event, input: { projectId: string; accountId: string; title: string }) => {
       if (!sideChatTracker || !database || !deckManager) {
@@ -1850,95 +2347,151 @@ function registerIpcHandlers(): void {
       return started;
     }
   );
-  ipcMain.handle('organize:cancelNewSideChat', () => {
+  handleTrustedIpc('organize:cancelNewSideChat', () => {
     sideChatTracker?.cancel();
     emitDeckChanged('side-chat-cancelled');
   });
 
   // Auto-approve & Decision Inbox
-  ipcMain.handle('autoApprove:getConfig', (_event, accountId: string) => {
+  const applyAutoApproveUpdate = (id: string, saved: AutoApproveConfig) => {
+    deckManager?.updateAutoApprove(id, saved.enabled);
+    const row = database
+      ?.prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
+      .get(id) as { id: string; sleeping: number; route_mode: string } | undefined;
+    const mode = (row && VALID_ROUTE_MODES.has(row.route_mode)
+      ? row.route_mode
+      : 'global_vpn') as AccountRouteMode;
+    const gatesOpen = Boolean(
+      row && !row.sleeping && hybridRouter?.isAccountRouteOpen(id, mode)
+    );
+    const promoted = decisionInbox?.reevaluatePending(id, saved, gatesOpen) ?? [];
+    for (const item of promoted) {
+      deckManager?.evalInAccount(id, item.script);
+    }
+    emitDeckChanged('auto-approve-updated');
+    return saved;
+  };
+
+  handleTrustedIpc('autoApprove:getConfig', (_event, accountId: string) => {
     if (!autoApproveStore) {
       throw new Error('Storage is not ready.');
     }
-    return autoApproveStore.getConfig(accountId);
+    const id = requireNonEmptyString(accountId, 'Account ID');
+    return autoApproveStore.getConfig(id);
   });
-  ipcMain.handle(
+  handleTrustedIpc('autoApprove:getState', (_event, accountId: string) => {
+    if (!autoApproveStore) {
+      throw new Error('Storage is not ready.');
+    }
+    const id = requireNonEmptyString(accountId, 'Account ID');
+    const cfg = autoApproveStore.getConfig(id);
+    return {
+      ...cfg,
+      pending: decisionInbox ? decisionInbox.listPending(id) : []
+    };
+  });
+  handleTrustedIpc(
+    'autoApprove:setEnabled',
+    (
+      _event,
+      accountId: string,
+      enabled: boolean,
+      acknowledgedWarning?: boolean,
+      mode?: string
+    ) => {
+      if (!autoApproveStore || !decisionInbox || !database) {
+        throw new Error('Storage is not ready.');
+      }
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const cleanMode =
+        mode !== undefined && mode !== null && mode !== ''
+          ? requireOneOf(mode, AUTO_APPROVE_MODES, 'Auto-approve mode')
+          : undefined;
+      const saved = autoApproveStore.setEnabled(
+        id,
+        Boolean(enabled),
+        Boolean(acknowledgedWarning),
+        cleanMode
+      );
+      return applyAutoApproveUpdate(id, saved);
+    }
+  );
+  handleTrustedIpc(
     'autoApprove:saveConfig',
     (_event, accountId: string, config: AutoApproveConfig) => {
       if (!autoApproveStore || !decisionInbox || !database) {
         throw new Error('Storage is not ready.');
       }
-      const saved = autoApproveStore.saveConfig(accountId, config);
-      deckManager?.updateAutoApprove(accountId, saved.enabled);
-      const row = database
-        .prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
-        .get(accountId) as { id: string; sleeping: number; route_mode: string } | undefined;
-      const mode = (row && VALID_ROUTE_MODES.has(row.route_mode)
-        ? row.route_mode
-        : 'global_vpn') as AccountRouteMode;
-      const gatesOpen = Boolean(
-        row && !row.sleeping && hybridRouter?.isAccountRouteOpen(accountId, mode)
-      );
-      const promoted = decisionInbox.reevaluatePending(accountId, saved, gatesOpen);
-      for (const item of promoted) {
-        deckManager?.evalInAccount(accountId, item.script);
-      }
-      emitDeckChanged('auto-approve-updated');
-      return saved;
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const cfgObj = requirePlainObject(config, 'Auto-approve config') as unknown as AutoApproveConfig;
+      const saved = autoApproveStore.saveConfig(id, cfgObj);
+      return applyAutoApproveUpdate(id, saved);
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'autoApprove:addTrust',
     (_event, accountId: string, kind: TrustKind, value: string) => {
       if (!autoApproveStore) {
         throw new Error('Storage is not ready.');
       }
-      const updated = autoApproveStore.addTrust(accountId, kind, value);
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const cleanKind = requireOneOf(kind, ['site', 'category', 'chat'] as const, 'Trust kind');
+      const cleanValue = requireNonEmptyString(value, 'Trust value');
+      const updated = autoApproveStore.addTrust(id, cleanKind, cleanValue);
       emitDeckChanged('auto-approve-trust');
       return updated;
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'autoApprove:removeTrust',
     (_event, accountId: string, kind: TrustKind, value: string) => {
       if (!autoApproveStore) {
         throw new Error('Storage is not ready.');
       }
-      const updated = autoApproveStore.removeTrust(accountId, kind, value);
+      const id = requireNonEmptyString(accountId, 'Account ID');
+      const cleanKind = requireOneOf(kind, ['site', 'category', 'chat'] as const, 'Trust kind');
+      const cleanValue = requireNonEmptyString(value, 'Trust value');
+      const updated = autoApproveStore.removeTrust(id, cleanKind, cleanValue);
       emitDeckChanged('auto-approve-trust');
       return updated;
     }
   );
-  ipcMain.handle('autoApprove:dismissPending', (_event, accountId: string, fingerprint: string) => {
-    const ok = decisionInbox?.dismissPending(accountId, fingerprint) ?? false;
+  handleTrustedIpc('autoApprove:dismissPending', (_event, accountId: string, fingerprint: string) => {
+    const id = requireNonEmptyString(accountId, 'Account ID');
+    const fp = requireNonEmptyString(fingerprint, 'Fingerprint');
+    const ok = decisionInbox?.dismissPending(id, fp) ?? false;
     emitDeckChanged('pending-dismissed');
     return ok;
   });
-  ipcMain.handle('autoApprove:clearLogs', () => {
+  handleTrustedIpc('autoApprove:clearLogs', () => {
     autoApproveStore?.clearLogs();
     decisionInbox?.clearLog();
     emitDeckChanged('auto-approve-logs-cleared');
   });
 
   // Network profiles & hybrid routing
-  ipcMain.handle('network:listProfiles', () => listProfilesSafe());
-  ipcMain.handle('network:getStatus', () => ({
+  handleTrustedIpc('network:listProfiles', () => listProfilesSafe());
+  handleTrustedIpc('network:getStatus', () => ({
     global: hybridRouter ? hybridRouter.getStatus(GLOBAL_SCOPE_ID) : null,
     accounts: hybridRouter ? hybridRouter.listAccountStatuses() : {},
     hud: hybridRouter ? hybridRouter.getHudSummary() : null
   }));
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'network:importWireguard',
     async (_event, input: { label: string; confText: string; countryHint?: string }) => {
       if (!database || !vault) {
         throw new Error('Storage is not ready.');
       }
-      const parsed = parseWireguardConf(String(input?.confText ?? ''));
-      const label = cleanName(input?.label || 'WireGuard VPN');
+      const obj = requirePlainObject(input, 'WireGuard import input');
+      const confText = requireNonEmptyString(obj.confText, 'WireGuard configuration');
+      const rawLabel = optionalString(obj.label, 'Profile label');
+      const rawCountry = optionalNullableString(obj.countryHint, 'Country hint');
+      const parsed = parseWireguardConf(confText);
+      const label = cleanName(rawLabel || 'WireGuard VPN');
       const id = crypto.randomUUID();
       const secretRef = `net:${id}`;
-      await vault.set(secretRef, String(input.confText));
+      await vault.set(secretRef, confText);
       const nowSecs = Math.floor(Date.now() / 1000);
       const endpointHost = parsed.peer.endpoint.host;
       const endpointPort = parsed.peer.endpoint.port;
@@ -1952,9 +2505,9 @@ function registerIpcHandlers(): void {
           label,
           endpointHost,
           endpointPort,
-          input?.countryHint?.trim() || null,
+          rawCountry?.trim() || null,
           secretRef,
-          hashConfig(input.confText),
+          hashConfig(confText),
           nowSecs,
           nowSecs
         );
@@ -1963,15 +2516,18 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'network:importXray',
     async (_event, input: { label?: string; linkText: string; countryHint?: string }) => {
       if (!database || !vault) {
         throw new Error('Storage is not ready.');
       }
-      const linkText = String(input?.linkText ?? '').trim();
+      const obj = requirePlainObject(input, 'Xray import input');
+      const linkText = requireNonEmptyString(obj.linkText, 'Xray link');
+      const rawLabel = optionalString(obj.label, 'Profile label');
+      const rawCountry = optionalNullableString(obj.countryHint, 'Country hint');
       const parsed = parseXrayLink(linkText);
-      const label = cleanName(input?.label || parsed.name || `${parsed.protocol.toUpperCase()} Profile`);
+      const label = cleanName(rawLabel || parsed.name || `${parsed.protocol.toUpperCase()} Profile`);
       const id = crypto.randomUUID();
       const secretRef = `net:${id}`;
       await vault.set(secretRef, linkText);
@@ -1986,7 +2542,7 @@ function registerIpcHandlers(): void {
           label,
           parsed.host,
           parsed.port,
-          input?.countryHint?.trim() || null,
+          rawCountry?.trim() || null,
           secretRef,
           hashConfig(linkText),
           nowSecs,
@@ -1997,7 +2553,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'network:saveManualProxy',
     async (
       _event,
@@ -2015,25 +2571,34 @@ function registerIpcHandlers(): void {
       if (!database || !vault) {
         throw new Error('Storage is not ready.');
       }
-      const kind = input?.kind === 'http' ? 'http' : 'socks5';
-      const host = String(input?.host ?? '').trim();
-      const port = Number(input?.port ?? 0);
+      const obj = requirePlainObject(input, 'Manual proxy input');
+      const kind = requireOneOf(obj.kind, ['socks5', 'http'] as const, 'Proxy type');
+      const host = requireNonEmptyString(obj.host, 'Proxy host');
+      if (typeof obj.port !== 'number' || !Number.isInteger(obj.port)) {
+        throw new Error('Proxy port must be an integer.');
+      }
+      const port = obj.port;
       if (!manualRouteValid(kind, host, port)) {
         throw new Error('Invalid proxy type, host, or port.');
       }
-      if (input?.frontProxy) {
-        parseFrontProxy(input.frontProxy);
+      const rawLabel = optionalString(obj.label, 'Profile label');
+      const rawUsername = optionalNullableString(obj.username, 'Proxy username');
+      const rawPassword = optionalNullableString(obj.password, 'Proxy password');
+      const rawFrontProxy = optionalNullableString(obj.frontProxy, 'Front proxy');
+      const rawCountry = optionalNullableString(obj.countryHint, 'Country hint');
+      if (rawFrontProxy && rawFrontProxy.trim()) {
+        parseFrontProxy(rawFrontProxy);
       }
-      const label = cleanName(input?.label || `${kind.toUpperCase()} ${host}`);
+      const label = cleanName(rawLabel || `${kind.toUpperCase()} ${host}`);
       const id = crypto.randomUUID();
       let secretRef: string | null = null;
-      if (input?.username || input?.password) {
+      if (rawUsername || rawPassword) {
         secretRef = `net:${id}`;
         await vault.set(
           secretRef,
           JSON.stringify({
-            username: input.username ?? '',
-            password: input.password ?? ''
+            username: rawUsername ?? '',
+            password: rawPassword ?? ''
           })
         );
       }
@@ -2048,10 +2613,10 @@ function registerIpcHandlers(): void {
           label,
           host,
           port,
-          input?.countryHint?.trim() || null,
-          input?.frontProxy?.trim() || null,
+          rawCountry?.trim() || null,
+          rawFrontProxy?.trim() || null,
           secretRef,
-          hashConfig(`${kind}:${host}:${port}:${input?.frontProxy ?? ''}`),
+          hashConfig(`${kind}:${host}:${port}:${rawFrontProxy ?? ''}`),
           nowSecs,
           nowSecs
         );
@@ -2060,7 +2625,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'network:saveSshProfile',
     async (
       _event,
@@ -2077,19 +2642,27 @@ function registerIpcHandlers(): void {
       if (!database || !vault) {
         throw new Error('Storage is not ready.');
       }
-      validateSshFields(input.host, Number(input.port), input.username);
-      if (!String(input.knownHostsEntry ?? '').trim()) {
-        throw new Error('SSH known_hosts entry is required for host-key pinning.');
+      const obj = requirePlainObject(input, 'SSH profile input');
+      const host = requireNonEmptyString(obj.host, 'SSH host');
+      if (typeof obj.port !== 'number' || !Number.isInteger(obj.port)) {
+        throw new Error('SSH port must be an integer.');
       }
-      const label = cleanName(input.label || `SSH ${input.host}`);
+      const port = obj.port;
+      const username = requireNonEmptyString(obj.username, 'SSH username');
+      const knownHostsEntry = requireNonEmptyString(obj.knownHostsEntry, 'SSH known_hosts entry');
+      const privateKeyPem = optionalNullableString(obj.privateKeyPem, 'SSH private key');
+      const rawLabel = optionalString(obj.label, 'Profile label');
+      const rawCountry = optionalNullableString(obj.countryHint, 'Country hint');
+      validateSshFields(host, port, username);
+      const label = cleanName(rawLabel || `SSH ${host}`);
       const id = crypto.randomUUID();
       const secretRef = `net:${id}`;
       await vault.set(
         secretRef,
         JSON.stringify({
-          username: input.username.trim(),
-          privateKeyPem: input.privateKeyPem?.trim() || undefined,
-          knownHostsEntry: input.knownHostsEntry.trim()
+          username,
+          privateKeyPem: privateKeyPem?.trim() || undefined,
+          knownHostsEntry
         })
       );
       const nowSecs = Math.floor(Date.now() / 1000);
@@ -2101,11 +2674,11 @@ function registerIpcHandlers(): void {
           id,
           'ssh',
           label,
-          input.host.trim(),
-          Number(input.port),
-          input?.countryHint?.trim() || null,
+          host,
+          port,
+          rawCountry?.trim() || null,
           secretRef,
-          hashConfig(`ssh:${input.host}:${input.port}:${input.username}`),
+          hashConfig(`ssh:${host}:${port}:${username}`),
           nowSecs,
           nowSecs
         );
@@ -2114,23 +2687,24 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('network:deleteProfile', async (_event, profileId: string) => {
+  handleTrustedIpc('network:deleteProfile', async (_event, profileId: string) => {
     if (!database || !vault) {
       throw new Error('Storage is not ready.');
     }
+    const cleanProfileId = requireNonEmptyString(profileId, 'Profile ID');
     const row = database
       .prepare('SELECT secret_ref FROM network_profiles WHERE id=?')
-      .get(profileId) as { secret_ref: string | null } | undefined;
+      .get(cleanProfileId) as { secret_ref: string | null } | undefined;
     if (row?.secret_ref) {
       await vault.delete(row.secret_ref);
     }
     const referencing = database
       .prepare('SELECT id, route_mode FROM accounts WHERE route_profile_id=?')
-      .all(profileId) as Array<{ id: string; route_mode: string }>;
+      .all(cleanProfileId) as Array<{ id: string; route_mode: string }>;
     const nowSecs = Math.floor(Date.now() / 1000);
     database
       .prepare('UPDATE accounts SET route_profile_id=NULL, updated_at=? WHERE route_profile_id=?')
-      .run(nowSecs, profileId);
+      .run(nowSecs, cleanProfileId);
     for (const acc of referencing) {
       if (acc.route_mode === 'account_proxy') {
         database
@@ -2140,17 +2714,17 @@ function registerIpcHandlers(): void {
         await hybridRouter?.setAccountMode(acc.id, 'global_vpn');
       }
     }
-    clearLastGlobalProfileOnDelete(autoConnectStore, profileId);
-    if (hybridRouter?.getStatus(GLOBAL_SCOPE_ID).profileId === profileId) {
+    clearLastGlobalProfileOnDelete(autoConnectStore, cleanProfileId);
+    if (hybridRouter?.getStatus(GLOBAL_SCOPE_ID).profileId === cleanProfileId) {
       await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
     }
-    database.prepare('DELETE FROM network_profiles WHERE id=?').run(profileId);
+    database.prepare('DELETE FROM network_profiles WHERE id=?').run(cleanProfileId);
     syncActiveAccountViewport();
     emitDeckChanged('profile-deleted');
     return listProfilesSafe();
   });
 
-  ipcMain.handle('network:pickWireguardFile', async () => {
+  handleTrustedIpc('network:pickWireguardFile', async () => {
     const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
       title: 'Select WireGuard Configuration (.conf)',
       properties: ['openFile'],
@@ -2171,7 +2745,7 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('network:pickSshKeyFile', async () => {
+  handleTrustedIpc('network:pickSshKeyFile', async () => {
     const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
       title: 'Select SSH Private Key',
       properties: ['openFile'],
@@ -2191,7 +2765,7 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('network:installXray', async () => {
+  handleTrustedIpc('network:installXray', async () => {
     if (!xrayInstallPromise) {
       xrayInstallPromise = installXrayBinary(localToolsDirPath).finally(() => {
         xrayInstallPromise = null;
@@ -2207,23 +2781,24 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('network:connectGlobal', async (_event, profileId: string) => {
+  handleTrustedIpc('network:connectGlobal', async (_event, profileId: string) => {
     if (!hybridRouter) {
       throw new Error('Network router is not ready.');
     }
+    const cleanProfileId = requireNonEmptyString(profileId, 'Profile ID');
     const prevProfileId = hybridRouter.getStatus(GLOBAL_SCOPE_ID).profileId ?? null;
-    const spec = await resolveProfileSpec(profileId);
-    if (prevProfileId && prevProfileId !== profileId) {
+    const spec = await resolveProfileSpec(cleanProfileId);
+    if (prevProfileId && prevProfileId !== cleanProfileId) {
       gatewayManager?.closeAccounts(globalVpnAccountIds());
     }
     const status = await hybridRouter.connectGlobal(spec);
-    recordGlobalConnectResult(autoConnectStore, profileId, status);
+    recordGlobalConnectResult(autoConnectStore, cleanProfileId, status);
     syncActiveAccountViewport();
     emitDeckChanged('route-global');
     return status;
   });
 
-  ipcMain.handle('network:disconnectGlobal', async () => {
+  handleTrustedIpc('network:disconnectGlobal', async () => {
     if (!hybridRouter) {
       throw new Error('Network router is not ready.');
     }
@@ -2234,59 +2809,63 @@ function registerIpcHandlers(): void {
     return status;
   });
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'network:connectAccount',
     async (_event, accountId: string, profileId: string) => {
       if (!hybridRouter || !database || !deckManager) {
         throw new Error('Network router is not ready.');
       }
+      const cleanAccountId = requireNonEmptyString(accountId, 'Account ID');
+      const cleanProfileId = requireNonEmptyString(profileId, 'Profile ID');
       // Validate and decrypt profile before mutating DB or session route mode.
-      const spec = await resolveProfileSpec(profileId);
-      gatewayManager?.closeAccount(accountId);
-      const sess = deckManager.getSessionForAccount(accountId);
+      const spec = await resolveProfileSpec(cleanProfileId);
+      gatewayManager?.closeAccount(cleanAccountId);
+      const sess = deckManager.getSessionForAccount(cleanAccountId);
       database
         .prepare("UPDATE accounts SET route_mode='account_proxy', route_profile_id=?, updated_at=? WHERE id=?")
-        .run(profileId, Math.floor(Date.now() / 1000), accountId);
-      await hybridRouter.registerAccountSessionLocked(accountId, sess, () =>
-        readAccountRouteMode(accountId)
+        .run(cleanProfileId, Math.floor(Date.now() / 1000), cleanAccountId);
+      await hybridRouter.registerAccountSessionLocked(cleanAccountId, sess, () =>
+        readAccountRouteMode(cleanAccountId)
       );
-      const status = await hybridRouter.connectAccount(accountId, spec);
+      const status = await hybridRouter.connectAccount(cleanAccountId, spec);
       syncActiveAccountViewport();
       emitDeckChanged('route-account');
       return status;
     }
   );
 
-  ipcMain.handle('network:connectAccountDirect', async (_event, accountId: string) => {
+  handleTrustedIpc('network:connectAccountDirect', async (_event, accountId: string) => {
     if (!hybridRouter || !database || !deckManager) {
       throw new Error('Network router is not ready.');
     }
-    gatewayManager?.closeAccount(accountId);
-    const sess = deckManager.getSessionForAccount(accountId);
+    const cleanAccountId = requireNonEmptyString(accountId, 'Account ID');
+    gatewayManager?.closeAccount(cleanAccountId);
+    const sess = deckManager.getSessionForAccount(cleanAccountId);
     database
       .prepare("UPDATE accounts SET route_mode='direct', updated_at=? WHERE id=?")
-      .run(Math.floor(Date.now() / 1000), accountId);
-    await hybridRouter.registerAccountSessionLocked(accountId, sess, () =>
-      readAccountRouteMode(accountId)
+      .run(Math.floor(Date.now() / 1000), cleanAccountId);
+    await hybridRouter.registerAccountSessionLocked(cleanAccountId, sess, () =>
+      readAccountRouteMode(cleanAccountId)
     );
-    const status = await hybridRouter.connectAccountDirect(accountId);
+    const status = await hybridRouter.connectAccountDirect(cleanAccountId);
     syncActiveAccountViewport();
     emitDeckChanged('route-account');
     return status;
   });
 
-  ipcMain.handle('network:useGlobalForAccount', async (_event, accountId: string) => {
+  handleTrustedIpc('network:useGlobalForAccount', async (_event, accountId: string) => {
     if (!hybridRouter || !database || !deckManager) {
       throw new Error('Network router is not ready.');
     }
-    gatewayManager?.closeAccount(accountId);
-    const sess = deckManager.getSessionForAccount(accountId);
-    await hybridRouter.disconnectScope(accountId);
+    const cleanAccountId = requireNonEmptyString(accountId, 'Account ID');
+    gatewayManager?.closeAccount(cleanAccountId);
+    const sess = deckManager.getSessionForAccount(cleanAccountId);
+    await hybridRouter.disconnectScope(cleanAccountId);
     database
       .prepare("UPDATE accounts SET route_mode='global_vpn', updated_at=? WHERE id=?")
-      .run(Math.floor(Date.now() / 1000), accountId);
-    await hybridRouter.registerAccountSessionLocked(accountId, sess, () =>
-      readAccountRouteMode(accountId)
+      .run(Math.floor(Date.now() / 1000), cleanAccountId);
+    await hybridRouter.registerAccountSessionLocked(cleanAccountId, sess, () =>
+      readAccountRouteMode(cleanAccountId)
     );
     syncActiveAccountViewport();
     emitDeckChanged('route-account');
@@ -2294,8 +2873,8 @@ function registerIpcHandlers(): void {
   });
 
   // Settings
-  ipcMain.handle('settings:get', () => getSettingsSnapshot());
-  ipcMain.handle(
+  handleTrustedIpc('settings:get', () => getSettingsSnapshot());
+  handleTrustedIpc(
     'settings:update',
     (
       _event,
@@ -2307,22 +2886,36 @@ function registerIpcHandlers(): void {
         defaultIsolation?: Partial<IsolationSettings>;
       }
     ) => {
-      if (patch?.globalHotkey !== undefined) {
-        const applied = applyGlobalHotkey(patch.globalHotkey);
+      const obj = requirePlainObject(patch, 'Settings update');
+      if (obj.globalHotkey !== undefined) {
+        const applied = applyGlobalHotkey(requireString(obj.globalHotkey, 'Global hotkey'));
         setSetting('global_hotkey', applied);
       }
-      if (patch?.autoSleepMinutes !== undefined) {
-        const mins = Math.max(0, Math.min(240, Math.trunc(Number(patch.autoSleepMinutes) || 0)));
+      if (obj.autoSleepMinutes !== undefined) {
+        if (typeof obj.autoSleepMinutes !== 'number' || !Number.isFinite(obj.autoSleepMinutes)) {
+          throw new Error('Auto-sleep minutes must be a finite number.');
+        }
+        const mins = Math.max(0, Math.min(240, Math.trunc(obj.autoSleepMinutes)));
         setSetting('auto_sleep_minutes', String(mins));
       }
-      if (patch?.autoConnectRoute !== undefined) {
-        setSetting(AUTO_CONNECT_ROUTE_KEY, patch.autoConnectRoute ? '1' : '0');
+      if (obj.autoConnectRoute !== undefined) {
+        if (typeof obj.autoConnectRoute !== 'boolean') {
+          throw new Error('Auto-connect route must be a boolean.');
+        }
+        setSetting(AUTO_CONNECT_ROUTE_KEY, obj.autoConnectRoute ? '1' : '0');
       }
-      if (patch?.studioSoundEnabled !== undefined) {
-        setSetting(STUDIO_SOUND_ENABLED_KEY, patch.studioSoundEnabled ? '1' : '0');
+      if (obj.studioSoundEnabled !== undefined) {
+        if (typeof obj.studioSoundEnabled !== 'boolean') {
+          throw new Error('Studio sound enabled must be a boolean.');
+        }
+        setSetting(STUDIO_SOUND_ENABLED_KEY, obj.studioSoundEnabled ? '1' : '0');
       }
-      if (patch?.defaultIsolation !== undefined) {
-        const iso = sanitizeIsolationSettings(patch.defaultIsolation);
+      if (obj.defaultIsolation !== undefined) {
+        const isoObj = requirePlainObject(
+          obj.defaultIsolation,
+          'Default isolation settings'
+        ) as Partial<IsolationSettings>;
+        const iso = sanitizeIsolationSettings(isoObj);
         setSetting('default_isolation_json', JSON.stringify(iso));
       }
       emitDeckChanged('settings-updated');
@@ -2331,7 +2924,7 @@ function registerIpcHandlers(): void {
   );
 
   // Direct gateway status (read-only)
-  ipcMain.handle('gateway:probe', async (_event, accountId: string) => {
+  handleTrustedIpc('gateway:probe', async (_event, accountId: string) => {
     if (!database || !gatewayManager) {
       return { ok: false, reason: 'connect_failed', message: 'Gateway manager is not ready.' };
     }
@@ -2348,7 +2941,7 @@ function registerIpcHandlers(): void {
     return gatewayManager.probeAccount(id);
   });
 
-  ipcMain.handle('gateway:getState', (_event, accountId: string) => {
+  handleTrustedIpc('gateway:getState', (_event, accountId: string) => {
     const id = requireNonEmptyString(accountId, 'Account ID');
     return {
       channel: gatewayManager?.getChannelState(id) ?? {
@@ -2362,67 +2955,76 @@ function registerIpcHandlers(): void {
   });
 
   // AI Workforce (employees, snapshots, account swap, tasks)
-  ipcMain.handle('workforce:listEmployees', () => employeeService?.list() ?? []);
-  ipcMain.handle('workforce:getEmployee', (_event, id: string) => {
+  handleTrustedIpc('workforce:listEmployees', () => employeeService?.list() ?? []);
+  handleTrustedIpc('workforce:getEmployee', (_event, id: string) => {
     if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return employeeService.get(id);
+    return employeeService.get(requireNonEmptyString(id, 'Employee ID'));
   });
-  ipcMain.handle('workforce:getEmployeeDetail', (_event, id: string) => {
+  handleTrustedIpc('workforce:getEmployeeDetail', (_event, id: string) => {
     if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return employeeService.detail(id);
+    return employeeService.detail(requireNonEmptyString(id, 'Employee ID'));
   });
-  ipcMain.handle('workforce:createEmployee', (_event, input: Record<string, unknown>) => {
+  handleTrustedIpc('workforce:createEmployee', (_event, input: Record<string, unknown>) => {
     if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    const obj = requirePlainObject(input, 'Employee input');
     return employeeService.create({
-      name: input?.name,
-      handle: input?.handle,
-      description: input?.description,
-      avatar: input?.avatar,
-      swapMode: input?.swapMode,
-      autoSwap: input?.autoSwap
+      name: obj.name,
+      handle: obj.handle,
+      description: obj.description,
+      avatar: obj.avatar,
+      swapMode: obj.swapMode,
+      autoSwap: obj.autoSwap
     });
   });
-  ipcMain.handle(
+  handleTrustedIpc(
     'workforce:createEmployeeFromAccount',
     async (_event, input: Record<string, unknown>) => {
       if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+      const obj = requirePlainObject(input, 'Employee input');
+      const accountId = requireNonEmptyString(obj.accountId, 'Account ID');
       return employeeService.createFromAccount({
-        name: input?.name,
-        handle: input?.handle,
-        description: input?.description,
-        avatar: input?.avatar,
-        swapMode: input?.swapMode,
-        autoSwap: input?.autoSwap,
-        accountId: String(input?.accountId ?? '')
+        name: obj.name,
+        handle: obj.handle,
+        description: obj.description,
+        avatar: obj.avatar,
+        swapMode: obj.swapMode,
+        autoSwap: obj.autoSwap,
+        accountId
       });
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'workforce:updateEmployee',
     (_event, id: string, patch: Record<string, unknown>) => {
       if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-      return employeeService.update(id, patch ?? {});
+      const cleanId = requireNonEmptyString(id, 'Employee ID');
+      const obj = requirePlainObject(patch, 'Employee patch');
+      return employeeService.update(cleanId, obj);
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'workforce:deleteEmployee',
     (_event, id: string, confirmName: string) => {
       if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-      employeeService.remove(id, confirmName);
+      const cleanId = requireNonEmptyString(id, 'Employee ID');
+      const cleanConfirm = requireString(confirmName, 'Confirm name');
+      employeeService.remove(cleanId, cleanConfirm);
       return { ok: true };
     }
   );
-  ipcMain.handle('workforce:detachEmployee', async (_event, id: string) => {
+  handleTrustedIpc('workforce:detachEmployee', async (_event, id: string) => {
     if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return employeeService.detach(id);
+    return employeeService.detach(requireNonEmptyString(id, 'Employee ID'));
   });
-  ipcMain.handle('workforce:syncEmployee', async (_event, id: string) => {
+  handleTrustedIpc('workforce:syncEmployee', async (_event, id: string) => {
     if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return employeeService.sync(id);
+    return employeeService.sync(requireNonEmptyString(id, 'Employee ID'));
   });
-  ipcMain.handle('workforce:readEmployeeFile', (_event, id: string, filePath: string) => {
+  handleTrustedIpc('workforce:readEmployeeFile', (_event, id: string, filePath: string) => {
     if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    const file = employeeService.readFileOptional(id, filePath);
+    const cleanId = requireNonEmptyString(id, 'Employee ID');
+    const cleanFilePath = requireNonEmptyString(filePath, 'File path');
+    const file = employeeService.readFileOptional(cleanId, cleanFilePath);
     if (!file.exists) {
       return {
         exists: false,
@@ -2440,26 +3042,36 @@ function registerIpcHandlers(): void {
       contentBase64: file.bytes.toString('base64')
     };
   });
-  ipcMain.handle(
+  handleTrustedIpc(
     'workforce:writeEmployeeFile',
     async (_event, id: string, filePath: string, contentBase64: string) => {
       if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-      const bytes = new Uint8Array(Buffer.from(String(contentBase64 ?? ''), 'base64'));
-      return employeeService.writeFile(id, filePath, bytes);
+      const cleanId = requireNonEmptyString(id, 'Employee ID');
+      const cleanFilePath = requireNonEmptyString(filePath, 'File path');
+      const bytes = decodeBoundedBase64(
+        contentBase64,
+        'Employee file content',
+        MAX_BASE64_WORKFORCE_FILE_BYTES
+      );
+      return employeeService.writeFile(cleanId, cleanFilePath, bytes);
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'workforce:restoreSnapshot',
     async (_event, id: string, snapshotId: string) => {
       if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-      return employeeService.restore(id, snapshotId);
+      const cleanId = requireNonEmptyString(id, 'Employee ID');
+      const cleanSnapshotId = requireNonEmptyString(snapshotId, 'Snapshot ID');
+      return employeeService.restore(cleanId, cleanSnapshotId);
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'workforce:exportZip',
     async (_event, id: string, snapshotId?: string | null) => {
       if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-      const exported = await employeeService.exportZip(id, { snapshotId: snapshotId ?? null });
+      const cleanId = requireNonEmptyString(id, 'Employee ID');
+      const cleanSnapshotId = optionalNullableString(snapshotId, 'Snapshot ID') ?? null;
+      const exported = await employeeService.exportZip(cleanId, { snapshotId: cleanSnapshotId });
       return {
         fileName: exported.fileName,
         files: exported.files,
@@ -2468,22 +3080,26 @@ function registerIpcHandlers(): void {
       };
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'workforce:importZip',
     (_event, zipBase64: string, name?: string) => {
       if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-      const bytes = new Uint8Array(Buffer.from(String(zipBase64 ?? ''), 'base64'));
-      return employeeService.importZip(bytes, name !== undefined ? { name } : {});
+      const bytes = decodeBoundedBase64(zipBase64, 'Employee zip', MAX_BASE64_WORKFORCE_ZIP_BYTES);
+      const cleanNameVal = optionalString(name, 'Employee name');
+      return employeeService.importZip(bytes, cleanNameVal !== undefined ? { name: cleanNameVal } : {});
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'workforce:previewSwap',
     async (_event, id: string, toAccountId: string, mode?: ApplyMode) => {
       if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-      return employeeService.previewSwap(id, toAccountId, mode);
+      const cleanId = requireNonEmptyString(id, 'Employee ID');
+      const cleanToId = requireNonEmptyString(toAccountId, 'Target account ID');
+      const cleanMode = optionalString(mode, 'Swap mode') as ApplyMode | undefined;
+      return employeeService.previewSwap(cleanId, cleanToId, cleanMode);
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'workforce:swapAccount',
     async (
       _event,
@@ -2492,100 +3108,163 @@ function registerIpcHandlers(): void {
       opts?: { mode?: ApplyMode; reason?: SwapReason }
     ) => {
       if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-      return employeeService.swap(id, toAccountId, opts);
+      const cleanId = requireNonEmptyString(id, 'Employee ID');
+      const cleanToId = requireNonEmptyString(toAccountId, 'Target account ID');
+      const optObj =
+        opts !== undefined && opts !== null
+          ? (requirePlainObject(opts, 'Swap options') as { mode?: ApplyMode; reason?: SwapReason })
+          : undefined;
+      return employeeService.swap(cleanId, cleanToId, optObj);
     }
   );
-  ipcMain.handle('workforce:retrySwap', async (_event, swapId: string) => {
+  handleTrustedIpc('workforce:retrySwap', async (_event, swapId: string) => {
     if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return employeeService.retrySwap(swapId);
+    return employeeService.retrySwap(requireNonEmptyString(swapId, 'Swap ID'));
   });
-  ipcMain.handle('workforce:undoSwap', async (_event, swapId: string) => {
+  handleTrustedIpc('workforce:undoSwap', async (_event, swapId: string) => {
     if (!employeeService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return employeeService.undoSwap(swapId);
+    return employeeService.undoSwap(requireNonEmptyString(swapId, 'Swap ID'));
   });
-  ipcMain.handle('workforce:listTasks', (_event, query?: TaskListQuery) =>
-    taskService?.list(query ?? {}) ?? []
-  );
-  ipcMain.handle('workforce:getTaskDetail', (_event, code: string) => {
-    if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return taskService.detail(code);
+  handleTrustedIpc('workforce:listTasks', (_event, query?: TaskListQuery) => {
+    const cleanQuery =
+      query !== undefined && query !== null
+        ? (requirePlainObject(query, 'Task list query') as TaskListQuery)
+        : {};
+    return taskService?.list(cleanQuery) ?? [];
   });
-  ipcMain.handle('workforce:assignTask', (_event, input: Record<string, unknown>) => {
+  handleTrustedIpc('workforce:getTaskDetail', (_event, code: string) => {
     if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    return taskService.detail(requireNonEmptyString(code, 'Task code'));
+  });
+  handleTrustedIpc('workforce:assignTask', (_event, input: Record<string, unknown>) => {
+    if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
+    const obj = requirePlainObject(input, 'Task input');
     return taskService.assign({
-      employee: input?.employee,
-      prompt: input?.prompt,
-      title: input?.title,
-      autonomous: input?.autonomous,
+      employee: obj.employee,
+      prompt: obj.prompt,
+      title: obj.title,
+      autonomous: obj.autonomous,
       idempotencyKey:
-        typeof input?.idempotencyKey === 'string' ? input.idempotencyKey : null
+        optionalNullableString(obj.idempotencyKey, 'Idempotency key') ?? null
     });
   });
-  ipcMain.handle('workforce:replyTask', (_event, code: string, message: string) => {
+  handleTrustedIpc('workforce:replyTask', (_event, code: string, message: string) => {
     if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return taskService.reply(code, message);
+    return taskService.reply(
+      requireNonEmptyString(code, 'Task code'),
+      requireNonEmptyString(message, 'Reply message')
+    );
   });
-  ipcMain.handle('workforce:rerunTask', (_event, code: string) => {
+  handleTrustedIpc('workforce:rerunTask', (_event, code: string) => {
     if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return taskService.rerun(code);
+    return taskService.rerun(requireNonEmptyString(code, 'Task code'));
   });
-  ipcMain.handle('workforce:cancelTask', (_event, code: string) => {
+  handleTrustedIpc('workforce:cancelTask', (_event, code: string) => {
     if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    return taskService.cancel(code);
+    return taskService.cancel(requireNonEmptyString(code, 'Task code'));
   });
-  ipcMain.handle('workforce:deleteTask', (_event, code: string) => {
+  handleTrustedIpc('workforce:deleteTask', (_event, code: string) => {
     if (!taskService) throw new WorkforceCommandError('Workforce is not ready.', 'unavailable');
-    taskService.remove(code);
+    taskService.remove(requireNonEmptyString(code, 'Task code'));
     return { ok: true };
   });
 
   // Studio Image 2 / Video 2 queue, batches, video extend chains, and local library
-  ipcMain.handle('studio:getSnapshot', () => {
+  handleTrustedIpc('studio:getSnapshot', () => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     return studioCoordinator.getSnapshot();
   });
-  ipcMain.handle('studio:createJobs', (_event, input: Record<string, unknown>) => {
+  handleTrustedIpc('studio:createJobs', (_event, input: Record<string, unknown>) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    const obj = requirePlainObject(input, 'Job input');
+    const kind =
+      obj.kind !== undefined
+        ? requireOneOf(obj.kind, ['image', 'video'] as const, 'Job kind')
+        : 'image';
+    const mode =
+      obj.mode !== undefined
+        ? requireOneOf(obj.mode, ['text', 'reference'] as const, 'Job mode')
+        : 'text';
+    const prompt = requireString(obj.prompt ?? '', 'Prompt');
+    const referenceIds =
+      obj.referenceIds !== undefined ? requireStringArray(obj.referenceIds, 'Reference IDs') : [];
+    const accountPref = optionalString(obj.accountPref, 'Account preference') ?? 'auto';
+    let repeat = 1;
+    if (obj.repeat !== undefined) {
+      if (typeof obj.repeat !== 'number' || !Number.isFinite(obj.repeat)) {
+        throw new StudioCommandError('Repeat must be a finite number.', 'validation');
+      }
+      repeat = obj.repeat;
+    }
+    const clientRequestId = optionalString(obj.clientRequestId, 'Client request ID');
     return studioCoordinator.createJobs({
-      kind: input?.kind === 'video' ? 'video' : 'image',
-      mode: input?.mode === 'reference' ? 'reference' : 'text',
-      prompt: String(input?.prompt ?? ''),
-      referenceIds: Array.isArray(input?.referenceIds) ? input.referenceIds.map(String) : [],
-      accountPref: typeof input?.accountPref === 'string' ? input.accountPref : 'auto',
-      repeat: typeof input?.repeat === 'number' ? input.repeat : 1,
-      clientRequestId:
-        typeof input?.clientRequestId === 'string' ? input.clientRequestId : undefined
+      kind,
+      mode,
+      prompt,
+      referenceIds,
+      accountPref,
+      repeat,
+      clientRequestId
     });
   });
-  ipcMain.handle('studio:createChatJob', (_event, input: Record<string, unknown>) => {
+  handleTrustedIpc('studio:createChatJob', (_event, input: Record<string, unknown>) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
+    const obj = requirePlainObject(input, 'Chat job input');
+    const prompt = requireString(obj.prompt ?? '', 'Prompt');
+    const referenceIds =
+      obj.referenceIds !== undefined ? requireStringArray(obj.referenceIds, 'Reference IDs') : [];
+    const accountPref = optionalString(obj.accountPref, 'Account preference') ?? 'auto';
+    const conversationId = optionalNullableString(obj.conversationId, 'Conversation ID') ?? null;
+    const clientRequestId = optionalString(obj.clientRequestId, 'Client request ID');
     const id = studioCoordinator.createChatJob({
-      prompt: String(input?.prompt ?? ''),
-      referenceIds: Array.isArray(input?.referenceIds) ? input.referenceIds.map(String) : [],
-      accountPref: typeof input?.accountPref === 'string' ? input.accountPref : 'auto',
-      conversationId:
-        typeof input?.conversationId === 'string' ? input.conversationId : null,
-      clientRequestId:
-        typeof input?.clientRequestId === 'string' ? input.clientRequestId : undefined
+      prompt,
+      referenceIds,
+      accountPref,
+      conversationId,
+      origin: 'direct_chat',
+      clientRequestId
     });
     return studioCoordinator.getJobDetail(id);
   });
-  ipcMain.handle('studio:queryJobs', (_event, query?: JobQuery) => {
+  handleTrustedIpc('studio:queryJobs', (_event, query?: JobQuery) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.queryJobs(query ?? {});
+    const q: JobQuery =
+      query !== undefined && query !== null
+        ? { ...(requirePlainObject(query, 'Job query') as JobQuery) }
+        : {};
+    const validOrigins = new Set<JobOrigin>(JOB_ORIGINS);
+    if (q.origin !== undefined && !validOrigins.has(q.origin)) {
+      throw new StudioCommandError('Invalid job origin filter.', 'validation');
+    }
+    if (Array.isArray(q.origins)) {
+      q.origins = q.origins.filter((o): o is JobOrigin => validOrigins.has(o));
+    }
+    if (Array.isArray(q.excludeOrigins)) {
+      q.excludeOrigins = q.excludeOrigins.filter((o): o is JobOrigin => validOrigins.has(o));
+    }
+    if (
+      q.origin === undefined &&
+      (!q.origins || q.origins.length === 0) &&
+      (!q.excludeOrigins || q.excludeOrigins.length === 0)
+    ) {
+      q.excludeOrigins = ['group_chat', 'direct_chat'];
+    }
+    return studioCoordinator.queryJobs(q);
   });
-  ipcMain.handle('studio:getJobDetail', (_event, jobId: string) => {
+  handleTrustedIpc('studio:getJobDetail', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(jobId, 'Job ID');
     return studioCoordinator.getJobDetail(id);
   });
-  ipcMain.handle('studio:jobStateCounts', (_event, batchId?: string | null, search?: string) => {
+  handleTrustedIpc('studio:jobStateCounts', (_event, batchId?: string | null, search?: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const safeBatchId = optionalNullableString(batchId, 'Batch ID') ?? null;
     const safeSearch = optionalString(search, 'Search');
-    return studioCoordinator.jobStateCounts(safeBatchId, safeSearch);
+    return studioCoordinator.jobStateCounts(safeBatchId, safeSearch, {
+      excludeOrigins: ['group_chat', 'direct_chat']
+    });
   });
-  ipcMain.handle(
+  handleTrustedIpc(
     'studio:cancelJob',
     (_event, jobId: string, opts?: { stopRemote?: boolean }) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
@@ -2596,28 +3275,28 @@ function registerIpcHandlers(): void {
       });
     }
   );
-  ipcMain.handle('studio:retryJob', (_event, jobId: string) => {
+  handleTrustedIpc('studio:retryJob', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(jobId, 'Job ID');
     return studioCoordinator.retryJob(id);
   });
-  ipcMain.handle('studio:retryNow', (_event, jobId: string) => {
+  handleTrustedIpc('studio:retryNow', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(jobId, 'Job ID');
     return studioCoordinator.retryNow(id);
   });
-  ipcMain.handle('studio:prioritizeJob', (_event, jobId: string) => {
+  handleTrustedIpc('studio:prioritizeJob', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(jobId, 'Job ID');
     return studioCoordinator.prioritizeJob(id);
   });
-  ipcMain.handle('studio:changeJobAccount', (_event, jobId: string, accountPref: string) => {
+  handleTrustedIpc('studio:changeJobAccount', (_event, jobId: string, accountPref: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(jobId, 'Job ID');
     const pref = requireNonEmptyString(accountPref, 'Account preference');
     return studioCoordinator.changeJobAccount(id, pref);
   });
-  ipcMain.handle(
+  handleTrustedIpc(
     'studio:resolveReview',
     (_event, jobId: string, resolution: 'import' | 'resend' | 'dismiss') => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
@@ -2626,24 +3305,24 @@ function registerIpcHandlers(): void {
       return studioCoordinator.resolveReview(id, res);
     }
   );
-  ipcMain.handle('studio:markFailedSeen', () => {
+  handleTrustedIpc('studio:markFailedSeen', () => {
     studioCoordinator?.markFailedSeen();
     return { ok: true };
   });
-  ipcMain.handle('studio:deleteJob', (_event, jobId: string) => {
+  handleTrustedIpc('studio:deleteJob', (_event, jobId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(jobId, 'Job ID');
     return studioCoordinator.deleteJob(id);
   });
-  ipcMain.handle('studio:clearFinishedJobs', () => {
+  handleTrustedIpc('studio:clearFinishedJobs', () => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     return studioCoordinator.clearFinishedJobs();
   });
-  ipcMain.handle('studio:conversationView', (_event, conversationId: string) => {
+  handleTrustedIpc('studio:conversationView', (_event, conversationId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.conversationView(String(conversationId ?? ''));
+    return studioCoordinator.conversationView(requireNonEmptyString(conversationId, 'Conversation ID'));
   });
-  ipcMain.handle('studio:pickReferenceFile', async () => {
+  handleTrustedIpc('studio:pickReferenceFile', async () => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
       title: 'Select Reference Media',
@@ -2653,15 +3332,20 @@ function registerIpcHandlers(): void {
     if (res.canceled || !res.filePaths[0]) return null;
     return studioCoordinator.addReferencePath(res.filePaths[0]);
   });
-  ipcMain.handle(
+  handleTrustedIpc(
     'studio:addReferenceBytes',
     async (_event, contentBase64: string, name: string) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-      const bytes = new Uint8Array(Buffer.from(String(contentBase64 ?? ''), 'base64'));
-      return studioCoordinator.addReferenceBytes(bytes, String(name ?? 'reference.png'));
+      const bytes = decodeBoundedBase64(
+        contentBase64,
+        'Reference content',
+        MAX_BASE64_REFERENCE_BYTES
+      );
+      const cleanFileName = optionalString(name, 'Reference filename')?.trim() || 'reference.png';
+      return studioCoordinator.addReferenceBytes(bytes, cleanFileName);
     }
   );
-  ipcMain.handle('studio:pickChatAttachment', async () => {
+  handleTrustedIpc('studio:pickChatAttachment', async () => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
       title: 'Select Attachment',
@@ -2676,12 +3360,12 @@ function registerIpcHandlers(): void {
     if (res.canceled || !res.filePaths[0]) return null;
     return studioCoordinator.addChatAttachmentPath(res.filePaths[0]);
   });
-  ipcMain.handle('studio:referenceFromAsset', async (_event, assetId: string) => {
+  handleTrustedIpc('studio:referenceFromAsset', async (_event, assetId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(assetId, 'Asset ID');
     return studioCoordinator.referenceFromAsset(id);
   });
-  ipcMain.handle(
+  handleTrustedIpc(
     'studio:parseBatch',
     (
       _event,
@@ -2696,7 +3380,7 @@ function registerIpcHandlers(): void {
       return studioCoordinator.parseBatch(rawText, normalizedDefaults, safeFileName);
     }
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'studio:saveBatchDraft',
     (_event, input: { id?: string | null; name: string; settings: BatchSettings; rows: BatchRow[] }) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
@@ -2704,48 +3388,48 @@ function registerIpcHandlers(): void {
       return studioCoordinator.saveBatchDraft(input);
     }
   );
-  ipcMain.handle('studio:startBatch', async (_event, batchId: string) => {
+  handleTrustedIpc('studio:startBatch', async (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(batchId, 'Batch ID');
     return studioCoordinator.startBatch(id);
   });
-  ipcMain.handle('studio:pauseBatch', (_event, batchId: string) => {
+  handleTrustedIpc('studio:pauseBatch', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(batchId, 'Batch ID');
     return studioCoordinator.pauseBatch(id);
   });
-  ipcMain.handle('studio:resumeBatch', (_event, batchId: string) => {
+  handleTrustedIpc('studio:resumeBatch', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(batchId, 'Batch ID');
     return studioCoordinator.resumeBatch(id);
   });
-  ipcMain.handle('studio:cancelBatchRemaining', (_event, batchId: string) => {
+  handleTrustedIpc('studio:cancelBatchRemaining', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(batchId, 'Batch ID');
     return studioCoordinator.cancelBatchRemaining(id);
   });
-  ipcMain.handle('studio:retryBatchFailed', (_event, batchId: string) => {
+  handleTrustedIpc('studio:retryBatchFailed', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(batchId, 'Batch ID');
     return studioCoordinator.retryBatchFailed(id);
   });
-  ipcMain.handle('studio:deleteBatchDraft', (_event, batchId: string) => {
+  handleTrustedIpc('studio:deleteBatchDraft', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(batchId, 'Batch ID');
     studioCoordinator.deleteBatchDraft(id);
     return { ok: true };
   });
-  ipcMain.handle('studio:deleteBatch', (_event, batchId: string) => {
+  handleTrustedIpc('studio:deleteBatch', (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(batchId, 'Batch ID');
     return studioCoordinator.deleteBatch(id);
   });
-  ipcMain.handle('studio:listBatches', () => studioCoordinator?.listBatches() ?? []);
-  ipcMain.handle('studio:batchFromAssets', (_event, assetIds: string[]) => {
+  handleTrustedIpc('studio:listBatches', () => studioCoordinator?.listBatches() ?? []);
+  handleTrustedIpc('studio:batchFromAssets', (_event, assetIds: string[]) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.batchFromAssets(Array.isArray(assetIds) ? assetIds : []);
+    return studioCoordinator.batchFromAssets(requireStringArray(assetIds, 'Asset IDs'));
   });
-  ipcMain.handle('studio:exportBatchCsv', async (_event, batchId: string) => {
+  handleTrustedIpc('studio:exportBatchCsv', async (_event, batchId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     const id = requireNonEmptyString(batchId, 'Batch ID');
     const { name, csv } = studioCoordinator.exportBatchCsv(id);
@@ -2758,10 +3442,10 @@ function registerIpcHandlers(): void {
     fs.writeFileSync(res.filePath, csv, 'utf8');
     return { canceled: false };
   });
-  ipcMain.handle('studio:getExtendEligibility', (_event, assetId: string) =>
-    studioCoordinator?.getExtendEligibility(assetId) ?? null
+  handleTrustedIpc('studio:getExtendEligibility', (_event, assetId: string) =>
+    studioCoordinator?.getExtendEligibility(requireNonEmptyString(assetId, 'Asset ID')) ?? null
   );
-  ipcMain.handle(
+  handleTrustedIpc(
     'studio:startExtend',
     (
       _event,
@@ -2774,165 +3458,475 @@ function registerIpcHandlers(): void {
       }
     ) => {
       if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-      return studioCoordinator.startExtend(input);
+      const obj = requirePlainObject(input, 'Extend input');
+      const assetId = requireNonEmptyString(obj.assetId, 'Asset ID');
+      const mode = requireOneOf(obj.mode, ['auto', 'directive'] as const, 'Extend mode');
+      const directive = optionalNullableString(obj.directive, 'Extend directive') ?? null;
+      const planObj = requirePlainObject(obj.plan, 'Extend plan');
+      const planType = requireOneOf(planObj.type, ['steps', 'target'] as const, 'Extend plan type');
+      if (typeof planObj.value !== 'number' || !Number.isFinite(planObj.value)) {
+        throw new StudioCommandError('Extend plan value must be a finite number.', 'validation');
+      }
+      const plan: ChainPlan = { type: planType, value: planObj.value };
+      const clientRequestId = optionalString(obj.clientRequestId, 'Client request ID');
+      return studioCoordinator.startExtend({
+        assetId,
+        mode,
+        directive,
+        plan,
+        ...(clientRequestId !== undefined ? { clientRequestId } : {})
+      });
     }
   );
-  ipcMain.handle('studio:cancelChain', (_event, chainId: string) => {
+  handleTrustedIpc('studio:cancelChain', (_event, chainId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.cancelChain(chainId);
+    return studioCoordinator.cancelChain(requireNonEmptyString(chainId, 'Chain ID'));
   });
-  ipcMain.handle('studio:continueChain', (_event, chainId: string) => {
+  handleTrustedIpc('studio:continueChain', (_event, chainId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.continueChain(chainId);
+    return studioCoordinator.continueChain(requireNonEmptyString(chainId, 'Chain ID'));
   });
-  ipcMain.handle('studio:getChainDetail', (_event, chainId: string) => {
+  handleTrustedIpc('studio:getChainDetail', (_event, chainId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.getChainDetail(chainId);
+    return studioCoordinator.getChainDetail(requireNonEmptyString(chainId, 'Chain ID'));
   });
-  ipcMain.handle('studio:listChains', () => studioCoordinator?.listChains() ?? []);
-  ipcMain.handle('studio:queryAssets', (_event, query?: AssetQuery) => {
+  handleTrustedIpc('studio:listChains', () => studioCoordinator?.listChains() ?? []);
+  handleTrustedIpc('studio:queryAssets', (_event, query?: AssetQuery) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.queryAssets(query ?? {});
+    const cleanQuery =
+      query !== undefined && query !== null
+        ? (requirePlainObject(query, 'Asset query') as AssetQuery)
+        : {};
+    return studioCoordinator.queryAssets(cleanQuery);
   });
-  ipcMain.handle('studio:favoriteAsset', (_event, assetId: string, value: boolean) => {
+  handleTrustedIpc('studio:favoriteAsset', (_event, assetId: string, value: boolean) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.favoriteAsset(assetId, Boolean(value));
+    const id = requireNonEmptyString(assetId, 'Asset ID');
+    if (typeof value !== 'boolean') {
+      throw new StudioCommandError('Favorite value must be a boolean.', 'validation');
+    }
+    return studioCoordinator.favoriteAsset(id, value);
   });
-  ipcMain.handle('studio:trashAssets', async (_event, assetIds: string[]) => {
+  handleTrustedIpc('studio:trashAssets', async (_event, assetIds: string[]) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.trashAssets(Array.isArray(assetIds) ? assetIds : []);
+    return studioCoordinator.trashAssets(requireStringArray(assetIds, 'Asset IDs'));
   });
-  ipcMain.handle('studio:rescanLibrary', async () => {
+  handleTrustedIpc('studio:rescanLibrary', async () => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
     return studioCoordinator.rescanLibrary();
   });
-  ipcMain.handle('studio:openAssetFolder', (_event, assetId: string) => {
+  handleTrustedIpc('studio:openAssetFolder', (_event, assetId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.openAssetFolder(assetId);
+    return studioCoordinator.openAssetFolder(requireNonEmptyString(assetId, 'Asset ID'));
   });
-  ipcMain.handle('studio:openAssetFile', async (_event, assetId: string) => {
+  handleTrustedIpc('studio:openAssetFile', async (_event, assetId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.openAssetFile(assetId);
+    return studioCoordinator.openAssetFile(requireNonEmptyString(assetId, 'Asset ID'));
   });
-  ipcMain.handle('studio:readChatText', (_event, assetId: string) => {
+  handleTrustedIpc('studio:readChatText', (_event, assetId: string) => {
     if (!studioCoordinator) throw new StudioCommandError('Studio is not ready.', 'unavailable');
-    return studioCoordinator.readChatText(assetId);
+    return studioCoordinator.readChatText(requireNonEmptyString(assetId, 'Asset ID'));
   });
 
   // Local Agent API, OAuth 2.1, and Cloudflare tunnel
-  ipcMain.handle('api:getStatus', () => apiController?.getStatus() ?? null);
-  ipcMain.handle('api:updateConfig', (_event, patch: ApiConfigPatch) => {
+  handleTrustedIpc('api:getStatus', () => apiController?.getStatus() ?? null);
+  handleTrustedIpc('api:updateConfig', (_event, patch: ApiConfigPatch) => {
     if (!apiController) throw new Error('Agent API is not ready.');
-    return apiController.updateConfig(patch ?? {});
+    const obj = requirePlainObject(patch, 'API config patch') as ApiConfigPatch;
+    return apiController.updateConfig(obj);
   });
-  ipcMain.handle('api:listKeys', () => apiController?.listKeys() ?? []);
-  ipcMain.handle('api:createKey', (_event, name: string, scope: ApiScope) => {
+  handleTrustedIpc('api:listKeys', () => apiController?.listKeys() ?? []);
+  handleTrustedIpc('api:createKey', (_event, name: string, scope: ApiScope) => {
     if (!apiController) throw new Error('Agent API is not ready.');
-    return apiController.createKey(name, scope);
+    const cleanNameVal = requireNonEmptyString(name, 'API key name');
+    const cleanScope = requireNonEmptyString(scope, 'API key scope') as ApiScope;
+    return apiController.createKey(cleanNameVal, cleanScope);
   });
-  ipcMain.handle('api:revokeKey', (_event, id: string) => {
+  handleTrustedIpc('api:revokeKey', (_event, id: string) => {
     if (!apiController) throw new Error('Agent API is not ready.');
-    return apiController.revokeKey(id);
+    return apiController.revokeKey(requireNonEmptyString(id, 'API key ID'));
   });
-  ipcMain.handle('api:recentRequests', (_event, limit?: number) =>
-    apiController?.recentRequests(limit) ?? []
-  );
-  ipcMain.handle('api:listOAuthClients', () => apiController?.listOAuthClients() ?? []);
-  ipcMain.handle('api:revokeOAuthClient', (_event, id: string) => {
+  handleTrustedIpc('api:recentRequests', (_event, limit?: number) => {
+    if (limit !== undefined && (typeof limit !== 'number' || !Number.isFinite(limit))) {
+      throw new Error('Request log limit must be a finite number.');
+    }
+    return apiController?.recentRequests(limit) ?? [];
+  });
+  handleTrustedIpc('api:listOAuthClients', () => apiController?.listOAuthClients() ?? []);
+  handleTrustedIpc('api:revokeOAuthClient', (_event, id: string) => {
     if (!apiController) throw new Error('Agent API is not ready.');
-    return apiController.revokeOAuthClient(id);
+    return apiController.revokeOAuthClient(requireNonEmptyString(id, 'OAuth client ID'));
   });
-  ipcMain.handle('api:pendingConsents', () => apiController?.pendingConsents() ?? []);
-  ipcMain.handle('api:getTunnelStatus', () => apiController?.getTunnelStatus() ?? null);
-  ipcMain.handle('api:setTunnelToken', (_event, token: string) => {
+  handleTrustedIpc('api:pendingConsents', () => apiController?.pendingConsents() ?? []);
+  handleTrustedIpc('api:getTunnelStatus', () => apiController?.getTunnelStatus() ?? null);
+  handleTrustedIpc('api:setTunnelToken', (_event, token: string) => {
     if (!apiController) throw new Error('Agent API is not ready.');
-    return apiController.setTunnelToken(token);
+    return apiController.setTunnelToken(requireNonEmptyString(token, 'Tunnel token'));
   });
-  ipcMain.handle('api:clearTunnelToken', () => {
+  handleTrustedIpc('api:clearTunnelToken', () => {
     if (!apiController) throw new Error('Agent API is not ready.');
     return apiController.clearTunnelToken();
   });
-  ipcMain.handle('api:retryTunnel', () => {
+  handleTrustedIpc('api:retryTunnel', () => {
     if (!apiController) throw new Error('Agent API is not ready.');
     return apiController.retryTunnel();
   });
 
   // Muse Code hot-switch proxy and provider presets
-  ipcMain.handle('museCode:getStatus', () => museCodeController?.getStatus() ?? null);
-  ipcMain.handle('museCode:listPresets', () => museCodeController?.listPresets() ?? []);
-  ipcMain.handle('museCode:listProviders', () =>
+  handleTrustedIpc('museCode:getStatus', () => museCodeController?.getStatus() ?? null);
+  handleTrustedIpc('museCode:listPresets', () => museCodeController?.listPresets() ?? []);
+  handleTrustedIpc('museCode:listProviders', () =>
     museCodeController ? museCodeController.listProviders() : []
   );
-  ipcMain.handle('museCode:saveProvider', (_event, input: MuseCodeProviderInput) => {
+  handleTrustedIpc('museCode:saveProvider', (_event, input: MuseCodeProviderInput) => {
     if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
-    return museCodeController.saveProvider(input);
+    const obj = requirePlainObject(input, 'Provider input') as unknown as MuseCodeProviderInput;
+    return museCodeController.saveProvider(obj);
   });
-  ipcMain.handle('museCode:deleteProvider', (_event, id: string) => {
+  handleTrustedIpc('museCode:deleteProvider', (_event, id: string) => {
     if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
-    return museCodeController.deleteProvider(id);
+    return museCodeController.deleteProvider(requireNonEmptyString(id, 'Provider ID'));
   });
-  ipcMain.handle('museCode:applyProvider', (_event, providerId: string | null) => {
+  handleTrustedIpc('museCode:applyProvider', (_event, providerId: string | null) => {
     if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
-    return museCodeController.applyProvider(providerId ?? null);
+    const cleanId = optionalNullableString(providerId, 'Provider ID') ?? null;
+    return museCodeController.applyProvider(cleanId);
   });
-  ipcMain.handle('museCode:restoreBackup', () => {
+  handleTrustedIpc('museCode:restoreBackup', () => {
     if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
     return museCodeController.restoreBackup();
   });
-  ipcMain.handle('museCode:testProvider', (_event, input: MuseCodeTestInput) => {
+  handleTrustedIpc('museCode:testProvider', (_event, input: MuseCodeTestInput) => {
     if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
-    return museCodeController.testProvider(input ?? {});
+    const obj = requirePlainObject(input, 'Provider test input') as unknown as MuseCodeTestInput;
+    return museCodeController.testProvider(obj);
   });
-  ipcMain.handle('museCode:updateProxyConfig', (_event, patch: MuseCodeProxyConfigPatch) => {
+  handleTrustedIpc('museCode:updateProxyConfig', (_event, patch: MuseCodeProxyConfigPatch) => {
     if (!museCodeController) throw new Error('Muse Code proxy is not ready.');
-    return museCodeController.updateProxyConfig(patch ?? {});
+    const obj = requirePlainObject(patch, 'Proxy config patch') as MuseCodeProxyConfigPatch;
+    return museCodeController.updateProxyConfig(obj);
   });
 
   // Usage analytics ledger
-  ipcMain.handle('usage:getSummary', (_event, range?: UsageRange) => {
+  handleTrustedIpc('usage:getSummary', (_event, range?: UsageRange) => {
     if (!usageTracker) return null;
     const validRange = range && VALID_USAGE_RANGES.has(range) ? range : '7d';
     return usageTracker.getSummary(validRange);
   });
-  ipcMain.handle('usage:getLedger', () => usageTracker?.snapshot() ?? null);
-  ipcMain.handle('usage:exportCsv', (_event, range?: UsageRange) => {
+  handleTrustedIpc('usage:getLedger', () => usageTracker?.snapshot() ?? null);
+  handleTrustedIpc('usage:exportCsv', (_event, range?: UsageRange) => {
     if (!usageTracker) throw new Error('Usage tracker is not ready.');
     const validRange = range && VALID_USAGE_RANGES.has(range) ? range : '30d';
     return usageTracker.exportCsv(validRange);
   });
-  ipcMain.handle('usage:exportJson', (_event, range?: UsageRange) => {
+  handleTrustedIpc('usage:exportJson', (_event, range?: UsageRange) => {
     if (!usageTracker) throw new Error('Usage tracker is not ready.');
     const validRange = range && VALID_USAGE_RANGES.has(range) ? range : '30d';
     return usageTracker.exportJson(validRange);
   });
-  ipcMain.handle('usage:reset', (_event, scope?: 'all' | 'muse' | 'byok') => {
+  handleTrustedIpc('usage:reset', (_event, scope?: 'all' | 'muse' | 'byok') => {
     if (!usageTracker) throw new Error('Usage tracker is not ready.');
     const validScope = scope && VALID_USAGE_SCOPES.has(scope) ? scope : 'all';
     usageTracker.reset(validScope);
     return { ok: true };
   });
 
-  // Encrypted backup export / import
-  ipcMain.handle(
+  // Gateway-backed multi-account Group Chat
+  const validateGroupMemberInput = (raw: unknown, idx: number): GroupMemberInput => {
+    const obj = requirePlainObject(raw, `Member #${idx + 1}`);
+    const id = optionalString(obj.id, `Member #${idx + 1} ID`);
+    const kind = requireOneOf(obj.kind, GROUP_MEMBER_KINDS, `Member #${idx + 1} kind`);
+    const alias = requireNonEmptyString(obj.alias, `Member #${idx + 1} alias`);
+    const role = optionalString(obj.role, `Member #${idx + 1} role`);
+    const accountId = optionalNullableString(obj.accountId, `Member #${idx + 1} accountId`);
+    const providerId = optionalNullableString(obj.providerId, `Member #${idx + 1} providerId`);
+    const modelOverride = optionalNullableString(
+      obj.modelOverride,
+      `Member #${idx + 1} modelOverride`
+    );
+    const cliIdRaw = optionalNullableString(obj.cliId, `Member #${idx + 1} cliId`);
+    const cliId =
+      kind === 'cli'
+        ? requireOneOf(cliIdRaw, ALLOWED_CLI_IDS, `Member #${idx + 1} cliId`)
+        : null;
+    return {
+      ...(id ? { id } : {}),
+      kind,
+      alias,
+      ...(role !== undefined ? { role } : {}),
+      accountId: kind === 'muse' ? requireNonEmptyString(accountId, `Member #${idx + 1} accountId`) : null,
+      providerId:
+        kind === 'openai' ? requireNonEmptyString(providerId, `Member #${idx + 1} providerId`) : null,
+      modelOverride: kind === 'openai' ? (modelOverride ?? null) : null,
+      cliId
+    };
+  };
+
+  handleTrustedIpc('groupChat:templates', () =>
+    groupChatEngine
+      ? groupChatEngine.templates()
+      : GROUP_SCENARIO_TEMPLATES.map((t) => ({ ...t, roles: [...t.roles] }))
+  );
+  handleTrustedIpc('groupChat:listCandidates', () => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    return groupChatEngine.listCandidates();
+  });
+  handleTrustedIpc('groupChat:list', () => groupChatEngine?.list() ?? []);
+  handleTrustedIpc('groupChat:get', (_event, id: string) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const cleanId = requireNonEmptyString(id, 'Group ID');
+    return groupChatEngine.get(cleanId);
+  });
+  handleTrustedIpc('groupChat:create', (_event, rawInput: unknown) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Group input');
+    const name = requireNonEmptyString(obj.name, 'Group name');
+    const mode = requireOneOf(obj.mode, GROUP_WORKFLOW_MODES, 'Workflow mode');
+    if (!Array.isArray(obj.members)) {
+      throw new GroupChatError('Group members must be an array.', 'validation');
+    }
+    const members = obj.members.map((m, i) => validateGroupMemberInput(m, i));
+    const templateId = optionalNullableString(obj.templateId, 'Template ID');
+    const sharedContext = optionalString(obj.sharedContext, 'Shared context');
+    let maxRelayHops: number | undefined;
+    if (obj.maxRelayHops !== undefined) {
+      if (typeof obj.maxRelayHops !== 'number' || !Number.isFinite(obj.maxRelayHops)) {
+        throw new GroupChatError('maxRelayHops must be a finite number.', 'validation');
+      }
+      maxRelayHops = obj.maxRelayHops;
+    }
+    const input: GroupChatCreateInput = {
+      name,
+      mode,
+      members,
+      ...(templateId !== undefined ? { templateId } : {}),
+      ...(sharedContext !== undefined ? { sharedContext } : {}),
+      ...(maxRelayHops !== undefined ? { maxRelayHops } : {})
+    };
+    return groupChatEngine.create(input);
+  });
+  handleTrustedIpc('groupChat:update', (_event, id: string, rawPatch: unknown) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const cleanId = requireNonEmptyString(id, 'Group ID');
+    const obj = requirePlainObject(rawPatch, 'Group update patch');
+    const patch: GroupChatUpdatePatch = {};
+    if (obj.name !== undefined) {
+      patch.name = requireNonEmptyString(obj.name, 'Group name');
+    }
+    if (obj.mode !== undefined) {
+      patch.mode = requireOneOf(obj.mode, GROUP_WORKFLOW_MODES, 'Workflow mode');
+    }
+    if (obj.members !== undefined) {
+      if (!Array.isArray(obj.members)) {
+        throw new GroupChatError('Group members must be an array.', 'validation');
+      }
+      patch.members = obj.members.map((m, i) => validateGroupMemberInput(m, i));
+    }
+    if (obj.templateId !== undefined) {
+      patch.templateId = optionalNullableString(obj.templateId, 'Template ID') ?? null;
+    }
+    if (obj.sharedContext !== undefined) {
+      patch.sharedContext = requireString(obj.sharedContext, 'Shared context');
+    }
+    if (obj.maxRelayHops !== undefined) {
+      if (typeof obj.maxRelayHops !== 'number' || !Number.isFinite(obj.maxRelayHops)) {
+        throw new GroupChatError('maxRelayHops must be a finite number.', 'validation');
+      }
+      patch.maxRelayHops = obj.maxRelayHops;
+    }
+    return groupChatEngine.update(cleanId, patch);
+  });
+  handleTrustedIpc('groupChat:delete', (_event, id: string) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const cleanId = requireNonEmptyString(id, 'Group ID');
+    return groupChatEngine.delete(cleanId);
+  });
+  handleTrustedIpc('groupChat:send', (_event, rawInput: unknown) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Group send input');
+    const groupId = requireNonEmptyString(obj.groupId, 'Group ID');
+    const text = requireNonEmptyString(obj.text, 'Message text');
+    let mentions: string[] | undefined;
+    if (obj.mentions !== undefined) {
+      if (!Array.isArray(obj.mentions)) {
+        throw new GroupChatError('mentions must be an array.', 'validation');
+      }
+      mentions = obj.mentions.map((m, i) => requireNonEmptyString(m, `Mention #${i + 1}`));
+    }
+    const quoteMessageId = optionalNullableString(obj.quoteMessageId, 'Quote message ID');
+    const clientRequestId = optionalString(obj.clientRequestId, 'Client request ID');
+    const input: GroupChatSendInput = {
+      groupId,
+      text,
+      ...(mentions !== undefined ? { mentions } : {}),
+      ...(quoteMessageId !== undefined ? { quoteMessageId } : {}),
+      ...(clientRequestId !== undefined ? { clientRequestId } : {})
+    };
+    return groupChatEngine.send(input);
+  });
+  handleTrustedIpc('groupChat:cancel', (_event, groupId: string) => {
+    if (!groupChatEngine) {
+      return false;
+    }
+    const cleanId = requireNonEmptyString(groupId, 'Group ID');
+    return groupChatEngine.cancel(cleanId);
+  });
+  handleTrustedIpc('groupChat:savePng', async (_event, rawInput: unknown) => {
+    if (!groupChatEngine) {
+      throw new GroupChatError('Group Chat is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Save PNG input');
+    const groupId = requireNonEmptyString(obj.groupId, 'Group ID');
+    const dataUrl = requireNonEmptyString(obj.dataUrl, 'PNG data URL');
+    if (dataUrl.length > MAX_PNG_DATA_URL_CHARS) {
+      throw new GroupChatError('PNG export payload exceeds size limit.', 'validation');
+    }
+    const pngBytes = parseAndValidatePngDataUrl(dataUrl);
+    const group = groupChatEngine.get(groupId);
+    const safeSlug = (group?.name || groupId)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'group-chat';
+    const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+      title: 'Export Group Chat Card',
+      defaultPath: `${safeSlug}-${new Date().toISOString().slice(0, 10)}.png`,
+      filters: [{ name: 'PNG Image', extensions: ['png'] }]
+    });
+    if (res.canceled || !res.filePath) {
+      return { canceled: true };
+    }
+    fs.writeFileSync(res.filePath, pngBytes);
+    return { canceled: false, filePath: res.filePath, bytes: pngBytes.length };
+  });
+
+  // Mobile Companion PWA Relay (LAN/Tailscale + Self-Hosted Worker)
+  handleTrustedIpc('mobileRelay:status', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.getStatus();
+  });
+  handleTrustedIpc('mobileRelay:interfaces', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.listInterfaces();
+  });
+  handleTrustedIpc('mobileRelay:configure', (_event, rawPatch: unknown) => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawPatch, 'Mobile relay configuration');
+    const patch: MobileRelayConfigPatch = {};
+    if (obj.enabled !== undefined) {
+      if (typeof obj.enabled !== 'boolean') {
+        throw new MobileRelayError('enabled must be a boolean.');
+      }
+      patch.enabled = obj.enabled;
+    }
+    if (obj.bindHost !== undefined) {
+      patch.bindHost = requireString(obj.bindHost, 'Bind host');
+    }
+    if (obj.port !== undefined) {
+      if (typeof obj.port !== 'number' || !Number.isFinite(obj.port)) {
+        throw new MobileRelayError('Port must be a finite number.');
+      }
+      patch.port = Math.trunc(obj.port);
+    }
+    if (obj.workerBaseUrl !== undefined) {
+      patch.workerBaseUrl = requireString(obj.workerBaseUrl, 'Worker URL');
+    }
+    if (obj.workerSecret !== undefined) {
+      const rawSecret = requireString(obj.workerSecret, 'Worker secret').trim();
+      if (rawSecret.length > 256) {
+        throw new MobileRelayError('Worker secret must be 256 characters or fewer.');
+      }
+      if (rawSecret.length > 0 && !WORKER_SECRET_RE.test(rawSecret)) {
+        throw new MobileRelayError(
+          'Worker secret must contain only valid WebSocket subprotocol token characters.'
+        );
+      }
+      patch.workerSecret = rawSecret;
+    }
+    return mobileRelayService.configure(patch);
+  });
+  handleTrustedIpc('mobileRelay:start', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.start();
+  });
+  handleTrustedIpc('mobileRelay:stop', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.stop();
+  });
+  handleTrustedIpc('mobileRelay:pair', (_event, rawInput: unknown) => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Pair input');
+    const label = requireNonEmptyString(obj.label, 'Device label');
+    const mode = requireOneOf(obj.mode, ['lan', 'worker'] as const, 'Pairing mode') as RelayPairingMode;
+    return mobileRelayService.pair({ label, mode });
+  });
+  handleTrustedIpc('mobileRelay:listPairings', () => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    return mobileRelayService.listPairings();
+  });
+  handleTrustedIpc('mobileRelay:revoke', (_event, rawInput: unknown) => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Revoke input');
+    const pairingId = requireNonEmptyString(obj.pairingId, 'Pairing ID');
+    return mobileRelayService.revoke(pairingId);
+  });
+  handleTrustedIpc('mobileRelay:testWorker', (_event, rawInput: unknown) => {
+    if (!database || !vault || !mobileRelayService) {
+      throw new MobileRelayError('Mobile relay is not ready.', 'unavailable');
+    }
+    const obj = requirePlainObject(rawInput, 'Worker test input');
+    const url = requireNonEmptyString(obj.url, 'Worker URL');
+    return mobileRelayService.testWorker(url);
+  });
+
+  // Encrypted backup export / import (OS file dialogs always required; no renderer path bypass)
+  handleTrustedIpc(
     'backup:export',
-    async (_event, opts: { password: string; filePath?: string }) => {
+    async (_event, opts: { password: string }) => {
       if (!database || !vault) {
         throw new Error('Storage is not ready.');
       }
-      let targetPath = opts?.filePath ? String(opts.filePath).trim() : '';
-      if (!targetPath) {
-        const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
-          title: 'Export Encrypted Backup',
-          defaultPath: `rj-musmul-backup-${new Date().toISOString().slice(0, 10)}.rjmmbak`,
-          filters: [{ name: 'RJ Musmul Backup', extensions: ['rjmmbak', 'json'] }]
-        });
-        if (res.canceled || !res.filePath) {
-          return { canceled: true };
-        }
-        targetPath = res.filePath;
+      const obj = requirePlainObject(opts, 'Backup export options');
+      const password = requireNonEmptyString(obj.password, 'Backup password');
+      const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+        title: 'Export Encrypted Backup',
+        defaultPath: `rj-musmul-backup-${new Date().toISOString().slice(0, 10)}.rjmmbak`,
+        filters: [{ name: 'RJ Musmul Backup', extensions: ['rjmmbak', 'json'] }]
+      });
+      if (res.canceled || !res.filePath) {
+        return { canceled: true };
       }
+      const targetPath = res.filePath;
       const payload = await exportBackupFromDb(database, vault, resolveAppVersion());
-      const encrypted = encryptBackup(payload, String(opts?.password ?? ''));
+      const encrypted = encryptBackup(payload, password);
       fs.writeFileSync(targetPath, encrypted, { encoding: 'utf8', mode: 0o600 });
       return {
         canceled: false,
@@ -2947,54 +3941,65 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleTrustedIpc(
     'backup:import',
-    async (_event, opts: { password: string; filePath?: string }) => {
+    async (_event, opts: { password: string }) => {
       if (!database || !vault) {
         throw new Error('Storage is not ready.');
       }
-      let sourcePath = opts?.filePath ? String(opts.filePath).trim() : '';
-      if (!sourcePath) {
-        const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
-          title: 'Import Encrypted Backup',
-          properties: ['openFile'],
-          filters: [{ name: 'RJ Musmul Backup', extensions: ['rjmmbak', 'json'] }]
-        });
-        if (res.canceled || !res.filePaths[0]) {
-          return { canceled: true };
-        }
-        sourcePath = res.filePaths[0];
+      const obj = requirePlainObject(opts, 'Backup import options');
+      const password = requireNonEmptyString(obj.password, 'Backup password');
+      const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+        title: 'Import Encrypted Backup',
+        properties: ['openFile'],
+        filters: [{ name: 'RJ Musmul Backup', extensions: ['rjmmbak', 'json'] }]
+      });
+      if (res.canceled || !res.filePaths[0]) {
+        return { canceled: true };
+      }
+      const sourcePath = res.filePaths[0];
+      const stat = fs.statSync(sourcePath);
+      if (!stat.isFile()) {
+        throw new Error('Selected backup path is not a regular file.');
+      }
+      if (stat.size > MAX_BACKUP_IMPORT_BYTES) {
+        throw new Error('Backup file exceeds the 16 MiB size limit.');
       }
       const rawJson = fs.readFileSync(sourcePath, 'utf8');
-      const payload = decryptBackup(rawJson, String(opts?.password ?? ''));
+      const payload = decryptBackup(rawJson, password);
 
+      await mobileRelayService?.stop();
       await stopWorkforceServices();
       accountLeases?.abortAll('backup-import');
       gatewayManager?.disposeAll();
       deckManager?.disposeAll();
-      if (hybridRouter) {
-        await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
-        for (const scopeId of Object.keys(hybridRouter.listAccountStatuses())) {
-          await hybridRouter.disconnectScope(scopeId);
+      let counts: { accounts: number; folders: number; projects: number; networkProfiles: number };
+      try {
+        if (hybridRouter) {
+          await hybridRouter.disconnectScope(GLOBAL_SCOPE_ID);
+          for (const scopeId of Object.keys(hybridRouter.listAccountStatuses())) {
+            await hybridRouter.disconnectScope(scopeId);
+          }
         }
-      }
-      lastReportedUrls.clear();
-      radarTracker?.clear();
-      decisionInbox?.clearLog();
+        lastReportedUrls.clear();
+        radarTracker?.clear();
+        decisionInbox?.clearLog();
 
-      const counts = await importBackupToDb(database, vault, payload);
-      clearLastGlobalProfileOnBackupImport(autoConnectStore);
-      await initWorkforceServices();
-      applyGlobalHotkey(getSetting('global_hotkey', 'ctrl+alt+v'));
-      emitDeckChanged('backup-imported');
+        counts = await importBackupToDb(database, vault, payload);
+        clearLastGlobalProfileOnBackupImport(autoConnectStore);
+      } finally {
+        await initWorkforceServices();
+        applyGlobalHotkey(getSetting('global_hotkey', 'ctrl+alt+v'));
+        emitDeckChanged('backup-imported');
+      }
       return { canceled: false, filePath: sourcePath, counts };
     }
   );
 
-  ipcMain.handle('window:minimize', () => {
+  handleTrustedIpc('window:minimize', () => {
     mainWindow?.minimize();
   });
-  ipcMain.handle('window:maximizeOrRestore', () => {
+  handleTrustedIpc('window:maximizeOrRestore', () => {
     if (!mainWindow) {
       return false;
     }
@@ -3005,15 +4010,16 @@ function registerIpcHandlers(): void {
     mainWindow.maximize();
     return true;
   });
-  ipcMain.handle('window:close', () => {
+  handleTrustedIpc('window:close', () => {
     mainWindow?.close();
   });
 
-  ipcMain.handle('shell:openExternal', async (_event, url: string) => {
-    if (!isAllowedExternalUrl(url)) {
+  handleTrustedIpc('shell:openExternal', async (_event, url: string) => {
+    const targetUrl = requireNonEmptyString(url, 'External URL');
+    if (!isAllowedExternalUrl(targetUrl)) {
       return false;
     }
-    await shell.openExternal(url);
+    await shell.openExternal(targetUrl);
     return true;
   });
 }
@@ -3087,6 +4093,33 @@ function createMainWindow(): BrowserWindow {
 
 app.setAppUserModelId(APP_USER_MODEL_ID);
 
+// Isolate Electron userData per RJ_MUSMUL_DATA_DIR when --user-data-dir is not explicitly passed,
+// so isolated smoke/CDP runs get their own single-instance lock without colliding with a live install,
+// while duplicate launches targeting the same data directory still serialize via requestSingleInstanceLock().
+const envDataDirOverride = (process.env.RJ_MUSMUL_DATA_DIR || '').trim();
+const hasExplicitUserDataArg = process.argv.some(
+  (arg) => arg === '--user-data-dir' || arg.startsWith('--user-data-dir=')
+);
+if (envDataDirOverride && !hasExplicitUserDataArg) {
+  const isolatedUserData = path.join(path.resolve(envDataDirOverride), 'user-data');
+  fs.mkdirSync(isolatedUserData, { recursive: true });
+  app.setPath('userData', isolatedUserData);
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
 app.whenReady().then(async () => {
   try {
     await initStorage();
@@ -3106,10 +4139,16 @@ app.whenReady().then(async () => {
   await cleanupOrphanSidecars(runtimeDirPath);
   orphanCleanupComplete = true;
 
+  const pinnedWireproxySha = getPinnedSidecarExeSha256('wireproxy');
+  const pinnedXraySha = getPinnedSidecarExeSha256('xray');
   sidecarManager = new SidecarManager({
     runtimeDir: runtimeDirPath,
     localToolsDir: localToolsDirPath,
-    extraResourcesDir: getExtraResourcesDir()
+    extraResourcesDir: getExtraResourcesDir(),
+    expectedSha256ByKind: {
+      ...(pinnedWireproxySha ? { wireproxy: pinnedWireproxySha } : {}),
+      ...(pinnedXraySha ? { xray: pinnedXraySha } : {})
+    }
   });
 
   hybridRouter = new HybridNetworkRouter({
@@ -3295,12 +4334,28 @@ app.whenReady().then(async () => {
       }
       emitDeckChanged('render-process-gone');
     },
+    canGrantMusePagePermission: (accountId) => {
+      if (!database) {
+        return false;
+      }
+      const row = database
+        .prepare('SELECT id, sleeping, route_mode FROM accounts WHERE id=?')
+        .get(accountId) as { id: string; sleeping: number; route_mode: string } | undefined;
+      if (!row || row.sleeping) {
+        return false;
+      }
+      const mode = (VALID_ROUTE_MODES.has(row.route_mode)
+        ? row.route_mode
+        : 'global_vpn') as AccountRouteMode;
+      return Boolean(hybridRouter?.isAccountRouteOpen(accountId, mode));
+    },
     onRadarSignal: (accountId, signal) => {
       if (!radarTracker) {
         return;
       }
       const nowSecs = Math.floor(Date.now() / 1000);
-      radarTracker.apply(accountId, signal, nowSecs);
+      const isActive = deckManager?.getActiveAccountId() === accountId;
+      radarTracker.apply(accountId, signal, nowSecs, { active: isActive });
       if (signal.kind === 'usage' && database) {
         const usage = radarTracker.usage(accountId);
         database
@@ -3357,6 +4412,9 @@ app.whenReady().then(async () => {
       radarTracker?.forget(accountId);
       decisionInbox?.forgetAccount(accountId);
       emitDeckChanged('view-closed');
+    },
+    onLeaseChange: () => {
+      emitDeckChanged('lease-changed');
     }
   });
 
@@ -3491,3 +4549,4 @@ app.on('before-quit', (event) => {
 app.on('window-all-closed', () => {
   app.quit();
 });
+}

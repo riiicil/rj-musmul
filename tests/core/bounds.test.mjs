@@ -20,6 +20,7 @@ const {
   DEFAULT_ZOOM_FACTOR,
   DeckManager,
   clampZoomFactor,
+  isInAppPopupUrl,
   isPersistableAccountUrl,
   partitionForAccount,
   resolveDeckDownloadDir,
@@ -27,6 +28,7 @@ const {
   shouldAutoSleep
 } = require('../../electron/dist/deck/deckManager.js');
 const { DownloadFinalizer } = require('../../electron/dist/deck/downloadFinalizer.js');
+const { AccountLeaseCoordinator } = require('../../electron/dist/workforce/lease.js');
 
 function makeFakeHost(width, height) {
   const events = [];
@@ -826,6 +828,143 @@ test('3.7 K37-02/K37-04/K37-09: did-finish-load syncs persisted zoom, UA strips 
   view.webContents.emit('did-finish-load');
   assert.equal(mgr.getZoom('a1'), MAX_ZOOM_FACTOR);
   assert.deepEqual(navChanges.at(-1), { id: 'a1', zoom: MAX_ZOOM_FACTOR });
+
+  mgr.disposeAll();
+});
+
+test('4.6 M-11: DeckManager acquires and releases Deck write lease across activate, switch, overlay, route, sleep, exclusive handoff, and dispose', () => {
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const leases = new AccountLeaseCoordinator();
+  const fake = makeFakeElectron();
+  const leaseEvents = [];
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    leases,
+    electronLoader: fake.loader,
+    onLeaseChange: (accountId, summary) => leaseEvents.push({ accountId, ...summary })
+  });
+
+  // Activating attached Deck view acquires holdForDeck and blocks exclusive employee/swap leases.
+  assert.equal(mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: true }), true);
+  assert.equal(leases.getSummary('a1').deckActive, true);
+  assert.equal(mgr.getActiveLeaseSummary()?.deckActive, true);
+  assert.equal(mgr.getAccountLeaseMap().a1?.deckActive, true);
+  assert.equal(leases.holdForEmployee('a1', { label: 'sync' }), null);
+  assert.equal(leases.holdForSwap('a1', { label: 'swap' }), null);
+
+  // Opening an overlay releases the Deck lease; closing re-acquires it.
+  bounds.setOverlayOpen(true);
+  mgr.syncDeckLease();
+  assert.equal(leases.getSummary('a1').deckActive, false);
+  assert.equal(mgr.getAccountLeaseMap().a1, undefined);
+
+  bounds.setOverlayOpen(false);
+  mgr.syncDeckLease();
+  assert.equal(leases.getSummary('a1').deckActive, true);
+
+  // Navigating away from Deck releases the Deck lease; returning re-acquires it.
+  bounds.setRoute('settings');
+  mgr.syncDeckLease();
+  assert.equal(leases.getSummary('a1').deckActive, false);
+
+  bounds.setRoute('deck');
+  mgr.syncDeckLease();
+  assert.equal(leases.getSummary('a1').deckActive, true);
+
+  // Switching account releases a1 lease and acquires a2 lease.
+  assert.equal(mgr.activateAccount({ id: 'a2', name: 'A2' }, { routeOpen: true }), true);
+  assert.equal(leases.getSummary('a1').deckActive, false);
+  assert.equal(leases.getSummary('a2').deckActive, true);
+  assert.equal(mgr.getActiveLeaseSummary()?.accountId, 'a2');
+
+  // Detaching via route drop releases lease; sleeping releases lease.
+  mgr.syncAccountRouteOpen({ id: 'a2', name: 'A2' }, false);
+  assert.equal(leases.getSummary('a2').deckActive, false);
+  mgr.syncAccountRouteOpen({ id: 'a2', name: 'A2' }, true);
+  assert.equal(leases.getSummary('a2').deckActive, true);
+
+  mgr.sleepAccount('a2');
+  assert.equal(leases.getSummary('a2').deckActive, false);
+
+  // Activating an account while an exclusive swap lease is held surfaces the exclusive lease
+  // and automatically claims the Deck lease once the exclusive lease releases.
+  const swap = leases.holdForSwap('a3', { label: 'swap-profile' });
+  assert.ok(swap);
+  assert.equal(mgr.activateAccount({ id: 'a3', name: 'A3' }, { routeOpen: true }), true);
+  assert.equal(mgr.getActiveLeaseSummary()?.exclusiveKind, 'swap');
+  assert.equal(mgr.getActiveLeaseSummary()?.deckActive, false);
+
+  swap.release();
+  assert.equal(leases.getSummary('a3').exclusiveKind, null);
+  assert.equal(leases.getSummary('a3').deckActive, true);
+  assert.equal(mgr.getActiveLeaseSummary()?.deckActive, true);
+
+  // disposeAll releases remaining Deck lease and stops listening.
+  mgr.disposeAll();
+  assert.equal(leases.getSummary('a3').deckActive, false);
+  assert.ok(leaseEvents.length > 0);
+});
+
+test('UP-03/UP-04: isInAppPopupUrl separates OAuth popups from external links and attach permissions stay muse.ai-scoped and route-gated', () => {
+  assert.equal(isInAppPopupUrl('about:blank'), true);
+  assert.equal(isInAppPopupUrl('https://muse.ai/thread/1'), true);
+  assert.equal(isInAppPopupUrl('https://accounts.google.com/o/oauth2/v2/auth'), true);
+  assert.equal(isInAppPopupUrl('https://sso.example.org/oauth/authorize?client_id=abc&redirect_uri=https://muse.ai'), true);
+  assert.equal(isInAppPopupUrl('https://github.com/openai/whisper'), false);
+  assert.equal(isInAppPopupUrl('https://example.com/login'), false);
+  assert.equal(isInAppPopupUrl('http://accounts.google.com/signin'), false);
+
+  const host = makeFakeHost(1280, 820);
+  const bounds = new DeckBoundsController();
+  bounds.setHost(host);
+  const downloads = new DownloadFinalizer();
+  const fake = makeFakeElectron();
+  let allowRoute = true;
+  let checkHandler;
+  let reqHandler;
+  const origLoader = fake.loader;
+  const wrappedLoader = () => {
+    const api = origLoader();
+    return {
+      ...api,
+      session: {
+        fromPartition: (partition) => {
+          const sess = api.session.fromPartition(partition);
+          sess.setPermissionCheckHandler = (fn) => { checkHandler = fn; };
+          sess.setPermissionRequestHandler = (fn) => { reqHandler = fn; };
+          return sess;
+        }
+      }
+    };
+  };
+
+  const mgr = new DeckManager({
+    bounds,
+    downloads,
+    downloadDir: '.',
+    electronLoader: wrappedLoader,
+    canGrantMusePagePermission: () => allowRoute
+  });
+  mgr.activateAccount({ id: 'a1', name: 'A1' }, { routeOpen: true });
+
+  assert.equal(checkHandler({}, 'clipboard-read', 'https://muse.ai/'), true);
+  assert.equal(checkHandler({}, 'fileSystem', 'https://muse.ai/'), true);
+  assert.equal(checkHandler({}, 'clipboard-read', 'https://evil.example.org/'), false);
+  allowRoute = false;
+  assert.equal(checkHandler({}, 'clipboard-read', 'https://muse.ai/'), false);
+  allowRoute = true;
+
+  let reqResult = null;
+  reqHandler({}, 'fileSystem', (ok) => { reqResult = ok; }, { requestingUrl: 'https://muse.ai/' });
+  assert.equal(reqResult, true);
+  reqHandler({}, 'clipboard-read', (ok) => { reqResult = ok; }, { requestingUrl: 'https://evil.example.org/' });
+  assert.equal(reqResult, false);
 
   mgr.disposeAll();
 });

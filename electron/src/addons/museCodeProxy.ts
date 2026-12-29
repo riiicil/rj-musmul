@@ -10,6 +10,7 @@ import {
   MUSE_CODE_MAX_MODELS,
   MUSE_CODE_PRESETS,
   applyProviderAt,
+  hasBaseUrlOriginChanged,
   isMuseCodeAuthMode,
   isMuseCodePresetKind,
   maskApiKey,
@@ -1160,6 +1161,21 @@ export class MuseCodeProxyServer {
         );
         return;
       }
+      if (provider.apiKeyResetRequired && provider.authMode !== 'none' && !provider.apiKey.trim()) {
+        const msg =
+          'Active provider API key was cleared because Base URL origin changed. Re-enter your API key before sending requests.';
+        this.lastError = msg;
+        this.onChange?.();
+        sendJsonError(res, 503, msg);
+        return;
+      }
+      if (provider.authMode !== 'none' && (!provider.apiKey?.trim() || provider.apiKeyResetRequired)) {
+        const msg = 'API key is missing or must be re-entered for this provider.';
+        this.lastError = msg;
+        this.onChange?.();
+        sendJsonError(res, 503, msg);
+        return;
+      }
 
       const targetUrl = resolveUpstreamUrl(provider.baseUrl, reqPath);
       if (!targetUrl) {
@@ -1254,17 +1270,7 @@ export class MuseCodeProxyServer {
         out['accept-encoding'] = 'identity';
         if (provider.authMode !== 'none') {
           const upstreamKey = provider.apiKey.trim();
-          if (upstreamKey) {
-            out.authorization = `Bearer ${upstreamKey}`;
-          } else if (requiredToken === null) {
-            // Only pass through client authorization if local proxy auth is NOT active.
-            const incAuth = Array.isArray(req.headers.authorization)
-              ? req.headers.authorization[0]
-              : req.headers.authorization;
-            if (incAuth && incAuth.trim()) {
-              out.authorization = incAuth.trim();
-            }
-          }
+          out.authorization = `Bearer ${upstreamKey}`;
         }
         return out;
       };
@@ -1300,7 +1306,8 @@ export class MuseCodeProxyServer {
           const init: RequestInit = {
             method,
             headers: buildHeaders(),
-            signal: ac.signal
+            signal: ac.signal,
+            redirect: 'error'
           };
           if (method !== 'GET' && method !== 'HEAD' && bodyBuf.length > 0) {
             init.body = new Uint8Array(bodyBuf);
@@ -1783,6 +1790,7 @@ export class MuseCodeController {
     string,
     { hasApiKey: boolean; maskedApiKey: string | null }
   >();
+  private readonly keyReentryRequiredIds = new Set<string>();
   private stopped = false;
 
   constructor(private readonly opts: MuseCodeControllerOptions) {
@@ -1880,9 +1888,13 @@ export class MuseCodeController {
     const row = this.queryProviderRow(id);
     if (!row) return null;
     const apiKey = await this.refreshKeyMeta(row.id);
+    if (apiKey.length > 0) {
+      this.keyReentryRequiredIds.delete(row.id);
+    }
     return {
       ...this.rowToPublic(row),
-      apiKey
+      apiKey,
+      apiKeyResetRequired: this.keyReentryRequiredIds.has(row.id)
     };
   }
 
@@ -2041,11 +2053,33 @@ export class MuseCodeController {
       availableModelsJson = JSON.stringify(cleaned);
     }
 
+    const originChanged = Boolean(
+      existing && hasBaseUrlOriginChanged(existing.base_url, cleanBase)
+    );
+    const hasNewApiKey = typeof input.apiKey === 'string' && input.apiKey.trim().length > 0;
+
     // Store secret exclusively in AsyncVault, never in SQLite.
     if (input.clearApiKey === true) {
       await this.opts.vault.delete(this.keyVaultRef(id));
-    } else if (typeof input.apiKey === 'string' && input.apiKey.trim().length > 0) {
-      await this.opts.vault.set(this.keyVaultRef(id), input.apiKey.trim());
+      this.keyMetaCache.delete(id);
+      this.keyReentryRequiredIds.delete(id);
+    } else if (hasNewApiKey) {
+      await this.opts.vault.set(this.keyVaultRef(id), input.apiKey!.trim());
+      this.keyMetaCache.delete(id);
+      this.keyReentryRequiredIds.delete(id);
+    } else if (originChanged) {
+      // M-16 (AP-08): Clear old vaulted key when Base URL origin changes without a new key
+      // so the previous Bearer token can never leak to a different host.
+      const existingKey = (await this.safeVaultGet(this.keyVaultRef(id)))?.trim() ?? '';
+      await this.opts.vault.delete(this.keyVaultRef(id));
+      this.keyMetaCache.delete(id);
+      if (existingKey.length > 0 && authMode !== 'none') {
+        this.keyReentryRequiredIds.add(id);
+      } else {
+        this.keyReentryRequiredIds.delete(id);
+      }
+    } else if (authMode === 'none') {
+      this.keyReentryRequiredIds.delete(id);
     }
 
     this.opts.db
@@ -2083,7 +2117,7 @@ export class MuseCodeController {
     }
 
     this.emitChange();
-    const { apiKey: _redacted, ...publicRecord } = secret;
+    const { apiKey: _redacted, apiKeyResetRequired: _reset, ...publicRecord } = secret;
     return publicRecord;
   }
 
@@ -2096,6 +2130,7 @@ export class MuseCodeController {
     this.opts.db.prepare('DELETE FROM muse_code_providers WHERE id=?').run(cleanId);
     await this.opts.vault.delete(this.keyVaultRef(cleanId));
     this.keyMetaCache.delete(cleanId);
+    this.keyReentryRequiredIds.delete(cleanId);
     this.proxy.clearProviderCaches(cleanId);
 
     const activeId = this.getSetting(MUSE_CODE_SETTING_KEYS.activeProviderId, '').trim();
@@ -2172,9 +2207,31 @@ export class MuseCodeController {
         if (!baseUrl) baseUrl = secret.baseUrl;
         if (!input.authMode) authMode = secret.authMode;
         if (!apiKey.trim() && !baseUrlOverridden) {
+          if (secret.apiKeyResetRequired && authMode !== 'none') {
+            return {
+              ok: false,
+              latencyMs: 0,
+              statusCode: null,
+              modelCount: 0,
+              models: [],
+              message:
+                'API key was cleared because the provider Base URL origin changed. Re-enter your API key before testing.'
+            };
+          }
           apiKey = secret.apiKey;
         }
       }
+    }
+
+    if (authMode !== 'none' && !String(apiKey ?? '').trim()) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        statusCode: null,
+        modelCount: 0,
+        models: [],
+        message: 'API key is required for Bearer authentication.'
+      };
     }
 
     const result = await runTestProvider(baseUrl, apiKey, authMode, {

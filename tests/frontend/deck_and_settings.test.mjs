@@ -206,9 +206,24 @@ function makeFullMockBridge() {
       createFolder: async (name) => {
         folders.push({ id: `f${folders.length + 1}`, name, collapsed: false });
       },
+      renameFolder: async (id, name) => {
+        const target = folders.find((f) => f.id === id);
+        if (!target) {
+          throw new Error('Folder not found.');
+        }
+        target.name = name;
+        return target;
+      },
       setFolderCollapsed: async () => {},
       deleteFolder: async () => {},
       createProject: async () => {},
+      renameProject: async (id, name) => {
+        const target = projects.find((p) => p.id === id);
+        if (!target) {
+          throw new Error('Project not found.');
+        }
+        target.name = name;
+      },
       setProjectCollapsed: async () => {},
       deleteProject: async () => {},
       saveChat: async () => {},
@@ -343,9 +358,10 @@ test('Deck page renders folders/accounts, filters, projects tab, modals with ove
   assert.ok(doc.body.textContent.includes('SG Proton'));
   doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
 
-  // Open Decision Inbox modal and verify U-02 notice.
+  // Open Decision Inbox modal and verify clean copy without U-02 [UNVERIFIED] prefix.
   doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
-  assert.ok(doc.body.textContent.includes('U-02 [UNVERIFIED]'));
+  assert.equal(doc.body.textContent.includes('U-02 [UNVERIFIED]'), false);
+  assert.ok(doc.body.textContent.includes('Live muse.ai approval-card selectors are heuristic'));
   doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
 
   // Global shortcut Ctrl+2 activates second account when accounts exist.
@@ -406,6 +422,9 @@ test('Settings page renders tabbed preferences, auto-save, network profiles, bac
 
   assert.ok(doc.getElementById('settingsProfileList').textContent.includes('SG Proton'));
   assert.equal(doc.getElementById('diagDb').textContent, 'WAL / v2');
+  // Phase 4.4 P4M-05: Mobile Companion card moved cleanly to Connect -> Mobile Relay
+  assert.equal(doc.getElementById('mobileRelayCard'), null);
+  assert.equal(doc.getElementById('mobileRelayEnabled'), null);
 
   // Privacy tab: Custom Timezone & Custom Language start disabled in auto mode
   doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
@@ -1950,11 +1969,12 @@ test('CP2 tooltip guardrails and Decision Inbox UX: focus-visible, ancestor titl
     // Switch label names active account
     assert.equal(doc.getElementById('aaEnabledLabel').textContent, 'Enable Auto-Approve for @scriptwriter');
 
-    // Compact .inbox-notice-quiet when warned === true, still containing U-02 [UNVERIFIED]
+    // Compact .inbox-notice-quiet when warned === true, with U-02 [UNVERIFIED] stripped (P4U-03)
     const quietNotice = modalBody.querySelector('.inbox-notice-quiet');
     assert.ok(quietNotice, 'Expected .inbox-notice-quiet when warned === true');
     assert.equal(modalBody.querySelector('.notice-banner'), null);
-    assert.ok(quietNotice.textContent.includes('U-02 [UNVERIFIED]'));
+    assert.equal(quietNotice.textContent.includes('U-02 [UNVERIFIED]'), false);
+    assert.ok(quietNotice.textContent.includes('Live muse.ai approval-card selectors are heuristic'));
 
     // Trusted Rules chips render and remove via autoApproveApi.removeTrust
     const trustRegion = doc.getElementById('inboxTrustRegion');
@@ -2125,19 +2145,21 @@ test('K37-03 & K37-09: Deck saved-chat failure shows error toast, Settings lists
     assert.ok(errToast, 'expected error toast when opening saved chat for deleted/unavailable account');
     assert.ok(errToast.textContent.includes('Account no longer exists.'));
 
-    // K37-09 (Settings): Keyboard Shortcuts lists Alt+1..5 and Title Case hotkey badge.
+    // Phase 4.5 (Settings): Keyboard Shortcuts lists contiguous Alt+1..5 and Alt+6 / Ctrl+, for Settings.
     setState({ settingsTab: 'workspace' });
     navigateTo('settings');
     await new Promise((r) => setTimeout(r, 20));
     const shortcutText = doc.querySelector('.rc-settings-shortcuts-pad')?.textContent || '';
     assert.ok(shortcutText.includes('Alt+1..5'), 'Keyboard Shortcuts must list Alt+1..5');
+    assert.ok(shortcutText.includes('Alt+6 / Ctrl+,'), 'Keyboard Shortcuts must list Alt+6 / Ctrl+,');
     assert.ok(
       shortcutText.includes('Deck') &&
         shortcutText.includes('Workforce') &&
         shortcutText.includes('Studio') &&
         shortcutText.includes('Connect') &&
+        shortcutText.includes('Group Chat') &&
         shortcutText.includes('Settings'),
-      'Alt+1..5 row must name all 5 pages'
+      'Shortcuts must name all 6 pages'
     );
     const hkBadge = doc.getElementById('hkActiveBadge');
     assert.equal(hkBadge.textContent, 'Ctrl+Alt+V', 'hotkey badge must use Title Case instead of all-caps');
@@ -2193,5 +2215,574 @@ test('K37-03 & K37-09: Deck saved-chat failure shows error toast, Settings lists
     assert.ok(menuBlock && /z-index:\s*310\s*;/.test(menuBlock[0]), '.studio-row-menu must have z-index: 310');
   } finally {
     globalThis.rjMusmul.accounts.activate = origActivate;
+  }
+});
+
+test('R1:F-14: Deck folder and project rename controls wire organizeApi, guard overlays, refresh view, and show formatIpcError toast on error', async () => {
+  const { doc, overlayEvents } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { setState } = await import('../../frontend/state.js');
+
+  const renameFolderCalls = [];
+  const renameProjectCalls = [];
+  const origRenameFolder = globalThis.rjMusmul.organize.renameFolder;
+  const origRenameProject = globalThis.rjMusmul.organize.renameProject;
+  globalThis.rjMusmul.organize.renameFolder = async (id, name) => {
+    renameFolderCalls.push({ id, name });
+    return origRenameFolder(id, name);
+  };
+  globalThis.rjMusmul.organize.renameProject = async (id, name) => {
+    renameProjectCalls.push({ id, name });
+    return origRenameProject(id, name);
+  };
+
+  try {
+    setState({ deckSidebarTab: 'accounts', deckFilter: 'all', deckSearch: '' });
+    await bootstrapApp();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Folder rename happy path
+    const folderBlock = doc.querySelector('[data-folder-id="f1"]');
+    assert.ok(folderBlock, 'expected folder f1');
+    const renameFolderBtn = folderBlock.querySelector('[data-action="rename-folder"]');
+    assert.ok(renameFolderBtn, 'expected rename-folder icon button');
+    assert.equal(renameFolderBtn.getAttribute('aria-label'), 'Rename folder');
+    assert.equal(renameFolderBtn.getAttribute('title'), 'Rename folder');
+
+    const beforeFolderOv = overlayEvents.length;
+    renameFolderBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.equal(overlayEvents[beforeFolderOv], true, 'opening folder rename modal must set overlay open');
+    const folderInput = doc.getElementById('renameFolderInput');
+    assert.ok(folderInput, 'expected #renameFolderInput');
+    assert.equal(folderInput.value, 'Production');
+
+    folderInput.value = 'Studio Ops';
+    doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(renameFolderCalls, [{ id: 'f1', name: 'Studio Ops' }]);
+    assert.equal(doc.querySelector('.rc-modal-backdrop'), null, 'folder rename modal must close on success');
+    assert.equal(overlayEvents[overlayEvents.length - 1], false, 'closing folder rename modal must release overlay');
+    assert.equal(
+      doc.querySelector('[data-folder-id="f1"] .deck-folder-name').textContent,
+      'Studio Ops (2)'
+    );
+
+    // Phase 4.5 F-18: Folder rename error shows SINGLE inline .field-error (no duplicate toast)
+    globalThis.rjMusmul.organize.renameFolder = async () => {
+      throw new Error("Error invoking remote method 'organize:renameFolder': Error: Folder rename rejected.");
+    };
+    const folderToastsBefore = doc.querySelectorAll('#toastRegion .toast--err').length;
+    doc.querySelector('[data-folder-id="f1"] [data-action="rename-folder"]').dispatchEvent({
+      type: 'click',
+      stopPropagation() {}
+    });
+    doc.getElementById('renameFolderInput').value = 'Broken Name';
+    doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(doc.querySelectorAll('#toastRegion .toast--err').length, folderToastsBefore, 'Rename error must not emit duplicate toast');
+    const folderInlineErr = doc.querySelector('.rc-modal-backdrop .field-error');
+    assert.ok(folderInlineErr, 'expected inline .field-error on folder rename failure');
+    assert.ok(folderInlineErr.textContent.includes('Folder rename rejected.'));
+    assert.equal(folderInlineErr.textContent.includes('Error invoking remote method'), false);
+    assert.ok(doc.querySelector('.rc-modal-backdrop'), 'modal stays open on error');
+    doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+    assert.equal(overlayEvents[overlayEvents.length - 1], false);
+
+    // Project rename happy path
+    doc.getElementById('deckTabProjects').dispatchEvent({ type: 'click' });
+    const projBlock = doc.querySelector('[data-project-id="pr1"]');
+    assert.ok(projBlock, 'expected project pr1');
+    const renameProjBtn = projBlock.querySelector('[data-action="rename-project"]');
+    assert.ok(renameProjBtn, 'expected rename-project icon button');
+    assert.equal(renameProjBtn.getAttribute('aria-label'), 'Rename project');
+    assert.equal(renameProjBtn.getAttribute('title'), 'Rename project');
+
+    const beforeProjOv = overlayEvents.length;
+    renameProjBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.equal(overlayEvents[beforeProjOv], true, 'opening project rename modal must set overlay open');
+    const projInput = doc.getElementById('renameProjectInput');
+    assert.ok(projInput, 'expected #renameProjectInput');
+    assert.equal(projInput.value, 'Launch');
+
+    projInput.value = 'Q1 Release';
+    doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(renameProjectCalls, [{ id: 'pr1', name: 'Q1 Release' }]);
+    assert.equal(doc.querySelector('.rc-modal-backdrop'), null, 'project rename modal must close on success');
+    assert.equal(overlayEvents[overlayEvents.length - 1], false, 'closing project rename modal must release overlay');
+    assert.equal(
+      doc.querySelector('[data-project-id="pr1"] .deck-folder-name').textContent,
+      'Q1 Release (1)'
+    );
+
+    // Phase 4.5 F-18: Project rename error shows SINGLE inline .field-error (no duplicate toast)
+    globalThis.rjMusmul.organize.renameProject = async () => {
+      throw new Error("Error invoking remote method 'organize:renameProject': Error: Project rename rejected.");
+    };
+    const projToastsBefore = doc.querySelectorAll('#toastRegion .toast--err').length;
+    doc.querySelector('[data-project-id="pr1"] [data-action="rename-project"]').dispatchEvent({
+      type: 'click',
+      stopPropagation() {}
+    });
+    doc.getElementById('renameProjectInput').value = 'Another Name';
+    doc.querySelector('[data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(doc.querySelectorAll('#toastRegion .toast--err').length, projToastsBefore, 'Rename error must not emit duplicate toast');
+    const projInlineErr = doc.querySelector('.rc-modal-backdrop .field-error');
+    assert.ok(projInlineErr, 'expected inline .field-error on project rename failure');
+    assert.ok(projInlineErr.textContent.includes('Project rename rejected.'));
+    assert.equal(projInlineErr.textContent.includes('Error invoking remote method'), false);
+    assert.ok(doc.querySelector('.rc-modal-backdrop'), 'modal stays open on error');
+    doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+    assert.equal(overlayEvents[overlayEvents.length - 1], false);
+  } finally {
+    globalThis.rjMusmul.organize.renameFolder = origRenameFolder;
+    globalThis.rjMusmul.organize.renameProject = origRenameProject;
+  }
+});
+
+test('Phase 4.5 F-04/F-03/P4U-04: Empty folders stay visible with 0 accounts, Per-Account Profile hidden unless account_proxy, and Settings CustomSelect uses overlay portal', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ deckSidebarTab: 'accounts', deckFilter: 'all', deckSearch: '' });
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // F-04: folders must stay visible when accounts === 0
+  const emptyAccSnap = { ...getState().deckSnapshot, accounts: [] };
+  patchDeckLive(emptyAccSnap, { ...getState(), deckSnapshot: emptyAccSnap });
+  assert.ok(doc.querySelector('[data-folder-id="f1"]'), 'Folder must stay visible when accounts === 0');
+
+  // P4U-04: Add Account modal hides Per-Account Profile unless routeMode === account_proxy
+  doc.getElementById('deckAddAccountBtn').dispatchEvent({ type: 'click' });
+  const profGroup = doc.getElementById('accProfileGroup');
+  const modeSel = doc.getElementById('accRouteModeSelect');
+  assert.equal(profGroup.hidden, true);
+  modeSel.value = 'account_proxy';
+  modeSel.dispatchEvent({ type: 'change' });
+  assert.equal(profGroup.hidden, false);
+  modeSel.value = 'global_vpn';
+  modeSel.dispatchEvent({ type: 'change' });
+  assert.equal(profGroup.hidden, true);
+  doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
+
+  // F-03: Settings selects use overlay: true (.is-viewport-overlay)
+  navigateTo('settings');
+  await new Promise((r) => setTimeout(r, 15));
+  doc.querySelector('[data-settings-tab="privacy"]').dispatchEvent({ type: 'click' });
+  const tzSel = doc.getElementById('isoTzMode');
+  const tzInst = CustomSelect.instances.get(tzSel);
+  assert.ok(tzInst, 'Expected CustomSelect instance on #isoTzMode');
+  assert.equal(tzInst.overlay, true, 'Settings CustomSelect must enable overlay portal');
+});
+
+test('Phase 4.6 M-08/M-11/M-29/M-30/M-41/M-43: stacked modal Tab trap, openFormModal setFieldError & IME guard, Deck lease banner, Settings autosave reject-then-edit, and Manual Proxy overlay', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ deckSidebarTab: 'accounts', deckFilter: 'all', deckSearch: '' });
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // M-11: Deck write-lease banner renders for exclusive swap/employee lease and activeJobs > 0
+  const baseSnap = getState().deckSnapshot;
+  const swapSnap = {
+    ...baseSnap,
+    activeAccountId: 'a1',
+    activeLease: {
+      accountId: 'a1',
+      exclusiveKind: 'swap',
+      exclusiveLabel: 'Swap A->B',
+      activeJobs: 0,
+      deckActive: false,
+      busy: true
+    }
+  };
+  patchDeckLive(swapSnap, { ...getState(), deckSnapshot: swapSnap });
+  const swapBanner = doc.getElementById('deckLeaseBanner');
+  assert.ok(swapBanner, 'Expected #deckLeaseBanner when swap lease is active');
+  assert.ok(swapBanner.textContent.includes('Account swap in progress'));
+
+  const jobsSnap = {
+    ...baseSnap,
+    activeAccountId: 'a1',
+    activeLease: null,
+    accountLeases: {
+      a1: {
+        accountId: 'a1',
+        exclusiveKind: null,
+        exclusiveLabel: null,
+        activeJobs: 2,
+        deckActive: true,
+        busy: true
+      }
+    }
+  };
+  patchDeckLive(jobsSnap, { ...getState(), deckSnapshot: jobsSnap });
+  const jobsBanner = doc.getElementById('deckLeaseBanner');
+  assert.ok(jobsBanner, 'Expected #deckLeaseBanner when activeJobs > 0');
+  assert.ok(jobsBanner.textContent.includes('2 background jobs running'));
+
+  // M-08: Stacked modal Tab trap only traps in topmost modal
+  const closeLower = openFormModal({
+    title: 'Lower Modal',
+    renderContent: (body) => {
+      body.innerHTML = '<input id="lowerInp" type="text" />';
+    }
+  });
+  const closeUpper = openFormModal({
+    title: 'Upper Modal',
+    renderContent: (body) => {
+      body.innerHTML = '<input id="upperInp" type="text" />';
+    }
+  });
+  const upperInp = doc.getElementById('upperInp');
+  assert.equal(doc.activeElement, upperInp, 'Topmost modal should receive initial focus');
+  // Press Tab while focused on last focusable of upper modal -> wraps inside upper modal, never steals focus to lower modal
+  const upperCancel = doc.querySelectorAll('.rc-modal-backdrop')[1].querySelector('[data-action="cancel"]');
+  upperCancel.focus();
+  let tabPrevented = false;
+  doc.dispatchEvent({
+    type: 'keydown',
+    key: 'Tab',
+    shiftKey: false,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+      tabPrevented = true;
+    }
+  });
+  assert.equal(tabPrevented, true, 'Topmost modal should handle wrap Tab');
+  assert.ok(
+    doc.querySelectorAll('.rc-modal-backdrop')[1].contains(doc.activeElement),
+    'Focus must remain inside topmost stacked modal'
+  );
+  closeUpper({ immediate: true });
+  closeLower({ immediate: true });
+
+  // M-41 & M-43: IME composing guard on Enter + setFieldError(el, msg) with aria-invalid/aria-describedby + banner outside body scroll
+  let modalSubmits = 0;
+  let capturedCtx = null;
+  const closeForm = openFormModal({
+    title: 'Validation Modal',
+    renderContent: (body, _close, ctx) => {
+      capturedCtx = ctx;
+      body.innerHTML = `
+        <div class="field-group">
+          <label class="field-label" for="valName">Name</label>
+          <input class="field-input" id="valName" type="text" />
+        </div>
+      `;
+    },
+    onSubmit: async (body, _close, ctx) => {
+      modalSubmits += 1;
+      const inp = body.querySelector('#valName');
+      if (!inp.value.trim()) {
+        ctx.setFieldError(inp, 'Name is required.');
+        return false;
+      }
+    }
+  });
+  const valInp = doc.getElementById('valName');
+  const formBody = doc.querySelector('.rc-modal-body');
+  // Composing Enter must NOT submit
+  formBody.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true, target: valInp, preventDefault() {} });
+  formBody.dispatchEvent({ type: 'keydown', key: 'Enter', keyCode: 229, target: valInp, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(modalSubmits, 0, 'IME composing Enter must not trigger form submit');
+  // Real Enter submits and triggers setFieldError
+  formBody.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, target: valInp, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(modalSubmits, 1);
+  assert.equal(valInp.getAttribute('aria-invalid'), 'true');
+  const descId = valInp.getAttribute('aria-describedby');
+  assert.ok(descId && doc.getElementById(descId).textContent.includes('Name is required.'));
+  assert.equal(doc.activeElement, valInp, 'First invalid field must receive focus');
+  assert.ok(typeof capturedCtx?.setFieldError === 'function');
+  assert.ok(doc.querySelector('.rc-modal-error-banner'), 'Error banner must be mounted above modal footer');
+  closeForm({ immediate: true });
+  closeAllModals({ immediate: true });
+
+  // M-30: openManualProxyModal passes overlay: true to CustomSelect.initAll
+  navigateTo('settings');
+  await new Promise((r) => setTimeout(r, 15));
+  doc.querySelector('[data-settings-tab="network"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  doc.getElementById('setAddProxyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  const mpKindSel = doc.getElementById('mpKind');
+  const mpKindInst = CustomSelect.instances.get(mpKindSel);
+  assert.ok(mpKindInst, 'Expected CustomSelect instance on #mpKind');
+  assert.equal(mpKindInst.overlay, true, 'Manual Proxy modal CustomSelect must enable overlay: true');
+  closeAllModals({ immediate: true });
+
+  // M-29: Settings autosave keeps dirtyKeys on save reject so subsequent edit still sends failed key
+  const origUpdateSettings = globalThis.rjMusmul.settings.update;
+  const sentPayloads = [];
+  let failNext = true;
+  globalThis.rjMusmul.settings.update = async (patch) => {
+    sentPayloads.push({ ...patch });
+    if (failNext) {
+      failNext = false;
+      throw new Error('Transient disk lock');
+    }
+    return origUpdateSettings(patch);
+  };
+  try {
+    doc.querySelector('[data-settings-tab="workspace"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 10));
+    const hkSel = doc.getElementById('setHotkeySelect');
+    const sleepInp = doc.getElementById('setAutoSleepInput');
+
+    // Edit globalHotkey -> first flush rejects
+    hkSel.value = 'CommandOrControl+Shift+M';
+    hkSel.dispatchEvent({ type: 'change' });
+    const { flushPendingSettingsSaves } = await import('../../frontend/services/settings_autosave.js');
+    await flushPendingSettingsSaves({ captureNow: true });
+    assert.equal(sentPayloads.length, 1);
+    assert.equal(sentPayloads[0].globalHotkey, 'CommandOrControl+Shift+M');
+
+    // Now edit a DIFFERENT key (autoSleepMinutes) -> retry payload MUST still include globalHotkey!
+    sleepInp.value = '45';
+    sleepInp.dispatchEvent({ type: 'change' });
+    await flushPendingSettingsSaves({ captureNow: true });
+    assert.equal(sentPayloads.length, 2);
+    assert.equal(
+      sentPayloads[1].globalHotkey,
+      'CommandOrControl+Shift+M',
+      'Failed key must remain in dirtyKeys and be sent on subsequent save'
+    );
+    assert.equal(sentPayloads[1].autoSleepMinutes, 45);
+  } finally {
+    globalThis.rjMusmul.settings.update = origUpdateSettings;
+  }
+
+  // Batch 2 P1-06 / P2-05 / P2-04 / P2-09: disabled input CSS, action menu nowrap width, Studio prompt header, and proportional SSH/Proxy modal grids
+  const compCss2 = fs.readFileSync(path.resolve('frontend/styles/components.css'), 'utf8');
+  const pagesCss2 = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+  assert.ok(compCss2.includes('.field-input:disabled'));
+  assert.ok(compCss2.includes('.field-textarea:disabled'));
+  assert.ok(compCss2.includes('min-width: 252px;'));
+  assert.ok(compCss2.includes('white-space: nowrap;'));
+  assert.ok(pagesCss2.includes('.studio-prompt-header'));
+  assert.ok(pagesCss2.includes('grid-template-columns: minmax(0, 1fr) 110px;'));
+  assert.ok(pagesCss2.includes('grid-template-columns: minmax(0, 1fr) 140px;'));
+
+  doc.querySelector('[data-settings-tab="network"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  doc.getElementById('setAddProxyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.querySelector('.rc-settings-grid-host-port #mpHost'));
+  assert.ok(doc.querySelector('.rc-settings-grid-host-port #mpPort'));
+  assert.ok(doc.querySelector('.rc-settings-grid-label-country #mpFront'));
+  assert.ok(doc.querySelector('.rc-settings-grid-label-country #mpCountry'));
+  closeAllModals({ immediate: true });
+
+  doc.getElementById('setAddSshBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.querySelector('.rc-settings-grid-label-country #sshLabel'));
+  assert.ok(doc.querySelector('.rc-settings-grid-label-country #sshCountry'));
+  assert.ok(doc.querySelector('.rc-settings-grid-host-port #sshHost'));
+  assert.ok(doc.querySelector('.rc-settings-grid-host-port #sshPort'));
+  const knownHostsGroup = doc.getElementById('sshKnownHosts').closest('.field-group');
+  assert.equal(knownHostsGroup.parentNode.classList.contains('field-row'), false, 'known_hosts must have its own full-width row');
+  closeAllModals({ immediate: true });
+});
+
+test('Batch 4 UP-01 & UP-04: autoApproveApi.setEnabled mode forwarding, Account Options & Decision Inbox mode selector, unread reply dot, scrollIntoView, and zero frontend em-dashes', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { autoApproveApi } = await import('../../frontend/services/ipc_bridge.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ deckSidebarTab: 'accounts', deckFilter: 'all', deckSearch: '' });
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const setEnabledCalls = [];
+  const saveConfigCalls = [];
+  const getConfigCalls = [];
+  const origSetEnabled = globalThis.rjMusmul.autoApprove.setEnabled;
+  const origSaveConfig = globalThis.rjMusmul.autoApprove.saveConfig;
+  const origGetConfig = globalThis.rjMusmul.autoApprove.getConfig;
+  globalThis.rjMusmul.autoApprove.setEnabled = async (...args) => {
+    setEnabledCalls.push(args);
+    return { enabled: args[1], warned: args[2], mode: args[3] || 'trusted', smart: args[3] === 'smart' };
+  };
+  globalThis.rjMusmul.autoApprove.saveConfig = async (accountId, cfg) => {
+    saveConfigCalls.push({ accountId, cfg });
+    return cfg;
+  };
+  globalThis.rjMusmul.autoApprove.getConfig = async (accountId) => {
+    getConfigCalls.push(accountId);
+    return { enabled: true, warned: true, mode: 'all', smart: false, trustedSites: [], trustedCategories: [], trustedChats: [] };
+  };
+
+  try {
+    // 1. ipc_bridge autoApproveApi.setEnabled forwards optional 4th mode argument
+    await autoApproveApi.setEnabled('a1', true, true, 'smart');
+    await autoApproveApi.setEnabled('a1', false, true);
+    assert.deepEqual(setEnabledCalls, [
+      ['a1', true, true, 'smart'],
+      ['a1', false, true]
+    ]);
+    setEnabledCalls.length = 0;
+
+    // 2. Account Options modal exposes Auto-Approve Mode selector when enabled and enforces warning ack
+    doc.querySelector('[data-account-id="a1"] .deck-row-menu-btn').dispatchEvent({ type: 'click', stopPropagation() {} });
+    doc.querySelector('#deckRowPopover [data-menu-action="options"]').dispatchEvent({ type: 'click', stopPropagation() {} });
+    const aaChk = doc.getElementById('editAccAutoApproveEnabled');
+    const aaGroup = doc.getElementById('editAccAutoApproveModeGroup');
+    const aaMode = doc.getElementById('editAccAutoApproveMode');
+    const aaWarned = doc.getElementById('editAccAutoApproveWarned');
+    assert.ok(aaChk && aaGroup && aaMode && aaWarned);
+    assert.equal(aaGroup.hidden, true);
+    const modeLabels = aaMode.querySelectorAll('option').map((o) => o.textContent.trim());
+    assert.deepEqual(modeLabels, ['Trusted Only', 'Smart (Read-Only)', 'All Non-Destructive']);
+    assert.ok(aaGroup.textContent.includes('Checkout, payment, and destructive actions are always blocked.'));
+
+    aaChk.checked = true;
+    aaChk.dispatchEvent({ type: 'change' });
+    assert.equal(aaGroup.hidden, false);
+    aaMode.value = 'all';
+    aaMode.dispatchEvent({ type: 'change' });
+
+    // Submit without warning ack -> rejected inline
+    doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(setEnabledCalls.length, 0);
+    assert.ok(doc.querySelector('.rc-modal .field-error').textContent.includes('heuristic selector warning'));
+
+    // Check warning ack -> calls setEnabled with 4th mode argument
+    aaWarned.checked = true;
+    aaWarned.dispatchEvent({ type: 'change' });
+    doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(setEnabledCalls, [['a1', true, true, 'all']]);
+    closeAllModals({ immediate: true });
+
+    // Non-active account loads its auto-approve config via getConfig
+    doc.querySelector('[data-account-id="a2"] .deck-row-menu-btn').dispatchEvent({ type: 'click', stopPropagation() {} });
+    doc.querySelector('#deckRowPopover [data-menu-action="options"]').dispatchEvent({ type: 'click', stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(getConfigCalls, ['a2']);
+    assert.equal(doc.getElementById('editAccAutoApproveEnabled').checked, true);
+    assert.equal(doc.getElementById('editAccAutoApproveMode').value, 'all');
+    assert.equal(doc.getElementById('editAccAutoApproveModeGroup').hidden, false);
+    closeAllModals({ immediate: true });
+
+    // 3. Decision Inbox modal exposes Auto-Approve Mode selector when enabled and saves mode + synced smart flag
+    doc.getElementById('tbInboxBtn').dispatchEvent({ type: 'click' });
+    const inboxChk = doc.getElementById('aaEnabledChk');
+    const inboxGroup = doc.getElementById('aaModeGroup');
+    const inboxMode = doc.getElementById('aaModeSelect');
+    const inboxWarned = doc.getElementById('aaWarnedChk');
+    assert.ok(inboxChk && inboxGroup && inboxMode && inboxWarned);
+    assert.equal(inboxGroup.hidden, true);
+    assert.deepEqual(
+      inboxMode.querySelectorAll('option').map((o) => o.textContent.trim()),
+      ['Trusted Only', 'Smart (Read-Only)', 'All Non-Destructive']
+    );
+    assert.ok(inboxGroup.textContent.includes('Checkout, payment, and destructive actions are always blocked.'));
+
+    inboxChk.checked = true;
+    inboxChk.dispatchEvent({ type: 'change' });
+    assert.equal(inboxGroup.hidden, false);
+    inboxMode.value = 'smart';
+    inboxMode.dispatchEvent({ type: 'change' });
+    inboxWarned.checked = true;
+    inboxWarned.dispatchEvent({ type: 'change' });
+    doc.querySelector('.rc-modal [data-action="submit"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(saveConfigCalls.length, 1);
+    assert.equal(saveConfigCalls[0].accountId, 'a1');
+    assert.equal(saveConfigCalls[0].cfg.enabled, true);
+    assert.equal(saveConfigCalls[0].cfg.mode, 'smart');
+    assert.equal(saveConfigCalls[0].cfg.smart, true);
+    assert.equal(saveConfigCalls[0].cfg.warned, true);
+    closeAllModals({ immediate: true });
+
+    // 4. UP-04: Unread reply indicator dot on inactive rows only, disappearing when activated, plus scrollIntoView on switch
+    const baseSnap = getState().deckSnapshot;
+    const unreadSnap = {
+      ...baseSnap,
+      activeAccountId: 'a1',
+      accounts: baseSnap.accounts.map((a) =>
+        a.id === 'a1'
+          ? { ...a, active: true, hasUnreadReply: true }
+          : { ...a, active: false, hasUnreadReply: true }
+      )
+    };
+    patchDeckLive(unreadSnap, { ...getState(), deckSnapshot: unreadSnap });
+
+    const activeRow = doc.querySelector('[data-account-id="a1"]');
+    const inactiveRow = doc.querySelector('[data-account-id="a2"]');
+    const activeDot = activeRow.querySelector('[data-role="unread-dot"]');
+    const inactiveDot = inactiveRow.querySelector('[data-role="unread-dot"]');
+    assert.ok(activeDot && inactiveDot);
+    assert.equal(inactiveDot.getAttribute('aria-label'), 'Unread reply');
+    assert.equal(inactiveDot.hidden, false, 'Inactive account with hasUnreadReply must show unread dot');
+    assert.equal(activeDot.hidden, true, 'Active account must hide unread dot');
+    assert.ok(inactiveRow.getAttribute('aria-label').includes('Unread reply'));
+
+    // Switching active account clears dot (when active or hasUnreadReply=false) and calls scrollIntoView({ block: 'nearest' })
+    const scrollCalls = [];
+    inactiveRow.scrollIntoView = (opts) => scrollCalls.push(opts);
+    const switchedSnap = {
+      ...baseSnap,
+      activeAccountId: 'a2',
+      accounts: baseSnap.accounts.map((a) =>
+        a.id === 'a2'
+          ? { ...a, active: true, hasUnreadReply: false }
+          : { ...a, active: false, hasUnreadReply: false }
+      )
+    };
+    patchDeckLive(switchedSnap, { ...getState(), deckSnapshot: switchedSnap });
+    assert.equal(doc.querySelector('[data-account-id="a2"] [data-role="unread-dot"]').hidden, true);
+    assert.deepEqual(scrollCalls, [{ block: 'nearest' }]);
+
+    // 5. Verify zero em-dashes across the entire frontend/ directory and Section 15.4 invariants
+    const walkFiles = (dir) => {
+      const out = [];
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          out.push(...walkFiles(full));
+        } else {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+    const emDashHits = [];
+    for (const file of walkFiles(path.resolve('frontend'))) {
+      if (!/\.(js|mjs|css|html)$/i.test(file)) continue;
+      const content = fs.readFileSync(file, 'utf8');
+      if (content.includes('\u2014')) {
+        emDashHits.push(path.relative(process.cwd(), file));
+      }
+    }
+    assert.deepEqual(emDashHits, [], `Unexpected em-dashes found in frontend/: ${emDashHits.join(', ')}`);
+
+    const pagesCss = fs.readFileSync(path.resolve('frontend/styles/pages.css'), 'utf8');
+    assert.ok(/\.studio-row-menu\s*\{[\s\S]*?z-index:\s*310\s*;/.test(pagesCss));
+    assert.ok(pagesCss.includes('.studio-job-row.is-running'));
+    assert.ok(pagesCss.includes('.deck-unread-dot'));
+  } finally {
+    globalThis.rjMusmul.autoApprove.setEnabled = origSetEnabled;
+    globalThis.rjMusmul.autoApprove.saveConfig = origSaveConfig;
+    globalThis.rjMusmul.autoApprove.getConfig = origGetConfig;
   }
 });

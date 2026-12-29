@@ -1,10 +1,82 @@
 // Electron nativeImage bindings for inline image fitting (<= 2 MiB) and
-// thumbnail generation. Imported exclusively by electron/src/main.ts so core
-// Studio modules stay free of Electron imports.
+// thumbnail generation (including safe ffmpeg video poster-frame extraction).
+// Imported exclusively by electron/src/main.ts so core Studio modules stay free of Electron imports.
 
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { nativeImage } from 'electron';
 import { fitImage, type FitCodec, type FittedImage } from './studioRules';
 import { defaultMediaProbe, type MediaProbe, type ProbeResult } from './studioMedia';
+
+export const VIDEO_POSTER_TIMEOUT_MS = 8_000;
+
+export function extractVideoPosterFrame(
+  filePath: string,
+  opts: { ffmpegBin?: string; timeoutMs?: number } = {}
+): Promise<Uint8Array | null> {
+  const ffmpegBin = opts.ffmpegBin ?? 'ffmpeg';
+  const timeoutMs = opts.timeoutMs ?? VIDEO_POSTER_TIMEOUT_MS;
+  const tmpOut = path.join(os.tmpdir(), `rjmm-poster-${randomUUID()}.jpg`);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: Uint8Array | null): void => {
+      if (settled) return;
+      settled = true;
+      try {
+        fs.rmSync(tmpOut, { force: true });
+      } catch {
+        // Ignore temp cleanup failures.
+      }
+      resolve(value);
+    };
+
+    try {
+      execFile(
+        ffmpegBin,
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-y',
+          '-ss',
+          '00:00:00.5',
+          '-i',
+          filePath,
+          '-vframes',
+          '1',
+          '-vf',
+          'scale=320:-2',
+          '-q:v',
+          '4',
+          tmpOut
+        ],
+        { shell: false, timeout: timeoutMs, windowsHide: true },
+        (err) => {
+          if (err) {
+            finish(null);
+            return;
+          }
+          try {
+            if (!fs.existsSync(tmpOut)) {
+              finish(null);
+              return;
+            }
+            const buf = fs.readFileSync(tmpOut);
+            finish(buf.length > 0 ? new Uint8Array(buf) : null);
+          } catch {
+            finish(null);
+          }
+        }
+      );
+    } catch {
+      finish(null);
+    }
+  });
+}
 
 export function shrinkImageElectron(bytes: Uint8Array, maxBytes: number): FittedImage | null {
   const img = nativeImage.createFromBuffer(
@@ -45,11 +117,15 @@ export function createElectronMediaProbe(): MediaProbe {
     const base = await defaultMediaProbe(filePath, mime);
     if (mime.startsWith('image/')) {
       try {
-        const img = nativeImage.createFromPath(filePath);
+        let img = nativeImage.createFromPath(filePath);
+        if (img.isEmpty()) {
+          img = nativeImage.createFromBuffer(fs.readFileSync(filePath));
+        }
         if (!img.isEmpty()) {
           const { width, height } = img.getSize();
           const thumbImg = width > 320 ? img.resize({ width: 320, quality: 'good' }) : img;
-          const thumbnail = new Uint8Array(thumbImg.toJPEG(80));
+          const rawThumb = thumbImg.toJPEG(80);
+          const thumbnail = rawThumb.length > 0 ? new Uint8Array(rawThumb) : null;
           return {
             width: width > 0 ? width : base.width,
             height: height > 0 ? height : base.height,
@@ -58,7 +134,12 @@ export function createElectronMediaProbe(): MediaProbe {
           };
         }
       } catch {
-        // Fall back to header-parsed dimensions without a thumbnail.
+        // Fall back to header-parsed dimensions without a thumbnail (raw .webp fallback in coordinator).
+      }
+    } else if (mime.startsWith('video/')) {
+      const thumbnail = await extractVideoPosterFrame(filePath);
+      if (thumbnail && thumbnail.length > 0) {
+        return { ...base, thumbnail };
       }
     }
     return base;

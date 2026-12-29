@@ -80,15 +80,21 @@ function renderSettingsSidecars(sidecarsEl, settingsData) {
   sidecarsEl._lastKey = key;
   sidecarsEl.innerHTML = '';
 
-  const wpEl = document.createElement('span');
-  wpEl.className = wp?.available ? 'rc-sidecar-meta' : 'badge badge--warn';
-  wpEl.textContent = `wireproxy: ${wp?.source || 'missing'}`;
-  sidecarsEl.appendChild(wpEl);
+  const makeSidecarChip = (name, info) => {
+    const el = document.createElement('span');
+    el.className = info?.available ? 'rc-sidecar-meta' : 'badge badge--warn rc-sidecar-pill';
+    const dot = document.createElement('span');
+    dot.className = `status-dot ${info?.available ? 'status-dot--ok' : 'status-dot--warn'}`;
+    dot.setAttribute('aria-hidden', 'true');
+    const txt = document.createElement('span');
+    txt.textContent = `${name}: ${info?.source || 'missing'}`;
+    el.appendChild(dot);
+    el.appendChild(txt);
+    return el;
+  };
 
-  const xrEl = document.createElement('span');
-  xrEl.className = xr?.available ? 'rc-sidecar-meta' : 'badge badge--warn';
-  xrEl.textContent = `xray: ${xr?.source || 'missing'}`;
-  sidecarsEl.appendChild(xrEl);
+  sidecarsEl.appendChild(makeSidecarChip('wireproxy', wp));
+  sidecarsEl.appendChild(makeSidecarChip('xray', xr));
 
   if (!xr?.available) {
     const installBtn = document.createElement('button');
@@ -510,7 +516,7 @@ function openManualProxyModal() {
             </select>
           </div>
         </div>
-        <div class="field-row">
+        <div class="rc-settings-grid-host-port">
           <div class="field-group">
             <label class="field-label" for="mpHost">Host</label>
             <input class="field-input" id="mpHost" type="text" autocomplete="off" spellcheck="false" placeholder="proxy.example.com" />
@@ -530,7 +536,7 @@ function openManualProxyModal() {
             <input class="field-input" id="mpPass" type="password" autocomplete="new-password" />
           </div>
         </div>
-        <div class="field-row">
+        <div class="rc-settings-grid-label-country">
           <div class="field-group">
             <label class="field-label" for="mpFront">Front Proxy Chain (host:port, optional)</label>
             <input class="field-input" id="mpFront" type="text" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:7890" />
@@ -541,7 +547,7 @@ function openManualProxyModal() {
           </div>
         </div>
       `;
-      CustomSelect.initAll(body, { onOpenChange: overlayHook });
+      CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
       initSteppers(body);
     },
     onSubmit: async (body) => {
@@ -569,7 +575,7 @@ function openSshProfileModal() {
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
       body.innerHTML = `
-        <div class="field-row">
+        <div class="rc-settings-grid-label-country">
           <div class="field-group">
             <label class="field-label" for="sshLabel">Label</label>
             <input class="field-input" id="sshLabel" type="text" autocomplete="off" placeholder="e.g. VPS NL" />
@@ -579,7 +585,7 @@ function openSshProfileModal() {
             <input class="field-input" id="sshCountry" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. NL" />
           </div>
         </div>
-        <div class="field-row">
+        <div class="rc-settings-grid-host-port">
           <div class="field-group">
             <label class="field-label" for="sshHost">Host</label>
             <input class="field-input" id="sshHost" type="text" autocomplete="off" spellcheck="false" placeholder="vps.example.com" />
@@ -797,56 +803,42 @@ export function renderSettingsPage(container, stateInput) {
         <div class="rc-settings-section-head">
           <div>
             <h2 class="rc-settings-section-title">Privacy Isolation Defaults</h2>
-            <p class="rc-settings-section-desc">Applied to isolated Muse partitions. Changes auto-save automatically.</p>
+            <p class="rc-settings-section-desc">Applied to isolated Muse partitions. Changes save automatically.</p>
           </div>
         </div>
 
         <div class="rc-settings-panel">
-          <div class="rc-settings-row">
-            <div class="rc-toggle-copy">
+          <div class="rc-settings-grid-2">
+            <div class="field-group">
               <label class="rc-toggle-title" for="isoTzMode">Timezone Mode</label>
-              <span class="rc-toggle-desc">Match verified route exit country or override manually</span>
-            </div>
-            <div class="rc-settings-control-220">
               <select class="field-select rj-select" id="isoTzMode">
                 <option value="auto">Auto (match route)</option>
                 <option value="custom">Custom</option>
                 <option value="system">System</option>
               </select>
+              <span class="rc-toggle-desc">Match verified route exit country or override manually</span>
             </div>
-          </div>
 
-          <div class="rc-settings-row">
-            <div class="rc-toggle-copy">
+            <div class="field-group">
               <label class="rc-toggle-title" for="isoCustomTz">Custom Timezone</label>
+              <select class="field-select rj-select" id="isoCustomTz" data-searchable="true"></select>
               <span class="rc-toggle-desc">Enabled only when Timezone Mode is set to Custom</span>
             </div>
-            <div class="rc-settings-control-220">
-              <select class="field-select rj-select" id="isoCustomTz" data-searchable="true"></select>
-            </div>
-          </div>
 
-          <div class="rc-settings-row">
-            <div class="rc-toggle-copy">
+            <div class="field-group">
               <label class="rc-toggle-title" for="isoLangMode">Language Mode</label>
-              <span class="rc-toggle-desc">Controls navigator language and Accept-Language alignment</span>
-            </div>
-            <div class="rc-settings-control-220">
               <select class="field-select rj-select" id="isoLangMode">
                 <option value="auto">Auto (match route)</option>
                 <option value="custom">Custom</option>
                 <option value="system">System</option>
               </select>
+              <span class="rc-toggle-desc">Controls navigator language and Accept-Language alignment</span>
             </div>
-          </div>
 
-          <div class="rc-settings-row">
-            <div class="rc-toggle-copy">
+            <div class="field-group">
               <label class="rc-toggle-title" for="isoCustomLang">Custom Language (BCP 47)</label>
-              <span class="rc-toggle-desc">Enabled only when Language Mode is set to Custom</span>
-            </div>
-            <div class="rc-settings-control-220">
               <input class="field-input" id="isoCustomLang" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. en-SG" />
+              <span class="rc-toggle-desc">Enabled only when Language Mode is set to Custom</span>
             </div>
           </div>
 
@@ -926,16 +918,16 @@ export function renderSettingsPage(container, stateInput) {
 
         <div class="rc-settings-panel rc-settings-shortcuts-pad">
           <div class="shortcut-row">
-            <span>Switch pages (Deck, Workforce, Studio, Connect, Settings)</span>
+            <span>Switch pages (Deck, Workforce, Studio, Connect, Group Chat)</span>
             <span class="keycap">Alt+1..5</span>
           </div>
           <div class="shortcut-row">
-            <span>Switch Deck account (or Deck/Settings when empty)</span>
+            <span>Switch Deck account (or pages when empty)</span>
             <span class="keycap">Ctrl+1..9</span>
           </div>
           <div class="shortcut-row">
             <span>Open Settings</span>
-            <span class="keycap">Ctrl+,</span>
+            <span class="keycap">Alt+6 / Ctrl+,</span>
           </div>
           <div class="shortcut-row">
             <span>Toggle Window Focus</span>
@@ -1179,7 +1171,7 @@ export function renderSettingsPage(container, stateInput) {
   shell.querySelector('#diagVault').textContent = `${vault.level || 'plain'} (${vault.backend || 'unknown'}, entries: ${vault.entryCount || 0})`;
 
   // Progressive enhancement for CustomSelect and NumberStepper
-  CustomSelect.initAll(shell, { onOpenChange: overlayHook });
+  CustomSelect.initAll(shell, { overlay: true, onOpenChange: overlayHook });
   initSteppers(shell);
 
   let prevTzDisabled = null;
@@ -1236,6 +1228,20 @@ export function renderSettingsPage(container, stateInput) {
         window.matchMedia('(prefers-reduced-motion: reduce)')?.matches
     );
   for (const btn of tabBtns) {
+    btn.addEventListener('keydown', (event) => {
+      const idx = tabBtns.indexOf(btn);
+      if (idx === -1) return;
+      let nextIdx = -1;
+      if (event.key === 'ArrowRight') nextIdx = (idx + 1) % tabBtns.length;
+      else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+      else if (event.key === 'Home') nextIdx = 0;
+      else if (event.key === 'End') nextIdx = tabBtns.length - 1;
+      if (nextIdx !== -1) {
+        event.preventDefault?.();
+        tabBtns[nextIdx]?.focus?.();
+        tabBtns[nextIdx]?.click?.();
+      }
+    });
     btn.addEventListener('click', () => {
       const targetTab = btn.getAttribute('data-settings-tab') || 'network';
       if (targetTab === currentTab) {
@@ -1296,6 +1302,7 @@ export function renderSettingsPage(container, stateInput) {
   };
 
   const dirtyKeys = new Set();
+  const dirtyKeyGen = new Map();
 
   const buildDeltaPayload = () => {
     const full = {
@@ -1317,7 +1324,6 @@ export function renderSettingsPage(container, stateInput) {
     for (const key of dirtyKeys) {
       patch[key] = full[key];
     }
-    dirtyKeys.clear();
     return patch;
   };
 
@@ -1325,20 +1331,34 @@ export function renderSettingsPage(container, stateInput) {
     delayMs: 400,
     getPayload: buildDeltaPayload,
     saveFn: async (payload) => {
+      const sentKeys = Object.keys(payload || {});
+      const sentGens = new Map(sentKeys.map((k) => [k, dirtyKeyGen.get(k) || 0]));
       const seq = nextSliceSeq('settingsData');
-      const updated = await updateSettings(payload);
-      const stillDirty = saver.isDirty();
-      const extraPatch = {
-        settingsPendingPatch: stillDirty ? getState().settingsPendingPatch : null
-      };
-      if (!stillDirty && !isDisposed) {
-        extraPatch.settingsDirty = false;
+      try {
+        const updated = await updateSettings(payload);
+        for (const k of sentKeys) {
+          if ((dirtyKeyGen.get(k) || 0) === sentGens.get(k)) {
+            dirtyKeys.delete(k);
+          }
+        }
+        const stillDirty = saver.isDirty() || dirtyKeys.size > 0;
+        const extraPatch = {
+          settingsPendingPatch: stillDirty ? getState().settingsPendingPatch : null
+        };
+        if (!stillDirty && !isDisposed) {
+          extraPatch.settingsDirty = false;
+        }
+        commitSliceIfCurrent('settingsData', seq, updated, extraPatch);
+        if (!isDisposed && hkBadge) {
+          hkBadge.textContent = formatHotkeyLabel(updated?.globalHotkey || 'off');
+        }
+        return updated;
+      } catch (err) {
+        for (const k of sentKeys) {
+          dirtyKeys.add(k);
+        }
+        throw err;
       }
-      commitSliceIfCurrent('settingsData', seq, updated, extraPatch);
-      if (!isDisposed && hkBadge) {
-        hkBadge.textContent = formatHotkeyLabel(updated?.globalHotkey || 'off');
-      }
-      return updated;
     },
     onStateChange: setSaveIndicator
   });
@@ -1350,6 +1370,7 @@ export function renderSettingsPage(container, stateInput) {
   const scheduleSave = (key) => {
     if (key) {
       dirtyKeys.add(key);
+      dirtyKeyGen.set(key, (dirtyKeyGen.get(key) || 0) + 1);
     }
     syncIsolationFieldStates();
     syncStepper(sleepInput);

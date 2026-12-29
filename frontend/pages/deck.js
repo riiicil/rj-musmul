@@ -81,6 +81,104 @@ function accountStatusMeta(account) {
 
 let activeRowMenu = null;
 let rowMenuOverlayActive = false;
+let lastDeckToolbarInset = 42;
+let lastScrolledActiveAccountId = null;
+
+const AUTO_APPROVE_MODES = ['trusted', 'smart', 'all'];
+const AUTO_APPROVE_MODE_OPTIONS = [
+  { value: 'trusted', label: 'Trusted Only' },
+  { value: 'smart', label: 'Smart (Read-Only)' },
+  { value: 'all', label: 'All Non-Destructive' }
+];
+const AUTO_APPROVE_MODE_NOTE = 'Checkout, payment, and destructive actions are always blocked.';
+
+function normalizeAutoApproveMode(value) {
+  return AUTO_APPROVE_MODES.includes(value) ? value : 'trusted';
+}
+
+function resolveAutoApproveMode(cfg, account) {
+  if (cfg?.mode && AUTO_APPROVE_MODES.includes(cfg.mode)) {
+    return cfg.mode;
+  }
+  if (account?.autoApproveMode && AUTO_APPROVE_MODES.includes(account.autoApproveMode)) {
+    return account.autoApproveMode;
+  }
+  if (cfg?.smart) {
+    return 'smart';
+  }
+  return 'trusted';
+}
+
+function buildAutoApproveModeOptionsHtml(selectedMode) {
+  const mode = normalizeAutoApproveMode(selectedMode);
+  return AUTO_APPROVE_MODE_OPTIONS.map(
+    (opt) =>
+      `<option value="${opt.value}"${opt.value === mode ? ' selected' : ''}>${opt.label}</option>`
+  ).join('');
+}
+
+function scrollActiveAccountIntoView(accountId) {
+  if (!accountId || typeof document === 'undefined') {
+    return;
+  }
+  const listEl = document.getElementById('deckListRegion');
+  if (!listEl || typeof listEl.querySelectorAll !== 'function') {
+    return;
+  }
+  const rowEl = Array.from(listEl.querySelectorAll('[data-account-id]')).find(
+    (el) => el.getAttribute?.('data-account-id') === accountId
+  );
+  if (rowEl && typeof rowEl.scrollIntoView === 'function') {
+    rowEl.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function resolveActiveAccountLease(snap, activeAccount) {
+  if (!activeAccount?.id) {
+    return null;
+  }
+  const direct =
+    snap?.activeLease && snap.activeLease.accountId === activeAccount.id
+      ? snap.activeLease
+      : null;
+  const fromMap =
+    snap?.accountLeases && typeof snap.accountLeases === 'object'
+      ? snap.accountLeases[activeAccount.id] || null
+      : null;
+  const fromAccount =
+    activeAccount.lease && typeof activeAccount.lease === 'object'
+      ? activeAccount.lease
+      : null;
+  return direct || fromMap || fromAccount || null;
+}
+
+function formatDeckLeaseBanner(lease) {
+  if (!lease) {
+    return null;
+  }
+  const kind = lease.exclusiveKind;
+  const activeJobs = Math.max(0, Number(lease.activeJobs || 0));
+  const detail = lease.exclusiveLabel ? ` (${lease.exclusiveLabel})` : '';
+  if (kind === 'swap') {
+    return {
+      tone: 'warn',
+      text: `Account swap in progress${detail}: background write lease active.`
+    };
+  }
+  if (kind === 'employee') {
+    return {
+      tone: 'warn',
+      text: `AI Employee profile sync in progress${detail}: background write lease active.`
+    };
+  }
+  if (activeJobs > 0) {
+    return {
+      tone: 'info',
+      text: `${activeJobs} background job${activeJobs === 1 ? '' : 's'} running on this account.`
+    };
+  }
+  return null;
+}
 
 function setRowMenuOverlay(active) {
   const next = Boolean(active);
@@ -550,7 +648,7 @@ export function openNetworkDrawerModal(snapshotInput) {
 
           topRow.appendChild(titleWrap);
 
-          if (!matchedInList) {
+          if (!matchedInList && isRouteActive) {
             const topActions = document.createElement('div');
             topActions.className = 'deck-route-top-actions';
             const badge = document.createElement('span');
@@ -558,46 +656,44 @@ export function openNetworkDrawerModal(snapshotInput) {
             badge.textContent = phaseBadgeLabel(phase);
             topActions.appendChild(badge);
 
-            if (isRouteActive) {
-              const discBtn = document.createElement('button');
-              discBtn.type = 'button';
-              discBtn.className = 'btn btn--danger-quiet btn--sm';
-              discBtn.id = 'drawerDisconnectBtn';
-              discBtn.disabled = busyAction !== null;
-              discBtn.textContent =
-                busyAction === 'disconnect'
-                  ? 'Disconnecting…'
-                  : phase === 'connecting'
-                    ? 'Cancel'
-                    : 'Disconnect';
-              discBtn.addEventListener('click', async () => {
-                if (busyAction !== null || ctx.isClosed()) {
+            const discBtn = document.createElement('button');
+            discBtn.type = 'button';
+            discBtn.className = 'btn btn--danger-quiet btn--sm';
+            discBtn.id = 'drawerDisconnectBtn';
+            discBtn.disabled = busyAction !== null;
+            discBtn.textContent =
+              busyAction === 'disconnect'
+                ? 'Disconnecting…'
+                : phase === 'connecting'
+                  ? 'Cancel'
+                  : 'Disconnect';
+            discBtn.addEventListener('click', async () => {
+              if (busyAction !== null || ctx.isClosed()) {
+                return;
+              }
+              setDrawerError(null);
+              busyAction = 'disconnect';
+              renderLiveSections(getState().deckSnapshot || snap);
+              try {
+                await networkApi.disconnectGlobal();
+                if (ctx.isClosed()) {
                   return;
                 }
-                setDrawerError(null);
-                busyAction = 'disconnect';
-                renderLiveSections(getState().deckSnapshot || snap);
-                try {
-                  await networkApi.disconnectGlobal();
-                  if (ctx.isClosed()) {
-                    return;
-                  }
-                  showToast('Global route disconnected and blocked.', 'warn');
-                  close();
-                  await refreshDeck();
-                } catch (err) {
-                  if (!ctx.isClosed()) {
-                    setDrawerError(err);
-                  }
-                } finally {
-                  busyAction = null;
-                  if (!ctx.isClosed()) {
-                    renderLiveSections(getState().deckSnapshot || snap);
-                  }
+                showToast('Global route disconnected and blocked.', 'warn');
+                close();
+                await refreshDeck();
+              } catch (err) {
+                if (!ctx.isClosed()) {
+                  setDrawerError(err);
                 }
-              });
-              topActions.appendChild(discBtn);
-            }
+              } finally {
+                busyAction = null;
+                if (!ctx.isClosed()) {
+                  renderLiveSections(getState().deckSnapshot || snap);
+                }
+              }
+            });
+            topActions.appendChild(discBtn);
             topRow.appendChild(topActions);
           }
 
@@ -897,7 +993,7 @@ function openCreateAccountModal(foldersInput, profilesInput) {
             </select>
           </div>
         </div>
-        <div class="field-group">
+        <div class="field-group" id="accProfileGroup" hidden>
           <label class="field-label" for="accProfileSelect">Per-Account Profile (Optional)</label>
           <select class="field-select rj-select" id="accProfileSelect">
             <option value="">None</option>
@@ -905,7 +1001,16 @@ function openCreateAccountModal(foldersInput, profilesInput) {
         </div>
       `;
       const folderSel = body.querySelector('#accFolderSelect');
+      const modeSel = body.querySelector('#accRouteModeSelect');
+      const profGroup = body.querySelector('#accProfileGroup');
       const profSel = body.querySelector('#accProfileSelect');
+      const syncProfileVisibility = () => {
+        if (profGroup) {
+          profGroup.hidden = modeSel?.value !== 'account_proxy';
+        }
+      };
+      syncProfileVisibility();
+      modeSel?.addEventListener('change', syncProfileVisibility);
       CustomSelect.initAll(body, { onOpenChange: overlayHook });
 
       const syncLists = (snap) => {
@@ -957,6 +1062,21 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
   const accountId = accountInput.id;
   const origRouteMode = accountInput.routeMode || 'global_vpn';
   const origRouteProfileId = accountInput.routeProfileId || null;
+  const initStateSnap = getState().deckSnapshot;
+  const initAaCfg =
+    initStateSnap?.activeAccountId === accountId && initStateSnap?.autoApproveConfig
+      ? initStateSnap.autoApproveConfig
+      : {
+          enabled: Boolean(accountInput.autoApproveEnabled),
+          mode: resolveAutoApproveMode(null, accountInput),
+          smart: resolveAutoApproveMode(null, accountInput) === 'smart',
+          warned: Boolean(accountInput.autoApproveEnabled)
+        };
+  let origAaEnabled = Boolean(initAaCfg.enabled);
+  let origAaMode = resolveAutoApproveMode(initAaCfg, accountInput);
+  let origAaWarned = Boolean(initAaCfg.warned);
+  let loadedAaCfg = initAaCfg;
+  let aaTouched = false;
 
   openFormModal({
     title: `Account Options: ${accountInput.name}`,
@@ -1009,19 +1129,92 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
             </select>
           </div>
         </div>
-        <div class="field-group">
+        <div class="field-group" id="editAccProfileGroup"${origRouteMode === 'account_proxy' ? '' : ' hidden'}>
           <label class="field-label" for="editAccProfile">Per-Account Profile</label>
           <select class="field-select rj-select" id="editAccProfile">
             <option value="">None</option>
           </select>
         </div>
+        <div class="inbox-item">
+          <label class="toggle-row rc-settings-row-clickable">
+            <span>Auto-Approve</span>
+            <span class="rj-switch"><input type="checkbox" id="editAccAutoApproveEnabled" /><span class="rj-switch-track"></span></span>
+          </label>
+          <div class="aa-mode-group" id="editAccAutoApproveModeGroup"${origAaEnabled ? '' : ' hidden'}>
+            <label class="field-label" for="editAccAutoApproveMode">Auto-Approve Mode</label>
+            <select class="field-select rj-select" id="editAccAutoApproveMode">
+              ${buildAutoApproveModeOptionsHtml(origAaMode)}
+            </select>
+            <div class="field-hint">${AUTO_APPROVE_MODE_NOTE}</div>
+            <label class="toggle-row rc-settings-row-clickable">
+              <span>I understand the heuristic selector warning</span>
+              <input type="checkbox" class="rj-checkbox" id="editAccAutoApproveWarned" />
+            </label>
+          </div>
+        </div>
       `;
       body.querySelector('#editAccName').value = accountInput.name;
       const folderSel = body.querySelector('#editAccFolder');
       const modeSel = body.querySelector('#editAccRouteMode');
+      const profGroup = body.querySelector('#editAccProfileGroup');
       const profSel = body.querySelector('#editAccProfile');
+      const aaEnabledChk = body.querySelector('#editAccAutoApproveEnabled');
+      const aaModeGroup = body.querySelector('#editAccAutoApproveModeGroup');
+      const aaModeSel = body.querySelector('#editAccAutoApproveMode');
+      const aaWarnedChk = body.querySelector('#editAccAutoApproveWarned');
+
       modeSel.value = origRouteMode;
+      const syncEditProfileVisibility = () => {
+        if (profGroup) {
+          profGroup.hidden = modeSel.value !== 'account_proxy';
+        }
+      };
+      syncEditProfileVisibility();
+      modeSel.addEventListener('change', syncEditProfileVisibility);
+
+      aaEnabledChk.checked = origAaEnabled;
+      aaModeSel.value = origAaMode;
+      aaWarnedChk.checked = origAaWarned;
+      const syncAaVisibility = () => {
+        if (aaModeGroup) {
+          aaModeGroup.hidden = !aaEnabledChk.checked;
+        }
+      };
+      syncAaVisibility();
+      aaEnabledChk.addEventListener('change', () => {
+        aaTouched = true;
+        syncAaVisibility();
+      });
+      aaModeSel.addEventListener('change', () => {
+        aaTouched = true;
+      });
+      aaWarnedChk.addEventListener('change', () => {
+        aaTouched = true;
+      });
+
       CustomSelect.initAll(body, { onOpenChange: overlayHook });
+
+      if (
+        (!initStateSnap || initStateSnap.activeAccountId !== accountId || !initStateSnap.autoApproveConfig) &&
+        typeof globalThis.rjMusmul?.autoApprove?.getConfig === 'function'
+      ) {
+        void Promise.resolve(globalThis.rjMusmul.autoApprove.getConfig(accountId))
+          .then((cfg) => {
+            if (ctx.isClosed() || aaTouched || !cfg) {
+              return;
+            }
+            loadedAaCfg = cfg;
+            origAaEnabled = Boolean(cfg.enabled);
+            origAaMode = resolveAutoApproveMode(cfg, accountInput);
+            origAaWarned = Boolean(cfg.warned);
+            aaEnabledChk.checked = origAaEnabled;
+            aaModeSel.value = origAaMode;
+            aaWarnedChk.checked = origAaWarned;
+            CustomSelect.refresh(aaModeSel);
+            syncAaVisibility();
+          })
+          .catch(() => {});
+      }
 
       const syncLists = (snap) => {
         const folders = snap?.folders || foldersInput || [];
@@ -1067,7 +1260,31 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
       if (routeMode === 'account_proxy' && !routeProfileId) {
         throw new Error('Select a per-account profile first.');
       }
+      const nextAaEnabled = Boolean(body.querySelector('#editAccAutoApproveEnabled')?.checked);
+      const nextAaMode = normalizeAutoApproveMode(body.querySelector('#editAccAutoApproveMode')?.value);
+      const nextAaWarned = Boolean(body.querySelector('#editAccAutoApproveWarned')?.checked);
+      const aaChanged =
+        nextAaEnabled !== origAaEnabled ||
+        (nextAaEnabled && nextAaMode !== origAaMode) ||
+        nextAaWarned !== origAaWarned;
+      if (aaChanged && nextAaEnabled && !nextAaWarned) {
+        throw new Error('Acknowledge the heuristic selector warning before enabling auto-approve.');
+      }
+
       const next = await updateAccount(accountId, { name, folderId, routeMode, routeProfileId });
+      if (aaChanged) {
+        if (typeof globalThis.rjMusmul?.autoApprove?.setEnabled === 'function') {
+          await autoApproveApi.setEnabled(accountId, nextAaEnabled, nextAaWarned, nextAaMode);
+        } else if (typeof globalThis.rjMusmul?.autoApprove?.saveConfig === 'function') {
+          await autoApproveApi.saveConfig(accountId, {
+            ...loadedAaCfg,
+            enabled: nextAaEnabled,
+            mode: nextAaMode,
+            smart: nextAaMode === 'smart',
+            warned: nextAaWarned
+          });
+        }
+      }
       const routeChanged =
         routeMode !== origRouteMode || routeProfileId !== origRouteProfileId;
       if (routeChanged) {
@@ -1098,6 +1315,11 @@ function openAccountOptionsModal(accountInput, foldersInput, profilesInput) {
           }
           showToast(`${name || accountInput.name} linked to Global VPN.`, 'ok');
         }
+        await refreshDeck();
+        return true;
+      }
+      if (aaChanged) {
+        showToast('Account updated.', 'ok');
         await refreshDeck();
         return true;
       }
@@ -1137,10 +1359,12 @@ function openDecisionInboxModal(snapshotInput) {
       const notice = document.createElement('div');
       notice.className = activeCfg.warned ? 'field-hint inbox-notice-quiet' : 'notice-banner';
       notice.textContent =
-        'U-02 [UNVERIFIED]: Live muse.ai approval-card selectors are heuristic. Auto-approve stays strictly opt-in, off by default, and always blocks checkout, payment, and destructive keywords.';
+        'Live muse.ai approval-card selectors are heuristic. Auto-approve stays strictly opt-in, off by default, and always blocks checkout, payment, and destructive keywords.';
       body.appendChild(notice);
 
       if (activeId) {
+        const initMode = resolveAutoApproveMode(activeCfg, activeAccount);
+        const initEnabled = Boolean(activeCfg.enabled);
         const cfgCard = document.createElement('div');
         cfgCard.className = 'inbox-item';
         cfgCard.innerHTML = `
@@ -1148,19 +1372,31 @@ function openDecisionInboxModal(snapshotInput) {
             <span id="aaEnabledLabel"></span>
             <span class="rj-switch"><input type="checkbox" id="aaEnabledChk" /><span class="rj-switch-track"></span></span>
           </label>
-          <label class="toggle-row rc-settings-row-clickable">
-            <span>Low-risk Smart Mode</span>
-            <span class="rj-switch"><input type="checkbox" id="aaSmartChk" /><span class="rj-switch-track"></span></span>
-          </label>
+          <div class="aa-mode-group" id="aaModeGroup"${initEnabled ? '' : ' hidden'}>
+            <label class="field-label" for="aaModeSelect">Auto-Approve Mode</label>
+            <select class="field-select rj-select" id="aaModeSelect">
+              ${buildAutoApproveModeOptionsHtml(initMode)}
+            </select>
+            <div class="field-hint">${AUTO_APPROVE_MODE_NOTE}</div>
+          </div>
           <label class="toggle-row rc-settings-row-clickable">
             <span>I understand the heuristic selector warning</span>
             <input type="checkbox" class="rj-checkbox" id="aaWarnedChk" />
           </label>
         `;
         cfgCard.querySelector('#aaEnabledLabel').textContent = `Enable Auto-Approve for ${activeName}`;
-        cfgCard.querySelector('#aaEnabledChk').checked = Boolean(activeCfg.enabled);
-        cfgCard.querySelector('#aaSmartChk').checked = Boolean(activeCfg.smart);
+        const enabledChk = cfgCard.querySelector('#aaEnabledChk');
+        const modeGroup = cfgCard.querySelector('#aaModeGroup');
+        const modeSel = cfgCard.querySelector('#aaModeSelect');
+        enabledChk.checked = initEnabled;
+        modeSel.value = initMode;
         cfgCard.querySelector('#aaWarnedChk').checked = Boolean(activeCfg.warned);
+        enabledChk.addEventListener('change', () => {
+          if (modeGroup) {
+            modeGroup.hidden = !enabledChk.checked;
+          }
+        });
+        CustomSelect.initAll(cfgCard, { onOpenChange: overlayHook });
         body.appendChild(cfgCard);
       }
 
@@ -1416,10 +1652,12 @@ function openDecisionInboxModal(snapshotInput) {
     onSubmit: activeId
       ? async (body, _close, ctx) => {
           const latestCfg = getState().deckSnapshot?.autoApproveConfig || activeCfg;
+          const mode = normalizeAutoApproveMode(body.querySelector('#aaModeSelect')?.value);
           const nextCfg = {
             ...latestCfg,
             enabled: body.querySelector('#aaEnabledChk').checked,
-            smart: body.querySelector('#aaSmartChk').checked,
+            mode,
+            smart: mode === 'smart',
             warned: body.querySelector('#aaWarnedChk').checked
           };
           if (nextCfg.enabled && !nextCfg.warned) {
@@ -1456,8 +1694,12 @@ function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
 
   const stMeta = accountStatusMeta(account);
   const routeMeta = accountRouteMeta(account);
+  const showUnread = Boolean(account.hasUnreadReply && !account.active);
   const hasUsage = account.weeklyUsedPct !== null && account.weeklyUsedPct !== undefined;
   const labelParts = [account.name, stMeta.label, routeMeta.text];
+  if (showUnread) {
+    labelParts.push('Unread reply');
+  }
   if (hasUsage) {
     labelParts.push(`${account.weeklyUsedPct}% weekly`);
   }
@@ -1471,6 +1713,11 @@ function patchAccountRowElement(row, account, globalPhase, folders, profiles) {
   const nameEl = row.querySelector('.deck-account-name');
   if (nameEl) {
     nameEl.textContent = account.name;
+  }
+
+  const unreadDot = row.querySelector('[data-role="unread-dot"]');
+  if (unreadDot) {
+    unreadDot.hidden = !showUnread;
   }
 
   const pinIcon = row.querySelector('[data-role="pin-icon"]');
@@ -1510,6 +1757,12 @@ function createAccountRowElement(account, globalPhase, folders, profiles) {
   const nameEl = document.createElement('span');
   nameEl.className = 'deck-account-name';
 
+  const unreadDot = document.createElement('span');
+  unreadDot.className = 'deck-unread-dot';
+  unreadDot.setAttribute('data-role', 'unread-dot');
+  unreadDot.setAttribute('aria-label', 'Unread reply');
+  unreadDot.hidden = true;
+
   const pinIcon = document.createElement('span');
   pinIcon.className = 'deck-account-pin';
   pinIcon.setAttribute('data-role', 'pin-icon');
@@ -1548,6 +1801,7 @@ function createAccountRowElement(account, globalPhase, folders, profiles) {
 
   row.appendChild(dot);
   row.appendChild(nameEl);
+  row.appendChild(unreadDot);
   row.appendChild(pinIcon);
   row.appendChild(stateBadge);
   row.appendChild(menuBtn);
@@ -1563,6 +1817,10 @@ function createAccountRowElement(account, globalPhase, folders, profiles) {
         return;
       }
       await refreshDeck(next, { committed: true });
+      if (next?.activeAccountId === cur.id) {
+        lastScrolledActiveAccountId = cur.id;
+        scrollActiveAccountIntoView(cur.id);
+      }
     } catch (err) {
       showToast(formatIpcError(err), 'err');
     }
@@ -1580,6 +1838,73 @@ function createAccountRowElement(account, globalPhase, folders, profiles) {
 
   patchAccountRowElement(row, account, globalPhase, folders, profiles);
   return row;
+}
+
+function openRenameFolderModal(folder) {
+  if (!folder?.id) {
+    return;
+  }
+  openFormModal({
+    title: 'Rename Folder',
+    size: 'sm',
+    submitLabel: 'Rename',
+    submittingLabel: 'Renaming…',
+    onOpenChange: overlayHook,
+    renderContent: (body) => {
+      body.innerHTML = `
+        <div class="field-group">
+          <label class="field-label" for="renameFolderInput">Folder Name</label>
+          <input class="field-input" id="renameFolderInput" type="text" autocomplete="off" maxlength="80" placeholder="e.g. Production" />
+        </div>
+      `;
+      const input = body.querySelector('#renameFolderInput');
+      if (input) {
+        input.value = folder.name || '';
+      }
+    },
+    onSubmit: async (body) => {
+      const name = body.querySelector('#renameFolderInput').value.trim();
+      if (!name) {
+        throw new Error('Write a name first.');
+      }
+      await organizeApi.renameFolder(folder.id, name);
+      await refreshDeck();
+    }
+  });
+  closeRowMenu({ restoreFocus: false });
+}
+
+function openRenameProjectModal(project) {
+  if (!project?.id) {
+    return;
+  }
+  openFormModal({
+    title: 'Rename Project',
+    size: 'sm',
+    submitLabel: 'Rename',
+    submittingLabel: 'Renaming…',
+    onOpenChange: overlayHook,
+    renderContent: (body) => {
+      body.innerHTML = `
+        <div class="field-group">
+          <label class="field-label" for="renameProjectInput">Project Name</label>
+          <input class="field-input" id="renameProjectInput" type="text" autocomplete="off" maxlength="80" placeholder="e.g. Launch Campaign" />
+        </div>
+      `;
+      const input = body.querySelector('#renameProjectInput');
+      if (input) {
+        input.value = project.name || '';
+      }
+    },
+    onSubmit: async (body) => {
+      const name = body.querySelector('#renameProjectInput').value.trim();
+      if (!name) {
+        throw new Error('Write a name first.');
+      }
+      await organizeApi.renameProject(project.id, name);
+      await refreshDeck();
+    }
+  });
 }
 
 function reconcileAccountsTab(listEl, snap, state) {
@@ -1619,13 +1944,14 @@ function reconcileAccountsTab(listEl, snap, state) {
   }
 
   const existingEmpty = listEl.querySelector('[data-empty="accounts"]');
-  if (filtered.length === 0) {
+  const showEmptyFolders = !query && filter === 'all' && folders.length > 0;
+  if (filtered.length === 0 && !showEmptyFolders) {
     listEl.innerHTML = '';
     const empty = document.createElement('div');
     empty.className = 'field-hint list-empty';
     empty.setAttribute('data-empty', 'accounts');
     empty.textContent = (snap.accounts || []).length === 0
-      ? 'No accounts yet. Click + Account to create an isolated Muse partition.'
+      ? 'No accounts yet. Click Add Account to create a private Muse browser session.'
       : 'No accounts match your current search or filter.';
     listEl.appendChild(empty);
     return;
@@ -1680,6 +2006,21 @@ function reconcileAccountsTab(listEl, snap, state) {
         await refreshDeck();
       });
 
+      const rightBtns = document.createElement('div');
+      rightBtns.className = 'deck-account-actions';
+
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'btn btn--ghost btn--icon';
+      renameBtn.setAttribute('data-action', 'rename-folder');
+      renameBtn.title = 'Rename folder';
+      renameBtn.setAttribute('aria-label', 'Rename folder');
+      renameBtn.innerHTML = ICONS.edit;
+      renameBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openRenameFolderModal(block._folderCtx);
+      });
+
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn btn--ghost btn--icon';
@@ -1701,8 +2042,10 @@ function reconcileAccountsTab(listEl, snap, state) {
         });
       });
 
+      rightBtns.appendChild(renameBtn);
+      rightBtns.appendChild(delBtn);
       header.appendChild(toggle);
-      header.appendChild(delBtn);
+      header.appendChild(rightBtns);
       block.appendChild(header);
 
       const itemsWrap = document.createElement('div');
@@ -1927,6 +2270,18 @@ function reconcileProjectsTab(listEl, snap) {
         });
       });
 
+      const renameProjBtn = document.createElement('button');
+      renameProjBtn.type = 'button';
+      renameProjBtn.className = 'btn btn--ghost btn--icon';
+      renameProjBtn.setAttribute('data-action', 'rename-project');
+      renameProjBtn.title = 'Rename project';
+      renameProjBtn.setAttribute('aria-label', 'Rename project');
+      renameProjBtn.innerHTML = ICONS.edit;
+      renameProjBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openRenameProjectModal(block._projectCtx);
+      });
+
       const delProjBtn = document.createElement('button');
       delProjBtn.type = 'button';
       delProjBtn.className = 'btn btn--ghost btn--icon';
@@ -1950,6 +2305,7 @@ function reconcileProjectsTab(listEl, snap) {
 
       rightBtns.appendChild(addChatBtn);
       rightBtns.appendChild(addNoteBtn);
+      rightBtns.appendChild(renameProjBtn);
       rightBtns.appendChild(delProjBtn);
       header.appendChild(toggle);
       header.appendChild(rightBtns);
@@ -2079,7 +2435,8 @@ function computeDeckListRenderKey(snap, st) {
       a.routeMode,
       a.routeProfileLabel || '',
       a.radarStatus || '',
-      a.weeklyUsedPct ?? null
+      a.weeklyUsedPct ?? null,
+      Boolean(a.hasUnreadReply)
     ]),
     projects:
       st.deckSidebarTab === 'projects'
@@ -2179,7 +2536,7 @@ function renderDeckSidebarFooter(footer, isProjectsTab, snap) {
     addAccBtn.type = 'button';
     addAccBtn.className = 'btn btn--sm btn--accent-soft flex-1';
     addAccBtn.id = 'deckAddAccountBtn';
-    addAccBtn.innerHTML = `${ICONS.plus} Account`;
+    addAccBtn.innerHTML = `${ICONS.plus} Add Account`;
     addAccBtn.addEventListener('click', () => {
       const latestSnap = getState().deckSnapshot || snap;
       openCreateAccountModal(latestSnap.folders || [], latestSnap.profiles || []);
@@ -2194,13 +2551,22 @@ function renderDeckViewport(viewport, snap) {
   const accounts = snap.accounts || [];
   const hasAccounts = accounts.length > 0;
   const activeAccount = accounts.find((a) => a.id === snap.activeAccountId) || null;
+  const activeLease = resolveActiveAccountLease(snap, activeAccount);
+  const leaseBanner = formatDeckLeaseBanner(activeLease);
+  const nextToolbarInset = leaseBanner ? 74 : 42;
+  if (nextToolbarInset !== lastDeckToolbarInset) {
+    lastDeckToolbarInset = nextToolbarInset;
+    void setStageInsets({ sidebarWidth: 260, toolbarHeight: nextToolbarInset });
+  }
   const vpKey = activeAccount
     ? JSON.stringify([
         activeAccount.id,
         activeAccount.name,
         Boolean(activeAccount.sleeping),
         Boolean(activeAccount.routeOpen),
-        activeAccount.loadError?.errorDescription || ''
+        activeAccount.loadError?.errorDescription || '',
+        leaseBanner?.tone || '',
+        leaseBanner?.text || ''
       ])
     : hasAccounts
       ? 'unselected'
@@ -2210,6 +2576,26 @@ function renderDeckViewport(viewport, snap) {
   }
   viewport._lastRenderKey = vpKey;
   viewport.innerHTML = '';
+
+  if (leaseBanner) {
+    const banner = document.createElement('div');
+    banner.id = 'deckLeaseBanner';
+    banner.className = `deck-lease-banner deck-lease-banner--${leaseBanner.tone}`;
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('aria-live', 'polite');
+    const dot = document.createElement('span');
+    dot.className =
+      leaseBanner.tone === 'warn'
+        ? 'status-dot status-dot--warn'
+        : 'status-dot status-dot--ok';
+    dot.setAttribute('aria-hidden', 'true');
+    const textEl = document.createElement('span');
+    textEl.className = 'deck-lease-banner-text';
+    textEl.textContent = leaseBanner.text;
+    banner.appendChild(dot);
+    banner.appendChild(textEl);
+    viewport.appendChild(banner);
+  }
 
   const card = document.createElement('section');
   card.className = 'card empty-state';
@@ -2221,8 +2607,8 @@ function renderDeckViewport(viewport, snap) {
         <strong>Isolated Multi-Account Deck</strong>
       </div>
       <p class="vp-card-copy">
-        Add your first Muse account to create an isolated browser partition with fail-closed
-        routing, privacy spoofing, smart downloads, and heuristic agent radar.
+        Add your first Muse account to launch its own private browser session with built-in
+        VPN protection, privacy controls, and downloads.
       </p>
       <div class="vp-card-actions">
         <button type="button" class="btn btn--primary" id="vpAddAccountBtn">Add Account</button>
@@ -2243,8 +2629,8 @@ function renderDeckViewport(viewport, snap) {
         <strong>Select an account</strong>
       </div>
       <p class="vp-card-copy">
-        Choose an account from the sidebar to open its isolated browser partition, or manage
-        your fail-closed VPN and proxy routes.
+        Choose an account from the sidebar to open its private browser session, or manage
+        your VPN and proxy routes.
       </p>
       <div class="vp-card-actions">
         <button type="button" class="btn btn--accent-soft" id="vpAddAccountBtn">Add Account</button>
@@ -2456,6 +2842,14 @@ export function patchDeckLive(snapInput, stateInput) {
     renderDeckListRegion(listEl, snap, st);
   }
 
+  const nextActiveId = snap.activeAccountId || null;
+  if (nextActiveId && nextActiveId !== lastScrolledActiveAccountId) {
+    lastScrolledActiveAccountId = nextActiveId;
+    scrollActiveAccountIntoView(nextActiveId);
+  } else if (!nextActiveId) {
+    lastScrolledActiveAccountId = null;
+  }
+
   updateDeckToolbarState(snap);
 
   const viewport = document.getElementById('deckViewport');
@@ -2479,6 +2873,8 @@ export function renderDeckPage(container, stateInput) {
     profiles: []
   };
 
+  lastDeckToolbarInset = 42;
+  lastScrolledActiveAccountId = snap.activeAccountId || null;
   void setStageInsets({ sidebarWidth: 260, toolbarHeight: 42 });
 
   const layout = document.createElement('div');

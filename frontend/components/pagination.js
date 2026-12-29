@@ -60,6 +60,8 @@ export function mountPaginationBar(
     totalItems = 0,
     pageSize = DEFAULT_PAGE_SIZE,
     pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS,
+    compact = false,
+    hideSinglePage = false,
     onPageChange,
     onPageSizeChange,
     onOpenChange
@@ -71,47 +73,64 @@ export function mountPaginationBar(
   destroyPaginationBar(hostEl);
 
   const count = Math.max(0, Number(totalItems) || 0);
-  if (count === 0) {
+  const safeSize = Math.max(1, Number(pageSize) || DEFAULT_PAGE_SIZE);
+  const safeTotalPages = Math.max(1, Number(totalPages) || Math.ceil(count / safeSize) || 1);
+  if (count === 0 || (hideSinglePage && safeTotalPages <= 1)) {
     hostEl.hidden = true;
     hostEl.setAttribute?.('hidden', '');
     hostEl.innerHTML = '';
     return () => {};
   }
 
-  const safeSize = Math.max(1, Number(pageSize) || DEFAULT_PAGE_SIZE);
-  const safeTotalPages = Math.max(1, Number(totalPages) || Math.ceil(count / safeSize) || 1);
   const safePage = Math.min(Math.max(1, Number(page) || 1), safeTotalPages);
   const startHuman = (safePage - 1) * safeSize + 1;
   const endHuman = Math.min(safePage * safeSize, count);
 
   hostEl.hidden = false;
   hostEl.removeAttribute?.('hidden');
-  hostEl.innerHTML = `
-    <div class="rc-ac-pagination" role="navigation" aria-label="Pagination">
-      <div class="rc-ac-page-meta">
-        <div class="rc-ac-page-size">
-          <span class="rc-ac-page-size-label">Per page</span>
-          <div class="rc-ac-page-size-select" data-role="page-size-host"></div>
+  if (compact) {
+    hostEl.innerHTML = `
+      <div class="rc-ac-pagination rc-ac-pagination--compact" role="navigation" aria-label="Pagination">
+        <span class="rc-ac-page-info tabular-nums">${startHuman}-${endHuman} of ${count}</span>
+        <div class="rc-ac-page-controls">
+          <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="prev" title="Previous page" aria-label="Previous page"${safePage <= 1 ? ' disabled' : ''}>
+            ${ICONS.chevronLeft}
+          </button>
+          <span class="rc-ac-page-indicator tabular-nums">${safePage}/${safeTotalPages}</span>
+          <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="next" title="Next page" aria-label="Next page"${safePage >= safeTotalPages ? ' disabled' : ''}>
+            ${ICONS.chevronRight}
+          </button>
         </div>
-        <div class="rc-ac-page-info tabular-nums">Showing <strong>${startHuman}-${endHuman}</strong> of <strong>${count}</strong></div>
       </div>
-      <div class="rc-ac-page-controls">
-        <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="first" title="First page" aria-label="First page"${safePage <= 1 ? ' disabled' : ''}>
-          ${ICONS.chevronsLeft}
-        </button>
-        <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="prev" title="Previous page" aria-label="Previous page"${safePage <= 1 ? ' disabled' : ''}>
-          ${ICONS.chevronLeft}
-        </button>
-        <span class="rc-ac-page-indicator tabular-nums">Page <strong>${safePage}</strong> of ${safeTotalPages}</span>
-        <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="next" title="Next page" aria-label="Next page"${safePage >= safeTotalPages ? ' disabled' : ''}>
-          ${ICONS.chevronRight}
-        </button>
-        <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="last" title="Last page" aria-label="Last page"${safePage >= safeTotalPages ? ' disabled' : ''}>
-          ${ICONS.chevronsRight}
-        </button>
+    `;
+  } else {
+    hostEl.innerHTML = `
+      <div class="rc-ac-pagination" role="navigation" aria-label="Pagination">
+        <div class="rc-ac-page-meta">
+          <div class="rc-ac-page-size">
+            <span class="rc-ac-page-size-label">Per page</span>
+            <div class="rc-ac-page-size-select" data-role="page-size-host"></div>
+          </div>
+          <div class="rc-ac-page-info tabular-nums">Showing <strong>${startHuman}-${endHuman}</strong> of <strong>${count}</strong></div>
+        </div>
+        <div class="rc-ac-page-controls">
+          <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="first" title="First page" aria-label="First page"${safePage <= 1 ? ' disabled' : ''}>
+            ${ICONS.chevronsLeft}
+          </button>
+          <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="prev" title="Previous page" aria-label="Previous page"${safePage <= 1 ? ' disabled' : ''}>
+            ${ICONS.chevronLeft}
+          </button>
+          <span class="rc-ac-page-indicator tabular-nums">Page <strong>${safePage}</strong> of ${safeTotalPages}</span>
+          <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="next" title="Next page" aria-label="Next page"${safePage >= safeTotalPages ? ' disabled' : ''}>
+            ${ICONS.chevronRight}
+          </button>
+          <button type="button" class="btn btn--sm btn--icon rc-ac-page-btn" data-page-action="last" title="Last page" aria-label="Last page"${safePage >= safeTotalPages ? ' disabled' : ''}>
+            ${ICONS.chevronsRight}
+          </button>
+        </div>
       </div>
-    </div>
-  `;
+    `;
+  }
 
   const sizeHost = hostEl.querySelector('[data-role="page-size-host"]');
   const normalizedOptions = Array.from(

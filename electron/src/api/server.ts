@@ -25,6 +25,7 @@ import {
   API_LIST_MAX,
   API_MAX_CONNECTIONS,
   API_MAX_HEADER_BYTES,
+  API_MAX_REQUESTS_PER_SOCKET,
   API_MCP_MAX_BYTES,
   API_REQUEST_TIMEOUT_MS,
   API_UPLOAD_MAX_BYTES,
@@ -260,6 +261,7 @@ export interface ApiServerDeps {
   openapi: () => unknown;
   log?: (level: 'info' | 'warn' | 'error', msg: string, data?: Record<string, unknown>) => void;
   failDelayMs?: number;
+  maxRequestsPerSocket?: number;
 }
 
 interface RequestCtx {
@@ -417,6 +419,7 @@ export class ApiServer {
     );
     server.keepAliveTimeout = API_KEEPALIVE_TIMEOUT_MS;
     server.maxConnections = API_MAX_CONNECTIONS;
+    server.maxRequestsPerSocket = this.d.maxRequestsPerSocket ?? API_MAX_REQUESTS_PER_SOCKET;
     server.on('connection', (sock) => {
       this.sockets.add(sock);
       sock.on('close', () => this.sockets.delete(sock));
@@ -590,11 +593,11 @@ export class ApiServer {
     if (oauth && isOAuthPath(url.pathname)) {
       c.route = `oauth ${url.pathname}`;
       const oauthBucket: ApiBucket =
-        method === 'POST' &&
-        (url.pathname === '/oauth/register' ||
-          url.pathname === '/oauth/authorize' ||
-          url.pathname === '/oauth/token' ||
-          url.pathname === '/oauth/revoke')
+        url.pathname === '/oauth/authorize' ||
+        (method === 'POST' &&
+          (url.pathname === '/oauth/register' ||
+            url.pathname === '/oauth/token' ||
+            url.pathname === '/oauth/revoke'))
           ? 'create'
           : 'read';
       this.takeSubject(`oauth:${c.ip}`, oauthBucket);
@@ -616,7 +619,7 @@ export class ApiServer {
         req.headers.authorization === undefined &&
         url.searchParams.has('sig');
       if (!isSigned) {
-        key = await this.authenticateRequest(req, c, base, oauth);
+        key = await this.authenticateRequest(req, res, c, base, oauth);
         c.keyId = key.id;
       }
     }
@@ -733,7 +736,11 @@ export class ApiServer {
             if (res.destroyed) return;
             res.setHeader('Location', `/v1/jobs/${created.jobs[0].id}`);
             if (created.replayed) res.setHeader('Idempotent-Replayed', 'true');
-            return this.sendJson(res, 202, { jobs: created.jobs });
+            const payload =
+              created.warnings && created.warnings.length > 0
+                ? { jobs: created.jobs, warnings: created.warnings }
+                : { jobs: created.jobs };
+            return this.sendJson(res, 202, payload);
           } finally {
             gone.dispose();
           }
@@ -839,6 +846,7 @@ export class ApiServer {
             });
           } catch (err) {
             if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+              this.chargeAuthFailure(res, c);
               await this.sleepAuthFailDelay();
             }
             throw err;
@@ -1026,6 +1034,7 @@ export class ApiServer {
           );
         } catch (err) {
           if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            this.chargeAuthFailure(res, c);
             await this.sleepAuthFailDelay();
           }
           throw err;
@@ -1316,8 +1325,15 @@ export class ApiServer {
     }
   }
 
+  private chargeAuthFailure(res: ServerResponse, c: RequestCtx): void {
+    res.setHeader('Connection', 'close');
+    this.takeSubject(`authfail:${c.ip}`, 'authfail');
+    this.takeSubject('authfail:global', 'authfailGlobal');
+  }
+
   private async authenticateRequest(
     req: IncomingMessage,
+    res: ServerResponse,
     c: RequestCtx,
     base: string,
     oauth: OAuthHttp | null
@@ -1326,6 +1342,7 @@ export class ApiServer {
     const key = token ? this.d.authenticate(token, base) : null;
     if (key) return key;
 
+    this.chargeAuthFailure(res, c);
     await this.sleepAuthFailDelay();
     c.code = 'invalid_api_key';
     if (oauth) {
@@ -1476,6 +1493,7 @@ export class ApiServer {
     c.code = err.code;
     if (err.status === 401) {
       res.setHeader('WWW-Authenticate', c.challenge ?? 'Bearer realm="rj-musmul"');
+      res.setHeader('Connection', 'close');
     }
     if (typeof err.retryAfter === 'number' && err.retryAfter > 0) {
       res.setHeader('Retry-After', String(err.retryAfter));

@@ -49,7 +49,7 @@
 - **Status**: ACCEPTED
 - **Date**: 2026-12-26
 - **Context**: `muse-switcher`'s Group Chat suffered garbled outputs, false-done detections, and turn mix-ups because it relied on 6,832 lines of fragile DOM scraping and `fetch` monkey-patching (`muse_scripts.rs`). `muse-deck` retired its DOM bridge for the same reason, replacing it with an external per-user Supabase Room (`roomchat.mjs`).
-- **Decision**: Build Phase 4 **Local Group Chat** directly on `muse4ai`'s pure-TS **Noise XX + Protobuf Direct Gateway** (`wss://hatch.metaaivm.com/v1/noise`), which tracks Muse's real terminal message statuses without DOM scraping or external database setup. Defer `muse-deck`'s optional **Supabase Room (`4.3`)** to `0.2.x+`.
+- **Decision**: Build Phase 4 **Local Group Chat** directly on `muse4ai`'s pure-TS **Noise XX + Protobuf Direct Gateway** (`wss://hatch.metaaivm.com/v1/noise`), which tracks Muse's real terminal message statuses without DOM scraping or external database setup. Defer `muse-deck`'s optional **Supabase Room (formerly 4.3)** to `0.2.x+`.
 - **Consequences**:
   - **Positive**: Eliminates `muse-switcher` reliability bugs while avoiding mandatory Supabase provisioning for users.
   - **Negative / Trade-offs**: Dependent on Meta Muse's gateway wire protocol staying compatible; interactive `WebContentsView` Deck remains decoupled as fallback.
@@ -105,6 +105,6 @@
 | Spike ID | Scope | Verdict | Notes |
 | :--- | :--- | :---: | :--- |
 | **S-01** | `node:sqlite` + Electron 45 + `safeStorage` + `app://rjmm/` + 7 `electronFuses` | `[GO]` | Verified on Electron `45.6.1` / Node `24.23.0`: `journal_mode=wal`, `VACUUM INTO` backup OK, `safeStorage` DPAPI round-trip OK. Note: sync `safeStorage.*` emits deprecation warnings in favor of `*Async` (migrate later). Packaged fuse binary check runs in Phase 5. |
-| **S-02** | Interactive `WebContentsView` + hidden `robots.txt` Noise XX coexistence | `[READY FOR LIVE VERIFICATION]` | Requires live `muse.ai` signed-in account. |
-| **S-03** | Fail-closed `session.setProxy` + Node SOCKS5 forwarder + `wireproxy` + leak test | `[READY FOR LIVE VERIFICATION]` | Requires live WireGuard `.conf` profile (Phase 1). |
+| **S-02** | Interactive `WebContentsView` + hidden `robots.txt` Noise XX coexistence | `[GO — VERIFIED LIVE at 4a04a38]` | Verified live against signed-in `muse.ai` accounts during Phase 2–4 live E2E sweeps. |
+| **S-03** | Fail-closed `session.setProxy` + Node SOCKS5 forwarder + `wireproxy` + leak test | `[GO — VERIFIED LIVE at 4a04a38]` | Verified live against real WireGuard `.conf` profiles (fail-closed routing + exit IP) during Phase 1–4 live sweeps. |
 | **S-04** | `WebContentsView` bounds clamping & modal/route auto-hide | `[GO]` | Verified on Electron `45.6.1`: `removeChildView` detach in `0ms`, clamped bounds `{x:48, y:36, width:952, height:618}` for 1000x700 window, clean re-attach. |

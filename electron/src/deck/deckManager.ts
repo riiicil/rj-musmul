@@ -38,7 +38,11 @@ import {
 } from './autoapprove';
 import type { DeckBoundsController } from './bounds';
 import type { DownloadEvent, DownloadFinalizer } from './downloadFinalizer';
-import type { AccountLeaseCoordinator, AccountLeaseSummary } from '../workforce/lease';
+import type {
+  AccountLeaseCoordinator,
+  AccountLeaseHandle,
+  AccountLeaseSummary
+} from '../workforce/lease';
 import {
   buildRadarInitScript,
   isRadarSignal,
@@ -83,6 +87,7 @@ export interface DeckManagerOptions {
   electronLoader?: () => typeof import('electron');
   onPrepareSession?: (accountId: string, sess: Electron.Session) => Promise<void> | void;
   getMediaPermissions?: () => readonly MediaPermission[];
+  canGrantMusePagePermission?: (accountId: string) => boolean;
   onOpenExternal?: (url: string) => void;
   onSwitchSignal?: (target: string) => void;
   onRadarSignal?: (accountId: string, signal: RadarPageSignal) => void;
@@ -95,6 +100,7 @@ export interface DeckManagerOptions {
   onLoadRecovered?: (accountId: string) => void;
   onRenderProcessGone?: (accountId: string) => void;
   onViewClosed?: (accountId: string) => void;
+  onLeaseChange?: (accountId: string, summary: AccountLeaseSummary) => void;
 }
 
 interface ManagedAccountView {
@@ -221,6 +227,53 @@ export function shouldAutoSleep(
   return now - lastActiveAt >= idleTimeoutMs;
 }
 
+export function isInAppPopupUrl(rawUrl: string, testHomeActive = false): boolean {
+  if (rawUrl === 'about:blank') {
+    return true;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    testHomeActive &&
+    parsed.protocol === 'http:' &&
+    (host === '127.0.0.1' || host === 'localhost')
+  ) {
+    return true;
+  }
+  if (parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (isAuthPopupHost(host) || isMuseHost(host)) {
+    return true;
+  }
+  const lowerPath = parsed.pathname.toLowerCase();
+  const hasOAuthPath = lowerPath.includes('/oauth') || lowerPath.includes('/authorize');
+  const hasOAuthParams =
+    parsed.searchParams.has('client_id') ||
+    parsed.searchParams.has('redirect_uri') ||
+    parsed.searchParams.has('response_type') ||
+    parsed.searchParams.has('oauth_token');
+  return hasOAuthPath && hasOAuthParams;
+}
+
+const MUSE_ATTACH_PERMISSIONS = new Set<string>([
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'fileSystem'
+]);
+
+function isAttachHostAllowed(host: string, testHomeActive: boolean): boolean {
+  return (
+    hostMayPromptMedia(host) ||
+    (testHomeActive && (host === '127.0.0.1' || host === 'localhost'))
+  );
+}
+
 function loadElectron(): typeof import('electron') {
   return require('electron') as typeof import('electron');
 }
@@ -244,6 +297,7 @@ export class DeckManager {
   private readonly electronLoader: () => typeof import('electron');
   private readonly onPrepareSession?: (accountId: string, sess: Electron.Session) => Promise<void> | void;
   private readonly getMediaPermissions: () => readonly MediaPermission[];
+  private readonly canGrantMusePagePermission?: (accountId: string) => boolean;
   private readonly onOpenExternal?: (url: string) => void;
   private readonly onSwitchSignal?: (target: string) => void;
   private readonly onRadarSignal?: (accountId: string, signal: RadarPageSignal) => void;
@@ -260,10 +314,15 @@ export class DeckManager {
   private readonly onLoadRecovered?: (accountId: string) => void;
   private readonly onRenderProcessGone?: (accountId: string) => void;
   private readonly onViewClosed?: (accountId: string) => void;
+  private readonly onLeaseChange?: (accountId: string, summary: AccountLeaseSummary) => void;
 
   private readonly views = new Map<string, ManagedAccountView>();
   private readonly configuredSessions = new WeakSet<Electron.Session>();
   private activeAccountId: string | null = null;
+  private activeDeckLease: AccountLeaseHandle | null = null;
+  private pendingDeckLeaseAccountId: string | null = null;
+  private syncingDeckLease = false;
+  private unsubscribeLease: (() => void) | null = null;
 
   constructor(opts: DeckManagerOptions) {
     this.bounds = opts.bounds;
@@ -276,6 +335,7 @@ export class DeckManager {
     this.electronLoader = opts.electronLoader ?? loadElectron;
     this.onPrepareSession = opts.onPrepareSession;
     this.getMediaPermissions = opts.getMediaPermissions ?? (() => []);
+    this.canGrantMusePagePermission = opts.canGrantMusePagePermission;
     this.onOpenExternal = opts.onOpenExternal;
     this.onSwitchSignal = opts.onSwitchSignal;
     this.onRadarSignal = opts.onRadarSignal;
@@ -288,6 +348,22 @@ export class DeckManager {
     this.onLoadRecovered = opts.onLoadRecovered;
     this.onRenderProcessGone = opts.onRenderProcessGone;
     this.onViewClosed = opts.onViewClosed;
+    this.onLeaseChange = opts.onLeaseChange;
+    if (this.leases) {
+      this.unsubscribeLease = this.leases.onChange((accountId, summary) => {
+        if (this.activeDeckLease && this.activeDeckLease.isReleased()) {
+          this.activeDeckLease = null;
+        }
+        this.onLeaseChange?.(accountId, summary);
+        if (
+          !this.syncingDeckLease &&
+          this.pendingDeckLeaseAccountId === accountId &&
+          summary.exclusiveKind === null
+        ) {
+          this.syncDeckLease();
+        }
+      });
+    }
   }
 
   getActiveViewCount(): number {
@@ -330,6 +406,76 @@ export class DeckManager {
     return this.leases?.getSummary(accountId) ?? null;
   }
 
+  getActiveLeaseSummary(): AccountLeaseSummary | null {
+    return this.activeAccountId ? this.getAccountLeaseSummary(this.activeAccountId) : null;
+  }
+
+  getAccountLeaseMap(): Record<string, AccountLeaseSummary> {
+    const out: Record<string, AccountLeaseSummary> = {};
+    if (!this.leases) {
+      return out;
+    }
+    for (const summary of this.leases.listSummaries()) {
+      out[summary.accountId] = summary;
+    }
+    return out;
+  }
+
+  private releaseDeckLease(): void {
+    this.pendingDeckLeaseAccountId = null;
+    const prev = this.activeDeckLease;
+    if (!prev) {
+      return;
+    }
+    this.activeDeckLease = null;
+    prev.release();
+  }
+
+  syncDeckLease(): void {
+    if (!this.leases || this.syncingDeckLease) {
+      return;
+    }
+    this.syncingDeckLease = true;
+    try {
+      const activeId = this.activeAccountId;
+      const entry = activeId ? this.views.get(activeId) : undefined;
+      const boundsState = this.bounds.getState();
+      const shouldHold =
+        Boolean(activeId) &&
+        Boolean(entry) &&
+        boundsState.attached &&
+        Boolean(entry?.routeOpen) &&
+        !entry?.loadFailed &&
+        !entry?.needsReloadOnResume;
+
+      if (!shouldHold || !activeId) {
+        this.releaseDeckLease();
+        return;
+      }
+
+      if (
+        this.activeDeckLease &&
+        !this.activeDeckLease.isReleased() &&
+        this.activeDeckLease.accountId === activeId
+      ) {
+        this.pendingDeckLeaseAccountId = null;
+        return;
+      }
+
+      this.releaseDeckLease();
+      const handle = this.leases.holdForDeck(activeId, { label: 'Deck active view' });
+      if (handle) {
+        this.activeDeckLease = handle;
+        this.pendingDeckLeaseAccountId = null;
+      } else {
+        this.activeDeckLease = null;
+        this.pendingDeckLeaseAccountId = activeId;
+      }
+    } finally {
+      this.syncingDeckLease = false;
+    }
+  }
+
   resolveEffectiveIsolation(record: DeckAccountRecord): EffectiveIsolation {
     if (record.isolation) {
       return record.isolation;
@@ -360,11 +506,21 @@ export class DeckManager {
     }
 
     sess.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
+      const host = safeHostOf(requestingOrigin);
+      if (!host) {
+        return false;
+      }
+      if (MUSE_ATTACH_PERMISSIONS.has(permission)) {
+        const entry = this.views.get(accountId);
+        const routeOk =
+          (entry ? entry.routeOpen && !entry.needsReloadOnResume : true) &&
+          (this.canGrantMusePagePermission ? this.canGrantMusePagePermission(accountId) : true);
+        return routeOk && isAttachHostAllowed(host, this.testHomeActive);
+      }
       if (permission !== 'media') {
         return false;
       }
-      const host = safeHostOf(requestingOrigin);
-      if (!host || !hostMayPromptMedia(host)) {
+      if (!hostMayPromptMedia(host)) {
         return false;
       }
       const perms = this.getMediaPermissions();
@@ -375,13 +531,25 @@ export class DeckManager {
     });
 
     sess.setPermissionRequestHandler((_wc, permission, callback, details) => {
+      const requestingUrl = details.requestingUrl || '';
+      const host = safeHostOf(requestingUrl);
+      if (!host) {
+        callback(false);
+        return;
+      }
+      if (MUSE_ATTACH_PERMISSIONS.has(permission)) {
+        const entry = this.views.get(accountId);
+        const routeOk =
+          (entry ? entry.routeOpen && !entry.needsReloadOnResume : true) &&
+          (this.canGrantMusePagePermission ? this.canGrantMusePagePermission(accountId) : true);
+        callback(routeOk && isAttachHostAllowed(host, this.testHomeActive));
+        return;
+      }
       if (permission !== 'media') {
         callback(false);
         return;
       }
-      const requestingUrl = details.requestingUrl || '';
-      const host = safeHostOf(requestingUrl);
-      if (!host || !hostMayPromptMedia(host)) {
+      if (!hostMayPromptMedia(host)) {
         callback(false);
         return;
       }
@@ -673,6 +841,7 @@ export class DeckManager {
             entry.failedLoadGen = targetGen;
             if (this.activeAccountId === entry.accountId) {
               this.bounds.setActiveView(null);
+              this.syncDeckLease();
             }
             this.onLoadFailed?.(entry.accountId, errObj);
           }
@@ -746,13 +915,7 @@ export class DeckManager {
     });
 
     wc.setWindowOpenHandler(({ url }) => {
-      const host = safeHostOf(url);
-      const allowPopup =
-        url === 'about:blank' ||
-        (Boolean(host) &&
-          url.startsWith('https://') &&
-          (isAuthPopupHost(host as string) || isMuseHost(host as string)));
-      if (allowPopup) {
+      if (isInAppPopupUrl(url, this.testHomeActive)) {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
@@ -811,6 +974,7 @@ export class DeckManager {
       entry.failedLoadGen = entry.activeLoadGen;
       if (this.activeAccountId === entry.accountId) {
         this.bounds.setActiveView(null);
+        this.syncDeckLease();
       }
       this.onLoadFailed?.(entry.accountId, err);
     });
@@ -836,6 +1000,7 @@ export class DeckManager {
         entry.failedLoadGen = null;
         if (this.activeAccountId === entry.accountId && entry.routeOpen && !entry.needsReloadOnResume) {
           this.bounds.setActiveView(entry.view);
+          this.syncDeckLease();
         }
         this.onLoadRecovered?.(entry.accountId);
       }
@@ -911,6 +1076,7 @@ export class DeckManager {
             entry.failedLoadGen = initGen;
             if (this.activeAccountId === entry.accountId) {
               this.bounds.setActiveView(null);
+              this.syncDeckLease();
             }
             this.onLoadFailed?.(entry.accountId, errObj);
           }
@@ -964,6 +1130,7 @@ export class DeckManager {
       }
       if (this.activeAccountId === accountId) {
         this.bounds.setActiveView(null);
+        this.syncDeckLease();
       }
       return false;
     }
@@ -978,6 +1145,7 @@ export class DeckManager {
     entry.needsReloadOnResume = false;
     if (this.activeAccountId === accountId) {
       this.bounds.setActiveView(entry.view);
+      this.syncDeckLease();
     }
     this.reloadEntryToTarget(entry, { forceLoadUrl: wasFailed });
     return true;
@@ -1033,6 +1201,7 @@ export class DeckManager {
 
     if (!wake) {
       this.bounds.setActiveView(null);
+      this.syncDeckLease();
       return false;
     }
 
@@ -1045,6 +1214,7 @@ export class DeckManager {
         existing.navGen += 1;
       }
       this.bounds.setActiveView(null);
+      this.syncDeckLease();
       return false;
     }
 
@@ -1066,6 +1236,7 @@ export class DeckManager {
     }
     entry.lastActiveAt = Date.now();
     this.bounds.setActiveView(entry.view);
+    this.syncDeckLease();
     return true;
   }
 
@@ -1079,6 +1250,7 @@ export class DeckManager {
       }
       if (this.activeAccountId === record.id) {
         this.bounds.setActiveView(null);
+        this.syncDeckLease();
       }
       return false;
     }
@@ -1102,6 +1274,7 @@ export class DeckManager {
       }
       if (this.activeAccountId === id) {
         this.bounds.setActiveView(null);
+        this.syncDeckLease();
       }
     }
   }
@@ -1117,6 +1290,9 @@ export class DeckManager {
     if (this.activeAccountId === accountId) {
       this.activeAccountId = null;
       this.bounds.setActiveView(null);
+      this.syncDeckLease();
+    } else if (this.activeDeckLease?.accountId === accountId || this.pendingDeckLeaseAccountId === accountId) {
+      this.releaseDeckLease();
     }
 
     const entry = this.views.get(accountId);
@@ -1238,6 +1414,9 @@ export class DeckManager {
   }
 
   disposeAll(): void {
+    this.releaseDeckLease();
+    this.unsubscribeLease?.();
+    this.unsubscribeLease = null;
     this.bounds.detachAll();
     this.bounds.setActiveView(null);
     for (const id of Array.from(this.views.keys())) {

@@ -33,6 +33,22 @@ const VALID_ROUTE_MODES = new Set(['global_vpn', 'account_proxy', 'direct']);
 const VALID_MEDIA_KINDS = new Set(['microphone', 'camera']);
 const VALID_MEDIA_DECISIONS = new Set(['allow', 'block']);
 
+const LOCAL_ONLY_EXPORT_EXCLUDE_KEYS = new Set<string>(['download_dir', 'mobile_relay_room_id']);
+const LOCAL_PRESERVED_SETTING_PREFIXES = ['api_', 'muse_code_', 'mobile_relay_'] as const;
+
+function isLocalPreservedSettingKey(key: string): boolean {
+  if (key === 'download_dir') {
+    return true;
+  }
+  return LOCAL_PRESERVED_SETTING_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+function tableExists(db: SqliteDatabase, tableName: string): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tableName)
+  );
+}
+
 export interface BackupFolderRecord {
   id: string;
   name: string;
@@ -631,9 +647,10 @@ export async function exportBackupFromDb(
   }>;
   const settings: Record<string, string> = {};
   for (const row of settingsRows) {
-    if (row.key !== 'download_dir') {
-      settings[row.key] = row.value;
+    if (LOCAL_ONLY_EXPORT_EXCLUDE_KEYS.has(row.key) || isLocalPreservedSettingKey(row.key)) {
+      continue;
     }
+    settings[row.key] = row.value;
   }
 
   const folders = (
@@ -880,16 +897,55 @@ export async function importBackupToDb(
   payloadInput: BackupPayload
 ): Promise<{ accounts: number; folders: number; projects: number; networkProfiles: number }> {
   const payload = validateBackupPayload(payloadInput);
-  let oldProfileRefs: string[] = [];
+
+  const existingProfileRows = db
+    .prepare('SELECT secret_ref FROM network_profiles WHERE secret_ref IS NOT NULL')
+    .all() as Array<{ secret_ref: string | null }>;
+  const oldProfileRefs = existingProfileRows
+    .map((row) => (typeof row.secret_ref === 'string' ? row.secret_ref.trim() : ''))
+    .filter(Boolean);
+
+  // Snapshot existing vault values for keys that will be overwritten so DB failures can roll back cleanly.
+  const incomingVaultKeys = Object.keys(payload.vaultEntries);
+  const previousVaultValues: Record<string, string> = {};
+  const newlyAddedVaultKeys: string[] = [];
+  for (const ref of incomingVaultKeys) {
+    try {
+      const prev = await vault.get(ref);
+      if (prev !== null) {
+        previousVaultValues[ref] = prev;
+      } else {
+        newlyAddedVaultKeys.push(ref);
+      }
+    } catch {
+      // Unreadable pre-existing entry; cannot restore prior plaintext on rollback.
+    }
+  }
+
+  // Stage incoming vault secrets BEFORE mutating SQLite so vault write failures leave DB untouched.
+  if (incomingVaultKeys.length > 0) {
+    try {
+      await vault.mergeScoped([], payload.vaultEntries);
+    } catch (err) {
+      throw new Error(
+        `Failed to update encrypted vault during backup import: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    const existingProfileRows = db
-      .prepare('SELECT secret_ref FROM network_profiles WHERE secret_ref IS NOT NULL')
-      .all() as Array<{ secret_ref: string | null }>;
-    oldProfileRefs = existingProfileRows
-      .map((row) => (typeof row.secret_ref === 'string' ? row.secret_ref.trim() : ''))
-      .filter(Boolean);
+    const existingSettings = db.prepare('SELECT key, value FROM settings').all() as Array<{
+      key: string;
+      value: string;
+    }>;
+    const preservedLocalSettings: Record<string, string> = {};
+    for (const row of existingSettings) {
+      if (isLocalPreservedSettingKey(row.key)) {
+        preservedLocalSettings[row.key] =
+          row.key === 'mobile_relay_enabled' ? '0' : row.value;
+      }
+    }
 
     db.exec('DELETE FROM media_permissions');
     db.exec('DELETE FROM auto_approve_rules');
@@ -901,9 +957,24 @@ export async function importBackupToDb(
     db.exec('DELETE FROM folders');
     db.exec('DELETE FROM settings');
 
-    const insertSetting = db.prepare('INSERT INTO settings(key, value) VALUES(?, ?)');
+    const upsertSetting = db.prepare(
+      'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+    );
+    for (const [k, v] of Object.entries(preservedLocalSettings)) {
+      upsertSetting.run(k, v);
+    }
     for (const [k, v] of Object.entries(payload.settings)) {
-      insertSetting.run(k, v);
+      if (k === 'download_dir' || k === 'mobile_relay_room_id') {
+        continue;
+      }
+      if (k === 'mobile_relay_enabled') {
+        upsertSetting.run(k, '0');
+        continue;
+      }
+      if (isLocalPreservedSettingKey(k) && Object.prototype.hasOwnProperty.call(preservedLocalSettings, k)) {
+        continue;
+      }
+      upsertSetting.run(k, v);
     }
 
     const insertFolder = db.prepare(
@@ -1020,6 +1091,103 @@ export async function importBackupToDb(
       insertMedia.run(m.accountId, m.host, m.kind, 'block', m.updatedAt);
     }
 
+    // Reconcile/detach removed account_id references in unbacked Phase 2-4 tables atomically.
+    const importedAccountIds = payload.accounts.map((a) => a.id);
+    const nowMs = Date.now();
+    const placeholders = importedAccountIds.map(() => '?').join(', ');
+
+    if (tableExists(db, 'group_chat_members')) {
+      if (importedAccountIds.length === 0) {
+        db.prepare(
+          "DELETE FROM group_chat_members WHERE account_id IS NOT NULL AND account_id != ''"
+        ).run();
+      } else {
+        db.prepare(
+          `DELETE FROM group_chat_members WHERE account_id IS NOT NULL AND account_id != '' AND account_id NOT IN (${placeholders})`
+        ).run(...importedAccountIds);
+      }
+    }
+
+    if (tableExists(db, 'employees')) {
+      if (importedAccountIds.length === 0) {
+        db.prepare(
+          "UPDATE employees SET account_id = NULL, sync_error = NULL, sync_error_at = NULL, updated_at = ?, rev = rev + 1 WHERE account_id IS NOT NULL AND account_id != ''"
+        ).run(nowMs);
+      } else {
+        db.prepare(
+          `UPDATE employees SET account_id = NULL, sync_error = NULL, sync_error_at = NULL, updated_at = ?, rev = rev + 1 WHERE account_id IS NOT NULL AND account_id != '' AND account_id NOT IN (${placeholders})`
+        ).run(nowMs, ...importedAccountIds);
+      }
+    }
+
+    if (tableExists(db, 'jobs')) {
+      if (importedAccountIds.length === 0) {
+        db.prepare(
+          "UPDATE jobs SET state = 'cancelled', error_message = 'Account removed during backup import.', state_until = NULL, account_id = NULL, bound_account_id = NULL, updated_at = ?, rev = rev + 1 WHERE state NOT IN ('completed', 'failed', 'cancelled') AND bound_account_id IS NOT NULL AND bound_account_id != ''"
+        ).run(nowMs);
+        db.prepare(
+          "UPDATE jobs SET account_pref = 'auto', updated_at = ?, rev = rev + 1 WHERE state NOT IN ('completed', 'failed', 'cancelled') AND account_pref != 'auto'"
+        ).run(nowMs);
+        db.prepare(
+          "UPDATE jobs SET account_id = NULL, updated_at = ?, rev = rev + 1 WHERE account_id IS NOT NULL AND account_id != ''"
+        ).run(nowMs);
+        db.prepare(
+          "UPDATE jobs SET bound_account_id = NULL, updated_at = ?, rev = rev + 1 WHERE bound_account_id IS NOT NULL AND bound_account_id != ''"
+        ).run(nowMs);
+      } else {
+        db.prepare(
+          `UPDATE jobs SET state = 'cancelled', error_message = 'Account removed during backup import.', state_until = NULL, account_id = NULL, bound_account_id = NULL, updated_at = ?, rev = rev + 1 WHERE state NOT IN ('completed', 'failed', 'cancelled') AND bound_account_id IS NOT NULL AND bound_account_id != '' AND bound_account_id NOT IN (${placeholders})`
+        ).run(nowMs, ...importedAccountIds);
+        db.prepare(
+          `UPDATE jobs SET account_pref = 'auto', updated_at = ?, rev = rev + 1 WHERE state NOT IN ('completed', 'failed', 'cancelled') AND account_pref != 'auto' AND account_pref NOT IN (${placeholders})`
+        ).run(nowMs, ...importedAccountIds);
+        db.prepare(
+          `UPDATE jobs SET account_id = NULL, updated_at = ?, rev = rev + 1 WHERE account_id IS NOT NULL AND account_id != '' AND account_id NOT IN (${placeholders})`
+        ).run(nowMs, ...importedAccountIds);
+        db.prepare(
+          `UPDATE jobs SET bound_account_id = NULL, updated_at = ?, rev = rev + 1 WHERE bound_account_id IS NOT NULL AND bound_account_id != '' AND bound_account_id NOT IN (${placeholders})`
+        ).run(nowMs, ...importedAccountIds);
+      }
+    }
+
+    if (tableExists(db, 'muse_conversations')) {
+      if (importedAccountIds.length === 0) {
+        db.prepare('DELETE FROM muse_conversations').run();
+      } else {
+        db.prepare(
+          `DELETE FROM muse_conversations WHERE account_id NOT IN (${placeholders})`
+        ).run(...importedAccountIds);
+      }
+    }
+
+    if (tableExists(db, 'extend_chains')) {
+      if (importedAccountIds.length === 0) {
+        db.prepare(
+          "UPDATE extend_chains SET status = 'stopped', reason = 'Account removed during backup import.', account_id = NULL, updated_at = ?, rev = rev + 1 WHERE status IN ('running', 'waiting', 'needs_review') AND account_id IS NOT NULL AND account_id != ''"
+        ).run(nowMs);
+        db.prepare(
+          "UPDATE extend_chains SET account_id = NULL, updated_at = ?, rev = rev + 1 WHERE account_id IS NOT NULL AND account_id != ''"
+        ).run(nowMs);
+      } else {
+        db.prepare(
+          `UPDATE extend_chains SET status = 'stopped', reason = 'Account removed during backup import.', account_id = NULL, updated_at = ?, rev = rev + 1 WHERE status IN ('running', 'waiting', 'needs_review') AND account_id IS NOT NULL AND account_id != '' AND account_id NOT IN (${placeholders})`
+        ).run(nowMs, ...importedAccountIds);
+        db.prepare(
+          `UPDATE extend_chains SET account_id = NULL, updated_at = ?, rev = rev + 1 WHERE account_id IS NOT NULL AND account_id != '' AND account_id NOT IN (${placeholders})`
+        ).run(nowMs, ...importedAccountIds);
+      }
+    }
+
+    if (tableExists(db, 'remote_sources')) {
+      if (importedAccountIds.length === 0) {
+        db.prepare("UPDATE remote_sources SET status = 'removed'").run();
+      } else {
+        db.prepare(
+          `UPDATE remote_sources SET status = 'removed' WHERE owner_account_id NOT IN (${placeholders})`
+        ).run(...importedAccountIds);
+      }
+    }
+
     db.exec('COMMIT');
   } catch (err) {
     try {
@@ -1027,10 +1195,28 @@ export async function importBackupToDb(
     } catch {
       // Already rolled back.
     }
+    if (newlyAddedVaultKeys.length > 0 || Object.keys(previousVaultValues).length > 0) {
+      try {
+        await vault.mergeScoped(newlyAddedVaultKeys, previousVaultValues);
+      } catch {
+        // Best-effort vault rollback after DB transaction failure.
+      }
+    }
     throw err;
   }
 
-  await vault.mergeScoped(oldProfileRefs, payload.vaultEntries);
+  const incomingKeySet = new Set(incomingVaultKeys);
+  const staleProfileRefs = oldProfileRefs.filter((ref) => !incomingKeySet.has(ref));
+  if (staleProfileRefs.length > 0) {
+    try {
+      await vault.mergeScoped(staleProfileRefs, {});
+    } catch (err) {
+      throw new Error(
+        `Backup imported into database, but pruning obsolete vault profile secrets failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
   return {
     accounts: payload.accounts.length,
     folders: payload.folders.length,

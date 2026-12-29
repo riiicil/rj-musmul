@@ -17,7 +17,7 @@ export interface SqliteModule {
   DatabaseSync: new (filePath: string, opts?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 9;
 
 export const CONNECTION_PRAGMAS =
   'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;';
@@ -553,6 +553,90 @@ CREATE TABLE IF NOT EXISTS usage_hourly(
   PRIMARY KEY(hour_start_ms, kind, entity_key)
 );
 CREATE INDEX IF NOT EXISTS idx_usage_hourly_ts ON usage_hourly(hour_start_ms);
+`,
+  7: `
+CREATE TABLE IF NOT EXISTS group_chats(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'commander' CHECK(mode IN ('parallel', 'commander', 'review', 'a2a_relay')),
+  template_id TEXT,
+  shared_context TEXT NOT NULL DEFAULT '',
+  max_relay_hops INTEGER NOT NULL DEFAULT 3,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_chat_members(
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL REFERENCES group_chats(id) ON DELETE CASCADE,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL CHECK(kind IN ('muse', 'openai', 'cli')),
+  alias TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT '',
+  account_id TEXT,
+  provider_id TEXT,
+  model_override TEXT,
+  cli_id TEXT,
+  conversation_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_chat_members_group ON group_chat_members(group_id, sort_order);
+CREATE TABLE IF NOT EXISTS group_chat_messages(
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL REFERENCES group_chats(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  run_id TEXT,
+  role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
+  member_id TEXT,
+  sender_kind TEXT,
+  sender_alias TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'done' CHECK(status IN ('pending', 'running', 'done', 'error', 'cancelled', 'interrupted')),
+  error_message TEXT,
+  quote_message_id TEXT,
+  stage TEXT,
+  hop INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_chat_messages_group_seq ON group_chat_messages(group_id, seq);
+CREATE INDEX IF NOT EXISTS idx_group_chat_messages_status ON group_chat_messages(status);
+`,
+  8: `
+CREATE TABLE IF NOT EXISTS relay_pairings(
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK(mode IN ('lan','worker')),
+  token_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_relay_pairings_mode_active ON relay_pairings(mode, revoked_at);
+`,
+  9: `
+ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT 'studio' CHECK(origin IN ('studio', 'direct_chat', 'group_chat', 'workforce'));
+CREATE INDEX IF NOT EXISTS idx_jobs_origin ON jobs(origin, seq);
+UPDATE jobs
+   SET origin = 'group_chat'
+ WHERE kind = 'chat'
+   AND (
+     client_request_id LIKE 'gc\\_%' ESCAPE '\\'
+     OR prompt LIKE 'Your role in this group chat:%'
+   );
+UPDATE jobs
+   SET origin = 'workforce'
+ WHERE kind = 'chat'
+   AND origin = 'studio'
+   AND client_request_id LIKE 'staff-turn:%';
+UPDATE jobs
+   SET origin = 'direct_chat'
+ WHERE kind = 'chat'
+   AND origin = 'studio'
+   AND (
+     client_request_id LIKE 'chat\\_%' ESCAPE '\\'
+     OR api_key_id IS NULL
+   );
 `
 };
 
@@ -657,6 +741,12 @@ export function readSchemaVersion(db: SqliteDatabase): number {
 export function deleteAccountRecords(db: SqliteDatabase, accountId: string): void {
   runInTransaction(db, () => {
     db.prepare("UPDATE project_chats SET account_id = '' WHERE account_id = ?").run(accountId);
+    const hasGroupMembers = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_chat_members'")
+      .get();
+    if (hasGroupMembers) {
+      db.prepare('DELETE FROM group_chat_members WHERE account_id = ?').run(accountId);
+    }
     db.prepare('DELETE FROM accounts WHERE id = ?').run(accountId);
   });
 }

@@ -807,18 +807,35 @@ export class ApiService {
 
   // ------------------------------------------------------------------ job creation
 
+  private queueAvailabilityWarnings(): string[] {
+    const accounts = this.d.accounts();
+    if (accounts.length === 0) {
+      return ['No ready Muse account is currently available to execute this job.'];
+    }
+    const anyReady = accounts.some((a) => a.state === 'ready' && !a.quotaBlocked);
+    const snap = this.d.studio.getSnapshot();
+    if (!anyReady || snap.compat === 'incompatible') {
+      return ['No ready Muse account is currently available to execute this job.'];
+    }
+    return [];
+  }
+
   async createMediaJobs(
     ctx: KeyCtx,
     body: Record<string, unknown>,
     idempotencyKey?: string | null,
     waitSec?: number,
     signal?: AbortSignal
-  ): Promise<{ replayed: boolean; jobs: ApiJob[] }> {
+  ): Promise<{ replayed: boolean; jobs: ApiJob[]; warnings?: string[] }> {
     this.requireScope(ctx, 'generate');
     const raw = assertPlainObject(body);
     if (raw.kind === 'chat') {
       const chatRes = await this.createChatJob(ctx, raw, idempotencyKey, waitSec, signal);
-      return { replayed: chatRes.replayed, jobs: chatRes.jobs };
+      return {
+        replayed: chatRes.replayed,
+        jobs: chatRes.jobs,
+        ...(chatRes.warnings?.length ? { warnings: chatRes.warnings } : {})
+      };
     }
 
     const waitS = clampWait(waitSec, API_WAIT_MAX_S);
@@ -896,6 +913,7 @@ export class ApiService {
     }
 
     const initialViews = rows.map((j) => this.jobView(j, ctx));
+    const warnings = this.queueAvailabilityWarnings();
     if (idem) {
       this.d.store.saveReply(crid, JSON.stringify(initialViews), this.now());
     }
@@ -910,10 +928,18 @@ export class ApiService {
         signal
       );
       rows = ids.map((id) => this.d.studio.store.getJob(id)!);
-      return { replayed: false, jobs: rows.map((j) => this.jobView(j, ctx)) };
+      return {
+        replayed: false,
+        jobs: rows.map((j) => this.jobView(j, ctx)),
+        ...(warnings.length ? { warnings } : {})
+      };
     }
 
-    return { replayed: false, jobs: initialViews };
+    return {
+      replayed: false,
+      jobs: initialViews,
+      ...(warnings.length ? { warnings } : {})
+    };
   }
 
   async createChatJob(
@@ -922,7 +948,7 @@ export class ApiService {
     idempotencyKey?: string | null,
     waitSec?: number,
     signal?: AbortSignal
-  ): Promise<{ replayed: boolean; jobs: ApiJob[]; job: ApiJob }> {
+  ): Promise<{ replayed: boolean; jobs: ApiJob[]; job: ApiJob; warnings?: string[] }> {
     this.requireScope(ctx, 'generate');
     const raw = assertPlainObject(body);
     const waitS = clampWait(waitSec, API_WAIT_MAX_S);
@@ -1003,6 +1029,7 @@ export class ApiService {
     }
 
     const initialView = this.jobView(job, ctx);
+    const warnings = this.queueAvailabilityWarnings();
     if (idem) {
       this.d.store.saveReply(crid, JSON.stringify([initialView]), this.now());
     }
@@ -1017,10 +1044,20 @@ export class ApiService {
         signal
       );
       const latest = this.jobView(job, ctx);
-      return { replayed: false, jobs: [latest], job: latest };
+      return {
+        replayed: false,
+        jobs: [latest],
+        job: latest,
+        ...(warnings.length ? { warnings } : {})
+      };
     }
 
-    return { replayed: false, jobs: [initialView], job: initialView };
+    return {
+      replayed: false,
+      jobs: [initialView],
+      job: initialView,
+      ...(warnings.length ? { warnings } : {})
+    };
   }
 
   // ------------------------------------------------------------------ job reads & cancel

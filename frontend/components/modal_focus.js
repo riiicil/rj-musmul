@@ -99,7 +99,7 @@ function pickInitialFocusElement(modalRoot, focusables) {
 /**
  * Focus the first modal form control (or primary action), trap Tab / Shift+Tab within modalRoot, and return a restore callback.
  */
-export function installModalFocusTrap(modalRoot, { restoreFocusTo = null } = {}) {
+export function installModalFocusTrap(modalRoot, { restoreFocusTo = null, isTopmost = null } = {}) {
   if (!modalRoot || typeof document === 'undefined') {
     return () => {};
   }
@@ -107,14 +107,22 @@ export function installModalFocusTrap(modalRoot, { restoreFocusTo = null } = {})
   const focusables = getModalFocusableElements(modalRoot);
   const initialTarget = pickInitialFocusElement(modalRoot, focusables);
   if (initialTarget) {
-    initialTarget.focus?.();
+    try {
+      initialTarget.focus?.({ preventScroll: true });
+    } catch {
+      initialTarget.focus?.();
+    }
   } else {
     const dialogEl = modalRoot.querySelector?.('.rc-modal');
     if (dialogEl) {
       if (!dialogEl.hasAttribute?.('tabindex')) {
         dialogEl.setAttribute?.('tabindex', '-1');
       }
-      dialogEl.focus?.();
+      try {
+        dialogEl.focus?.({ preventScroll: true });
+      } catch {
+        dialogEl.focus?.();
+      }
     }
   }
 
@@ -124,7 +132,8 @@ export function installModalFocusTrap(modalRoot, { restoreFocusTo = null } = {})
       evt.defaultPrevented ||
       !modalRoot ||
       modalRoot.hidden ||
-      modalRoot.classList?.contains('is-closing')
+      modalRoot.classList?.contains('is-closing') ||
+      (typeof isTopmost === 'function' && !isTopmost())
     ) {
       return;
     }

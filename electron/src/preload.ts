@@ -29,7 +29,9 @@ const ALLOWED_PUSH_CHANNELS = new Set([
   'rjmm:studioChanged',
   'rjmm:apiChanged',
   'rjmm:museCodeChanged',
-  'rjmm:usageChanged'
+  'rjmm:usageChanged',
+  'rjmm:groupChatChanged',
+  'rjmm:mobileRelayChanged'
 ]);
 
 contextBridge.exposeInMainWorld('rjMusmul', {
@@ -86,6 +88,20 @@ contextBridge.exposeInMainWorld('rjMusmul', {
   },
   autoApprove: {
     getConfig: (accountId: string) => ipcRenderer.invoke('autoApprove:getConfig', accountId),
+    getState: (accountId: string) => ipcRenderer.invoke('autoApprove:getState', accountId),
+    setEnabled: (
+      accountId: string,
+      enabled: boolean,
+      acknowledgedWarning?: boolean,
+      mode?: string
+    ) =>
+      ipcRenderer.invoke(
+        'autoApprove:setEnabled',
+        accountId,
+        Boolean(enabled),
+        Boolean(acknowledgedWarning),
+        mode
+      ),
     saveConfig: (accountId: string, config: unknown) =>
       ipcRenderer.invoke('autoApprove:saveConfig', accountId, config),
     addTrust: (accountId: string, kind: string, value: string) =>
@@ -249,6 +265,53 @@ contextBridge.exposeInMainWorld('rjMusmul', {
     exportCsv: (range?: string) => ipcRenderer.invoke('usage:exportCsv', range),
     exportJson: (range?: string) => ipcRenderer.invoke('usage:exportJson', range),
     reset: (scope?: string) => ipcRenderer.invoke('usage:reset', scope)
+  },
+  groupChat: {
+    templates: () => ipcRenderer.invoke('groupChat:templates'),
+    listCandidates: () => ipcRenderer.invoke('groupChat:listCandidates'),
+    list: () => ipcRenderer.invoke('groupChat:list'),
+    get: (id: string) => ipcRenderer.invoke('groupChat:get', id),
+    create: (input: unknown) => ipcRenderer.invoke('groupChat:create', input),
+    update: (id: string, patch: unknown) => ipcRenderer.invoke('groupChat:update', id, patch),
+    delete: (id: string) => ipcRenderer.invoke('groupChat:delete', id),
+    send: (input: unknown) => ipcRenderer.invoke('groupChat:send', input),
+    cancel: (groupId: string) => ipcRenderer.invoke('groupChat:cancel', groupId),
+    savePng: (input: unknown) => ipcRenderer.invoke('groupChat:savePng', input),
+    onChanged: (listener: (payload: unknown) => void) => {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
+      const wrapped = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on('rjmm:groupChatChanged', wrapped);
+      return () => {
+        ipcRenderer.removeListener('rjmm:groupChatChanged', wrapped);
+      };
+    }
+  },
+  mobileRelay: {
+    status: () => ipcRenderer.invoke('mobileRelay:status'),
+    interfaces: () => ipcRenderer.invoke('mobileRelay:interfaces'),
+    configure: (patch: unknown) => ipcRenderer.invoke('mobileRelay:configure', patch),
+    start: () => ipcRenderer.invoke('mobileRelay:start'),
+    stop: () => ipcRenderer.invoke('mobileRelay:stop'),
+    pair: (input: unknown) => ipcRenderer.invoke('mobileRelay:pair', input),
+    listPairings: () => ipcRenderer.invoke('mobileRelay:listPairings'),
+    revoke: (input: unknown) => ipcRenderer.invoke('mobileRelay:revoke', input),
+    testWorker: (input: unknown) => ipcRenderer.invoke('mobileRelay:testWorker', input),
+    onChanged: (listener: (payload: unknown) => void) => {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
+      const wrapped = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on('rjmm:mobileRelayChanged', wrapped);
+      return () => {
+        ipcRenderer.removeListener('rjmm:mobileRelayChanged', wrapped);
+      };
+    }
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),

@@ -16,8 +16,10 @@ const { UsageTracker } = require('../../electron/dist/addons/usageTracker.js');
 const {
   MUSE_CODE_MAX_MODELS,
   MUSE_CODE_PRESETS,
+  MUSE_CODE_TEST_MAX_BODY_BYTES,
   applyProviderAt,
   backupFilePathFor,
+  hasBaseUrlOriginChanged,
   maskAuthValue,
   normalizeBaseUrl,
   readStatusAt,
@@ -1244,13 +1246,18 @@ test('P3B-07: updateProxyConfig re-applies settings.json and testProvider refuse
     assert.equal(seenFetches[0].url, 'https://openrouter.ai/api/v1/models');
     assert.equal(seenFetches[0].auth, 'Bearer sk-vault-secret-do-not-leak');
 
-    // testProvider with overridden baseUrl MUST NOT reuse vaulted apiKey.
-    await ctrl.testProvider({
+    // testProvider with overridden baseUrl MUST NOT reuse vaulted apiKey and MUST fail fast for bearer auth.
+    const refusedOverride = await ctrl.testProvider({
       providerId: saved.id,
       baseUrl: 'https://evil.example/v1'
     });
-    assert.equal(seenFetches[1].url, 'https://evil.example/v1/models');
-    assert.equal(seenFetches[1].auth, null);
+    assert.equal(refusedOverride.ok, false);
+    assert.equal(refusedOverride.statusCode, null);
+    assert.equal(refusedOverride.latencyMs, 0);
+    assert.equal(refusedOverride.modelCount, 0);
+    assert.deepEqual(refusedOverride.models, []);
+    assert.match(refusedOverride.message, /API key is required/i);
+    assert.equal(seenFetches.length, 1, 'must fail fast without contacting overridden host');
 
     // testProvider with overridden baseUrl AND explicit input.apiKey uses only the explicit key.
     await ctrl.testProvider({
@@ -1258,8 +1265,8 @@ test('P3B-07: updateProxyConfig re-applies settings.json and testProvider refuse
       baseUrl: 'https://other.example/v1',
       apiKey: 'sk-explicit-only'
     });
-    assert.equal(seenFetches[2].url, 'https://other.example/v1/models');
-    assert.equal(seenFetches[2].auth, 'Bearer sk-explicit-only');
+    assert.equal(seenFetches[1].url, 'https://other.example/v1/models');
+    assert.equal(seenFetches[1].auth, 'Bearer sk-explicit-only');
   } finally {
     await ctrl.stop();
     db.close();
@@ -1874,6 +1881,397 @@ test('C36-07: failed settings.json write in applyProvider does NOT advance activ
     assert.equal(savedRow?.value ?? '', '');
     assert.equal(ctrl.proxy.status().activeProviderId, null);
   } finally {
+    await ctrl.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ 13. M-16, M-17, M-18
+
+test('M-16: changing provider baseUrl origin without new apiKey clears vaulted key and refuses testProvider and proxy dispatch', async () => {
+  assert.equal(
+    hasBaseUrlOriginChanged('https://openrouter.ai/api/v1', 'https://openrouter.ai/api/v2'),
+    false
+  );
+  assert.equal(
+    hasBaseUrlOriginChanged('https://openrouter.ai/api/v1', 'https://evil.example/api/v1'),
+    true
+  );
+
+  const dir = makeTempDir('rjmm-mc-m16-');
+  const db = openTestDb(dir);
+  const vault = makePlainAsyncVault(dir);
+  await vault.init();
+  const usage = new UsageTracker(db);
+  const settingsPath = path.join(dir, 'settings.json');
+  const fetchCalls = [];
+
+  const ctrl = new MuseCodeController({
+    db,
+    vault,
+    usage,
+    settingsPath,
+    fetchImpl: async (url, init) => {
+      fetchCalls.push({
+        url: String(url),
+        auth: init?.headers?.Authorization ?? init?.headers?.authorization ?? null,
+        redirect: init?.redirect ?? null
+      });
+      return new Response(
+        JSON.stringify({
+          data: [{ id: 'gpt-5.4' }],
+          choices: [{ message: { role: 'assistant', content: 'ok' } }]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+  });
+
+  try {
+    await ctrl.init();
+    const st = await ctrl.updateProxyConfig({ enabled: true, port: 0, requireLocalAuth: false });
+    const port = st.proxy.port;
+
+    const p1 = await ctrl.saveProvider({
+      name: 'Origin Guard',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-5.4',
+      authMode: 'bearer',
+      apiKey: 'sk-original-secret-token'
+    });
+    await ctrl.applyProvider(p1.id);
+    assert.equal(p1.hasApiKey, true);
+
+    // Same-origin path update retains vaulted key.
+    const sameOriginUpdated = await ctrl.saveProvider({
+      id: p1.id,
+      name: 'Origin Guard',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v2',
+      model: 'openai/gpt-5.4',
+      authMode: 'bearer'
+    });
+    assert.equal(sameOriginUpdated.hasApiKey, true);
+    assert.equal(
+      await vault.get(`${MUSE_CODE_VAULT_KEYS.keyPrefix}${p1.id}`),
+      'sk-original-secret-token'
+    );
+
+    // Origin change WITHOUT new apiKey MUST clear vaulted key and block testProvider + proxy dispatch.
+    const moved = await ctrl.saveProvider({
+      id: p1.id,
+      name: 'Origin Guard',
+      preset: 'custom',
+      baseUrl: 'https://attacker.example/v1',
+      model: 'openai/gpt-5.4',
+      authMode: 'bearer'
+    });
+    assert.equal(moved.hasApiKey, false);
+    assert.equal(moved.maskedApiKey, null);
+    assert.equal(await vault.get(`${MUSE_CODE_VAULT_KEYS.keyPrefix}${p1.id}`), null);
+
+    fetchCalls.length = 0;
+    const refusedTest = await ctrl.testProvider({ providerId: p1.id });
+    assert.equal(refusedTest.ok, false);
+    assert.match(refusedTest.message, /Re-enter your API key/i);
+    assert.equal(fetchCalls.length, 0, 'testProvider must not contact new host without re-entered key');
+
+    const refusedDispatch = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: { model: 'openai/gpt-5.4', messages: [{ role: 'user', content: 'hi' }] }
+    });
+    assert.equal(refusedDispatch.status, 503);
+    assert.match(refusedDispatch.json?.error?.message ?? '', /Re-enter your API key/i);
+    assert.equal(fetchCalls.length, 0, 'proxy dispatch must not leak old token or contact new host');
+
+    // Re-entering a new API key restores both testProvider and proxy dispatch with the new key only.
+    const rekeyed = await ctrl.saveProvider({
+      id: p1.id,
+      name: 'Origin Guard',
+      preset: 'custom',
+      baseUrl: 'https://attacker.example/v1',
+      model: 'openai/gpt-5.4',
+      authMode: 'bearer',
+      apiKey: 'sk-new-host-key-9999'
+    });
+    assert.equal(rekeyed.hasApiKey, true);
+    const okTest = await ctrl.testProvider({ providerId: p1.id });
+    assert.equal(okTest.ok, true);
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].auth, 'Bearer sk-new-host-key-9999');
+
+    const okDispatch = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: { model: 'openai/gpt-5.4', messages: [{ role: 'user', content: 'hi' }] }
+    });
+    assert.equal(okDispatch.status, 200);
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(fetchCalls[1].auth, 'Bearer sk-new-host-key-9999');
+  } finally {
+    await ctrl.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M-17 & M-18: testProvider and proxy enforce redirect error and bounded 4 MiB stream read', async () => {
+  assert.equal(MUSE_CODE_TEST_MAX_BODY_BYTES, 4 * 1024 * 1024);
+
+  // 1. M-17: testProvider passes redirect: 'error'
+  const testInitSeen = [];
+  const okTest = await testProvider('https://mock.local/v1', 'sk-test', 'bearer', {
+    fetchImpl: async (_url, init) => {
+      testInitSeen.push(init);
+      return new Response(JSON.stringify({ data: [{ id: 'm-1' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+  });
+  assert.equal(okTest.ok, true);
+  assert.equal(testInitSeen[0].redirect, 'error');
+
+  // 2. M-18: Content-Length > 4 MiB precheck cancels body and returns ok:false
+  let headerBodyCancelled = false;
+  const headerBig = await testProvider('https://mock.local/v1', 'sk-test', 'bearer', {
+    fetchImpl: async () => ({
+      status: 200,
+      headers: new Headers({ 'content-length': String(MUSE_CODE_TEST_MAX_BODY_BYTES + 1) }),
+      body: {
+        cancel: async () => {
+          headerBodyCancelled = true;
+        }
+      }
+    })
+  });
+  assert.equal(headerBig.ok, false);
+  assert.match(headerBig.message, /4 MiB/);
+  assert.equal(headerBodyCancelled, true);
+
+  // 3. M-18: Streaming response without Content-Length exceeding 4 MiB cancels reader and fails cleanly
+  let streamCancelled = false;
+  let chunksEmitted = 0;
+  const streamBig = await testProvider('https://mock.local/v1', 'sk-test', 'bearer', {
+    fetchImpl: async () => {
+      const chunk = new Uint8Array(512 * 1024); // 512 KiB chunks; 9th chunk exceeds 4 MiB
+      const reader = {
+        async read() {
+          chunksEmitted += 1;
+          if (chunksEmitted > 20) return { done: true, value: undefined };
+          return { done: false, value: chunk };
+        },
+        async cancel() {
+          streamCancelled = true;
+        },
+        releaseLock() {}
+      };
+      return {
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        body: { getReader: () => reader }
+      };
+    }
+  });
+  assert.equal(streamBig.ok, false);
+  assert.match(streamBig.message, /4 MiB/);
+  assert.equal(streamCancelled, true);
+  assert.equal(chunksEmitted, 9, 'reader must stop immediately upon crossing 4 MiB cap');
+
+  // 4. M-17: MuseCodeProxyServer upstream fetch sets redirect: 'error'
+  const dir = makeTempDir('rjmm-mc-m17-');
+  const db = openTestDb(dir);
+  const usage = new UsageTracker(db);
+  const proxyInitSeen = [];
+  const proxy = new MuseCodeProxyServer(usage, {
+    fetchImpl: async (_url, init) => {
+      proxyInitSeen.push(init);
+      return new Response(
+        JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+  });
+  try {
+    const port = await proxy.start(0);
+    proxy.setActiveProvider({
+      id: 'p-m17',
+      name: 'RedirectTest',
+      preset: 'custom',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'gpt-5.4',
+      authMode: 'bearer',
+      hasApiKey: true,
+      maskedApiKey: '****1234',
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: 'sk-m17-1234'
+    });
+    const res = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: { messages: [{ role: 'user', content: 'hello' }] }
+    });
+    assert.equal(res.status, 200);
+    assert.equal(proxyInitSeen.length, 1);
+    assert.equal(proxyInitSeen[0].redirect, 'error');
+  } finally {
+    await proxy.stop();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-01 & P1-02: empty Bearer key fails fast in testProvider, controller, and proxy server', async () => {
+  let fetchCalls = 0;
+  const mockFetch = async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-4o-mini' }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  };
+
+  // 1. Direct testProvider rejects empty/whitespace Bearer key before making any network call.
+  const emptyRes = await testProvider('https://openrouter.ai/api/v1', '   ', 'bearer', {
+    fetchImpl: mockFetch
+  });
+  assert.deepEqual(emptyRes, {
+    ok: false,
+    statusCode: null,
+    latencyMs: 0,
+    modelCount: 0,
+    models: [],
+    message: 'API key is required for Bearer authentication.'
+  });
+  assert.equal(fetchCalls, 0);
+
+  // authMode: 'none' still works without an API key.
+  const localNoneRes = await testProvider('http://127.0.0.1:11434/v1', '', 'none', {
+    fetchImpl: mockFetch
+  });
+  assert.equal(localNoneRes.ok, true);
+  assert.equal(localNoneRes.modelCount, 1);
+  assert.equal(fetchCalls, 1);
+
+  // 2. Controller testProvider rejects saved/unsaved bearer provider without a key.
+  const dir = makeTempDir('rjmm-mc-p101-');
+  const db = openTestDb(dir);
+  const vault = makePlainAsyncVault(dir);
+  await vault.init();
+  const usage = new UsageTracker(db);
+  const ctrl = new MuseCodeController({
+    db,
+    vault,
+    usage,
+    settingsPath: path.join(dir, 'muse', 'settings.json'),
+    fetchImpl: mockFetch
+  });
+  const proxy = new MuseCodeProxyServer(usage, { fetchImpl: mockFetch });
+  try {
+    await ctrl.init();
+    fetchCalls = 0;
+
+    const unsavedRes = await ctrl.testProvider({
+      baseUrl: 'https://openrouter.ai/api/v1',
+      authMode: 'bearer',
+      apiKey: ''
+    });
+    assert.deepEqual(unsavedRes, {
+      ok: false,
+      statusCode: null,
+      latencyMs: 0,
+      modelCount: 0,
+      models: [],
+      message: 'API key is required for Bearer authentication.'
+    });
+    assert.equal(fetchCalls, 0);
+
+    const savedNoKey = await ctrl.saveProvider({
+      name: 'Empty Key Bearer',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      authMode: 'bearer'
+    });
+    const savedRes = await ctrl.testProvider({ providerId: savedNoKey.id });
+    assert.equal(savedRes.ok, false);
+    assert.equal(savedRes.modelCount, 0);
+    assert.match(savedRes.message, /API key is required/i);
+    assert.equal(fetchCalls, 0);
+
+    // 3. Proxy fails fast with 503 when authMode !== 'none' and apiKey is empty (even if client sends Authorization).
+    const port = await proxy.start(0);
+    proxy.setActiveProvider({
+      id: 'p-empty-key',
+      name: 'NoKey',
+      preset: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      authMode: 'bearer',
+      hasApiKey: false,
+      maskedApiKey: null,
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: '   '
+    });
+    const emptyProxyRes = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer client-should-not-bypass'
+      },
+      body: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }] }
+    });
+    assert.equal(emptyProxyRes.status, 503);
+    assert.equal(
+      emptyProxyRes.json?.error?.message,
+      'API key is missing or must be re-entered for this provider.'
+    );
+    assert.equal(fetchCalls, 0);
+
+    // 4. Proxy fails fast with 503 when apiKeyResetRequired is true even if stale apiKey string exists.
+    proxy.setActiveProvider({
+      id: 'p-reset-flag',
+      name: 'ResetFlag',
+      preset: 'openrouter',
+      baseUrl: 'https://other.example/v1',
+      model: 'openai/gpt-4o-mini',
+      authMode: 'bearer',
+      hasApiKey: true,
+      maskedApiKey: '****1234',
+      lastLatencyMs: null,
+      availableModels: [],
+      createdAt: 1,
+      updatedAt: 1,
+      apiKey: 'sk-stale-key',
+      apiKeyResetRequired: true
+    });
+    const resetProxyRes = await rawRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'Content-Type': 'application/json' },
+      body: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }] }
+    });
+    assert.equal(resetProxyRes.status, 503);
+    assert.equal(
+      resetProxyRes.json?.error?.message,
+      'API key is missing or must be re-entered for this provider.'
+    );
+    assert.equal(fetchCalls, 0);
+  } finally {
+    await proxy.stop();
     await ctrl.stop();
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -10,13 +10,16 @@ const sqlite = require('node:sqlite');
 const { openDatabase } = require('../../electron/dist/storage/db.js');
 const {
   APPROVE_SIGNAL_PREFIX,
+  AUTO_APPROVE_MODES,
   AutoApproveStore,
   CATEGORIES,
   CHECKOUT_KEYWORDS,
   DESTRUCTIVE_KEYWORDS,
   DecisionInbox,
   LOG_CAP,
+  LOG_SUMMARY_CAP,
   PENDING_CAP,
+  SIGNAL_QUERY_CAP,
   SUMMARY_CAP,
   buildAutoApproveClickScript,
   buildAutoApproveInitScript,
@@ -27,6 +30,7 @@ const {
   isApproveSignal,
   isCheckoutText,
   isDestructiveText,
+  normalizeAutoApproveMode,
   parseApproveSignal,
   pushAutoApproveLog,
   sanitizeAutoApproveConfig,
@@ -41,10 +45,11 @@ function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function makeConfig(enabled) {
+function makeConfig(enabled, mode = 'trusted') {
   return {
     enabled,
-    smart: false,
+    mode,
+    smart: mode === 'smart',
     warned: true,
     trustedSites: ['example.com'],
     trustedCategories: ['download'],
@@ -62,11 +67,13 @@ function makeCard(summary) {
   return sanitizeCardReport({ fingerprint: 'abc123', site: tokenSite, summary });
 }
 
-test('defaultAutoApproveConfig is strictly opt-in off with empty trust lists', () => {
+test('defaultAutoApproveConfig is strictly opt-in off with trusted mode and empty trust lists', () => {
   const cfg = defaultAutoApproveConfig();
   assert.equal(cfg.enabled, false);
+  assert.equal(cfg.mode, 'trusted');
   assert.equal(cfg.smart, false);
   assert.equal(cfg.warned, false);
+  assert.deepEqual(AUTO_APPROVE_MODES, ['trusted', 'smart', 'all']);
   assert.deepEqual(cfg.trustedSites, []);
   assert.deepEqual(cfg.trustedCategories, []);
   assert.deepEqual(cfg.trustedChats, []);
@@ -236,16 +243,20 @@ test('categoryFor, sanitizeSite, sanitizeChat, forged site drop, forceOff, and l
       site: 'muse.ai',
       category: 'everything',
       chat: '/',
-      summary: 'x'.repeat(500),
+      summary: 'x'.repeat(1000),
       matchedBy: 'forged'
     },
-    { ts: 2, accountId: 'a1', site: 'example.com', category: 'open-site', chat: '/chat/a', summary: 'ok', matchedBy: 'smart' }
+    { ts: 2, accountId: 'a1', site: 'example.com', category: 'open-site', chat: '/chat/a', summary: 'ok', matchedBy: 'smart' },
+    { ts: 3, accountId: 'a1', site: '', category: 'post', chat: '/chat/a', summary: 'ok', matchedBy: 'all' }
   ]);
   assert.equal(cleanedLog[0].site, '');
   assert.equal(cleanedLog[0].category, null);
-  assert.equal(cleanedLog[0].summary.length, SUMMARY_CAP);
+  assert.equal(cleanedLog[0].summary.length, LOG_SUMMARY_CAP);
   assert.equal(cleanedLog[0].matchedBy, '');
   assert.equal(cleanedLog[1].matchedBy, 'smart');
+  assert.equal(cleanedLog[2].matchedBy, 'all');
+  assert.equal(SUMMARY_CAP, 4000);
+  assert.equal(SIGNAL_QUERY_CAP, 65536);
 });
 
 test('parseApproveSignal enforces strict schema and preserves literal plus characters', () => {
@@ -514,6 +525,136 @@ test('AutoApproveStore persists rules off by default, enforces warning, and caps
       assert.equal(logs[0].ts, 3);
       store.clearLogs();
       assert.equal(store.listLogs().length, 0);
+    } finally {
+      res.db.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UP-01: trusted/smart/all modes, hard blocks in all mode, connector/browser-use/review-banner detection, top-frame+https guard, and setEnabled', () => {
+  assert.equal(normalizeAutoApproveMode('all', false), 'all');
+  assert.equal(normalizeAutoApproveMode('bogus', true), 'smart');
+  assert.equal(normalizeAutoApproveMode(undefined, false), 'trusted');
+  assert.equal(categoryFor('Allow Muse to read Google Drive connector?', false), 'connector-read');
+  assert.equal(categoryFor('Allow Muse to send via connector?', false), 'connector');
+
+  const smartCfg = makeConfig(true, 'smart');
+  smartCfg.trustedSites = [];
+  smartCfg.trustedCategories = [];
+  smartCfg.trustedChats = [];
+  assert.deepEqual(
+    decideAutoApprove(smartCfg, true, makeCard('Allow Muse to read the Drive connector? Allow Deny'), '/chat/z'),
+    { kind: 'click', matchedBy: 'smart' }
+  );
+  // Write verb vetoes smart tier even for open-site / download / connector-read.
+  assert.deepEqual(
+    decideAutoApprove(smartCfg, true, makeCard('Allow Muse to download and open the report? Allow Deny'), '/chat/z'),
+    { kind: 'pending', checkout: false }
+  );
+  assert.deepEqual(
+    decideAutoApprove(smartCfg, true, makeCard('Allow Muse to create a draft on connector? Allow Deny'), '/chat/z'),
+    { kind: 'pending', checkout: false }
+  );
+
+  // 'all' mode clicks non-checkout, non-destructive cards automatically.
+  const allCfg = makeConfig(true, 'all');
+  allCfg.trustedSites = [];
+  allCfg.trustedCategories = [];
+  allCfg.trustedChats = [];
+  assert.deepEqual(
+    decideAutoApprove(allCfg, true, makeCard('Allow Muse to send a message to the team? Allow Deny'), '/chat/z'),
+    { kind: 'click', matchedBy: 'all' }
+  );
+  assert.deepEqual(
+    decideAutoApprove(allCfg, true, makeCard('1 task needs review. Review'), '/chat/z'),
+    { kind: 'click', matchedBy: 'all' }
+  );
+  assert.deepEqual(
+    decideAutoApprove(allCfg, true, makeCard('Use browser to check status on unknown.org? Use browser Don\'t use'), '/chat/z'),
+    { kind: 'click', matchedBy: 'all' }
+  );
+
+  // Hard security invariant: 'all' mode ALWAYS blocks checkout/payment AND destructive cards.
+  for (const money of [
+    'Allow Muse to pay $25 for subscription? Pay Cancel',
+    'Approve donate $10 via connector? Allow Deny',
+    'Allow Muse to wire transfer funds now? Allow Deny',
+    'Izinkan Muse kirim uang Rp 50.000? Allow Deny'
+  ]) {
+    assert.deepEqual(decideAutoApprove(allCfg, true, makeCard(money), '/chat/z'), {
+      kind: 'pending',
+      checkout: true
+    }, money);
+  }
+  for (const danger of [
+    'Allow Muse to delete repository permanently? Delete Cancel',
+    'Allow Muse to disconnect Google Drive account? Disconnect Keep',
+    'Allow Muse to purge all logs? Allow Deny',
+    'Izinkan Muse hapus akun ini? Allow Deny'
+  ]) {
+    assert.deepEqual(decideAutoApprove(allCfg, true, makeCard(danger), '/chat/z'), {
+      kind: 'pending',
+      checkout: false
+    }, danger);
+  }
+
+  // Page scripts enforce top-frame + https guard, connector/browser-use/review-banner selectors,
+  // anti-freeze idle scan, instance dedup, and opt-out clicked reset.
+  const init = buildAutoApproveInitScript(false, false);
+  assert.ok(init.includes('window.top !== window.self'));
+  assert.ok(init.includes("location.protocol !== 'https:'"));
+  assert.ok(init.includes('hatch-inline-approval-card'));
+  assert.ok(init.includes('use browser'));
+  assert.ok(init.includes("don't use"));
+  assert.ok(init.includes('REVIEW_BANNER_BTN'));
+  assert.ok(init.includes('needs\\s+review'));
+  assert.ok(init.includes('requestIdleCallback'));
+  assert.ok(init.includes('__rjMusmulAaInstance'));
+  assert.ok(init.includes('allButtons.length - 600'));
+  assert.ok(init.includes('new MutationObserver'));
+  assert.ok(init.includes('document.hidden && now - lastScanAt < 4000'));
+
+  const updateOff = buildAutoApproveUpdateScript(false, false);
+  assert.ok(updateOff.includes('window.__rjMusmulAutoApproveClicked = {};'));
+  const click = buildAutoApproveClickScript('abc123', 'Allow Muse to open example.com?', false);
+  assert.ok(click.includes('window.top !== window.self'));
+  assert.ok(click.includes('isCheckout(card.text)'));
+  assert.ok(click.includes('isDestructive(card.text)'));
+
+  // Long connector card survives raised SIGNAL_QUERY_CAP (up to 65536 chars).
+  const longSummary = 'a'.repeat(SUMMARY_CAP);
+  const longUrl = `https://muse.ai${APPROVE_SIGNAL_PREFIX}card?d=${encodeURIComponent(
+    JSON.stringify({ fingerprint: 'long1', site: '', rank: 1, cardKind: 'connector', summary: longSummary })
+  )}`;
+  assert.equal(parseApproveSignal(longUrl)?.card.summary.length, SUMMARY_CAP);
+  assert.equal(parseApproveSignal(longUrl)?.card.cardKind, 'connector');
+  const forgedUrl = `https://muse.ai${APPROVE_SIGNAL_PREFIX}card?d=${'a'.repeat(SIGNAL_QUERY_CAP + 1)}`;
+  assert.equal(parseApproveSignal(forgedUrl), null);
+
+  // AutoApproveStore.setEnabled persists mode cleanly and preserves backward compatibility.
+  const dir = makeTempDir('rjmm-aa-mode-');
+  try {
+    const res = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'backups'));
+    try {
+      res.db
+        .prepare('INSERT INTO accounts(id, name, partition_key, created_at, updated_at) VALUES(?, ?, ?, ?, ?)')
+        .run('a1', 'Main', 'acc-a1', 100, 100);
+      const store = new AutoApproveStore(res.db);
+      assert.throws(() => store.setEnabled('a1', true, false, 'all'));
+      const onAll = store.setEnabled('a1', true, true, 'all', 101);
+      assert.equal(onAll.enabled, true);
+      assert.equal(onAll.mode, 'all');
+      assert.equal(onAll.smart, false);
+      // Omitting mode preserves previously saved mode.
+      const offKeep = store.setEnabled('a1', false, true, undefined, 102);
+      assert.equal(offKeep.enabled, false);
+      assert.equal(offKeep.mode, 'all');
+      const onSmart = store.setEnabled('a1', true, false, 'smart', 103);
+      assert.equal(onSmart.mode, 'smart');
+      assert.equal(onSmart.smart, true);
+      assert.equal(store.getConfig('a1').mode, 'smart');
     } finally {
       res.db.close();
     }

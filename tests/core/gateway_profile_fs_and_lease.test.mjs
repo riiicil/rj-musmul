@@ -307,11 +307,13 @@ test('AccountLeaseCoordinator enforces job caps, exclusive write leases, deck pa
   c1.release();
   c2.release();
 
-  // Deck lease allowed while jobs run, pauses new holdForJob acquisitions
+  // Deck lease allowed while jobs run, pauses new holdForJob acquisitions and blocks exclusive leases
   const deck = coord.holdForDeck('a1', { label: 'manual-turn' });
   assert.ok(deck);
   assert.equal(coord.getSummary('a1').deckActive, true);
   assert.equal(coord.holdForJob('a1', { label: 'blocked-by-deck' }), null);
+  assert.equal(coord.holdForEmployee('a1', { label: 'blocked-by-deck' }), null);
+  assert.equal(coord.holdForSwap('a1', { label: 'blocked-by-deck' }), null);
   deck.release();
   const afterDeck = coord.holdForJob('a1', { label: 'allowed-again' });
   assert.ok(afterDeck);
@@ -320,6 +322,15 @@ test('AccountLeaseCoordinator enforces job caps, exclusive write leases, deck pa
   assert.equal(coord.holdForEmployee('a1', { label: 'sync' }), null);
   assert.equal(coord.holdForSwap('a1', { label: 'swap' }), null);
   for (const h of [...jobs, afterDeck]) h.release();
+  assert.equal(coord.isBusy('a1'), false);
+
+  // Standalone Deck lease (with zero jobs) also blocks exclusive employee/swap leases until released
+  const deckOnly = coord.holdForDeck('a1', { label: 'Deck active view' });
+  assert.ok(deckOnly);
+  assert.equal(coord.getSummary('a1').deckActive, true);
+  assert.equal(coord.holdForEmployee('a1', { label: 'sync' }), null);
+  assert.equal(coord.holdForSwap('a1', { label: 'swap' }), null);
+  deckOnly.release();
   assert.equal(coord.isBusy('a1'), false);
 
   // Employee lease blocks jobs, swaps, employees, and deck

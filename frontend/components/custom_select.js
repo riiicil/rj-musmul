@@ -6,7 +6,7 @@
  */
 import { ICONS } from './icons.js';
 
-const AUTO_OVERLAY_SELECTOR = '.rc-modal, .rc-modal-body, .studio-pagination-dock, .rc-ac-pagination';
+const AUTO_OVERLAY_SELECTOR = '.rc-modal, .rc-modal-body, .studio-pagination-dock, .rc-ac-pagination, .rc-settings-scroll';
 const VIEWPORT_MARGIN = 8;
 const MAX_DROPDOWN_HEIGHT = 220;
 const MIN_DROPDOWN_HEIGHT = 96;
@@ -367,6 +367,7 @@ export class CustomSelect {
 
     trigger.addEventListener('keydown', (e) => {
       if (selectEl.disabled) return;
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault?.();
         e.stopPropagation?.();
@@ -448,6 +449,7 @@ export class CustomSelect {
       searchInput.setAttribute('spellcheck', 'false');
       searchInput.addEventListener('click', (e) => e?.stopPropagation?.());
       searchInput.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
           e.preventDefault?.();
           e.stopPropagation?.();

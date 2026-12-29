@@ -254,6 +254,12 @@
     color: var(--accent-text);
   }
 
+  .badge--info {
+    background: rgba(87, 193, 255, 0.14);
+    border-color: rgba(87, 193, 255, 0.35);
+    color: #57c1ff;
+  }
+
   .badge--neutral {
     background: var(--status-neutral-soft);
     border-color: var(--status-neutral-border);
@@ -463,14 +469,21 @@
   .field-textarea {
     min-height: 92px;
     resize: vertical;
+    font-family: var(--font-sans);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .field-textarea--mono {
     font-family: var(--font-mono);
     font-size: 11.5px;
-    line-height: 1.45;
   }
 
   .field-textarea--code {
     min-height: 148px;
     resize: none;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
     line-height: 1.5;
   }
 
@@ -479,6 +492,24 @@
   .field-textarea:focus {
     border-color: var(--accent-border);
     box-shadow: var(--rc-focus-halo);
+  }
+
+  .field-input[aria-invalid="true"],
+  .field-textarea[aria-invalid="true"] {
+    border-color: var(--status-red-border);
+  }
+
+  .field-input[aria-invalid="true"]:focus,
+  .field-textarea[aria-invalid="true"]:focus {
+    border-color: var(--status-red);
+    box-shadow: 0 0 0 3px var(--status-red-soft);
+  }
+
+  .field-input:disabled,
+  .field-textarea:disabled {
+    opacity: 0.55;
+    color: var(--text-muted);
+    cursor: not-allowed;
   }
 
   .field-row {
@@ -787,7 +818,7 @@
     box-shadow: none;
   }
 
-  /* CustomSelect (.rj-select-*) — z-index tier: 80 in-page, 220 in modals */
+  /* CustomSelect (.rj-select-*) - z-index tier: 80 in-page, 220 in modals */
   .rj-select-wrapper {
     position: relative;
     width: 100%;
@@ -1099,7 +1130,7 @@
     margin: 0;
   }
 
-  /* Structured Modal & Drawer Shell — z-index tier: 200 */
+  /* Structured Modal & Drawer Shell - z-index tier: 200 */
   .rc-modal-backdrop {
     position: fixed;
     inset: 0;
@@ -1229,6 +1260,30 @@
     gap: 10px;
   }
 
+  .rc-modal-error-banner {
+    margin: 0;
+    padding: 8px 16px;
+    border-top: 1px solid rgba(255, 97, 97, 0.25);
+    background: rgba(255, 97, 97, 0.08);
+    flex-shrink: 0;
+  }
+
+  .rc-modal-error-banner[hidden] {
+    display: none;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .rc-modal-footer {
     display: flex;
     align-items: center;
@@ -1251,7 +1306,7 @@
     gap: 8px;
   }
 
-  /* Action Menu (.rj-action-menu) — z-index tier: 80 */
+  /* Action Menu (.rj-action-menu) - z-index tier: 80 */
   .rj-action-menu-wrap {
     position: relative;
     display: inline-flex;
@@ -1270,7 +1325,7 @@
     position: absolute;
     top: calc(100% + 4px);
     right: 0;
-    min-width: 196px;
+    min-width: 252px;
     padding: 4px;
     border-radius: var(--radius-md);
     background: var(--bg-elevated);
@@ -1295,6 +1350,7 @@
     font-weight: 500;
     color: var(--text-secondary);
     text-align: left;
+    white-space: nowrap;
     cursor: pointer;
     transition: background-color 110ms ease, color 110ms ease;
   }
@@ -1323,6 +1379,26 @@
 
   .rc-ac-pagination[hidden] {
     display: none;
+  }
+
+  .rc-ac-pagination--compact {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 0 8px;
+    height: 36px;
+    flex-wrap: nowrap;
+  }
+
+  .rc-ac-pagination--compact .rc-ac-page-meta {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .rc-ac-pagination--compact .rc-ac-page-indicator {
+    min-width: 36px;
+    padding: 0 3px;
   }
 
   .rc-ac-page-meta {
@@ -1429,7 +1505,7 @@
     white-space: nowrap;
   }
 
-  /* Tooltip Portal (.rc-tooltip) — z-index tier: 320 */
+  /* Tooltip Portal (.rc-tooltip) - z-index tier: 320 */
   .rc-tooltip {
     position: fixed;
     z-index: 320;
@@ -1453,11 +1529,11 @@
     opacity: 1;
   }
 
-  /* Toasts — z-index tier: 300 */
+  /* Toasts - z-index tier: 300 */
   .toast-region {
     position: fixed;
     right: 16px;
-    bottom: 60px;
+    bottom: 108px;
     display: flex;
     flex-direction: column;
     gap: 8px;

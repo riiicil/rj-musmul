@@ -17,17 +17,22 @@ const { WorkforceCommandError } = require('../../electron/dist/workforce/employe
 const { MuseFiles } = require('../../electron/dist/workforce/museFiles.js');
 const { TaskService } = require('../../electron/dist/workforce/taskService.js');
 const {
+  HTTP_MEDIA_GRACE_MS,
+  HTTP_VIDEO_MEDIA_GRACE_MS,
   IMAGE_INLINE_MAX_BYTES,
   PRIORITY_BUMPED,
   StudioCommandError,
   classifyMuseReply,
   fitImage,
   fittedName,
+  isInProgressMediaAck,
+  isRetryableError,
   looksLikeSegment,
   museSandboxLocator,
   nextMuseChainStep,
   parseBatchText,
   sniffMediaMime,
+  stripHatchWidgetTokens,
   validateMuseExtend
 } = require('../../electron/dist/workforce/studioRules.js');
 const { StudioMediaStore } = require('../../electron/dist/workforce/studioMedia.js');
@@ -95,6 +100,7 @@ function fastTimings(overrides = {}) {
     reconcileGiveUpMs: 200,
     stableGapMs: 15,
     mediaGraceMs: 60,
+    videoMediaGraceMs: 60,
     idleCloseMs: 500,
     pollMs: 5,
     historyFallbackMs: 15,
@@ -113,6 +119,7 @@ function makeHarness({
   trashItem = undefined,
   openPath = undefined,
   showItemInFolder = undefined,
+  probe = undefined,
   now = () => Date.now(),
   timings = {}
 } = {}) {
@@ -126,7 +133,8 @@ function makeHarness({
   const media = new StudioMediaStore({
     libraryDir: () => path.join(dir, 'library'),
     thumbsDir: path.join(dir, 'thumbs'),
-    refsDir: path.join(dir, 'refs')
+    refsDir: path.join(dir, 'refs'),
+    probe
   });
   const leases = new AccountLeaseCoordinator();
   const channels = new Map();
@@ -212,6 +220,7 @@ function makeHarness({
             accountPref: input.accountId,
             conversationId: input.conversationId,
             clientRequestId: input.clientRequestId,
+            origin: 'workforce',
             bind: true
           });
         } catch (err) {
@@ -222,6 +231,7 @@ function makeHarness({
         }
       },
       cancelJob: (jobId, opts) => coord.cancelJob(jobId, opts),
+      deleteJob: (jobId) => coord.deleteJob(jobId, { allowWorkforce: true }),
       emit: (type, payload) => events.push({ type: `task:${type}`, payload }),
       log: () => undefined
     });
@@ -936,12 +946,17 @@ test('staffed Auto media rotation: busy stays queued, idle runs image and video 
 test('classifyMuseReply safety/region refusals, webp thumb fallback, and unknown no-media reply persistence', async () => {
   const safetyReply = "That image request was blocked by the safety check, so I couldn't generate it.";
   const regionReply =
+    "video generation still isn't available for this account in its country/region, and retrying won't fix it. [[hatch_widget:widget-c68348ebef0b]]";
+  const expectedRegionClean =
     "video generation still isn't available for this account in its country/region, and retrying won't fix it.";
   const unknownReply = 'I need a bit more detail about the lighting and framing before creating that.';
 
   assert.equal(classifyMuseReply(safetyReply), 'refused');
-  assert.equal(classifyMuseReply(regionReply), 'refused');
+  assert.equal(classifyMuseReply(regionReply), 'region_unavailable');
   assert.equal(classifyMuseReply(unknownReply), 'unknown');
+  assert.equal(isRetryableError('CONTENT_REFUSED'), false);
+  assert.equal(isRetryableError('REGION_UNAVAILABLE'), false);
+  assert.equal(stripHatchWidgetTokens(regionReply), expectedRegionClean);
 
   const h = makeHarness({
     channelConfigs: {
@@ -983,7 +998,7 @@ test('classifyMuseReply safety/region refusals, webp thumb fallback, and unknown
     assert.equal(safetyJob.resultText, safetyReply);
     assert.throws(() => h.coord.retryJob(safetyJobId), StudioCommandError);
 
-    // Region unavailability fails as non-retryable CONTENT_REFUSED.
+    // Region unavailability fails as non-retryable REGION_UNAVAILABLE with clean text and guidance.
     const [regionJobId] = h.coord.createJobs({
       kind: 'video',
       mode: 'text',
@@ -995,8 +1010,10 @@ test('classifyMuseReply safety/region refusals, webp thumb fallback, and unknown
       'region refusal job fails'
     );
     const regionJob = h.coord.getJobDetail(regionJobId).job;
-    assert.equal(regionJob.errorClass, 'CONTENT_REFUSED');
-    assert.equal(regionJob.resultText, regionReply);
+    assert.equal(regionJob.errorClass, 'REGION_UNAVAILABLE');
+    assert.equal(regionJob.resultText, expectedRegionClean);
+    assert.equal(regionJob.errorMessage.includes('[[hatch_widget:'), false);
+    assert.match(regionJob.errorMessage, /Try another account or generate an image\./);
     assert.throws(() => h.coord.retryJob(regionJobId), StudioCommandError);
 
     // Unknown no-media text reply includes snippet in errorMessage and stores resultText.
@@ -1524,7 +1541,9 @@ test('K37-07: exportBatchCsv neutralizes CSV formula triggers and resolves reloc
         { line: 3, prompt: '-1+1', reference: null },
         { line: 4, prompt: '@SUM(A1:A2)', reference: null },
         { line: 5, prompt: '\tTabbedPrompt', reference: null },
-        { line: 6, prompt: '\rCRPrompt', reference: null }
+        { line: 6, prompt: '\rCRPrompt', reference: null },
+        { line: 7, prompt: ' =1+1', reference: null },
+        { line: 8, prompt: '   +SUM(A1:A2)', reference: null }
       ]
     });
     const now = Date.now();
@@ -1608,6 +1627,8 @@ test('K37-07: exportBatchCsv neutralizes CSV formula triggers and resolves reloc
     assert.ok(csv.includes(`"'@SUM(A1:A2)"`), 'leading @ must be neutralized');
     assert.ok(csv.includes(`"'\tTabbedPrompt"`), 'leading tab must be neutralized');
     assert.ok(csv.includes(`"'\rCRPrompt"`), 'leading CR must be neutralized');
+    assert.ok(csv.includes(`"' =1+1"`), 'leading whitespace before = must be neutralized');
+    assert.ok(csv.includes(`"'   +SUM(A1:A2)"`), 'leading whitespace before + must be neutralized');
     assert.ok(csv.includes(`"'@creator"`), 'account alias starting with @ must be neutralized');
     assert.ok(csv.includes(`"'=ERR(""boom"")"`), 'error cell starting with = must be neutralized');
     assert.ok(csv.includes(`"${localImgPath}"`), 'exportBatchCsv must resolve relocated asset paths via resolveAssetPath');
@@ -1656,6 +1677,542 @@ test('K37-08: resolveReview rejects invalid or non-string resolution values with
     // Valid resolution still works cleanly.
     const dismissed = h.coord.resolveReview(job.id, 'dismiss');
     assert.equal(dismissed.state, 'cancelled');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('4.3 P4B-01: job origin tags isolate Group Chat and Direct Chat from Studio Queue and protect history from clearFinishedJobs', async () => {
+  const h = makeHarness();
+  try {
+    const now = Date.now();
+    const dcId = h.coord.createChatJob({
+      prompt: 'Direct chat hello',
+      accountPref: 'acc-1',
+      origin: 'direct_chat'
+    });
+    const gcId = h.coord.createChatJob({
+      prompt: 'Your role in this group chat: Analyst',
+      accountPref: 'acc-1',
+      clientRequestId: 'gc_run1_m1',
+      origin: 'group_chat'
+    });
+    const wfId = h.coord.createChatJob({
+      prompt: 'Staff turn prompt',
+      accountPref: 'acc-1',
+      clientRequestId: 'staff-turn:t1:1',
+      origin: 'workforce'
+    });
+    const [studioId] = h.coord.createJobs({
+      kind: 'image',
+      mode: 'text',
+      prompt: 'Studio image prompt',
+      accountPref: 'acc-1'
+    });
+
+    assert.equal(h.studioStore.getJob(dcId).origin, 'direct_chat');
+    assert.equal(h.studioStore.getJob(gcId).origin, 'group_chat');
+    assert.equal(h.studioStore.getJob(wfId).origin, 'workforce');
+    assert.equal(h.studioStore.getJob(studioId).origin, 'studio');
+
+    // Mark all 4 settled.
+    for (const id of [dcId, gcId, wfId, studioId]) {
+      h.studioStore.updateJob(id, { state: 'completed', completedAt: now }, now);
+    }
+
+    // Studio snapshot excludes group_chat and direct_chat.
+    const snap = h.coord.getSnapshot();
+    const snapIds = new Set(snap.jobs.map((j) => j.id));
+    assert.equal(snapIds.has(studioId), true);
+    assert.equal(snapIds.has(dcId), false);
+    assert.equal(snapIds.has(gcId), false);
+
+    // Query by origin isolates Direct Chat cleanly even when Studio has > 100 jobs.
+    for (let i = 0; i < 105; i += 1) {
+      h.studioStore.insertJob({
+        batchId: null,
+        kind: 'image',
+        origin: 'studio',
+        mode: 'text',
+        prompt: `Studio filler ${i}`,
+        referenceIds: [],
+        accountPref: 'auto',
+        state: 'completed',
+        priority: 0,
+        clientRequestId: null,
+        now: now + i + 1
+      });
+    }
+    assert.equal(h.coord.getSnapshot().jobs.length, 100);
+    const dcPage = h.coord.queryJobs({ kind: 'chat', origin: 'direct_chat', limit: 500 });
+    assert.equal(dcPage.total, 1);
+    assert.equal(dcPage.items[0].id, dcId);
+
+    // clearFinishedJobs deletes studio settled jobs, skips direct_chat, group_chat, and workforce.
+    const cleared = h.coord.clearFinishedJobs();
+    assert.equal(cleared.deleted, 106);
+    assert.ok(h.studioStore.getJob(dcId), 'direct_chat history must survive clearFinishedJobs');
+    assert.ok(h.studioStore.getJob(gcId), 'group_chat turns must survive clearFinishedJobs');
+    assert.ok(h.studioStore.getJob(wfId), 'workforce task turns must survive clearFinishedJobs');
+    assert.equal(h.studioStore.getJob(studioId), null);
+    assert.throws(
+      () => h.coord.deleteJob(wfId),
+      (err) => err instanceof StudioCommandError && err.code === 'state'
+    );
+    assert.deepEqual(h.coord.deleteJob(wfId, { allowWorkforce: true }), { deleted: true });
+    assert.equal(h.studioStore.getJob(wfId), null);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('4.6 M-01: completed AI Employee task answers survive clearFinishedJobs and reject user deleteJob, while TaskService.remove cleans up', async () => {
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: () => ({
+          text: 'Persisted AI Employee answer that must survive Studio Clear Finished.'
+        })
+      }
+    }
+  });
+  try {
+    const { employees, taskService } = h.makeWorkforce();
+    FakeHttpChannel.fsOf('acc-1').seed('IDENTITY.md', 'Analyst');
+    const emp = await employees.createFromAccount({ name: 'Analyst', accountId: 'acc-1' });
+    const task = taskService.assign({
+      employee: emp.id,
+      title: 'Quarterly summary',
+      prompt: 'Summarize Q4 highlights.'
+    });
+
+    await waitFor(
+      () => taskService.get(task.code).state === 'done',
+      5_000,
+      'workforce task completion'
+    );
+
+    const detailBefore = taskService.detail(task.code);
+    assert.equal(detailBefore.turns.length, 1);
+    const wfJobId = detailBefore.turns[0].jobId;
+    assert.ok(wfJobId);
+    assert.equal(
+      detailBefore.turns[0].answer?.text,
+      'Persisted AI Employee answer that must survive Studio Clear Finished.'
+    );
+
+    // Also add a normal settled Studio job to verify clearFinishedJobs still removes Studio rows.
+    const now = Date.now();
+    const studioJob = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      origin: 'studio',
+      mode: 'text',
+      prompt: 'Studio settled job',
+      referenceIds: [],
+      accountPref: 'acc-1',
+      state: 'completed',
+      priority: 0,
+      clientRequestId: null,
+      now
+    });
+
+    const cleared = h.coord.clearFinishedJobs();
+    assert.equal(cleared.deleted, 1);
+    assert.equal(h.studioStore.getJob(studioJob.id), null);
+    assert.ok(h.studioStore.getJob(wfJobId), 'workforce job must remain after clearFinishedJobs');
+
+    // User-facing deleteJob rejects workforce task turn jobs.
+    assert.throws(
+      () => h.coord.deleteJob(wfJobId),
+      (err) =>
+        err instanceof StudioCommandError &&
+        err.code === 'state' &&
+        /AI Employee task turn jobs cannot be deleted from Studio/.test(err.message)
+    );
+
+    // TaskService.detail() still renders the persisted answer intact.
+    const detailAfter = taskService.detail(task.code);
+    assert.equal(
+      detailAfter.turns[0].answer?.text,
+      'Persisted AI Employee answer that must survive Studio Clear Finished.'
+    );
+
+    // TaskService.remove() uses { allowWorkforce: true } to clean up the ended turn job.
+    taskService.remove(task.code);
+    assert.equal(h.studioStore.getJob(wfJobId), null);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('4.6 M-24: cancelJob safely cancels submitting, downloading, and download_retry jobs and cancelChain always releases conversation', async () => {
+  const h = makeHarness({
+    accounts: [
+      { id: 'acc-1', alias: 'Alpha', state: 'ready', quotaBlocked: false, lastActiveAt: 0, maxConcurrent: 4 }
+    ]
+  });
+  try {
+    const now = Date.now();
+    const states = ['submitting', 'downloading', 'download_retry'];
+    for (const st of states) {
+      const inserted = h.studioStore.insertJob({
+        batchId: null,
+        kind: 'image',
+        origin: 'studio',
+        mode: 'text',
+        prompt: `Cancel in ${st}`,
+        referenceIds: [],
+        accountPref: 'acc-1',
+        state: st,
+        priority: 0,
+        clientRequestId: null,
+        now
+      });
+      const cancelled = h.coord.cancelJob(inserted.id, { stopRemote: true });
+      assert.equal(cancelled.state, 'cancelled', `job in ${st} must transition to cancelled`);
+      assert.equal(cancelled.stateUntil, null);
+    }
+
+    // cancelChain with active job in downloading must cancel job and release the reserved Muse conversation.
+    const rootAsset = h.studioStore.insertAsset({
+      jobId: 'jb_seed',
+      batchId: null,
+      path: path.join(h.dir, 'seed.mp4'),
+      sha256: 'a'.repeat(64),
+      kind: 'video',
+      mime: 'video/mp4',
+      filename: 'seed.mp4',
+      width: 640,
+      height: 360,
+      durationMs: 10_000,
+      bytes: 128,
+      accountAlias: 'Alpha',
+      prompt: 'Seed video',
+      createdAt: now
+    });
+    const convKey = 'gw:conv-m24-1';
+    h.studioStore.setMuseTip('acc-1', convKey, rootAsset.id);
+    const chain = h.studioStore.insertChain({
+      rootAssetId: rootAsset.id,
+      accountId: 'acc-1',
+      mode: 'auto',
+      directive: null,
+      plan: { kind: 'steps', steps: 2 },
+      maxSteps: 2,
+      priority: 1,
+      apiKeyId: null,
+      clientRequestId: null,
+      apiFingerprint: null,
+      now
+    });
+    assert.equal(h.studioStore.reserveMuseConversation('acc-1', convKey, chain.id), true);
+    const chainJob = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'video',
+      origin: 'studio',
+      mode: 'text',
+      operation: 'extend',
+      prompt: 'Extend step 1',
+      referenceIds: [],
+      accountPref: 'acc-1',
+      boundAccountId: 'acc-1',
+      sourceAssetId: rootAsset.id,
+      chainId: chain.id,
+      stepIndex: 1,
+      state: 'downloading',
+      priority: 1,
+      clientRequestId: null,
+      now
+    });
+    h.studioStore.updateChain(chain.id, { currentJobId: chainJob.id }, now);
+
+    const cancelledChain = h.coord.cancelChain(chain.id);
+    assert.equal(cancelledChain.status, 'cancelled');
+    assert.equal(h.studioStore.getJob(chainJob.id)?.state, 'cancelled');
+    assert.equal(
+      h.studioStore.museConversation('acc-1', convKey)?.busyJobId,
+      null,
+      'cancelChain must release reserved Muse conversation'
+    );
+
+    // Even if cancelJob throws unexpectedly inside cancelChain, finally must still release the conversation.
+    const convKey2 = 'gw:conv-m24-2';
+    h.studioStore.setMuseTip('acc-1', convKey2, rootAsset.id);
+    const chain2 = h.studioStore.insertChain({
+      rootAssetId: rootAsset.id,
+      accountId: 'acc-1',
+      mode: 'auto',
+      directive: null,
+      plan: { kind: 'steps', steps: 2 },
+      maxSteps: 2,
+      priority: 1,
+      apiKeyId: null,
+      clientRequestId: null,
+      apiFingerprint: null,
+      now
+    });
+    assert.equal(h.studioStore.reserveMuseConversation('acc-1', convKey2, chain2.id), true);
+    const chain2Job = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'video',
+      origin: 'studio',
+      mode: 'text',
+      operation: 'extend',
+      prompt: 'Extend step throw',
+      referenceIds: [],
+      accountPref: 'acc-1',
+      boundAccountId: 'acc-1',
+      sourceAssetId: rootAsset.id,
+      chainId: chain2.id,
+      stepIndex: 1,
+      state: 'submitting',
+      priority: 1,
+      clientRequestId: null,
+      now
+    });
+    h.studioStore.updateChain(chain2.id, { currentJobId: chain2Job.id }, now);
+
+    const origCancelJob = h.coord.cancelJob.bind(h.coord);
+    h.coord.cancelJob = () => {
+      throw new Error('simulated cancel failure');
+    };
+    try {
+      assert.throws(() => h.coord.cancelChain(chain2.id), /simulated cancel failure/);
+      assert.equal(
+        h.studioStore.museConversation('acc-1', convKey2)?.busyJobId,
+        null,
+        'cancelChain finally must release Muse conversation even on error'
+      );
+    } finally {
+      h.coord.cancelJob = origCancelJob;
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P1-10: video mediaGraceMs defaults to 150s and in-progress ack keeps polling until MP4 arrives', async () => {
+  assert.equal(HTTP_MEDIA_GRACE_MS, 30_000);
+  assert.equal(HTTP_VIDEO_MEDIA_GRACE_MS, 150_000);
+  assert.equal(isInProgressMediaAck('On it - generating your slow pan over a calm dark ocean now.'), true);
+  assert.equal(isInProgressMediaAck('Working on your video now.'), true);
+  assert.equal(isInProgressMediaAck('Creating your video, please wait.'), true);
+  assert.equal(isInProgressMediaAck('Rendering your clip.'), true);
+  assert.equal(
+    isInProgressMediaAck("video generation isn't available in your region on this account"),
+    false
+  );
+  assert.equal(isInProgressMediaAck('Blocked by the safety check.'), false);
+
+  const h = makeHarness({
+    timings: { mediaGraceMs: 40, videoMediaGraceMs: 350, stableGapMs: 10, pollMs: 5 },
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 10,
+        reply: () => ({
+          text: 'On it - generating your slow pan over a calm dark ocean now.',
+          files: []
+        })
+      }
+    }
+  });
+  try {
+    const [jobId] = h.coord.createJobs({
+      kind: 'video',
+      mode: 'text',
+      prompt: 'Slow pan over a calm dark ocean'
+    });
+    await waitFor(() => {
+      const s = h.studioStore.getJob(jobId)?.remoteSessionId;
+      return Boolean(s && FakeHttpChannel.sessions.get(s)?.turns?.length > 0);
+    }, 2_000, 'video job gets remote session and initial ack turn');
+    const sid = h.studioStore.getJob(jobId).remoteSessionId;
+
+    // Wait longer than image mediaGraceMs (40ms) but well under videoMediaGraceMs (350ms), then attach the MP4.
+    await new Promise((r) => setTimeout(r, 110));
+    assert.notEqual(
+      h.coord.getJobDetail(jobId).job.state,
+      'needs_review',
+      'video ack must not cut off prematurely at image mediaGraceMs'
+    );
+    const mp4Bytes = makeMp4(77, 8_000);
+    const sess = FakeHttpChannel.sessions.get(sid);
+    sess.turns[sess.turns.length - 1].reply.files.push({
+      name: 'ocean.mp4',
+      mime: 'video/mp4',
+      bytes: mp4Bytes
+    });
+
+    await waitFor(
+      () => h.coord.getJobDetail(jobId).job.state === 'completed',
+      4_000,
+      'video job completes when MP4 arrives during extended grace'
+    );
+    const detail = h.coord.getJobDetail(jobId);
+    assert.equal(detail.assets.length, 1);
+    assert.equal(detail.assets[0].kind, 'video');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P2-01: direct_chat rejects immediately with unavailable error when 0 accounts exist', async () => {
+  const h = makeHarness({ accounts: [] });
+  try {
+    assert.throws(
+      () => h.coord.createChatJob({ prompt: 'Hello Muse' }),
+      (err) =>
+        err instanceof StudioCommandError &&
+        err.code === 'unavailable' &&
+        /No Muse account is configured/i.test(err.message)
+    );
+    // Group chat and API jobs still queue normally without crashing.
+    const apiJobId = h.coord.createChatJob({
+      prompt: 'Queued via API',
+      api: { keyId: 'k1', fingerprint: 'fp1' }
+    });
+    assert.equal(h.coord.getJobDetail(apiJobId).job.state, 'queued');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P2-14: video poster JPEG thumbnail caching, webp resize/fallback, and imageFitElectron ffmpeg contract', async () => {
+  const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9]);
+  const src = fs.readFileSync(
+    path.resolve(process.cwd(), 'electron/src/workforce/imageFitElectron.ts'),
+    'utf8'
+  );
+  assert.match(src, /shell:\s*false/);
+  assert.match(src, /'-ss',\s*'00:00:00\.5'/);
+  assert.match(src, /'-vframes',\s*'1'/);
+  assert.match(src, /'scale=320:-2'/);
+  assert.match(src, /timeoutMs/);
+
+  let posterAvailable = true;
+  const h = makeHarness({
+    probe: async (_filePath, mime) => {
+      if (mime === 'video/mp4') {
+        return {
+          width: 1280,
+          height: 720,
+          durationMs: 8_000,
+          thumbnail: posterAvailable ? fakeJpeg : null
+        };
+      }
+      return { width: 64, height: 64, durationMs: null, thumbnail: null };
+    },
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt) => {
+          if (prompt.includes('POSTER_OK')) {
+            return {
+              text: 'Generated video',
+              files: [{ name: 'clip1.mp4', mime: 'video/mp4', bytes: makeMp4(101, 8_000) }]
+            };
+          }
+          if (prompt.includes('POSTER_NONE')) {
+            return {
+              text: 'Generated video',
+              files: [{ name: 'clip2.mp4', mime: 'video/mp4', bytes: makeMp4(102, 8_000) }]
+            };
+          }
+          return {
+            text: 'Generated webp',
+            files: [{ name: 'img.webp', mime: 'image/webp', bytes: makeWebp(103) }]
+          };
+        }
+      }
+    }
+  });
+  try {
+    // Poster extracted -> saved as .jpg in thumbsDir and served by getAssetThumbPath
+    const [okVidId] = h.coord.createJobs({ kind: 'video', mode: 'text', prompt: 'POSTER_OK' });
+    await waitFor(
+      () => h.coord.getJobDetail(okVidId).job.state === 'completed',
+      4_000,
+      'video poster ok completes'
+    );
+    const okAsset = h.coord.getJobDetail(okVidId).assets[0];
+    const thumbFile = await h.coord.getAssetThumbPath(okAsset.id);
+    assert.equal(thumbFile, h.media.thumbPath(okAsset.sha256));
+    assert.ok(thumbFile.endsWith('.jpg'));
+    assert.equal(fs.existsSync(thumbFile), true);
+
+    // No ffmpeg/poster available -> gracefully returns null without throwing
+    posterAvailable = false;
+    const [noPosterId] = h.coord.createJobs({ kind: 'video', mode: 'text', prompt: 'POSTER_NONE' });
+    await waitFor(
+      () => h.coord.getJobDetail(noPosterId).job.state === 'completed',
+      4_000,
+      'video without poster completes'
+    );
+    const noPosterAsset = h.coord.getJobDetail(noPosterId).assets[0];
+    assert.equal(await h.coord.getAssetThumbPath(noPosterAsset.id), null);
+
+    // WebP image with empty nativeImage thumb safely falls back to raw .webp file
+    const [webpId] = h.coord.createJobs({ kind: 'image', mode: 'text', prompt: 'WEBP_RAW' });
+    await waitFor(
+      () => h.coord.getJobDetail(webpId).job.state === 'completed',
+      4_000,
+      'webp raw completes'
+    );
+    const webpAsset = h.coord.getJobDetail(webpId).assets[0];
+    assert.equal(await h.coord.getAssetThumbPath(webpAsset.id), webpAsset.path);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('P2-15: stripHatchWidgetTokens cleans resultText and errorMessage on region and unknown replies', async () => {
+  const rawWidget =
+    "Video generation isn't available in your region on this account. [[hatch_widget:widget-123456]]  \n\n\n";
+  assert.equal(
+    stripHatchWidgetTokens(rawWidget),
+    "Video generation isn't available in your region on this account."
+  );
+
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: (prompt) => {
+          if (prompt.includes('CHAT_WIDGET')) {
+            return { text: 'Here is your answer [[hatch_widget:widget-abc123]]', files: [] };
+          }
+          return { text: rawWidget, files: [] };
+        }
+      }
+    }
+  });
+  try {
+    const chatId = h.coord.createChatJob({ prompt: 'CHAT_WIDGET test' });
+    await waitFor(
+      () => h.coord.getJobDetail(chatId).job.state === 'completed',
+      4_000,
+      'chat job completes'
+    );
+    const chatJob = h.coord.getJobDetail(chatId).job;
+    assert.equal(chatJob.resultText, 'Here is your answer');
+    assert.equal(chatJob.resultText.includes('[[hatch_widget:'), false);
+
+    const [vidId] = h.coord.createJobs({ kind: 'video', mode: 'text', prompt: 'VID_REGION' });
+    await waitFor(
+      () => h.coord.getJobDetail(vidId).job.state === 'failed',
+      4_000,
+      'region vid fails'
+    );
+    const vidJob = h.coord.getJobDetail(vidId).job;
+    assert.equal(vidJob.errorClass, 'REGION_UNAVAILABLE');
+    assert.equal(vidJob.errorMessage.includes('[[hatch_widget:'), false);
+    assert.equal(vidJob.resultText.includes('[[hatch_widget:'), false);
   } finally {
     await h.cleanup();
   }

@@ -1127,7 +1127,8 @@ export class TunnelManager {
   private async readQuickHostname(metricsPort: number): Promise<string | null> {
     try {
       const res = await this.fetchFn()(`http://127.0.0.1:${metricsPort}/quicktunnel`, {
-        signal: AbortSignal.timeout(2_000)
+        signal: AbortSignal.timeout(2_000),
+        redirect: 'error'
       });
       if (!res.ok) {
         return null;
@@ -1144,7 +1145,8 @@ export class TunnelManager {
     try {
       const res = await this.fetchFn()(`https://${hostname}/v1/health`, {
         signal: AbortSignal.timeout(8_000),
-        headers: selfCheckHeaders(this.d.selfCheckToken)
+        headers: selfCheckHeaders(this.d.selfCheckToken),
+        redirect: 'error'
       });
       if (!res.ok) {
         return false;

@@ -160,6 +160,7 @@ function fakeGateway(opts) {
       const inbox = [];
       let waiter = null;
       let tx = null;
+      let sendChain = Promise.resolve();
       const receive = () =>
         new Promise((res) => {
           if (inbox.length) res(inbox.shift());
@@ -190,7 +191,7 @@ function fakeGateway(opts) {
           body: bodyB ? JSON.parse(new TextDecoder().decode(bodyB)) : null
         };
         opts.handler(req, (frames) => {
-          void (async () => {
+          sendChain = sendChain.then(async () => {
             for (const fr of frames) {
               let frame;
               if (fr.status !== undefined) {
@@ -217,7 +218,8 @@ function fakeGateway(opts) {
                 toClient(enc);
               }
             }
-          })();
+          });
+          return sendChain;
         });
       };
       setTimeout(() => sock.onopen?.(), 0);
@@ -1629,4 +1631,248 @@ test('HybridNetworkRouter.registerAccountSessionLocked serializes with setAccoun
   assert.equal(status.superseded, undefined);
   assert.equal(status.phase, 'connected');
   await router.shutdown();
+});
+
+test('4.6 M-12: GatewayChannelManager single-flights page creation and serializes concurrent probe and connect', async () => {
+  let releaseLoad = null;
+  let loadCalls = 0;
+  let failNextLoad = false;
+  const created = [];
+  const evalLog = [];
+
+  class SlowBrowserWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.destroyed = false;
+      this.closeCalls = 0;
+      this.destroyCalls = 0;
+      this.webContents = Object.assign(new EventEmitter(), {
+        setWebRTCIPHandlingPolicy: () => undefined,
+        setWindowOpenHandler: () => undefined,
+        getOSProcessId: () => 5678,
+        executeJavaScript: async (code) => {
+          evalLog.push(code);
+          if (code.startsWith('typeof window.__msg')) return true;
+          if (code === 'location.origin') return 'https://muse.ai';
+          if (code.includes('__msg.state()')) return { open: true };
+          if (code.includes('__msg.connect(')) {
+            await new Promise((r) => setTimeout(r, 20));
+            return { ok: true, vmState: null };
+          }
+          if (code.includes('__msg.probe(')) {
+            await new Promise((r) => setTimeout(r, 20));
+            return { ok: true, status: 200, step: null, message: '' };
+          }
+          if (code.includes('__msg.close()')) return true;
+          return undefined;
+        }
+      });
+      created.push(this);
+    }
+    setMenu() {}
+    isDestroyed() {
+      return this.destroyed;
+    }
+    async loadURL() {
+      loadCalls += 1;
+      if (failNextLoad) {
+        failNextLoad = false;
+        throw new Error('net::ERR_CONNECTION_FAILED');
+      }
+      await new Promise((resolve) => {
+        releaseLoad = resolve;
+      });
+    }
+    close() {
+      this.closeCalls += 1;
+      this.destroyed = true;
+      this.emit('closed');
+    }
+    destroy() {
+      this.destroyCalls += 1;
+      this.destroyed = true;
+      this.emit('closed');
+    }
+  }
+
+  const manager = new GatewayChannelManager({
+    getSession: () => ({ resolveProxy: async () => 'PROXY 10.0.0.1:8080' }),
+    prepareSession: () => undefined,
+    isRouteOpen: () => true,
+    isDirectAllowed: () => false,
+    scriptLoader: () => '',
+    electronLoader: () => ({ BrowserWindow: SlowBrowserWindow, app: { getAppMetrics: () => [] } })
+  });
+
+  // Concurrent connect + connect + probe on the same account must create exactly one hidden window.
+  const ch = manager.channelFor('acc-race');
+  const pConnect1 = ch.connect();
+  const pConnect2 = ch.connect();
+  const pProbe = manager.probeAccount('acc-race');
+
+  while (!releaseLoad) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(created.length, 1, 'concurrent connect and probe must spawn only one hidden window');
+  assert.equal(loadCalls, 1);
+
+  releaseLoad();
+  const [, , probeRes] = await Promise.all([pConnect1, pConnect2, pProbe]);
+  assert.equal(probeRes.ok, true);
+  assert.equal(created.length, 1);
+  assert.equal(
+    evalLog.filter((c) => c.includes('__msg.connect(')).length,
+    1,
+    'duplicate concurrent connect must reuse the single connect call'
+  );
+
+  // Error during open clears openingPromises so a subsequent retry succeeds cleanly.
+  manager.dropAccount('acc-race');
+  failNextLoad = true;
+  await assert.rejects(() => manager.channelFor('acc-race').connect(), ChannelError);
+  assert.equal(created[1].closeCalls, 1, 'failed open window must be destroyed');
+
+  releaseLoad = null;
+  const retryP = manager.channelFor('acc-race').connect();
+  while (!releaseLoad) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  releaseLoad();
+  await retryP;
+  assert.equal(created.length, 3);
+  manager.disposeAll();
+});
+
+test('4.6 M-25: ElectronHttpChannel.connect(signal) rejects promptly on abort across async hops', async () => {
+  // Case 1: Pre-aborted signal rejects immediately before touching openPage.
+  let openCalls = 0;
+  const ch1 = new ElectronHttpChannel({
+    openPage: async () => {
+      openCalls += 1;
+      throw new Error('should not be called');
+    },
+    script: () => ''
+  });
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    () => ch1.connect(preAborted.signal),
+    (err) => err instanceof ChannelError && err.reason === 'cancelled'
+  );
+  assert.equal(openCalls, 0);
+
+  // Case 2: Abort while window.__msg.connect() is hanging (simulating 240s wait) rejects promptly.
+  let connectEvalCalls = 0;
+  let hangConnect = true;
+  const ch2 = new ElectronHttpChannel({
+    openPage: async () => ({
+      eval: async (code) => {
+        if (code.startsWith('typeof window.__msg')) return true;
+        if (code === 'location.origin') return 'https://muse.ai';
+        if (code.includes('__msg.connect(')) {
+          connectEvalCalls += 1;
+          if (hangConnect) {
+            return new Promise(() => undefined);
+          }
+          return { ok: true, vmState: null };
+        }
+        return undefined;
+      },
+      resolveProxy: async () => 'PROXY 10.0.0.1:8080',
+      memoryBytes: () => null,
+      destroy: () => undefined
+    }),
+    script: () => ''
+  });
+
+  const ctrl = new AbortController();
+  const startedAt = Date.now();
+  const pHang = ch2.connect(ctrl.signal);
+  setTimeout(() => ctrl.abort(), 20);
+  await assert.rejects(
+    () => pHang,
+    (err) => err instanceof ChannelError && err.reason === 'cancelled'
+  );
+  assert.ok(Date.now() - startedAt < 500, 'aborted connect must reject promptly without hanging');
+  assert.equal(connectEvalCalls, 1);
+
+  // After single-caller abort clears connectOp, a subsequent connect succeeds cleanly.
+  hangConnect = false;
+  await ch2.connect();
+  assert.equal(ch2.isOpen(), true);
+
+  // Case 3: When two callers share an in-flight connect and only one aborts, the second completes.
+  let releaseResolveProxy = null;
+  const ch3 = new ElectronHttpChannel({
+    openPage: async () => ({
+      eval: async (code) => {
+        if (code.startsWith('typeof window.__msg')) return true;
+        if (code === 'location.origin') return 'https://muse.ai';
+        if (code.includes('__msg.connect(')) return { ok: true, vmState: null };
+        return undefined;
+      },
+      resolveProxy: async () =>
+        new Promise((resolve) => {
+          releaseResolveProxy = () => resolve('PROXY 10.0.0.1:8080');
+        }),
+      memoryBytes: () => null,
+      destroy: () => undefined
+    }),
+    script: () => ''
+  });
+  const abortA = new AbortController();
+  const pA = ch3.connect(abortA.signal);
+  const pB = ch3.connect();
+  while (!releaseResolveProxy) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  abortA.abort();
+  await assert.rejects(
+    () => pA,
+    (err) => err instanceof ChannelError && err.reason === 'cancelled'
+  );
+  releaseResolveProxy();
+  await pB;
+  assert.equal(ch3.isOpen(), true);
+});
+
+test('4.6 M-26: concurrent NDJSON streams isolate multi-byte UTF-8 decoder state and flush on stream end', async () => {
+  const utf8A = Buffer.from(JSON.stringify({ stream: 'A', text: '\u4f60\u597d\u4e16\u754c' }) + '\n', 'utf8');
+  const utf8B = Buffer.from(
+    JSON.stringify({ stream: 'B', text: `clef-${String.fromCodePoint(0x1d11e)}-ok` }),
+    'utf8'
+  );
+  // Split right in the middle of a 3-byte UTF-8 char in stream A and a 4-byte UTF-8 char in stream B.
+  const splitA = utf8A.indexOf(0xe4) + 1;
+  const splitB = utf8B.indexOf(0xf0) + 2;
+  assert.ok(splitA > 1 && splitB > 2);
+
+  const pendingSenders = [];
+  const env = fakeGateway({
+    handler: (_req, send) => {
+      pendingSenders.push(send);
+      if (pendingSenders.length === 2) {
+        const [sendA, sendB] = pendingSenders;
+        // Interleave first half of A, first half of B, second half of A, second half of B (no trailing newline on B).
+        // fakeGateway chains send() calls sequentially so Noise transport nonces always arrive in exact order.
+        void sendA([{ status: 200, data: utf8A.subarray(0, splitA) }]);
+        void sendB([{ status: 200, data: utf8B.subarray(0, splitB) }]);
+        void sendA([{ data: utf8A.subarray(splitA), end: true }]);
+        void sendB([{ data: utf8B.subarray(splitB), end: true }]);
+      }
+    }
+  });
+
+  const c = new GatewayClient(env);
+  await c.connect();
+  const sA = await c.subscribe('sess-utf8-a');
+  const sB = await c.sendChat('sess-utf8-b', [{ type: 'text', text: 'hi' }], 'node-1');
+  await Promise.all([c.wait(sA, 5_000, true), c.wait(sB, 5_000, true)]);
+
+  const drained = c.drain(0);
+  const recA = drained.events.find((e) => e.stream === sA)?.rec;
+  const recB = drained.events.find((e) => e.stream === sB)?.rec;
+  assert.deepEqual(recA, { stream: 'A', text: '\u4f60\u597d\u4e16\u754c' });
+  assert.deepEqual(recB, { stream: 'B', text: `clef-${String.fromCodePoint(0x1d11e)}-ok` });
+  c.close();
 });

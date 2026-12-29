@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import {
+  PINNED_SIDECARS,
   SidecarAbortedError,
   SidecarHashMismatchError,
   SidecarManager,
@@ -16,8 +17,10 @@ import {
   cleanupStaleConfigs,
   extractZipEntry as extractSidecarZipEntry,
   freePort,
+  getPinnedSidecarExeSha256,
   installXrayBinary,
   sanitizeFirstLine,
+  sha256File,
   verifyBinarySha256,
   writeSecretConfig
 } from '../../electron/dist/network/sidecarManager.js';
@@ -173,9 +176,11 @@ if (args[0] === 'wireproxy') {
   );
 
   try {
+    const nodeSha = await sha256File(process.execPath);
     const manager = new SidecarManager({
       runtimeDir,
       localToolsDir: toolsDir,
+      expectedSha256ByKind: { wireproxy: nodeSha, xray: nodeSha },
       spawnFn: (_bin, args, options) => {
         const mode = args[0] === 'run' ? 'xray' : args[0] === '-c' ? 'wireproxy' : 'crash';
         if (mode === 'wireproxy') {
@@ -208,6 +213,7 @@ if (args[0] === 'wireproxy') {
       { binaryPath: process.execPath, socksPort: xrPort, timeoutMs: 5000 }
     );
     assert.equal(xr.processExited(), false);
+    assert.equal(await xr.pongReady(), true);
     assert.equal(fs.existsSync(xr.configPath), true);
     await xr.stop();
     assert.equal(fs.existsSync(xr.configPath), false);
@@ -215,6 +221,7 @@ if (args[0] === 'wireproxy') {
     const crashManager = new SidecarManager({
       runtimeDir,
       localToolsDir: toolsDir,
+      expectedSha256ByKind: { wireproxy: nodeSha },
       spawnFn: (_bin, _args, options) => spawn(process.execPath, [mockScript, 'crash'], options)
     });
     await assert.rejects(
@@ -473,9 +480,11 @@ test('2.0c: cleanupOrphanSidecars preserves excluded active sidecar ledger and c
   fs.writeFileSync(mockScript, 'setTimeout(() => {}, 60000);', 'utf8');
 
   const killed = [];
+  const nodeSha = await sha256File(process.execPath);
   const manager = new SidecarManager({
     runtimeDir,
     localToolsDir: toolsDir,
+    expectedSha256ByKind: { wireproxy: nodeSha },
     healthCheckFn: async () => true,
     processPathFn: async (pid) => (pid === 4444 ? 'c:\\app\\wireproxy.exe' : null),
     terminateFn: (pid) => {
@@ -531,10 +540,12 @@ test('2.0c: SidecarManager registers in-flight child immediately and aborts clea
   let seenLedgerDuringReady = 0;
   const controller = new AbortController();
   const terminated = [];
+  const nodeSha = await sha256File(process.execPath);
 
   const manager = new SidecarManager({
     runtimeDir,
     localToolsDir: toolsDir,
+    expectedSha256ByKind: { wireproxy: nodeSha },
     healthCheckFn: async () => {
       seenActiveDuringReady = manager.listActive().length;
       const ledger = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'sidecars.json'), 'utf8'));
@@ -721,5 +732,164 @@ test('2.0c: HybridNetworkRouter guards stale checkHealth, runs parallel direct p
     assert.equal(router.isAccountRouteOpen('acc-1', 'global_vpn'), false);
   } finally {
     await router.shutdown();
+  }
+});
+
+test('4.6 M-03: pinned Windows exe digests exist, resolveAndVerify fails closed without digest, and deletes tampered localTools binaries', async () => {
+  assert.equal(
+    getPinnedSidecarExeSha256('wireproxy', 'win32', 'x64'),
+    'b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f'
+  );
+  assert.equal(
+    getPinnedSidecarExeSha256('xray', 'win32', 'x64'),
+    '1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185'
+  );
+  assert.equal(
+    PINNED_SIDECARS.wireproxy.archives['x86_64-pc-windows-msvc'].exeSha256,
+    'b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f'
+  );
+  assert.equal(
+    PINNED_SIDECARS.xray.archives['x86_64-pc-windows-msvc'].exeSha256,
+    '1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185'
+  );
+  assert.equal(getPinnedSidecarExeSha256('ssh', 'win32', 'x64'), null);
+  assert.equal(getPinnedSidecarExeSha256('cloudflared', 'win32', 'x64'), null);
+  assert.equal(getPinnedSidecarExeSha256('wireproxy', 'freebsd', 'x64'), null);
+
+  const dir = makeTempDir('rjmm-sidecar-m03-');
+  const runtimeDir = path.join(dir, 'runtime');
+  const toolsDir = path.join(dir, 'tools');
+  const extraResourcesDir = path.join(dir, 'resources');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.mkdirSync(toolsDir, { recursive: true });
+  fs.mkdirSync(path.join(extraResourcesDir, 'tools'), { recursive: true });
+
+  const exeName = process.platform === 'win32' ? 'xray.exe' : 'xray';
+  const localXray = path.join(toolsDir, exeName);
+  const bundledWpName = process.platform === 'win32' ? 'wireproxy.exe' : 'wireproxy';
+  const bundledWp = path.join(extraResourcesDir, 'tools', bundledWpName);
+  fs.writeFileSync(localXray, 'tampered-local-xray', 'utf8');
+  fs.writeFileSync(
+    `${localXray}.sha256`,
+    `${crypto.createHash('sha256').update('tampered-local-xray').digest('hex')}  ${exeName}\n`,
+    'utf8'
+  );
+  fs.writeFileSync(bundledWp, 'tampered-bundled-wp', 'utf8');
+
+  try {
+    // 1. Fail closed when no pinned digest is configured (even if mutable .sha256 exists or is deleted).
+    const unpinnedManager = new SidecarManager({
+      runtimeDir,
+      localToolsDir: toolsDir,
+      extraResourcesDir,
+      spawnFn: () => {
+        throw new Error('must never spawn unpinned binary');
+      }
+    });
+    await assert.rejects(
+      () => unpinnedManager.startXray('{}'),
+      (err) => err instanceof SidecarStartError && /No pinned SHA-256 digest/i.test(err.message)
+    );
+    fs.rmSync(`${localXray}.sha256`, { force: true });
+    await assert.rejects(
+      () => unpinnedManager.startXray('{}'),
+      (err) => err instanceof SidecarStartError && /No pinned SHA-256 digest/i.test(err.message)
+    );
+    // Env binary override without pinned digest must also fail closed.
+    const prevEnv = process.env.RJ_MUSMUL_XRAY_BIN;
+    process.env.RJ_MUSMUL_XRAY_BIN = localXray;
+    try {
+      await assert.rejects(
+        () => unpinnedManager.startXray('{}'),
+        (err) => err instanceof SidecarStartError && /No pinned SHA-256 digest/i.test(err.message)
+      );
+    } finally {
+      if (prevEnv === undefined) delete process.env.RJ_MUSMUL_XRAY_BIN;
+      else process.env.RJ_MUSMUL_XRAY_BIN = prevEnv;
+    }
+
+    // 2. Pinned digest mismatch deletes binary in localToolsDir (deleteOnMismatch: true).
+    const pinnedManager = new SidecarManager({
+      runtimeDir,
+      localToolsDir: toolsDir,
+      extraResourcesDir,
+      expectedSha256ByKind: {
+        xray: '1'.repeat(64),
+        wireproxy: '2'.repeat(64)
+      },
+      spawnFn: () => {
+        throw new Error('must never spawn mismatched binary');
+      }
+    });
+    fs.writeFileSync(`${localXray}.sha256`, 'stale-digest', 'utf8');
+    await assert.rejects(() => pinnedManager.startXray('{}'), SidecarHashMismatchError);
+    assert.equal(fs.existsSync(localXray), false, 'tampered localToolsDir binary must be deleted');
+    assert.equal(fs.existsSync(`${localXray}.sha256`), false, 'stale .sha256 file must be removed');
+
+    // 3. Pinned digest mismatch outside localToolsDir (extraResources) rejects without deleting.
+    await assert.rejects(() => pinnedManager.startWireproxy('[Interface]\n'), SidecarHashMismatchError);
+    assert.equal(fs.existsSync(bundledWp), true, 'extraResources binary must not be deleted');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('4.6 M-13: xray and ssh handles use real tcpProbeFn for pongReady instead of always-true stub', async () => {
+  const dir = makeTempDir('rjmm-sidecar-m13-');
+  const runtimeDir = path.join(dir, 'runtime');
+  const toolsDir = path.join(dir, 'tools');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.mkdirSync(toolsDir, { recursive: true });
+
+  const holdScript = path.join(dir, 'hold.cjs');
+  fs.writeFileSync(holdScript, 'setTimeout(() => {}, 60000);', 'utf8');
+
+  const nodeSha = await sha256File(process.execPath);
+  const probedPorts = [];
+  let tcpAlive = true;
+
+  const manager = new SidecarManager({
+    runtimeDir,
+    localToolsDir: toolsDir,
+    expectedSha256ByKind: { xray: nodeSha },
+    tcpProbeFn: async (port) => {
+      probedPorts.push(port);
+      return tcpAlive;
+    },
+    spawnFn: (_bin, _args, options) => spawn(process.execPath, [holdScript], options)
+  });
+
+  try {
+    const xrPort = await freePort();
+    const xr = await manager.startXray('{}', {
+      binaryPath: process.execPath,
+      socksPort: xrPort,
+      timeoutMs: 3000
+    });
+    assert.equal(await xr.pongReady(), true);
+    tcpAlive = false;
+    assert.equal(await xr.pongReady(), false);
+    assert.ok(probedPorts.includes(xrPort));
+    await xr.stop();
+
+    tcpAlive = true;
+    const sshPort = await freePort();
+    const ssh = await manager.startSsh({
+      host: 'example.com',
+      port: 22,
+      username: 'alice',
+      socksPort: sshPort,
+      knownHostsEntry: 'example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey',
+      binaryPath: process.execPath,
+      timeoutMs: 3000
+    });
+    assert.equal(await ssh.pongReady(), true);
+    tcpAlive = false;
+    assert.equal(await ssh.pongReady(), false);
+    assert.ok(probedPorts.includes(sshPort));
+    await ssh.stop();
+  } finally {
+    await manager.stopAll();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

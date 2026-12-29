@@ -1,4 +1,5 @@
 import { CustomSelect } from './components/custom_select.js';
+import { hasOpenModal } from './components/dialog_modal.js';
 import { ICONS } from './components/icons.js';
 import { formatHudRoute } from './components/route_status.js';
 import { showToast } from './components/toast.js';
@@ -9,11 +10,16 @@ import {
   renderConnectPage
 } from './pages/connect.js';
 import {
-  openNetworkDrawerModal,
   patchDeckLive,
   patchDeckRouteCard,
+  openNetworkDrawerModal,
   renderDeckPage
 } from './pages/deck.js';
+import {
+  patchGroupChatLive,
+  refreshGroupChatState,
+  renderGroupChatPage
+} from './pages/groupchat.js';
 import { patchSettingsLiveStatus, renderSettingsPage } from './pages/settings.js';
 import {
   patchStudioLive,
@@ -69,7 +75,8 @@ let pushRefreshNeeds = {
   connectApiRequests: false,
   connectMuseCode: false,
   connectMuseCodeProviders: false,
-  connectUsage: false
+  connectUsage: false,
+  groupChat: false
 };
 let refreshEpoch = 0;
 const seenOAuthConsentIds = new Set();
@@ -130,6 +137,15 @@ export function updateHud(status) {
     const active = Number(status?.activeViews ?? 0);
     const max = Number(status?.maxViews ?? 8);
     viewsText.textContent = `Awake: ${active}/${max}`;
+    if (viewsPill) {
+      if (active <= 0) {
+        viewsPill.hidden = true;
+        viewsPill.setAttribute('hidden', '');
+      } else {
+        viewsPill.hidden = false;
+        viewsPill.removeAttribute('hidden');
+      }
+    }
     let viewsTip =
       'Simultaneously awake Muse views (total accounts unlimited; inactive unpinned views auto-sleep via LRU; pinned accounts bypass LRU).';
     if (active > max) {
@@ -159,7 +175,7 @@ export function updateHud(status) {
       storagePill.removeAttribute('hidden');
       storagePill.setAttribute(
         'title',
-        'Storage or vault degraded — Click to open Backup & Diagnostics'
+        'Storage or vault degraded - Click to open Backup & Diagnostics'
       );
     }
     if (storageText && storageDot) {
@@ -198,18 +214,18 @@ export function updateHudQueue(studioSnapshot) {
   if (review > 0) {
     if (queueText) queueText.textContent = `Queue: ${review} review`;
     if (queueDot) queueDot.className = 'status-dot status-dot--err';
-    queuePill.setAttribute('title', `Studio queue needs review (${review}) — Click to open`);
+    queuePill.setAttribute('title', `Studio queue needs review (${review}) - Click to open`);
   } else if (running > 0) {
     if (queueText) queueText.textContent = `Queue: ${running} running`;
     if (queueDot) queueDot.className = 'status-dot status-dot--warn';
     queuePill.setAttribute(
       'title',
-      `Studio running ${running} job(s), ${unfinished} unfinished — Click to open Queue`
+      `Studio running ${running} job(s), ${unfinished} unfinished - Click to open Queue`
     );
   } else {
     if (queueText) queueText.textContent = `Queue: ${unfinished} queued`;
     if (queueDot) queueDot.className = 'status-dot status-dot--warn';
-    queuePill.setAttribute('title', `Studio has ${unfinished} queued job(s) — Click to open Queue`);
+    queuePill.setAttribute('title', `Studio has ${unfinished} queued job(s) - Click to open Queue`);
   }
 }
 
@@ -296,6 +312,9 @@ function bindNavigation() {
   if (boundKeyDoc !== document) {
     boundKeyDoc = document;
     document.addEventListener('keydown', (event) => {
+      if (getState().overlayCount > 0 || hasOpenModal()) {
+        return;
+      }
       if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey) {
         if (event.key === '1') {
           event.preventDefault();
@@ -310,6 +329,9 @@ function bindNavigation() {
           event.preventDefault();
           navigateTo('connect');
         } else if (event.key === '5') {
+          event.preventDefault();
+          navigateTo('groupchat');
+        } else if (event.key === '6') {
           event.preventDefault();
           navigateTo('settings');
         }
@@ -361,6 +383,9 @@ function bindNavigation() {
           navigateTo('connect');
         } else if (event.key === '5') {
           event.preventDefault();
+          navigateTo('groupchat');
+        } else if (event.key === '6') {
+          event.preventDefault();
           navigateTo('settings');
         }
       }
@@ -398,6 +423,10 @@ export function applyLiveRoutePatch() {
     patchConnectLive(st);
     return;
   }
+  if (st.route === 'groupchat') {
+    patchGroupChatLive(st);
+    return;
+  }
   if (st.route === 'settings') {
     if (!patchSettingsLiveStatus(st.status, st.deckSnapshot, st.settingsData)) {
       rerenderCurrentRoute();
@@ -415,7 +444,8 @@ function schedulePushRefresh({
   connectApiRequests = false,
   connectMuseCode = false,
   connectMuseCodeProviders = false,
-  connectUsage = false
+  connectUsage = false,
+  groupChat = false
 }) {
   pushRefreshNeeds.status = pushRefreshNeeds.status || status;
   pushRefreshNeeds.deckSnapshot = pushRefreshNeeds.deckSnapshot || deckSnapshot;
@@ -428,6 +458,7 @@ function schedulePushRefresh({
   pushRefreshNeeds.connectMuseCodeProviders =
     pushRefreshNeeds.connectMuseCodeProviders || connectMuseCodeProviders;
   pushRefreshNeeds.connectUsage = pushRefreshNeeds.connectUsage || connectUsage;
+  pushRefreshNeeds.groupChat = pushRefreshNeeds.groupChat || groupChat;
   if (pushRefreshScheduled) {
     return;
   }
@@ -449,7 +480,8 @@ function schedulePushRefresh({
       connectApiRequests: false,
       connectMuseCode: false,
       connectMuseCodeProviders: false,
-      connectUsage: false
+      connectUsage: false,
+      groupChat: false
     };
 
     const tasks = [];
@@ -535,6 +567,13 @@ function schedulePushRefresh({
           .catch(() => undefined)
       );
     }
+    if (needs.groupChat) {
+      tasks.push(
+        refreshGroupChatState({
+          includeCandidates: getState().route === 'groupchat'
+        }).catch(() => undefined)
+      );
+    }
     void Promise.all(tasks).then(() => {
       if (epoch === refreshEpoch) {
         applyLiveRoutePatch();
@@ -556,7 +595,8 @@ export async function bootstrapApp() {
     connectApiRequests: false,
     connectMuseCode: false,
     connectMuseCodeProviders: false,
-    connectUsage: false
+    connectUsage: false,
+    groupChat: false
   };
   pendingLivePatch = false;
   seenOAuthConsentIds.clear();
@@ -584,6 +624,9 @@ export async function bootstrapApp() {
   let prevMcStatus = getState().connectMuseCodeStatus;
   let prevMcProviders = getState().connectMuseCodeProviders;
   let prevUsageSummary = getState().connectUsageSummary;
+  let prevGcGroups = getState().groupChatGroups;
+  let prevGcDetail = getState().groupChatDetail;
+  let prevDirectConv = getState().directChatConversation;
   unsubscribeOverlay = subscribe((st) => {
     const nextOverlay = st.overlayCount;
     if (st.connectApiStatus !== prevApiStatus) {
@@ -600,7 +643,10 @@ export async function bootstrapApp() {
         st.connectApiRequests !== prevApiReqs ||
         st.connectMuseCodeStatus !== prevMcStatus ||
         st.connectMuseCodeProviders !== prevMcProviders ||
-        st.connectUsageSummary !== prevUsageSummary)
+        st.connectUsageSummary !== prevUsageSummary ||
+        st.groupChatGroups !== prevGcGroups ||
+        st.groupChatDetail !== prevGcDetail ||
+        st.directChatConversation !== prevDirectConv)
     ) {
       pendingLivePatch = true;
     }
@@ -614,6 +660,9 @@ export async function bootstrapApp() {
     prevMcStatus = st.connectMuseCodeStatus;
     prevMcProviders = st.connectMuseCodeProviders;
     prevUsageSummary = st.connectUsageSummary;
+    prevGcGroups = st.groupChatGroups;
+    prevGcDetail = st.groupChatDetail;
+    prevDirectConv = st.directChatConversation;
     if (prevOverlayCount > 0 && nextOverlay === 0 && pendingLivePatch) {
       pendingLivePatch = false;
       prevOverlayCount = nextOverlay;
@@ -629,6 +678,7 @@ export async function bootstrapApp() {
   registerRoute('workforce', renderWorkforcePage);
   registerRoute('studio', renderStudioPage);
   registerRoute('connect', renderConnectPage);
+  registerRoute('groupchat', renderGroupChatPage);
   registerRoute('settings', renderSettingsPage);
   bindWindowControls();
   bindNavigation();
@@ -693,13 +743,21 @@ export async function bootstrapApp() {
       if (getState().route === 'deck') {
         patchDeckRouteCard(payload?.global || deriveRouteGlobalFromStatus(nextStatus));
       }
-      schedulePushRefresh({ deckSnapshot: true });
+      schedulePushRefresh({
+        deckSnapshot: true,
+        groupChat: getState().route === 'groupchat'
+      });
     },
     onDeckChanged: (payload) => {
       const reason = typeof payload === 'string' ? payload : payload?.reason || '';
       const needsStatus = reason !== 'url-change' && reason !== 'radar';
       const needsSettings = shouldRefreshSettingsForReason(reason);
-      schedulePushRefresh({ status: needsStatus, deckSnapshot: true, settingsData: needsSettings });
+      schedulePushRefresh({
+        status: needsStatus,
+        deckSnapshot: true,
+        settingsData: needsSettings,
+        groupChat: getState().route === 'groupchat'
+      });
     },
     onWorkforceChanged: (payload) => {
       if (payload?.type === 'notify' && payload?.payload?.title) {
@@ -733,7 +791,7 @@ export async function bootstrapApp() {
             const code = consent.pairing || '------';
             if (isOffRoute) {
               showToast(
-                `OAuth pairing request from ${client} — Code: ${code} (Open Connect Alt+4)`,
+                `OAuth pairing request from ${client} - Code: ${code} (Open Connect Alt+4)`,
                 'warn',
                 { durationMs: 8000 }
               );
@@ -764,15 +822,22 @@ export async function bootstrapApp() {
         if (getState().route === 'connect') {
           applyLiveRoutePatch();
           schedulePushRefresh({ connectMuseCodeProviders: true });
+        } else if (getState().route === 'groupchat') {
+          schedulePushRefresh({ groupChat: true });
         }
       } else if (getState().route === 'connect') {
         schedulePushRefresh({ connectMuseCode: true });
+      } else if (getState().route === 'groupchat') {
+        schedulePushRefresh({ groupChat: true });
       }
     },
     onUsageChanged: () => {
       if (getState().route === 'connect') {
         schedulePushRefresh({ connectUsage: true });
       }
+    },
+    onGroupChatChanged: () => {
+      schedulePushRefresh({ groupChat: true });
     }
   });
 }

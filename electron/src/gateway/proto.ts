@@ -104,8 +104,12 @@ export function str(f: Fields, k: number): string {
   return b ? td.decode(b) : '';
 }
 
+export function createUtf8Decoder(): TextDecoder {
+  return new TextDecoder();
+}
+
 export function hex(b: Uint8Array): string {
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 }
 
-export { te as utf8Encoder, td as utf8Decoder };
+export { te as utf8Encoder };

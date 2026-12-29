@@ -11,7 +11,9 @@ import { showToast } from '../components/toast.js';
 import { setModalOverlayDelta } from '../router.js';
 import {
   connectApi,
+  defaultMobileRelayStatus,
   formatIpcError,
+  mobileRelayApi,
   museCodeApi,
   studioApi,
   usageApi
@@ -19,14 +21,17 @@ import {
 import {
   commitSliceIfCurrent,
   getState,
+  loadUiPref,
   nextSliceSeq,
+  saveUiPref,
   setState
 } from '../state.js';
 
 const CONNECT_TABS = Object.freeze([
   { id: 'api', label: 'Agent API', icon: 'plug' },
   { id: 'proxy', label: 'Muse Code Proxy', icon: 'terminal' },
-  { id: 'analytics', label: 'Usage Analytics', icon: 'barChart' }
+  { id: 'analytics', label: 'Usage Analytics', icon: 'barChart' },
+  { id: 'relay', label: 'Mobile Relay', icon: 'link' }
 ]);
 
 const USAGE_RANGES = Object.freeze([
@@ -75,12 +80,21 @@ let pointerUpHandler = null;
 let pointerDownInPane = false;
 let deferredFlushTimer = null;
 let activeCliMenuCleanup = null;
+let activeRelayController = null;
 
 function cleanupCliMenu() {
   if (typeof activeCliMenuCleanup === 'function') {
     const fn = activeCliMenuCleanup;
     activeCliMenuCleanup = null;
     fn();
+  }
+}
+
+function cleanupRelayPane() {
+  if (activeRelayController) {
+    const ctrl = activeRelayController;
+    activeRelayController = null;
+    ctrl.dispose?.();
   }
 }
 
@@ -115,6 +129,7 @@ function unbindFocusOutGuard() {
 
 function resetConnectRenderCache() {
   cleanupCliMenu();
+  cleanupRelayPane();
   lastConnectTab = null;
   lastPaneFingerprint = null;
   pendingConnectRepaint = false;
@@ -232,6 +247,9 @@ function armFocusOutGuard(pane) {
 }
 
 function computeConnectFingerprint(tab, st) {
+  if (tab === 'relay') {
+    return 'relay';
+  }
   if (tab === 'proxy') {
     return JSON.stringify({
       tab,
@@ -325,9 +343,26 @@ function formatTimeShort(ts) {
   }
 }
 
+const PRESET_DISPLAY_NAMES = Object.freeze({
+  openrouter: 'OpenRouter',
+  openai: 'OpenAI',
+  deepseek: 'DeepSeek',
+  groq: 'Groq',
+  ollama: 'Ollama',
+  gemini: 'Gemini',
+  claude: 'Claude',
+  anthropic: 'Anthropic',
+  lmstudio: 'LM Studio',
+  together: 'Together AI',
+  mistral: 'Mistral',
+  custom: 'Custom'
+});
+
 function formatTitleCase(value, fallback = 'Off') {
   const str = String(value ?? '').trim();
   if (!str) return fallback;
+  const known = PRESET_DISPLAY_NAMES[str.toLowerCase()];
+  if (known) return known;
   return str.charAt(0).toUpperCase() + str.slice(1).toLowerCase();
 }
 
@@ -352,7 +387,7 @@ function formatDiskBadge(diskState) {
     return { cls: 'badge--err', text: 'Disk: Paused' };
   }
   if (norm === 'warn' || norm === 'low') {
-    return { cls: 'badge--warn', text: 'Disk: Warn' };
+    return { cls: 'badge--warn', text: 'Disk: Low' };
   }
   return { cls: 'badge--ok', text: 'Disk: OK' };
 }
@@ -781,13 +816,14 @@ function openCreateApiKeyModal() {
         'generate',
         'API key scope'
       );
+      appendAll(scopeRow, scopeLbl, scopeSelect);
+
       const scopeHint = document.createElement('p');
       scopeHint.className = 'field-hint';
       scopeHint.textContent =
         'read: inspect status/library; generate: run Studio jobs; staff: manage AI employees and tasks.';
-      appendAll(scopeRow, scopeLbl, scopeSelect, scopeHint);
 
-      appendAll(body, nameRow, scopeRow);
+      appendAll(body, nameRow, scopeRow, scopeHint);
       CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
     },
     onSubmit: async (_body, close, ctx) => {
@@ -892,17 +928,26 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
   let apiKeyInput = null;
   let clearKeyCheckbox = null;
   let modelSelect = null;
+  let modelSelectWrap = null;
+  let modelLbl = null;
   let chatOnlyCheck = null;
+  let chatOnlyLabel = null;
+  let customModelCheck = null;
+  let modelFilterRow = null;
   let modelCountHint = null;
   let fetchBtn = null;
   let fetchBadge = null;
   let modelInput = null;
-  let hintEl = null;
 
   let fetchedModels = Array.isArray(existing?.availableModels)
     ? [...existing.availableModels]
     : [];
   let modelMetaMap = normalizeModelMetaMap(existing?.modelMeta);
+  const initialModelId = String(existing?.model ?? matchedPreset.defaultModel ?? '').trim();
+  let useCustomModel =
+    fetchedModels.length > 0 &&
+    initialModelId !== '' &&
+    !fetchedModels.includes(initialModelId);
   let hasFetchedModels = false;
   let fetchedLatencyMs = null;
   let fetchedBaseUrl = '';
@@ -915,11 +960,6 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
     submittingLabel: 'Saving…',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
-      hintEl = document.createElement('p');
-      hintEl.className = 'field-hint';
-      hintEl.textContent = matchedPreset.hint || '';
-      body.appendChild(hintEl);
-
       const grid = document.createElement('div');
       grid.className = 'connect-form-grid';
 
@@ -1022,13 +1062,25 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       appendAll(authKeyGrid, authGroup, keyGroup);
       body.appendChild(authKeyGrid);
 
-      // --- Unified Model Picker + Live Fetch Models + Custom Fallback
+      const syncAuthKeyVisibility = () => {
+        const isNone = authModeSelect.value === 'none';
+        keyGroup.hidden = isNone;
+        if (isNone) {
+          authKeyGrid.classList.remove('connect-form-grid');
+        } else {
+          authKeyGrid.classList.add('connect-form-grid');
+        }
+      };
+      syncAuthKeyVisibility();
+      authModeSelect.addEventListener('change', syncAuthKeyVisibility);
+
+      // --- Unified Model Picker + Live Fetch Models + Custom Model Toggle
       const modelGroup = document.createElement('div');
       modelGroup.className = 'field-group';
 
       const modelHead = document.createElement('div');
       modelHead.className = 'connect-model-head';
-      const modelLbl = document.createElement('label');
+      modelLbl = document.createElement('label');
       modelLbl.className = 'field-label';
       modelLbl.setAttribute('for', 'mcProvModelInput');
       modelLbl.textContent = 'Default Model';
@@ -1060,6 +1112,8 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       const pickerStack = document.createElement('div');
       pickerStack.className = 'connect-model-picker-stack';
 
+      modelSelectWrap = document.createElement('div');
+      modelSelectWrap.id = 'mcProvModelSelectWrap';
       modelSelect = createSelect(
         'mcProvModelSelect',
         [{ value: '', label: 'Click Fetch Models to load catalog…' }],
@@ -1067,26 +1121,8 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
         'Fetched provider models'
       );
       modelSelect.setAttribute('data-searchable', 'true');
-      pickerStack.appendChild(modelSelect);
-
-      const filterRow = document.createElement('div');
-      filterRow.className = 'connect-model-filter-row';
-      const chatOnlyLabel = document.createElement('label');
-      chatOnlyLabel.className = 'connect-inline-check';
-      chatOnlyCheck = document.createElement('input');
-      chatOnlyCheck.type = 'checkbox';
-      chatOnlyCheck.id = 'mcProvChatOnlyCheck';
-      chatOnlyCheck.className = 'rj-checkbox';
-      chatOnlyCheck.checked = true;
-      const chatOnlyTxt = document.createElement('span');
-      chatOnlyTxt.textContent = 'Chat models only';
-      appendAll(chatOnlyLabel, chatOnlyCheck, chatOnlyTxt);
-
-      modelCountHint = document.createElement('span');
-      modelCountHint.id = 'mcProvModelCountHint';
-      modelCountHint.className = 'field-hint';
-      appendAll(filterRow, chatOnlyLabel, modelCountHint);
-      pickerStack.appendChild(filterRow);
+      modelSelectWrap.appendChild(modelSelect);
+      pickerStack.appendChild(modelSelectWrap);
 
       modelInput = document.createElement('input');
       modelInput.id = 'mcProvModelInput';
@@ -1096,17 +1132,79 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       modelInput.placeholder = 'anthropic/claude-sonnet-5.6 or custom model ID';
       pickerStack.appendChild(modelInput);
 
+      modelFilterRow = document.createElement('div');
+      modelFilterRow.className = 'connect-model-filter-row';
+      const filterToggles = document.createElement('div');
+      filterToggles.className = 'connect-model-head-actions';
+
+      chatOnlyLabel = document.createElement('label');
+      chatOnlyLabel.className = 'connect-inline-check';
+      chatOnlyCheck = document.createElement('input');
+      chatOnlyCheck.type = 'checkbox';
+      chatOnlyCheck.id = 'mcProvChatOnlyCheck';
+      chatOnlyCheck.className = 'rj-checkbox';
+      chatOnlyCheck.checked = !(
+        fetchedModels.length > 0 &&
+        !useCustomModel &&
+        initialModelId !== '' &&
+        !isChatModelId(initialModelId, modelMetaMap.get(initialModelId))
+      );
+      const chatOnlyTxt = document.createElement('span');
+      chatOnlyTxt.textContent = 'Chat models only';
+      appendAll(chatOnlyLabel, chatOnlyCheck, chatOnlyTxt);
+
+      const customModelLabel = document.createElement('label');
+      customModelLabel.className = 'connect-inline-check';
+      customModelCheck = document.createElement('input');
+      customModelCheck.type = 'checkbox';
+      customModelCheck.id = 'mcProvCustomModelCheck';
+      customModelCheck.className = 'rj-checkbox';
+      customModelCheck.checked = useCustomModel;
+      const customModelTxt = document.createElement('span');
+      customModelTxt.textContent = 'Custom model ID';
+      appendAll(customModelLabel, customModelCheck, customModelTxt);
+
+      appendAll(filterToggles, chatOnlyLabel, customModelLabel);
+
+      modelCountHint = document.createElement('span');
+      modelCountHint.id = 'mcProvModelCountHint';
+      modelCountHint.className = 'field-hint';
+      appendAll(modelFilterRow, filterToggles, modelCountHint);
+      pickerStack.appendChild(modelFilterRow);
+
       modelGroup.appendChild(pickerStack);
       body.appendChild(modelGroup);
 
       const rebuildModelPicker = ({ refreshCustomSelect = true } = {}) => {
+        const hasCatalog = fetchedModels.length > 0;
+        const showCustomInput = !hasCatalog || useCustomModel;
         const chatOnly = Boolean(chatOnlyCheck?.checked);
         const filtered = chatOnly
           ? fetchedModels.filter((m) => isChatModelId(m, modelMetaMap.get(m)))
           : fetchedModels;
 
+        if (customModelCheck) {
+          customModelCheck.checked = useCustomModel;
+        }
+        if (modelLbl) {
+          modelLbl.setAttribute('for', showCustomInput ? 'mcProvModelInput' : 'mcProvModelSelect');
+          modelLbl.textContent = hasCatalog && useCustomModel ? 'Custom Model ID' : 'Default Model';
+        }
+        if (modelSelectWrap) {
+          modelSelectWrap.hidden = showCustomInput;
+        }
+        if (modelInput) {
+          modelInput.hidden = !showCustomInput;
+        }
+        if (chatOnlyLabel) {
+          chatOnlyLabel.hidden = showCustomInput;
+        }
+        if (modelFilterRow) {
+          modelFilterRow.hidden = !hasCatalog;
+        }
+
         modelSelect.innerHTML = '';
-        if (fetchedModels.length === 0) {
+        if (!hasCatalog) {
           const emptyOpt = document.createElement('option');
           emptyOpt.value = '';
           emptyOpt.textContent = 'Click Fetch Models to load catalog…';
@@ -1116,7 +1214,7 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
           modelSelect.value = '';
           modelSelect.disabled = true;
           if (modelCountHint) {
-            modelCountHint.textContent = 'Pick a fetched model or type any custom model ID below.';
+            modelCountHint.textContent = '';
           }
         } else {
           modelSelect.disabled = false;
@@ -1146,9 +1244,11 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
           }
           modelSelect.value = hasMatch ? currentTyped : '';
           if (modelCountHint) {
-            modelCountHint.textContent = chatOnly
-              ? `Showing ${filtered.length} of ${fetchedModels.length} models`
-              : `Showing all ${fetchedModels.length} models`;
+            modelCountHint.textContent = showCustomInput
+              ? 'Using custom model ID.'
+              : chatOnly
+                ? `Showing ${filtered.length} of ${fetchedModels.length} models`
+                : `Showing all ${fetchedModels.length} models`;
           }
         }
 
@@ -1160,13 +1260,21 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       rebuildModelPicker({ refreshCustomSelect: false });
 
       modelSelect.addEventListener('change', () => {
-        if (modelSelect.value && modelInput) {
+        if (modelInput) {
           modelInput.value = modelSelect.value;
         }
       });
 
       chatOnlyCheck.addEventListener('change', () => {
         rebuildModelPicker({ refreshCustomSelect: true });
+      });
+
+      customModelCheck.addEventListener('change', () => {
+        useCustomModel = Boolean(customModelCheck.checked);
+        rebuildModelPicker({ refreshCustomSelect: true });
+        if (useCustomModel) {
+          modelInput?.focus?.();
+        }
       });
 
       modelInput.addEventListener('input', () => {
@@ -1208,6 +1316,20 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
                 : null;
             fetchedModels = Array.isArray(res.models) ? res.models : [];
             modelMetaMap = normalizeModelMetaMap(res.modelMeta);
+            const currentTyped = String(modelInput?.value || '').trim();
+            useCustomModel =
+              fetchedModels.length > 0 &&
+              currentTyped !== '' &&
+              !fetchedModels.includes(currentTyped);
+            if (
+              fetchedModels.length > 0 &&
+              !useCustomModel &&
+              currentTyped !== '' &&
+              !isChatModelId(currentTyped, modelMetaMap.get(currentTyped)) &&
+              chatOnlyCheck
+            ) {
+              chatOnlyCheck.checked = false;
+            }
             fetchBadge.hidden = false;
             fetchBadge.className = 'badge badge--ok';
             const latPart = fetchedLatencyMs !== null ? ` | ${fetchedLatencyMs}ms` : '';
@@ -1242,7 +1364,6 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       presetSelect.addEventListener('change', () => {
         const chosen = effectivePresets.find((p) => p.preset === presetSelect.value);
         if (!chosen) return;
-        if (hintEl) hintEl.textContent = chosen.hint || '';
         if (!isEdit) {
           if (nameInput && !nameInput.dataset.userEdited) nameInput.value = chosen.defaultName || '';
           if (baseUrlInput) baseUrlInput.value = chosen.baseUrl || '';
@@ -1250,12 +1371,17 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
           if (authModeSelect) {
             authModeSelect.value = chosen.authMode || 'bearer';
             CustomSelect.refresh(authModeSelect);
+            syncAuthKeyVisibility();
           }
           hasFetchedModels = false;
           fetchedLatencyMs = null;
           fetchedBaseUrl = '';
           fetchedModels = [];
           modelMetaMap = new Map();
+          useCustomModel = false;
+          if (chatOnlyCheck) {
+            chatOnlyCheck.checked = true;
+          }
           if (fetchBadge) {
             fetchBadge.hidden = true;
             fetchBadge.textContent = '';
@@ -1271,12 +1397,16 @@ function openProviderModal({ existing = null, preset = null, presets = [] } = {}
       CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
     },
     onSubmit: async () => {
+      const effectiveModel =
+        fetchedModels.length > 0 && !useCustomModel
+          ? String(modelSelect?.value || '').trim()
+          : String(modelInput?.value || '').trim();
       const payload = {
         id: existing?.id,
         name: String(nameInput?.value || '').trim(),
         preset: presetSelect?.value || 'custom',
         baseUrl: String(baseUrlInput?.value || '').trim(),
-        model: String(modelInput?.value || '').trim(),
+        model: effectiveModel,
         authMode: authModeSelect?.value || 'bearer',
         apiKey: String(apiKeyInput?.value || '').trim() || undefined,
         clearApiKey: Boolean(clearKeyCheckbox?.checked)
@@ -1526,14 +1656,32 @@ function renderApiPane(paneEl, st) {
   portSaveBtn.className = 'btn btn--sm';
   portSaveBtn.disabled = busyAction === 'apiPort';
   portSaveBtn.textContent = 'Apply';
+  const portErrRow = document.createElement('div');
+  portErrRow.className = 'rc-settings-row rc-settings-row-stack';
+  portErrRow.hidden = true;
+  const portErrEl = document.createElement('div');
+  portErrEl.className = 'field-error';
+  portErrEl.id = 'connectApiPortError';
+  portErrEl.setAttribute('role', 'alert');
+  portErrEl.hidden = true;
+  portErrRow.appendChild(portErrEl);
+  portInput.setAttribute('aria-describedby', 'connectApiPortError');
+
   const submitApiPort = async ({ fromEnter = false } = {}) => {
     if (busyAction === 'apiPort') return;
     const raw = String(portInput.value || '').trim();
     const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
     if (!Number.isInteger(portVal) || portVal < 1024 || portVal > 65535) {
-      showToast('Port must be an integer between 1024 and 65535.', 'err');
+      portInput.setAttribute('aria-invalid', 'true');
+      portErrEl.textContent = 'Port must be an integer between 1024 and 65535.';
+      portErrEl.hidden = false;
+      portErrRow.hidden = false;
       return;
     }
+    portInput.removeAttribute('aria-invalid');
+    portErrEl.textContent = '';
+    portErrEl.hidden = true;
+    portErrRow.hidden = true;
     busyAction = 'apiPort';
     portSaveBtn.disabled = true;
     portInput.disabled = true;
@@ -1555,6 +1703,18 @@ function renderApiPane(paneEl, st) {
       }
     }
   };
+  portInput.addEventListener('input', () => {
+    if (portInput.getAttribute('aria-invalid') === 'true') {
+      const raw = String(portInput.value || '').trim();
+      const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
+      if (Number.isInteger(portVal) && portVal >= 1024 && portVal <= 65535) {
+        portInput.removeAttribute('aria-invalid');
+        portErrEl.textContent = '';
+        portErrEl.hidden = true;
+        portErrRow.hidden = true;
+      }
+    }
+  });
   portSaveBtn.addEventListener('click', () => void submitApiPort());
   portInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -1611,7 +1771,7 @@ function renderApiPane(paneEl, st) {
   accessCtrl.appendChild(accessSel);
   appendAll(accessRow, accessCopy, accessCtrl);
 
-  appendAll(srvRows, portRow, accessRow);
+  appendAll(srvRows, portRow, portErrRow, accessRow);
   srvCard.appendChild(srvRows);
 
   const primaryBase = api.urls?.[0] || api.localUrl;
@@ -2066,24 +2226,33 @@ function renderApiPane(paneEl, st) {
       clearTokBtn.className = 'btn btn--sm btn--danger-quiet';
       clearTokBtn.disabled = busyAction === 'tunnelClearToken';
       clearTokBtn.textContent = 'Clear Token';
-      clearTokBtn.addEventListener('click', async () => {
+      clearTokBtn.addEventListener('click', () => {
         if (busyAction === 'tunnelClearToken') return;
-        busyAction = 'tunnelClearToken';
-        clearTokBtn.disabled = true;
-        try {
-          const next = await connectApi.clearTunnelToken();
-          const seq = nextSliceSeq('connectApiStatus');
-          commitSliceIfCurrent('connectApiStatus', seq, next);
-          showToast('Tunnel token cleared.', 'ok');
-        } catch (err) {
-          showToast(formatIpcError(err), 'err');
-        } finally {
-          busyAction = null;
-          clearTokBtn.disabled = false;
-          if (getState().overlayCount === 0) {
-            patchConnectLive(getState());
+        openConfirmModal({
+          title: 'Clear Tunnel Token?',
+          body: 'This removes the saved named-tunnel token from OS Vault. The named tunnel will stop and remain unavailable until a new token is set.',
+          confirmLabel: 'Clear Token',
+          submittingLabel: 'Clearing...',
+          danger: true,
+          onOpenChange: overlayHook,
+          onConfirm: async () => {
+            if (busyAction === 'tunnelClearToken') return;
+            busyAction = 'tunnelClearToken';
+            clearTokBtn.disabled = true;
+            try {
+              const next = await connectApi.clearTunnelToken();
+              const seq = nextSliceSeq('connectApiStatus');
+              commitSliceIfCurrent('connectApiStatus', seq, next);
+              showToast('Tunnel token cleared.', 'ok');
+            } finally {
+              busyAction = null;
+              clearTokBtn.disabled = false;
+              if (getState().overlayCount === 0) {
+                patchConnectLive(getState());
+              }
+            }
           }
-        }
+        });
       });
       tokBtns.appendChild(clearTokBtn);
     }
@@ -2488,9 +2657,12 @@ function renderProxyPane(paneEl, st) {
   )}</span>`;
   const modelItem = document.createElement('div');
   modelItem.className = 'connect-diag-item';
+  const modelSourceHint = !mc.cliInstalled
+    ? '<span class="connect-diag-sub" title="Read from ~/.config/muse/settings.json">~/.config/muse/settings.json</span>'
+    : '';
   modelItem.innerHTML = `<span class="connect-diag-label">Active Model</span><span class="connect-diag-val mono">${escapeHtml(
     mc.currentModel || 'Default'
-  )}</span>`;
+  )}</span>${modelSourceHint}`;
   const reqsItem = document.createElement('div');
   reqsItem.className = 'connect-diag-item';
   reqsItem.innerHTML = `<span class="connect-diag-label">Proxy Requests</span><span class="connect-diag-val mono tabular-nums">${formatNumber(
@@ -2499,14 +2671,15 @@ function renderProxyPane(paneEl, st) {
   appendAll(metaStrip, cliItem, modelItem, reqsItem);
   proxyCard.appendChild(metaStrip);
 
-  // Deduplicated Active Endpoint row with inline Copy icon button
+  // Deduplicated endpoint row with inline Copy icon button (muted when proxy is stopped)
+  const proxyActive = Boolean(proxy.running || proxy.enabled);
   const activeEndpoint =
     mc.currentBaseUrl || (proxy.enabled ? proxy.baseUrl : null) || 'Official Muse';
   const endpointRow = document.createElement('div');
-  endpointRow.className = 'connect-endpoint-row';
+  endpointRow.className = proxyActive ? 'connect-endpoint-row' : 'connect-endpoint-row is-stopped';
   const epLbl = document.createElement('span');
   epLbl.className = 'connect-endpoint-label';
-  epLbl.textContent = 'Active Endpoint';
+  epLbl.textContent = proxyActive ? 'Active Endpoint' : 'Configured Endpoint';
   const epCode = document.createElement('code');
   epCode.id = 'connectMcActiveEndpoint';
   epCode.className = 'connect-endpoint-url mono';
@@ -2515,12 +2688,13 @@ function renderProxyPane(paneEl, st) {
   copyEpBtn.type = 'button';
   copyEpBtn.id = 'connectMcCopyEndpointBtn';
   copyEpBtn.className = 'btn btn--sm btn--icon';
-  copyEpBtn.setAttribute('title', 'Copy Active Endpoint');
-  copyEpBtn.setAttribute('aria-label', 'Copy Active Endpoint');
+  const copyLabel = proxyActive ? 'Copy Active Endpoint' : 'Copy Configured Endpoint';
+  copyEpBtn.setAttribute('title', copyLabel);
+  copyEpBtn.setAttribute('aria-label', copyLabel);
   copyEpBtn.innerHTML = ICONS.copy;
   copyEpBtn.disabled = !/^https?:\/\//i.test(activeEndpoint);
   copyEpBtn.addEventListener('click', () =>
-    void copyText(activeEndpoint, 'Active endpoint copied.')
+    void copyText(activeEndpoint, proxyActive ? 'Active endpoint copied.' : 'Configured endpoint copied.')
   );
   appendAll(endpointRow, epLbl, epCode, copyEpBtn);
   proxyCard.appendChild(endpointRow);
@@ -2556,14 +2730,32 @@ function renderProxyPane(paneEl, st) {
   portSaveBtn.className = 'btn btn--sm';
   portSaveBtn.disabled = busyAction === 'mcProxyPort';
   portSaveBtn.textContent = 'Apply';
+  const proxyPortErrRow = document.createElement('div');
+  proxyPortErrRow.className = 'rc-settings-row rc-settings-row-stack';
+  proxyPortErrRow.hidden = true;
+  const proxyPortErrEl = document.createElement('div');
+  proxyPortErrEl.className = 'field-error';
+  proxyPortErrEl.id = 'connectMcProxyPortError';
+  proxyPortErrEl.setAttribute('role', 'alert');
+  proxyPortErrEl.hidden = true;
+  proxyPortErrRow.appendChild(proxyPortErrEl);
+  portInput.setAttribute('aria-describedby', 'connectMcProxyPortError');
+
   const submitMcProxyPort = async ({ fromEnter = false } = {}) => {
     if (busyAction === 'mcProxyPort') return;
     const raw = String(portInput.value || '').trim();
     const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
     if (!Number.isInteger(portVal) || portVal < 1024 || portVal > 65535) {
-      showToast('Proxy port must be an integer between 1024 and 65535.', 'err');
+      portInput.setAttribute('aria-invalid', 'true');
+      proxyPortErrEl.textContent = 'Proxy port must be an integer between 1024 and 65535.';
+      proxyPortErrEl.hidden = false;
+      proxyPortErrRow.hidden = false;
       return;
     }
+    portInput.removeAttribute('aria-invalid');
+    proxyPortErrEl.textContent = '';
+    proxyPortErrEl.hidden = true;
+    proxyPortErrRow.hidden = true;
     busyAction = 'mcProxyPort';
     portSaveBtn.disabled = true;
     portInput.disabled = true;
@@ -2585,6 +2777,18 @@ function renderProxyPane(paneEl, st) {
       }
     }
   };
+  portInput.addEventListener('input', () => {
+    if (portInput.getAttribute('aria-invalid') === 'true') {
+      const raw = String(portInput.value || '').trim();
+      const portVal = /^\d+$/.test(raw) ? Number(raw) : NaN;
+      if (Number.isInteger(portVal) && portVal >= 1024 && portVal <= 65535) {
+        portInput.removeAttribute('aria-invalid');
+        proxyPortErrEl.textContent = '';
+        proxyPortErrEl.hidden = true;
+        proxyPortErrRow.hidden = true;
+      }
+    }
+  });
   portSaveBtn.addEventListener('click', () => void submitMcProxyPort());
   portInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -2659,32 +2863,41 @@ function renderProxyPane(paneEl, st) {
     rotateBtn.setAttribute('title', 'Enable Local Bearer Auth to rotate token');
   }
   rotateBtn.textContent = 'Rotate Token';
-  rotateBtn.addEventListener('click', async () => {
+  rotateBtn.addEventListener('click', () => {
     if (!proxy.requireLocalAuth || busyAction === 'mcProxyRotate') return;
-    busyAction = 'mcProxyRotate';
-    rotateBtn.disabled = true;
-    try {
-      const next = await museCodeApi.updateProxyConfig({
-        requireLocalAuth: true,
-        rotateToken: true
-      });
-      const seq = nextSliceSeq('connectMuseCodeStatus');
-      commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-      showToast(
-        next?.usingProxy
-          ? 'Local proxy bearer token rotated and Muse Code settings.json updated.'
-          : 'Local proxy bearer token rotated in OS Vault.',
-        'ok'
-      );
-    } catch (err) {
-      showToast(formatIpcError(err), 'err');
-    } finally {
-      busyAction = null;
-      rotateBtn.disabled = !Boolean(getState().connectMuseCodeStatus?.proxy?.requireLocalAuth);
-      if (getState().overlayCount === 0) {
-        patchConnectLive(getState());
+    openConfirmModal({
+      title: 'Rotate Local Proxy Token?',
+      body: 'Rotating the local bearer token immediately invalidates the current token for active clients. When proxy mode is enabled, Muse Code settings.json is updated with the new token.',
+      confirmLabel: 'Rotate Token',
+      submittingLabel: 'Rotating...',
+      danger: true,
+      onOpenChange: overlayHook,
+      onConfirm: async () => {
+        if (busyAction === 'mcProxyRotate') return;
+        busyAction = 'mcProxyRotate';
+        rotateBtn.disabled = true;
+        try {
+          const next = await museCodeApi.updateProxyConfig({
+            requireLocalAuth: true,
+            rotateToken: true
+          });
+          const seq = nextSliceSeq('connectMuseCodeStatus');
+          commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
+          showToast(
+            next?.usingProxy
+              ? 'Local proxy bearer token rotated and Muse Code settings.json updated.'
+              : 'Local proxy bearer token rotated in OS Vault.',
+            'ok'
+          );
+        } finally {
+          busyAction = null;
+          rotateBtn.disabled = !Boolean(getState().connectMuseCodeStatus?.proxy?.requireLocalAuth);
+          if (getState().overlayCount === 0) {
+            patchConnectLive(getState());
+          }
+        }
       }
-    }
+    });
   });
   appendAll(authControls, authSwitchLabel, rotateBtn);
   appendAll(authRow, authCopy, authControls);
@@ -2745,7 +2958,7 @@ function renderProxyPane(paneEl, st) {
   forceControls.appendChild(forceSwitchLabel);
   appendAll(forceRow, forceCopy, forceControls);
 
-  appendAll(proxyRows, portRow, authRow, forceRow);
+  appendAll(proxyRows, portRow, proxyPortErrRow, authRow, forceRow);
   proxyCard.appendChild(proxyRows);
 
   paneEl.appendChild(proxyCard);
@@ -3154,29 +3367,37 @@ function renderAnalyticsPane(paneEl, st) {
     }
   });
 
+  const resetWrap = document.createElement('span');
+  resetWrap.className = 'connect-usage-reset-wrap';
   const resetBtn = document.createElement('button');
   resetBtn.type = 'button';
   resetBtn.id = 'connectUsageResetBtn';
   resetBtn.className = 'btn btn--sm btn--danger-quiet';
   resetBtn.textContent = 'Reset';
   resetBtn.addEventListener('click', () => openUsageResetModal());
+  resetWrap.appendChild(resetBtn);
 
-  appendAll(actions, csvBtn, jsonBtn, resetBtn);
+  appendAll(actions, csvBtn, jsonBtn, resetWrap);
   appendAll(toolbar, segGroup, actions);
   paneEl.appendChild(toolbar);
 
   // --- KPI Cards (4-up)
+  const museTotalTurns = Number(summary.museTotalTurns || 0);
+  const museQuotaDelta = Number(summary.museTotalQuotaDeltaPercent || 0);
+  const byokTotalReqs = Number(summary.byokTotalRequests || 0);
   const exactPct =
-    summary.byokTotalRequests > 0
-      ? Math.round((summary.byokExactRequests / summary.byokTotalRequests) * 100)
+    byokTotalReqs > 0
+      ? Math.round((summary.byokExactRequests / byokTotalReqs) * 100)
       : 0;
   const kpiGrid = document.createElement('div');
   kpiGrid.className = 'connect-kpi-grid';
   const kpis = [
     {
       label: 'Muse Turns',
-      value: formatNumber(summary.museTotalTurns),
-      sub: `Quota delta: +${formatNumber(summary.museTotalQuotaDeltaPercent)}%`
+      value: formatNumber(museTotalTurns),
+      sub: museTotalTurns > 0 || museQuotaDelta > 0
+        ? `Quota delta: +${formatNumber(museQuotaDelta)}%`
+        : '-'
     },
     {
       label: 'Muse Est. Tokens',
@@ -3185,8 +3406,8 @@ function renderAnalyticsPane(paneEl, st) {
     },
     {
       label: 'BYOK Requests',
-      value: formatNumber(summary.byokTotalRequests),
-      sub: `${exactPct}% exact provider usage`
+      value: formatNumber(byokTotalReqs),
+      sub: byokTotalReqs > 0 ? `${exactPct}% exact provider usage` : '-'
     },
     {
       label: 'BYOK Total Tokens',
@@ -3376,6 +3597,8 @@ function renderAnalyticsPane(paneEl, st) {
             ? 'status-dot--ok'
             : 'status-dot--idle';
 
+  const wpMissing = Boolean(wpInfo && !wpInfo.available);
+  const xrMissing = Boolean(xrInfo && !xrInfo.available);
   diagCard.innerHTML = `
     <div class="connect-card-head">
       <div class="connect-card-title-wrap">
@@ -3402,12 +3625,12 @@ function renderAnalyticsPane(paneEl, st) {
       </div>
     </div>
     <div class="connect-sidecars-strip" id="connectSidecarsStrip">
-      <span class="connect-sidecar-item">
+      <span class="${wpMissing ? 'badge badge--warn rc-sidecar-pill' : 'connect-sidecar-item'}">
         <span class="status-dot ${wpDot}" aria-hidden="true"></span>
         <span class="connect-sidecar-name">wireproxy</span>
         <span class="connect-sidecar-val" id="connectDiagWireproxy">${escapeHtml(wpVal)}</span>
       </span>
-      <span class="connect-sidecar-item">
+      <span class="${xrMissing ? 'badge badge--warn rc-sidecar-pill' : 'connect-sidecar-item'}">
         <span class="status-dot ${xrDot}" aria-hidden="true"></span>
         <span class="connect-sidecar-name">xray</span>
         <span class="connect-sidecar-val" id="connectDiagXray">${escapeHtml(xrVal)}</span>
@@ -3420,6 +3643,1114 @@ function renderAnalyticsPane(paneEl, st) {
     </div>
   `;
   paneEl.appendChild(diagCard);
+}
+
+// ------------------------------------------------------------------ Mobile Relay Tab
+
+function svgToBase64DataUrl(svgText) {
+  const raw = String(svgText || '');
+  if (typeof TextEncoder === 'function' && typeof btoa === 'function') {
+    const bytes = new TextEncoder().encode(raw);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return `data:image/svg+xml;base64,${btoa(bin)}`;
+  }
+  if (typeof Buffer !== 'undefined') {
+    return `data:image/svg+xml;base64,${Buffer.from(raw, 'utf8').toString('base64')}`;
+  }
+  return `data:image/svg+xml;base64,${btoa(raw)}`;
+}
+
+function formatRelayTimestamp(ts) {
+  if (!ts) {
+    return 'Never';
+  }
+  try {
+    return new Date(Number(ts)).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch {
+    return String(ts);
+  }
+}
+
+function validateMobileRelayPort(rawValue) {
+  const raw = String(rawValue ?? '').trim();
+  if (!/^\d+$/.test(raw)) {
+    return {
+      valid: false,
+      port: null,
+      error: 'LAN port must be a whole number between 1024 and 65535.'
+    };
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+    return {
+      valid: false,
+      port: null,
+      error: 'LAN port must be a whole number between 1024 and 65535.'
+    };
+  }
+  return { valid: true, port: n, error: '' };
+}
+
+function isLoopbackRelayTarget(url, bindHost) {
+  const host = String(bindHost || '').trim().toLowerCase();
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]') {
+    return true;
+  }
+  try {
+    const parsed = new URL(String(url || ''));
+    const h = parsed.hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function openMobilePairModal({ relayStatus, onPaired }) {
+  let pairResult = null;
+  const lanReady = Boolean(relayStatus?.lanRunning);
+  const workerReady = Boolean(relayStatus?.workerConfigured && relayStatus?.enabled);
+  const defaultMode = lanReady ? 'lan' : workerReady ? 'worker' : 'lan';
+
+  openFormModal({
+    title: 'Pair Mobile Device',
+    size: 'md',
+    submitLabel: 'Generate QR',
+    submittingLabel: 'Generating...',
+    onOpenChange: overlayHook,
+    renderContent: (body, _close, ctx) => {
+      body.innerHTML = `
+        <div class="notice-banner" id="mobilePairLoopbackWarning" role="alert" hidden>
+          Loopback only (this machine): 127.0.0.1 cannot be reached by phones on Wi-Fi. Pick a LAN or Tailscale interface in LAN Listener to pair from a phone.
+        </div>
+        <div class="mobile-relay-pair-form" id="mobilePairFormStep">
+          <div class="field-hint">
+            Generates an E2EE AES-256-GCM pairing QR code. Keys stay in your local vault and the URL fragment.
+          </div>
+          <div class="field-row">
+            <div class="field-group">
+              <label class="field-label" for="mobilePairLabelInput">Device Label</label>
+              <input class="field-input" id="mobilePairLabelInput" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. Pixel 9" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="mobilePairModeSelect">Connection Mode</label>
+              <select class="field-select rj-select" id="mobilePairModeSelect">
+                <option value="lan"${lanReady ? '' : ' disabled'}>LAN / Tailscale${lanReady ? '' : ' (start relay first)'}</option>
+                <option value="worker"${workerReady ? '' : ' disabled'}>Self-Hosted Worker${workerReady ? '' : ' (configure URL first)'}</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="mobile-relay-qr-stage" id="mobilePairQrStage" hidden>
+          <div class="mobile-relay-qr-frame">
+            <img class="mobile-relay-qr-img" id="mobileRelayQrImg" alt="Mobile companion pairing QR code" width="220" height="220" />
+          </div>
+          <div class="mobile-relay-qr-meta" id="mobilePairQrMeta"></div>
+          <div class="mobile-relay-qr-actions">
+            <button type="button" class="btn btn--accent-soft btn--sm" id="mobileRelayCopyLinkBtn">${ICONS.copy} Copy Link</button>
+          </div>
+          <div class="field-hint" id="mobilePairQrHint">
+            Scan this code on your phone or open the copied link. Keep the link private; the fragment contains your E2EE key and is never sent to any server.
+          </div>
+        </div>
+      `;
+      const modeSel = body.querySelector('#mobilePairModeSelect');
+      const loopbackWarn = body.querySelector('#mobilePairLoopbackWarning');
+      const syncLoopbackWarning = () => {
+        if (!loopbackWarn) {
+          return;
+        }
+        const selectedMode = modeSel?.value === 'worker' ? 'worker' : 'lan';
+        const isLoopback = isLoopbackRelayTarget(relayStatus?.lanUrl, relayStatus?.bindHost);
+        loopbackWarn.hidden = !(selectedMode === 'lan' && isLoopback);
+      };
+      if (modeSel) {
+        modeSel.value = defaultMode;
+        modeSel.addEventListener('change', syncLoopbackWarning);
+      }
+      syncLoopbackWarning();
+      CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
+      const copyBtn = body.querySelector('#mobileRelayCopyLinkBtn');
+      copyBtn.addEventListener('click', async () => {
+        if (!pairResult?.url || ctx.isClosed()) {
+          return;
+        }
+        await copyText(pairResult.url, 'Pairing link copied to clipboard.');
+      });
+    },
+    onSubmit: async (body, _close, ctx) => {
+      const label = body.querySelector('#mobilePairLabelInput').value.trim() || 'Mobile Device';
+      const mode = body.querySelector('#mobilePairModeSelect').value === 'worker' ? 'worker' : 'lan';
+      if (mode === 'lan' && !lanReady) {
+        throw new Error('Start the Mobile Companion Relay before creating a LAN pairing.');
+      }
+      if (mode === 'worker' && !workerReady) {
+        throw new Error('Enable the relay and configure a self-hosted HTTPS Worker URL first.');
+      }
+      const res = await mobileRelayApi.pair({ label, mode });
+      if (!res || !res.svg || !res.url) {
+        throw new Error('Desktop backend did not return a pairing QR code.');
+      }
+      pairResult = res;
+      const formStep = body.querySelector('#mobilePairFormStep');
+      const qrStage = body.querySelector('#mobilePairQrStage');
+      const qrImg = body.querySelector('#mobileRelayQrImg');
+      const qrMeta = body.querySelector('#mobilePairQrMeta');
+      const loopbackWarn = body.querySelector('#mobilePairLoopbackWarning');
+      const qrHint = body.querySelector('#mobilePairQrHint');
+      const isLoopback =
+        res.mode !== 'worker' && isLoopbackRelayTarget(res.url, relayStatus?.bindHost);
+      if (formStep) {
+        formStep.hidden = true;
+      }
+      if (qrStage) {
+        qrStage.hidden = false;
+      }
+      if (qrImg) {
+        qrImg.setAttribute('src', svgToBase64DataUrl(res.svg));
+      }
+      if (qrMeta) {
+        const modeText = res.mode === 'worker' ? 'Self-Hosted Worker' : 'LAN / Tailscale';
+        qrMeta.textContent = `${res.label || label} - ${modeText}`;
+      }
+      if (loopbackWarn) {
+        loopbackWarn.hidden = !isLoopback;
+      }
+      if (qrHint) {
+        qrHint.textContent = isLoopback
+          ? 'Open the copied link on this machine for local testing. Keep the link private; the fragment contains your E2EE key.'
+          : 'Scan this code on your phone or open the copied link. Keep the link private; the fragment contains your E2EE key and is never sent to any server.';
+      }
+      ctx.setSubmitVisible(false);
+      ctx.cancelBtn.textContent = 'Done';
+      if (typeof onPaired === 'function') {
+        await onPaired(res);
+      }
+      return false;
+    }
+  });
+}
+
+function renderRelayPane(paneEl) {
+  cleanupRelayPane();
+  paneEl.innerHTML = '';
+
+  let isDisposed = false;
+  let mobileRelayState = defaultMobileRelayStatus();
+  let mobileRelayInterfaces = [];
+  let mobileRelayPairings = [];
+  let mobileRelayLoading = true;
+  const WORKER_OPEN_STORAGE_KEY = 'rjmm:connectWorkerOpen';
+  let workerDraftDirty = false;
+  let workerTempExpanded = false;
+  let workerOpenPref = loadUiPref(WORKER_OPEN_STORAGE_KEY, null, (raw) =>
+    raw === '1' || raw === '0' ? raw : null
+  );
+  let relayOpQueue = Promise.resolve();
+
+  const enqueueRelayOp = (fn) => {
+    const next = relayOpQueue.then(fn, fn);
+    relayOpQueue = next.catch(() => undefined);
+    return next;
+  };
+
+  // --- Main Mobile Relay Card
+  const card = document.createElement('section');
+  card.className = 'connect-card';
+  card.id = 'mobileRelayCard';
+
+  const head = document.createElement('div');
+  head.className = 'connect-card-head';
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'connect-card-title-wrap';
+  const title = document.createElement('h3');
+  title.className = 'connect-card-title';
+  title.textContent = 'Mobile Companion Relay';
+  const statusBadge = document.createElement('span');
+  statusBadge.className = 'badge';
+  statusBadge.id = 'mobileRelayStatusBadge';
+  statusBadge.textContent = 'Loading...';
+  appendAll(titleWrap, title, statusBadge);
+
+  const headActions = document.createElement('div');
+  headActions.className = 'connect-card-actions';
+  const pairBtn = document.createElement('button');
+  pairBtn.type = 'button';
+  pairBtn.className = 'btn btn--accent-soft btn--sm';
+  pairBtn.id = 'mobileRelayPairBtn';
+  pairBtn.disabled = true;
+  pairBtn.innerHTML = `${ICONS.link} Pair Device`;
+
+  const enableLabel = document.createElement('label');
+  enableLabel.className = 'connect-switch-label';
+  const enableText = document.createElement('span');
+  enableText.id = 'mobileRelayEnableText';
+  enableText.textContent = 'Off';
+  const enableSwitch = makeSwitchControl('mobileRelayEnabled', false, {
+    ariaLabel: 'Enable Mobile Companion Relay',
+    disabled: true
+  });
+  const enableChk = enableSwitch.input;
+  appendAll(enableLabel, enableText, enableSwitch.wrap);
+  appendAll(headActions, pairBtn, enableLabel);
+  appendAll(head, titleWrap, headActions);
+  card.appendChild(head);
+
+  const statusDesc = document.createElement('p');
+  statusDesc.className = 'field-hint';
+  statusDesc.id = 'mobileRelayStatusDesc';
+  statusDesc.textContent = 'Loading Mobile Companion status...';
+  card.appendChild(statusDesc);
+
+  const rows = document.createElement('div');
+  rows.className = 'connect-rows';
+
+  // --- Combined LAN Listener row (280px Bind Interface + 112px/32px numeric LAN Port, no stepper)
+  const listenerRow = document.createElement('div');
+  listenerRow.className = 'rc-settings-row';
+  const listenerCopy = document.createElement('div');
+  listenerCopy.className = 'rc-toggle-copy';
+  const listenerTitle = document.createElement('label');
+  listenerTitle.className = 'rc-toggle-title';
+  listenerTitle.setAttribute('for', 'mobileRelayInterfaceSelect');
+  listenerTitle.textContent = 'LAN Listener';
+  const listenerDesc = document.createElement('span');
+  listenerDesc.className = 'rc-toggle-desc';
+  listenerDesc.textContent = 'Serves /m/ and E2EE /rpc on a single interface.';
+  appendAll(listenerCopy, listenerTitle, listenerDesc);
+
+  const listenerControls = document.createElement('div');
+  listenerControls.className = 'mobile-relay-listener-controls';
+
+  const ifaceWrap = document.createElement('div');
+  ifaceWrap.className = 'mobile-relay-control-280';
+  const ifaceSel = createSelect(
+    'mobileRelayInterfaceSelect',
+    [{ value: '127.0.0.1', label: '127.0.0.1 (Loopback - Local only)' }],
+    '127.0.0.1',
+    'Bind interface'
+  );
+  ifaceSel.disabled = true;
+  ifaceWrap.appendChild(ifaceSel);
+
+  const portInput = makePortInput('mobileRelayPortInput', 18422, true);
+  portInput.setAttribute('aria-label', 'LAN port');
+  portInput.setAttribute('aria-describedby', 'mobileRelayPortError');
+
+  const portApplyBtn = document.createElement('button');
+  portApplyBtn.type = 'button';
+  portApplyBtn.id = 'mobileRelayPortApplyBtn';
+  portApplyBtn.className = 'btn btn--sm';
+  portApplyBtn.disabled = true;
+  portApplyBtn.textContent = 'Apply';
+
+  appendAll(listenerControls, ifaceWrap, portInput, portApplyBtn);
+  appendAll(listenerRow, listenerCopy, listenerControls);
+
+  const portErrRow = document.createElement('div');
+  portErrRow.className = 'rc-settings-row rc-settings-row-stack';
+  portErrRow.id = 'mobileRelayPortErrorRow';
+  portErrRow.hidden = true;
+  const portErrEl = document.createElement('div');
+  portErrEl.className = 'field-error';
+  portErrEl.id = 'mobileRelayPortError';
+  portErrEl.setAttribute('role', 'alert');
+  portErrEl.hidden = true;
+  portErrRow.appendChild(portErrEl);
+
+  // --- Collapsible Worker URL row (collapsed when off / unconfigured)
+  const workerRow = document.createElement('div');
+  workerRow.className = 'rc-settings-row rc-settings-row-stack';
+
+  const workerHead = document.createElement('div');
+  workerHead.className = 'mobile-relay-worker-toggle-row';
+  const workerToggleBtn = document.createElement('button');
+  workerToggleBtn.type = 'button';
+  workerToggleBtn.className = 'mobile-relay-worker-toggle';
+  workerToggleBtn.id = 'mobileRelayWorkerToggleBtn';
+  workerToggleBtn.disabled = true;
+  workerToggleBtn.setAttribute('aria-expanded', 'false');
+  workerToggleBtn.setAttribute('aria-controls', 'mobileRelayWorkerPanel');
+  const workerChevron = document.createElement('span');
+  workerChevron.className = 'mobile-relay-worker-chevron';
+  workerChevron.innerHTML = ICONS.chevronDown;
+  const workerToggleText = document.createElement('span');
+  workerToggleText.textContent = 'Self-Hosted Worker (Off-LAN)';
+  appendAll(workerToggleBtn, workerChevron, workerToggleText);
+
+  const workerMetaBadge = document.createElement('span');
+  workerMetaBadge.className = 'badge';
+  workerMetaBadge.id = 'mobileRelayWorkerStateBadge';
+  workerMetaBadge.textContent = 'Optional';
+  appendAll(workerHead, workerToggleBtn, workerMetaBadge);
+
+  const workerPanel = document.createElement('div');
+  workerPanel.className = 'mobile-relay-worker-panel';
+  workerPanel.id = 'mobileRelayWorkerPanel';
+  workerPanel.hidden = true;
+
+  const workerDesc = document.createElement('span');
+  workerDesc.className = 'rc-toggle-desc';
+  workerDesc.textContent = 'Optional Cloudflare Worker URL for off-LAN access.';
+
+  const workerInputRow = document.createElement('div');
+  workerInputRow.className = 'mobile-relay-worker-row';
+  const workerInput = document.createElement('input');
+  workerInput.className = 'field-input';
+  workerInput.id = 'mobileRelayWorkerUrlInput';
+  workerInput.type = 'text';
+  workerInput.autocomplete = 'off';
+  workerInput.spellcheck = false;
+  workerInput.placeholder = 'https://your-relay.workers.dev';
+  workerInput.disabled = true;
+  workerInput.setAttribute('aria-label', 'Self-Hosted Worker URL');
+  workerInput.setAttribute('aria-describedby', 'mobileRelayWorkerHint');
+
+  const testBtn = document.createElement('button');
+  testBtn.type = 'button';
+  testBtn.className = 'btn btn--sm';
+  testBtn.id = 'mobileRelayTestWorkerBtn';
+  testBtn.disabled = true;
+  testBtn.innerHTML = `${ICONS.activity} Test`;
+
+  const saveWorkerBtn = document.createElement('button');
+  saveWorkerBtn.type = 'button';
+  saveWorkerBtn.className = 'btn btn--sm';
+  saveWorkerBtn.id = 'mobileRelaySaveWorkerBtn';
+  saveWorkerBtn.disabled = true;
+  saveWorkerBtn.innerHTML = `${ICONS.check} Apply`;
+
+  appendAll(workerInputRow, workerInput, testBtn, saveWorkerBtn);
+
+  const WORKER_SECRET_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,256}$/;
+
+  const workerHint = document.createElement('div');
+  workerHint.className = 'field-hint';
+  workerHint.id = 'mobileRelayWorkerHint';
+  workerHint.hidden = true;
+
+  const secretHead = document.createElement('div');
+  secretHead.className = 'mobile-relay-secret-head';
+  const secretLabel = document.createElement('label');
+  secretLabel.className = 'rc-toggle-desc';
+  secretLabel.setAttribute('for', 'mobileRelayWorkerSecretInput');
+  secretLabel.textContent = 'Relay Secret (optional RELAY_SECRET for Worker /ws)';
+  const secretStatusBadge = document.createElement('span');
+  secretStatusBadge.className = 'badge';
+  secretStatusBadge.id = 'mobileRelayWorkerSecretBadge';
+  secretStatusBadge.textContent = 'Not set';
+  appendAll(secretHead, secretLabel, secretStatusBadge);
+
+  const secretRow = document.createElement('div');
+  secretRow.className = 'mobile-relay-worker-row';
+  const secretInput = document.createElement('input');
+  secretInput.className = 'field-input';
+  secretInput.id = 'mobileRelayWorkerSecretInput';
+  secretInput.type = 'password';
+  secretInput.autocomplete = 'new-password';
+  secretInput.spellcheck = false;
+  secretInput.maxLength = 256;
+  secretInput.setAttribute('maxlength', '256');
+  secretInput.placeholder = 'Optional RELAY_SECRET token';
+  secretInput.disabled = true;
+  secretInput.setAttribute('aria-label', 'Relay Secret');
+  secretInput.setAttribute('aria-describedby', 'mobileRelayWorkerSecretHint');
+
+  const applySecretBtn = document.createElement('button');
+  applySecretBtn.type = 'button';
+  applySecretBtn.className = 'btn btn--sm';
+  applySecretBtn.id = 'mobileRelayApplySecretBtn';
+  applySecretBtn.disabled = true;
+  applySecretBtn.textContent = 'Apply';
+
+  const clearSecretBtn = document.createElement('button');
+  clearSecretBtn.type = 'button';
+  clearSecretBtn.className = 'btn btn--sm btn--danger-quiet';
+  clearSecretBtn.id = 'mobileRelayClearSecretBtn';
+  clearSecretBtn.disabled = true;
+  clearSecretBtn.textContent = 'Clear';
+
+  appendAll(secretRow, secretInput, applySecretBtn, clearSecretBtn);
+
+  const secretHint = document.createElement('div');
+  secretHint.className = 'field-hint';
+  secretHint.id = 'mobileRelayWorkerSecretHint';
+  secretHint.hidden = true;
+
+  appendAll(workerPanel, workerDesc, workerInputRow, workerHint, secretHead, secretRow, secretHint);
+  appendAll(workerRow, workerHead, workerPanel);
+
+  appendAll(rows, listenerRow, portErrRow, workerRow);
+  card.appendChild(rows);
+  paneEl.appendChild(card);
+
+  // --- Paired Devices Card
+  const pairCard = document.createElement('section');
+  pairCard.className = 'connect-card';
+  const pairHead = document.createElement('div');
+  pairHead.className = 'connect-card-head mobile-relay-pairings-head';
+  const pairTitle = document.createElement('h3');
+  pairTitle.className = 'connect-card-title';
+  pairTitle.textContent = 'Paired Devices';
+  const pairingsMeta = document.createElement('span');
+  pairingsMeta.className = 'rc-toggle-desc';
+  pairingsMeta.id = 'mobileRelayPairingsMeta';
+  pairingsMeta.textContent = 'Loading...';
+  appendAll(pairHead, pairTitle, pairingsMeta);
+
+  const pairingsList = document.createElement('div');
+  pairingsList.className = 'profile-list';
+  pairingsList.id = 'mobileRelayPairingsList';
+  const loadingMsg = document.createElement('div');
+  loadingMsg.className = 'field-hint';
+  loadingMsg.textContent = 'Loading paired devices...';
+  pairingsList.appendChild(loadingMsg);
+
+  appendAll(pairCard, pairHead, pairingsList);
+  paneEl.appendChild(pairCard);
+
+  CustomSelect.initAll(card, { overlay: true, onOpenChange: overlayHook });
+
+  const setPortError = (message) => {
+    if (message) {
+      portInput.setAttribute('aria-invalid', 'true');
+      portErrEl.textContent = message;
+      portErrEl.hidden = false;
+      portErrRow.hidden = false;
+    } else {
+      portInput.removeAttribute('aria-invalid');
+      portErrEl.textContent = '';
+      portErrEl.hidden = true;
+      portErrRow.hidden = true;
+    }
+  };
+
+  const setWorkerHint = (kind, message) => {
+    if (!message) {
+      workerHint.hidden = true;
+      workerHint.textContent = '';
+      workerHint.className = 'field-hint';
+      workerHint.removeAttribute('role');
+      return;
+    }
+    workerHint.hidden = false;
+    workerHint.textContent = message;
+    if (kind === 'error') {
+      workerHint.className = 'field-error';
+      workerHint.setAttribute('role', 'alert');
+      workerInput.setAttribute('aria-invalid', 'true');
+    } else if (kind === 'ok') {
+      workerHint.className = 'field-hint mobile-relay-worker-ok';
+      workerHint.removeAttribute('role');
+      workerInput.removeAttribute('aria-invalid');
+    } else {
+      workerHint.className = 'field-hint';
+      workerHint.removeAttribute('role');
+      workerInput.removeAttribute('aria-invalid');
+    }
+  };
+
+  const setSecretHint = (kind, message) => {
+    if (!message) {
+      secretHint.hidden = true;
+      secretHint.textContent = '';
+      secretHint.className = 'field-hint';
+      secretHint.removeAttribute('role');
+      secretInput.removeAttribute('aria-invalid');
+      return;
+    }
+    secretHint.hidden = false;
+    secretHint.textContent = message;
+    if (kind === 'error') {
+      secretHint.className = 'field-error';
+      secretHint.setAttribute('role', 'alert');
+      secretInput.setAttribute('aria-invalid', 'true');
+    } else if (kind === 'ok') {
+      secretHint.className = 'field-hint mobile-relay-worker-ok';
+      secretHint.removeAttribute('role');
+      secretInput.removeAttribute('aria-invalid');
+    } else {
+      secretHint.className = 'field-hint';
+      secretHint.removeAttribute('role');
+      secretInput.removeAttribute('aria-invalid');
+    }
+  };
+
+  const syncWorkerCollapse = () => {
+    const hasConfigured =
+      Boolean(mobileRelayState.workerConfigured) ||
+      Boolean(mobileRelayState.workerSecretConfigured);
+    const shouldExpand =
+      workerTempExpanded ||
+      Boolean(mobileRelayState.workerError) ||
+      workerDraftDirty ||
+      (workerOpenPref === '1'
+        ? true
+        : workerOpenPref === '0'
+          ? false
+          : hasConfigured);
+    workerPanel.hidden = !shouldExpand;
+    workerToggleBtn.setAttribute('aria-expanded', shouldExpand ? 'true' : 'false');
+    if (mobileRelayState.workerError) {
+      workerMetaBadge.className = 'badge badge--err';
+      workerMetaBadge.textContent = 'Error';
+    } else if (mobileRelayState.workerConnected) {
+      workerMetaBadge.className = 'badge badge--ok';
+      workerMetaBadge.textContent = 'Connected';
+    } else if (mobileRelayState.workerConfigured) {
+      workerMetaBadge.className = 'badge badge--ok';
+      workerMetaBadge.textContent = 'Configured';
+    } else {
+      workerMetaBadge.className = 'badge';
+      workerMetaBadge.textContent = 'Optional';
+    }
+    const hasSecret = Boolean(mobileRelayState.workerSecretConfigured);
+    secretStatusBadge.className = hasSecret ? 'badge badge--ok' : 'badge';
+    secretStatusBadge.textContent = hasSecret ? 'Configured' : 'Not set';
+    secretInput.placeholder = hasSecret
+      ? 'Stored in OS Vault (enter to replace)'
+      : 'Optional RELAY_SECRET token';
+  };
+
+  const syncControlDisabledState = () => {
+    const locked = mobileRelayLoading;
+    enableChk.disabled = locked || Boolean(enableChk._saving);
+    enableSwitch.wrap.classList.toggle('disabled', enableChk.disabled);
+    ifaceSel.disabled = locked;
+    CustomSelect.refresh(ifaceSel);
+    portInput.disabled = locked;
+    portApplyBtn.disabled = locked;
+    workerToggleBtn.disabled = locked;
+    workerInput.disabled = locked;
+    testBtn.disabled = locked || Boolean(testBtn._busy);
+    saveWorkerBtn.disabled = locked;
+    secretInput.disabled = locked;
+    applySecretBtn.disabled = locked;
+    clearSecretBtn.disabled = locked || !Boolean(mobileRelayState.workerSecretConfigured);
+
+    const canPair =
+      !locked &&
+      Boolean(
+        mobileRelayState.enabled &&
+          (mobileRelayState.lanRunning ||
+            mobileRelayState.workerConfigured ||
+            mobileRelayState.workerConnected)
+      );
+    pairBtn.disabled = !canPair;
+    if (locked) {
+      pairBtn.setAttribute('title', 'Loading Mobile Relay status...');
+    } else if (!canPair) {
+      pairBtn.setAttribute('title', 'Enable Mobile Companion Relay to pair a device.');
+    } else {
+      pairBtn.removeAttribute('title');
+    }
+  };
+
+  const renderMobileRelayInterfaces = (ifaces, selectedAddr) => {
+    const list =
+      Array.isArray(ifaces) && ifaces.length > 0
+        ? ifaces
+        : [
+            {
+              address: '127.0.0.1',
+              name: 'Loopback',
+              kind: 'loopback',
+              label: '127.0.0.1 (Loopback - Local only)'
+            }
+          ];
+    const hasSelected = list.some((i) => i.address === selectedAddr);
+    const finalList =
+      selectedAddr && !hasSelected
+        ? [{ address: selectedAddr, name: 'Saved', kind: 'lan', label: selectedAddr }, ...list]
+        : list;
+    ifaceSel.innerHTML = '';
+    for (const item of finalList) {
+      const opt = document.createElement('option');
+      opt.value = item.address;
+      opt.textContent = item.label || `${item.address} (${item.name || item.kind || 'LAN'})`;
+      ifaceSel.appendChild(opt);
+    }
+    ifaceSel.value = selectedAddr || finalList[0].address;
+    CustomSelect.refresh(ifaceSel);
+  };
+
+  const renderMobileRelayPairings = (pairings) => {
+    if (mobileRelayLoading) {
+      pairingsMeta.textContent = 'Loading...';
+      return;
+    }
+    const rowsList = Array.isArray(pairings) ? pairings : [];
+    const activeCount = rowsList.filter((p) => !p.revokedAt).length;
+    pairingsMeta.textContent = `${activeCount} active`;
+    pairingsList.innerHTML = '';
+    if (rowsList.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'field-hint';
+      empty.textContent = 'No paired devices yet.';
+      pairingsList.appendChild(empty);
+      return;
+    }
+    for (const p of rowsList) {
+      const isRevoked = Boolean(p.revokedAt);
+      const row = document.createElement('div');
+      row.className = isRevoked ? 'profile-row mobile-relay-pairing-revoked' : 'profile-row';
+      row.setAttribute('data-pairing-id', p.id);
+
+      const info = document.createElement('div');
+      info.className = 'profile-row-info';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'profile-row-name';
+      nameEl.textContent = p.label || p.id;
+      const metaEl = document.createElement('div');
+      metaEl.className = 'profile-row-meta';
+      const seenLabel = isRevoked
+        ? `Revoked ${formatRelayTimestamp(p.revokedAt)}`
+        : p.lastSeenAt
+          ? `Last seen ${formatRelayTimestamp(p.lastSeenAt)}`
+          : 'Never used';
+      metaEl.textContent = `Created ${formatRelayTimestamp(p.createdAt)} - ${seenLabel}`;
+      appendAll(info, nameEl, metaEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'profile-row-actions';
+      const modeBadge = document.createElement('span');
+      modeBadge.className = isRevoked ? 'badge' : p.mode === 'worker' ? 'badge badge--ok' : 'badge';
+      modeBadge.textContent = isRevoked ? 'Revoked' : p.mode === 'worker' ? 'Worker' : 'LAN';
+      actions.appendChild(modeBadge);
+
+      if (!isRevoked) {
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'btn btn--danger-quiet btn--sm';
+        revBtn.setAttribute('data-revoke-pairing', p.id);
+        revBtn.textContent = 'Revoke';
+        revBtn.addEventListener('click', () => {
+          const isWorkerPairing = p.mode === 'worker';
+          const deviceName = p.label || p.id;
+          openConfirmModal({
+            title: 'Revoke Paired Device',
+            body: isWorkerPairing
+              ? `Revoke "${deviceName}"? This disconnects the device immediately. The Worker room ID and host token rotate only when revoking the last active Worker device.`
+              : `Revoke "${deviceName}"? This device will lose access immediately and must be re-paired to reconnect.`,
+            confirmLabel: 'Revoke',
+            danger: true,
+            onOpenChange: overlayHook,
+            onConfirm: async () => {
+              const res = await enqueueRelayOp(() =>
+                mobileRelayApi.revoke({ pairingId: p.id })
+              );
+              showToast(
+                res?.roomRotated
+                  ? `Revoked "${deviceName}". Last active Worker device removed; Worker room rotated.`
+                  : `Revoked pairing "${deviceName}".`,
+                'warn'
+              );
+              await refreshMobileRelay();
+            }
+          });
+        });
+        actions.appendChild(revBtn);
+      }
+
+      appendAll(row, info, actions);
+      pairingsList.appendChild(row);
+    }
+  };
+
+  const applyMobileRelayStatus = (nextStatus, { syncInputs = true } = {}) => {
+    mobileRelayState = { ...defaultMobileRelayStatus(), ...(nextStatus || {}) };
+    if (!enableChk._saving) {
+      enableChk.checked = Boolean(mobileRelayState.enabled);
+    }
+    enableText.textContent = mobileRelayState.enabled ? 'Enabled' : 'Disabled';
+
+    if (mobileRelayState.lanError || mobileRelayState.workerError) {
+      statusBadge.className = 'badge badge--err';
+      statusBadge.textContent = 'Error';
+    } else if (mobileRelayState.lanRunning && mobileRelayState.workerConnected) {
+      statusBadge.className = 'badge badge--ok';
+      statusBadge.textContent = `LAN + Worker (${mobileRelayState.workerPeers || 0})`;
+    } else if (mobileRelayState.lanRunning) {
+      statusBadge.className = 'badge badge--ok';
+      statusBadge.textContent = 'LAN Listening';
+    } else if (mobileRelayState.workerConnected) {
+      statusBadge.className = 'badge badge--ok';
+      statusBadge.textContent = `Worker (${mobileRelayState.workerPeers || 0})`;
+    } else if (mobileRelayState.enabled) {
+      statusBadge.className = 'badge badge--warn';
+      statusBadge.textContent = 'Starting...';
+    } else {
+      statusBadge.className = 'badge';
+      statusBadge.textContent = 'Off';
+    }
+
+    if (mobileRelayState.lanError) {
+      statusDesc.textContent = `LAN error: ${mobileRelayState.lanError}`;
+    } else if (mobileRelayState.workerError) {
+      statusDesc.textContent = `Worker error: ${mobileRelayState.workerError}`;
+    } else if (mobileRelayState.lanRunning) {
+      const extra = mobileRelayState.workerConfigured
+        ? mobileRelayState.workerConnected
+          ? ' | Worker connected'
+          : ' | Worker connecting...'
+        : '';
+      statusDesc.textContent = `Listening on ${mobileRelayState.lanUrl || `${mobileRelayState.bindHost}:${mobileRelayState.port}`}${extra}`;
+    } else if (mobileRelayState.enabled) {
+      statusDesc.textContent = 'Starting relay...';
+    } else {
+      statusDesc.textContent = 'Relay stopped. Enable to accept paired devices.';
+    }
+
+    if (syncInputs) {
+      renderMobileRelayInterfaces(mobileRelayInterfaces, mobileRelayState.bindHost);
+      if (document.activeElement !== portInput) {
+        portInput.value = String(mobileRelayState.port || 18422);
+        setPortError('');
+      }
+      if (document.activeElement !== workerInput && !workerDraftDirty) {
+        workerInput.value = String(mobileRelayState.workerBaseUrl || '');
+      }
+    }
+
+    syncWorkerCollapse();
+    syncControlDisabledState();
+  };
+
+  const refreshMobileRelay = async () => {
+    try {
+      const [stRelay, ifaces, pairings] = await Promise.all([
+        mobileRelayApi.status(),
+        mobileRelayApi.interfaces(),
+        mobileRelayApi.listPairings()
+      ]);
+      if (isDisposed) return;
+      mobileRelayLoading = false;
+      mobileRelayInterfaces = Array.isArray(ifaces) ? ifaces : [];
+      mobileRelayPairings = Array.isArray(pairings) ? pairings : [];
+      applyMobileRelayStatus(stRelay, { syncInputs: true });
+      renderMobileRelayPairings(mobileRelayPairings);
+    } catch {
+      if (isDisposed) return;
+      mobileRelayLoading = false;
+      applyMobileRelayStatus(mobileRelayState, { syncInputs: true });
+      renderMobileRelayPairings(mobileRelayPairings);
+    }
+  };
+
+  const saveMobileRelayConfig = (
+    patch,
+    successMessage,
+    { isWorker = false, isWorkerSecret = false } = {}
+  ) =>
+    enqueueRelayOp(async () => {
+      try {
+        const updated = await mobileRelayApi.configure(patch);
+        if (isDisposed) return;
+        if (isWorker) {
+          workerDraftDirty = false;
+          workerInput.removeAttribute('aria-invalid');
+          if (patch.workerBaseUrl) {
+            setWorkerHint('ok', successMessage || 'Worker URL saved.');
+          } else {
+            setWorkerHint('', '');
+          }
+        }
+        if (isWorkerSecret) {
+          secretInput.value = '';
+          if (patch.workerSecret) {
+            setSecretHint('ok', successMessage || 'Relay secret saved.');
+          } else {
+            setSecretHint('', '');
+          }
+        }
+        applyMobileRelayStatus(updated, { syncInputs: true });
+        if (successMessage) {
+          showToast(successMessage, 'ok');
+        }
+      } catch (err) {
+        if (isDisposed) return;
+        const msg = formatIpcError(err, 'Failed to update Mobile Companion settings.');
+        if (isWorker) {
+          workerDraftDirty = true;
+          workerTempExpanded = true;
+          setWorkerHint('error', msg);
+          syncWorkerCollapse();
+        }
+        if (isWorkerSecret) {
+          workerTempExpanded = true;
+          setSecretHint('error', msg);
+          syncWorkerCollapse();
+        }
+        showToast(msg, 'err');
+      }
+    });
+
+  const submitPort = () => {
+    const check = validateMobileRelayPort(portInput.value);
+    if (!check.valid) {
+      setPortError(check.error);
+      return;
+    }
+    setPortError('');
+    portInput.value = String(check.port);
+    void saveMobileRelayConfig(
+      { port: check.port },
+      `Mobile Companion port set to ${check.port}.`
+    );
+  };
+
+  enableChk.addEventListener('change', () => {
+    const wantEnabled = Boolean(enableChk.checked);
+    if (wantEnabled) {
+      if (workerDraftDirty) {
+        enableChk.checked = false;
+        workerTempExpanded = true;
+        setWorkerHint('error', 'Apply or clear Worker URL before enabling.');
+        syncWorkerCollapse();
+        showToast('Apply or clear Worker URL before enabling.', 'warn');
+        return;
+      }
+      const check = validateMobileRelayPort(portInput.value);
+      if (!check.valid) {
+        enableChk.checked = false;
+        setPortError(check.error);
+        return;
+      }
+      setPortError('');
+    }
+    enableChk._saving = true;
+    syncControlDisabledState();
+    void enqueueRelayOp(async () => {
+      try {
+        let updated;
+        if (wantEnabled) {
+          if (workerDraftDirty) {
+            enableChk.checked = false;
+            workerTempExpanded = true;
+            setWorkerHint('error', 'Apply or clear Worker URL before enabling.');
+            syncWorkerCollapse();
+            showToast('Apply or clear Worker URL before enabling.', 'warn');
+            return;
+          }
+          const check = validateMobileRelayPort(portInput.value);
+          if (!check.valid) {
+            enableChk.checked = false;
+            setPortError(check.error);
+            return;
+          }
+          const bindHost = ifaceSel.value || mobileRelayState.bindHost || '127.0.0.1';
+          await mobileRelayApi.configure({ bindHost, port: check.port, enabled: true });
+          updated = await mobileRelayApi.start();
+          if (updated?.lanError) {
+            showToast(`Mobile Companion error: ${updated.lanError}`, 'err');
+          } else {
+            showToast('Mobile Companion relay started.', 'ok');
+          }
+        } else {
+          updated = await mobileRelayApi.stop();
+          showToast('Mobile Companion relay stopped.', 'warn');
+        }
+        if (!isDisposed) {
+          applyMobileRelayStatus(updated, { syncInputs: true });
+        }
+      } catch (err) {
+        if (!isDisposed) {
+          enableChk.checked = !wantEnabled;
+          showToast(formatIpcError(err, 'Failed to toggle Mobile Companion relay.'), 'err');
+        }
+      } finally {
+        enableChk._saving = false;
+        if (!isDisposed) {
+          syncControlDisabledState();
+        }
+      }
+    });
+  });
+
+  ifaceSel.addEventListener('change', () => {
+    void saveMobileRelayConfig({ bindHost: ifaceSel.value }, 'Bind interface updated.');
+  });
+
+  portInput.addEventListener('input', () => {
+    if (portInput.getAttribute('aria-invalid') === 'true') {
+      const check = validateMobileRelayPort(portInput.value);
+      if (check.valid) {
+        setPortError('');
+      }
+    }
+  });
+
+  portInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault?.();
+      submitPort();
+    }
+  });
+
+  portApplyBtn.addEventListener('click', () => {
+    submitPort();
+  });
+
+  workerToggleBtn.addEventListener('click', () => {
+    const currentlyHidden = workerPanel.hidden;
+    workerTempExpanded = false;
+    workerOpenPref = currentlyHidden ? '1' : '0';
+    saveUiPref(WORKER_OPEN_STORAGE_KEY, workerOpenPref);
+    workerPanel.hidden = !currentlyHidden;
+    workerToggleBtn.setAttribute('aria-expanded', currentlyHidden ? 'true' : 'false');
+  });
+
+  workerInput.addEventListener('input', () => {
+    const draft = String(workerInput.value || '').trim();
+    workerDraftDirty = draft !== String(mobileRelayState.workerBaseUrl || '').trim();
+    workerInput.removeAttribute('aria-invalid');
+    if (!workerHint.hidden) {
+      setWorkerHint('', '');
+    }
+  });
+
+  saveWorkerBtn.addEventListener('click', () => {
+    const url = String(workerInput.value || '').trim();
+    void saveMobileRelayConfig(
+      { workerBaseUrl: url },
+      url ? 'Worker URL saved.' : 'Worker URL cleared (LAN-only).',
+      { isWorker: true }
+    );
+  });
+
+  const submitWorkerSecret = () => {
+    const rawSecret = String(secretInput.value || '').trim();
+    if (!rawSecret) {
+      setSecretHint('error', 'Enter a relay secret to apply, or click Clear to remove it.');
+      return;
+    }
+    if (!WORKER_SECRET_TOKEN_RE.test(rawSecret)) {
+      setSecretHint(
+        'error',
+        'Relay secret must be 1-256 valid WebSocket token characters (no spaces or commas).'
+      );
+      return;
+    }
+    setSecretHint('', '');
+    void saveMobileRelayConfig(
+      { workerSecret: rawSecret },
+      'Relay secret saved in OS Vault.',
+      { isWorkerSecret: true }
+    );
+  };
+
+  secretInput.addEventListener('input', () => {
+    if (!secretHint.hidden) {
+      setSecretHint('', '');
+    }
+  });
+
+  secretInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault?.();
+      submitWorkerSecret();
+    }
+  });
+
+  applySecretBtn.addEventListener('click', () => {
+    submitWorkerSecret();
+  });
+
+  clearSecretBtn.addEventListener('click', () => {
+    if (clearSecretBtn.disabled) return;
+    setSecretHint('', '');
+    void saveMobileRelayConfig(
+      { workerSecret: '' },
+      'Relay secret cleared from OS Vault.',
+      { isWorkerSecret: true }
+    );
+  });
+
+  testBtn.addEventListener('click', async () => {
+    const url = String(workerInput.value || '').trim();
+    if (!url) {
+      setWorkerHint('error', 'Enter an HTTPS Worker URL before testing.');
+      showToast('Enter an HTTPS Worker URL before testing.', 'warn');
+      return;
+    }
+    testBtn._busy = true;
+    syncControlDisabledState();
+    setWorkerHint('', 'Testing worker /health endpoint...');
+    try {
+      const res = await mobileRelayApi.testWorker({ url });
+      if (isDisposed) return;
+      if (res?.ok) {
+        const msg = `Worker healthy (${res.latencyMs ?? 0} ms) - ${res.normalizedUrl || url}`;
+        setWorkerHint('ok', msg);
+        showToast(msg, 'ok');
+      } else {
+        const msg = res?.detail || 'Worker health check failed.';
+        setWorkerHint('error', msg);
+        showToast(msg, 'err');
+      }
+    } catch (err) {
+      if (isDisposed) return;
+      const msg = formatIpcError(err, 'Worker health check failed.');
+      setWorkerHint('error', msg);
+      showToast(msg, 'err');
+    } finally {
+      testBtn._busy = false;
+      if (!isDisposed) {
+        syncControlDisabledState();
+      }
+    }
+  });
+
+  pairBtn.addEventListener('click', () => {
+    if (pairBtn.disabled) return;
+    openMobilePairModal({
+      relayStatus: mobileRelayState,
+      onPaired: async () => {
+        await refreshMobileRelay();
+      }
+    });
+  });
+
+  const unsubMobileRelay = mobileRelayApi.onChanged((payload) => {
+    if (isDisposed) return;
+    if (payload && typeof payload === 'object' && 'enabled' in payload) {
+      mobileRelayLoading = false;
+      applyMobileRelayStatus(payload, { syncInputs: false });
+      void mobileRelayApi
+        .listPairings()
+        .then((list) => {
+          if (!isDisposed) {
+            mobileRelayPairings = Array.isArray(list) ? list : [];
+            renderMobileRelayPairings(mobileRelayPairings);
+          }
+        })
+        .catch(() => undefined);
+    } else {
+      void refreshMobileRelay();
+    }
+  });
+
+  activeRelayController = {
+    host: paneEl,
+    dispose: () => {
+      isDisposed = true;
+      if (typeof unsubMobileRelay === 'function') {
+        unsubMobileRelay();
+      }
+      CustomSelect.destroyAll(paneEl);
+    }
+  };
+
+  void refreshMobileRelay();
 }
 
 // ------------------------------------------------------------------ Page Shell
@@ -3435,6 +4766,18 @@ export function patchConnectLive(st = getState(), { force = false, ignoreFocus =
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
   }
+  if (tab === 'relay') {
+    if (!force && activeRelayController && activeRelayController.host === pane) {
+      return true;
+    }
+    pendingConnectRepaint = false;
+    unbindFocusOutGuard();
+    lastConnectTab = tab;
+    lastPaneFingerprint = 'relay';
+    renderRelayPane(pane);
+    return true;
+  }
+  cleanupRelayPane();
   const fp = computeConnectFingerprint(tab, st);
   if (!force && tab === lastConnectTab && fp === lastPaneFingerprint && pane.childNodes.length > 0) {
     return true;
@@ -3517,6 +4860,7 @@ export function renderConnectPage(container, initialState = getState()) {
   pane.className = 'connect-pane';
   body.appendChild(pane);
 
+  const connectTabButtons = [];
   for (const tab of CONNECT_TABS) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -3526,6 +4870,21 @@ export function renderConnectPage(container, initialState = getState()) {
     btn.setAttribute('data-connect-tab', tab.id);
     btn.setAttribute('aria-selected', tab.id === activeTab ? 'true' : 'false');
     btn.innerHTML = `${ICONS[tab.icon] || ''}<span>${tab.label}</span>`;
+    btn.addEventListener('keydown', (event) => {
+      const idx = connectTabButtons.indexOf(btn);
+      if (idx === -1) return;
+      let nextIdx = -1;
+      if (event.key === 'ArrowRight') nextIdx = (idx + 1) % connectTabButtons.length;
+      else if (event.key === 'ArrowLeft')
+        nextIdx = (idx - 1 + connectTabButtons.length) % connectTabButtons.length;
+      else if (event.key === 'Home') nextIdx = 0;
+      else if (event.key === 'End') nextIdx = connectTabButtons.length - 1;
+      if (nextIdx !== -1) {
+        event.preventDefault?.();
+        connectTabButtons[nextIdx]?.focus?.();
+        connectTabButtons[nextIdx]?.click?.();
+      }
+    });
     btn.addEventListener('click', () => {
       if (getState().connectTab === tab.id) return;
       cleanupCliMenu();
@@ -3535,18 +4894,21 @@ export function renderConnectPage(container, initialState = getState()) {
       setState({ connectTab: tab.id });
       patchConnectLive(getState());
       triggerTabEnterAnim(pane);
-      void refreshConnectState({
-        api: tab.id === 'api',
-        museCode: tab.id === 'proxy',
-        usage: tab.id === 'analytics',
-        studio: tab.id === 'analytics',
-        requests: tab.id === 'api'
-      }).then(() => {
-        if (getState().route === 'connect' && getState().overlayCount === 0) {
-          patchConnectLive(getState());
-        }
-      });
+      if (tab.id !== 'relay') {
+        void refreshConnectState({
+          api: tab.id === 'api',
+          museCode: tab.id === 'proxy',
+          usage: tab.id === 'analytics',
+          studio: tab.id === 'analytics',
+          requests: tab.id === 'api'
+        }).then(() => {
+          if (getState().route === 'connect' && getState().overlayCount === 0) {
+            patchConnectLive(getState());
+          }
+        });
+      }
     });
+    connectTabButtons.push(btn);
     tabsWrap.appendChild(btn);
   }
   topbar.appendChild(tabsWrap);
