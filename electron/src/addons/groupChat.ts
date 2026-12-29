@@ -317,39 +317,51 @@ export const GROUP_SCENARIO_TEMPLATES: readonly GroupScenarioTemplate[] = Object
  */
 export function redactSensitiveText(raw: string): string {
   let out = String(raw ?? '');
-  // PEM private key blocks
+  // 1. PEM private key blocks
   out = out.replace(
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
     '[REDACTED PRIVATE KEY]'
   );
-  // Email addresses: alice.smith@gmail.com -> a***@gmail.com
+  // 2. WireGuard PrivateKey / PresharedKey values (>= 8 chars, line-start or inline)
+  out = out.replace(
+    /\b((?:PrivateKey|PresharedKey)\s*=\s*)[A-Za-z0-9+/=_-]{8,}/gi,
+    '$1[REDACTED]'
+  );
+  // 3. Email addresses: alice.smith@gmail.com -> a***@gmail.com
   out = out.replace(
     /\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g,
     '$1***@$2'
   );
-  // Common API keys (sk-..., sk-proj-..., sk-or-v1-..., sk-ant-..., AIza..., ghp_..., github_pat_..., xoxb-..., rjmm_...)
+  // 4. Common API keys (sk-..., sk-proj-..., sk-or-v1-..., sk-ant-..., AIza..., ghp_..., gho_..., ghu_..., github_pat_..., xoxb-..., rjmm_...)
   out = out.replace(
-    /\b(sk-(?:proj-|or-v1-|ant-)?|AIza|ghp_|gho_|github_pat_|xox[baprs]-|rjmm_)[A-Za-z0-9_-]{10,}\b/g,
+    /\b(sk-(?:proj-|or-v1-|ant-)?|AIza|ghp_|gho_|ghu_|github_pat_|xox[baprs]-|rjmm_)[A-Za-z0-9_-]{10,}\b/g,
     '$1********'
   );
-  // AWS access keys
+  // 5. AWS access keys
   out = out.replace(/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '$1****************');
-  // Explicit Bearer tokens
+  // 6. Explicit Authorization: Basic and Bearer tokens
+  out = out.replace(
+    /\b(Authorization\s*:\s*Basic\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
+    '$1********'
+  );
   out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{12,}=*/gi, '$1********');
-  // Standalone JWT tokens
+  // 7. Standalone JWT tokens
   out = out.replace(
     /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
     'eyJ********'
   );
-  // WireGuard inline key values
+  // 8. Mobile Relay pairing URL fragments (#t=...&k=... or #relay=...&room=...&k=...&s=...)
   out = out.replace(
-    /\b(PrivateKey|PresharedKey)\s*=\s*[A-Za-z0-9+/=]{16,}/gi,
-    '$1 = ********'
+    /#(?=(?:[^#\s"'`)]*&)?(?:t|k|relay|room|s)=)[^\s"'`)]+/gi,
+    '#[REDACTED]'
   );
-  // Mobile Relay pairing fragment parameters (#t=...&k=... or #relay=...&room=...&k=...)
-  out = out.replace(/([#&](?:t|k)=)[A-Za-z0-9._~+/-]{8,}=*/gi, '$1********');
-  // Mobile Relay WebSocket subprotocol host token (auth.<hostToken>)
-  out = out.replace(/\b(auth\.)[A-Za-z0-9._~+/-]{12,}=*/gi, '$1********');
+  // 9. Standalone / query Mobile Relay secret parameters (?t=..., &t=..., &k=..., &s=..., &relay=..., &room=...; >= 4 chars)
+  out = out.replace(
+    /([?&](?:t|k|s|relay|room)=)[A-Za-z0-9._~+%/-]{4,}=*/gi,
+    '$1[REDACTED]'
+  );
+  // 10. Mobile Relay Worker WebSocket subprotocol tokens (auth.<hostToken>, secret.<workerSecret>)
+  out = out.replace(/\b(auth|secret)\.[A-Za-z0-9_+/-]{8,}=*/gi, '$1.[REDACTED]');
   return out;
 }
 

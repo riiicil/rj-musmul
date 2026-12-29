@@ -790,13 +790,13 @@ export class StudioStore {
   clearFinishedJobs(): number {
     return this.tx(() => {
       const targetWhere =
-        "state IN ('completed', 'failed', 'cancelled') AND origin NOT IN ('direct_chat', 'group_chat')";
+        "state IN ('completed', 'failed', 'cancelled') AND origin NOT IN ('direct_chat', 'group_chat', 'workforce')";
       const countRow = this.db
         .prepare(`SELECT COUNT(*) AS n FROM jobs WHERE ${targetWhere}`)
         .get() as { n: number };
       if (Number(countRow?.n ?? 0) === 0) return 0;
 
-      // Never delete assets, media files, Direct Chat history, or Group Chat turns.
+      // Never delete assets, media files, Direct Chat history, Group Chat turns, or AI Employee workforce task turns.
       this.db
         .prepare(
           `UPDATE muse_conversations SET busy_job_id=NULL

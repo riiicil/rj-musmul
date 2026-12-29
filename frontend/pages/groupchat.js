@@ -94,15 +94,19 @@ const ACTIVE_DIRECT_STATES = new Set([
 const MAX_SHARE_MESSAGES_ALL = 24;
 const MAX_SHARE_CANVAS_HEIGHT = 10000;
 const MAX_GROUP_NAME_CHARS = 80;
+const MAX_GROUP_MEMBERS = 24;
 const MAX_MEMBER_ALIAS_CHARS = 48;
 const MAX_MEMBER_ROLE_CHARS = 240;
+const MAX_MODEL_OVERRIDE_CHARS = 160;
 const MAX_SHARED_CONTEXT_CHARS = 6000;
+const SCROLL_NEAR_BOTTOM_PX = 64;
 
 let activeRoot = null;
 let quoteMessage = null;
 let sendingGroup = false;
 let exportingPng = false;
 let sendingDirect = false;
+let groupEditorInFlight = false;
 let lastDirectConvFingerprint = '';
 let lastGroupMessagesFingerprint = '';
 let lastGroupListFingerprint = '';
@@ -110,8 +114,70 @@ let lastDirectAccountFingerprint = '';
 let directChatJobs = null;
 let directJobsQuerySeq = 0;
 let lastDirectJobsRev = -1;
+let lastDirectConvLoadedId = null;
+let lastDirectConvLoadedRev = -1;
+let lastRenderedGroupId = null;
+let forceGroupScrollToBottom = false;
+let lastRenderedDirectConvId = null;
+let forceDirectScrollToBottom = false;
+let lastAnnouncedGroupKey = '';
+let lastAnnouncedDirectKey = '';
 const DIRECT_CHAT_QUERY_PAGE_SIZE = 500;
 const DIRECT_CHAT_MAX_QUERY_PAGES = 5;
+
+function isNearBottom(el, thresholdPx = SCROLL_NEAR_BOTTOM_PX) {
+  if (!el) return true;
+  const sh = Number(el.scrollHeight || 0);
+  const ch = Number(el.clientHeight || 0);
+  const st = Number(el.scrollTop || 0);
+  if (sh <= ch) return true;
+  return sh - ch - st < thresholdPx;
+}
+
+function reconcileKeyedChildren(container, nodes) {
+  let cursor = 0;
+  for (const node of nodes) {
+    const current = container.childNodes[cursor] || null;
+    if (current !== node) {
+      container.insertBefore(node, current);
+    }
+    cursor += 1;
+  }
+  while (container.childNodes.length > nodes.length) {
+    container.removeChild(container.childNodes[container.childNodes.length - 1]);
+  }
+}
+
+function validateMemberAliases(members) {
+  const seen = new Map();
+  for (let idx = 0; idx < members.length; idx += 1) {
+    const alias = String(members[idx]?.alias || '').trim();
+    if (!alias) {
+      return { idx, message: `Member #${idx + 1} requires an alias.` };
+    }
+    if (alias.length > MAX_MEMBER_ALIAS_CHARS) {
+      return {
+        idx,
+        message: `Member #${idx + 1} alias must be ${MAX_MEMBER_ALIAS_CHARS} characters or fewer.`
+      };
+    }
+    const norm = alias.toLowerCase();
+    if (norm === 'all') {
+      return {
+        idx,
+        message: 'Alias "all" is reserved. Choose a different alias.'
+      };
+    }
+    if (seen.has(norm)) {
+      return {
+        idx,
+        message: `Duplicate alias "${alias}". Each member must have a unique alias.`
+      };
+    }
+    seen.set(norm, idx);
+  }
+  return null;
+}
 
 const overlayHook = (open) => {
   void setModalOverlayDelta(open ? 1 : -1);
@@ -779,13 +845,18 @@ async function refreshDirectJobs() {
 
 async function refreshDirectConversation(conversationId) {
   if (!conversationId) {
+    lastDirectConvLoadedId = null;
+    lastDirectConvLoadedRev = -1;
     const seq = nextSliceSeq('directChatConversation');
     commitSliceIfCurrent('directChatConversation', seq, null);
     return null;
   }
+  const targetRev = Number(getState().studioSnapshot?.rev ?? -1);
   const seq = nextSliceSeq('directChatConversation');
   try {
     const view = await studioApi.conversationView(conversationId);
+    lastDirectConvLoadedId = conversationId;
+    lastDirectConvLoadedRev = targetRev;
     commitSliceIfCurrent('directChatConversation', seq, view || null);
     return view || null;
   } catch {
@@ -841,7 +912,11 @@ function buildCandidateOptions(candidates) {
   return options;
 }
 
-export async function openGroupEditorModal(existingGroup = null) {
+export async function openGroupEditorModal(existingGroup = null, { _lockHeld = false } = {}) {
+  if (!_lockHeld && groupEditorInFlight) {
+    return;
+  }
+  groupEditorInFlight = true;
   const isEdit = Boolean(existingGroup?.id);
   let templates = getState().groupChatTemplates || [];
   let candidates = getState().groupChatCandidates || { muse: [], providers: [], clis: [] };
@@ -888,7 +963,7 @@ export async function openGroupEditorModal(existingGroup = null) {
         role: m.role || '',
         accountId: m.accountId || undefined,
         providerId: m.providerId || undefined,
-        modelOverride: m.modelOverride || '',
+        modelOverride: String(m.modelOverride || '').slice(0, MAX_MODEL_OVERRIDE_CHARS),
         cliId: m.cliId || undefined
       }))
     : [];
@@ -896,14 +971,18 @@ export async function openGroupEditorModal(existingGroup = null) {
   let setModalError = () => {};
   let clearModalErrors = () => {};
 
-  openFormModal({
-    title: isEdit ? `Edit Group: ${existingGroup.name}` : 'New Group Chat',
-    size: 'lg',
-    submitLabel: isEdit ? 'Save Changes' : 'Create Group',
-    submittingLabel: isEdit ? 'Saving...' : 'Creating...',
-    onOpenChange: overlayHook,
-    renderContent: (body) => {
-      body.innerHTML = `
+  try {
+    openFormModal({
+      title: isEdit ? `Edit Group: ${existingGroup.name}` : 'New Group Chat',
+      size: 'lg',
+      submitLabel: isEdit ? 'Save Changes' : 'Create Group',
+      submittingLabel: isEdit ? 'Saving...' : 'Creating...',
+      onOpenChange: overlayHook,
+      renderContent: (body, _close, ctx) => {
+        ctx.onClose(() => {
+          groupEditorInFlight = false;
+        });
+        body.innerHTML = `
         <div class="gc-modal-stack">
           <div class="field-error" id="gcModalServerError" role="alert" hidden></div>
 
@@ -918,7 +997,7 @@ export async function openGroupEditorModal(existingGroup = null) {
           <div class="gc-modal-top-row">
             <div class="field-group gc-modal-name-field">
               <label class="field-label" for="gcModalName">Group Name</label>
-              <input class="field-input" id="gcModalName" type="text" maxlength="${MAX_GROUP_NAME_CHARS}" autocomplete="off" placeholder="e.g. Code Review Squad" />
+              <input class="field-input" id="gcModalName" type="text" maxlength="${MAX_GROUP_NAME_CHARS}" autocomplete="off" aria-describedby="gcModalNameError gcModalNameDupWarn" placeholder="e.g. Code Review Squad" />
               <div class="field-error" id="gcModalNameError" role="alert" hidden></div>
               <div class="gc-modal-name-dup" id="gcModalNameDupWarn" role="status" hidden></div>
             </div>
@@ -948,561 +1027,681 @@ export async function openGroupEditorModal(existingGroup = null) {
               </div>
               <button type="button" class="btn btn--sm" id="gcModalAddMemberBtn">${ICONS.plus} Add Member</button>
             </div>
+            <div class="gc-member-cap-hint" id="gcModalMemberCapHint" role="status" hidden></div>
             <div class="field-error" id="gcModalMembersError" role="alert" hidden></div>
             <div class="gc-modal-member-list" id="gcModalMembersList"></div>
           </div>
         </div>
       `;
 
-      const serverErrorEl = body.querySelector('#gcModalServerError');
-      const nameInput = body.querySelector('#gcModalName');
-      const nameErrorEl = body.querySelector('#gcModalNameError');
-      const nameDupWarnEl = body.querySelector('#gcModalNameDupWarn');
-      const sharedInput = body.querySelector('#gcModalSharedContext');
-      const modeGroup = body.querySelector('#gcModalModeGroup');
-      const hopsGroup = body.querySelector('#gcModalHopsGroup');
-      const hopsInput = body.querySelector('#gcModalMaxHops');
-      const tplSection = body.querySelector('#gcModalTemplatesSection');
-      const toggleTplBtn = body.querySelector('#gcModalToggleTemplatesBtn');
-      const tplGrid = body.querySelector('#gcTemplateGrid');
-      const candSelect = body.querySelector('#gcModalCandidateSelect');
-      const addMemberBtn = body.querySelector('#gcModalAddMemberBtn');
-      const membersErrorEl = body.querySelector('#gcModalMembersError');
-      const membersListEl = body.querySelector('#gcModalMembersList');
+        const serverErrorEl = body.querySelector('#gcModalServerError');
+        const nameInput = body.querySelector('#gcModalName');
+        const nameErrorEl = body.querySelector('#gcModalNameError');
+        const nameDupWarnEl = body.querySelector('#gcModalNameDupWarn');
+        const sharedInput = body.querySelector('#gcModalSharedContext');
+        const modeGroup = body.querySelector('#gcModalModeGroup');
+        const hopsGroup = body.querySelector('#gcModalHopsGroup');
+        const hopsInput = body.querySelector('#gcModalMaxHops');
+        const tplSection = body.querySelector('#gcModalTemplatesSection');
+        const toggleTplBtn = body.querySelector('#gcModalToggleTemplatesBtn');
+        const tplGrid = body.querySelector('#gcTemplateGrid');
+        const candSelect = body.querySelector('#gcModalCandidateSelect');
+        const addMemberBtn = body.querySelector('#gcModalAddMemberBtn');
+        const memberCapHintEl = body.querySelector('#gcModalMemberCapHint');
+        const membersErrorEl = body.querySelector('#gcModalMembersError');
+        const membersListEl = body.querySelector('#gcModalMembersList');
 
-      clearModalErrors = () => {
-        for (const el of [serverErrorEl, nameErrorEl, membersErrorEl]) {
-          if (!el) continue;
-          el.textContent = '';
-          el.hidden = true;
-          el.setAttribute('hidden', '');
-        }
-        nameInput?.removeAttribute('aria-invalid');
-        for (const inp of membersListEl?.querySelectorAll('[aria-invalid="true"]') || []) {
-          inp.removeAttribute('aria-invalid');
-        }
-      };
-
-      setModalError = (target, message, focusTarget = null) => {
-        clearModalErrors();
-        const el =
-          target === 'name'
-            ? nameErrorEl
-            : target === 'members'
-              ? membersErrorEl
-              : serverErrorEl;
-        if (el) {
-          el.textContent = String(message || '');
-          el.hidden = false;
-          el.removeAttribute('hidden');
-          try {
-            el.scrollIntoView?.({ block: 'nearest' });
-          } catch {
-            // Ignore scroll errors in mock DOM
+        const clearMembersError = () => {
+          if (membersErrorEl) {
+            membersErrorEl.textContent = '';
+            membersErrorEl.hidden = true;
+            membersErrorEl.setAttribute('hidden', '');
           }
-        }
-        if (focusTarget) {
-          focusTarget.setAttribute?.('aria-invalid', 'true');
-          try {
-            focusTarget.focus?.({ preventScroll: false });
-          } catch {
-            focusTarget.focus?.();
+          for (const inp of membersListEl?.querySelectorAll('[aria-invalid]') || []) {
+            inp.removeAttribute('aria-invalid');
           }
-        }
-      };
+        };
 
-      const syncDupWarning = () => {
-        if (!nameDupWarnEl) return;
-        const dup = hasDuplicateName(nameInput.value);
-        nameDupWarnEl.hidden = !dup;
-        if (dup) {
-          nameDupWarnEl.removeAttribute('hidden');
-          nameDupWarnEl.textContent = 'Another group already uses this name.';
-        } else {
-          nameDupWarnEl.setAttribute('hidden', '');
-          nameDupWarnEl.textContent = '';
-        }
-      };
-
-      nameInput.value = existingGroup?.name || '';
-      sharedInput.value = existingGroup?.sharedContext || '';
-      syncDupWarning();
-      nameInput.addEventListener('input', () => {
-        if (nameInput.getAttribute('aria-invalid') === 'true' && nameInput.value.trim()) {
-          nameInput.removeAttribute('aria-invalid');
-          nameErrorEl.hidden = true;
-          nameErrorEl.setAttribute('hidden', '');
-          nameErrorEl.textContent = '';
-        }
-        syncDupWarning();
-      });
-
-      const syncModeUi = () => {
-        for (const btn of modeGroup.querySelectorAll('.rj-segment-btn')) {
-          const active = btn.dataset.mode === currentMode;
-          btn.classList.toggle('is-active', active);
-          btn.setAttribute('aria-checked', active ? 'true' : 'false');
-          btn.tabIndex = active ? 0 : -1;
-        }
-        const isRelay = currentMode === 'a2a_relay';
-        hopsGroup.hidden = !isRelay;
-        if (isRelay) {
-          hopsGroup.removeAttribute('hidden');
-        } else {
-          hopsGroup.setAttribute('hidden', '');
-        }
-        renderSelectedMembers();
-      };
-
-      const modeBtns = [];
-      WORKFLOW_MODES.forEach((m, mIdx) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `rj-segment-btn${currentMode === m.id ? ' is-active' : ''}`;
-        btn.dataset.mode = m.id;
-        btn.setAttribute('role', 'radio');
-        btn.setAttribute('aria-checked', currentMode === m.id ? 'true' : 'false');
-        btn.tabIndex = currentMode === m.id ? 0 : -1;
-        btn.textContent = m.label;
-        btn.addEventListener('click', () => {
-          currentMode = m.id;
-          syncModeUi();
-        });
-        btn.addEventListener('keydown', (evt) => {
-          if (
-            evt.key === 'ArrowRight' ||
-            evt.key === 'ArrowDown' ||
-            evt.key === 'ArrowLeft' ||
-            evt.key === 'ArrowUp'
-          ) {
-            evt.preventDefault();
-            const dir = evt.key === 'ArrowRight' || evt.key === 'ArrowDown' ? 1 : -1;
-            const nextIdx = (mIdx + dir + WORKFLOW_MODES.length) % WORKFLOW_MODES.length;
-            currentMode = WORKFLOW_MODES[nextIdx].id;
-            syncModeUi();
-            modeBtns[nextIdx]?.focus?.();
-          }
-        });
-        modeBtns.push(btn);
-        modeGroup.appendChild(btn);
-      });
-
-      enhanceNumberStepper(hopsInput);
-      hopsInput.value = String(Math.max(1, Math.min(6, maxRelayHops)));
-      syncStepper(hopsInput);
-      hopsInput.addEventListener('change', () => {
-        const v = Number(hopsInput.value);
-        if (Number.isFinite(v) && v >= 1 && v <= 6) {
-          maxRelayHops = Math.floor(v);
-        }
-      });
-
-      if (toggleTplBtn) {
-        toggleTplBtn.addEventListener('click', () => {
-          showTemplatesInEdit = !showTemplatesInEdit;
-          tplGrid.hidden = !showTemplatesInEdit;
-          if (showTemplatesInEdit) {
-            tplGrid.removeAttribute('hidden');
-            toggleTplBtn.textContent = 'Hide Templates';
-          } else {
-            tplGrid.setAttribute('hidden', '');
-            toggleTplBtn.textContent = 'Apply Template';
-          }
-        });
-      }
-
-      const renderTemplates = () => {
-        tplGrid.innerHTML = '';
-        if (!Array.isArray(templates) || templates.length === 0) {
-          tplSection.hidden = true;
-          return;
-        }
-        tplSection.hidden = false;
-        tplGrid.hidden = !showTemplatesInEdit;
-        if (showTemplatesInEdit) tplGrid.removeAttribute('hidden');
-        else tplGrid.setAttribute('hidden', '');
-        for (const tpl of templates) {
-          const chip = document.createElement('button');
-          chip.type = 'button';
-          chip.className = `gc-template-card${selectedTemplateId === tpl.id ? ' is-selected' : ''}`;
-          chip.dataset.templateId = tpl.id;
-          chip.title = tpl.description || '';
-          const nameSpan = document.createElement('span');
-          nameSpan.className = 'gc-template-name';
-          nameSpan.textContent = tpl.name || tpl.id;
-          const badgeSpan = document.createElement('span');
-          badgeSpan.className = 'badge';
-          badgeSpan.textContent = tpl.badge || modeLabel(tpl.mode);
-          chip.appendChild(nameSpan);
-          chip.appendChild(badgeSpan);
-          chip.addEventListener('click', () => {
-            selectedTemplateId = tpl.id;
-            if (!isEdit && (!nameInput.value.trim() || templates.some((t) => t.name === nameInput.value.trim()))) {
-              nameInput.value = tpl.name || '';
-              syncDupWarning();
+        const syncMemberLimitUi = () => {
+          const atCap = members.length >= MAX_GROUP_MEMBERS;
+          addMemberBtn.disabled = candidateOptions.length === 0 || atCap;
+          if (memberCapHintEl) {
+            memberCapHintEl.hidden = !atCap;
+            if (atCap) {
+              memberCapHintEl.removeAttribute('hidden');
+              memberCapHintEl.textContent = `Maximum of ${MAX_GROUP_MEMBERS} members reached.`;
+            } else {
+              memberCapHintEl.setAttribute('hidden', '');
+              memberCapHintEl.textContent = '';
             }
-            if (tpl.mode && WORKFLOW_MODES.some((w) => w.id === tpl.mode)) {
-              currentMode = tpl.mode;
-            }
-            sharedInput.value = tpl.sharedContext || '';
-            if (Array.isArray(tpl.roles) && tpl.roles.length > 0 && members.length > 0) {
-              members = members.map((mem, idx) => ({
-                ...mem,
-                role: tpl.roles[idx] || tpl.roles[tpl.roles.length - 1] || mem.role
-              }));
-            }
-            renderTemplates();
-            syncModeUi();
-          });
-          tplGrid.appendChild(chip);
-        }
-      };
-
-      const renderSelectedMembers = (restoreFocus = null) => {
-        membersListEl.innerHTML = '';
-        if (members.length === 0) {
-          const empty = document.createElement('div');
-          empty.className = 'gc-empty-inline';
-          empty.textContent = 'No members selected yet. Add at least one Muse account, OpenAI provider, or CLI.';
-          membersListEl.appendChild(empty);
-          return;
-        }
-        const usesCommander = currentMode !== 'parallel';
-        members.forEach((mem, idx) => {
-          const readiness = evaluateMemberReadiness(mem, candidates);
-          const row = document.createElement('div');
-          row.className = 'gc-modal-member-row';
-          row.dataset.memberIdx = String(idx);
-
-          const orderBadge = document.createElement('span');
-          orderBadge.className = idx === 0 && usesCommander ? 'badge badge--accent' : 'badge';
-          orderBadge.textContent = idx === 0 && usesCommander ? '#1 Commander' : `#${idx + 1}`;
-
-          const kindBadge = document.createElement('span');
-          kindBadge.className = 'badge';
-          kindBadge.textContent = KIND_LABELS[mem.kind] || mem.kind;
-
-          const readyDot = document.createElement('span');
-          readyDot.className = `status-dot ${readiness.ready ? 'status-dot--ok' : 'status-dot--err'}`;
-          readyDot.setAttribute('aria-hidden', 'true');
-
-          const topBar = document.createElement('div');
-          topBar.className = 'gc-modal-member-top';
-
-          const metaLeft = document.createElement('div');
-          metaLeft.className = 'gc-modal-member-badges';
-          metaLeft.appendChild(readyDot);
-          metaLeft.appendChild(orderBadge);
-          metaLeft.appendChild(kindBadge);
-          if (!readiness.ready && readiness.reason) {
-            const warnSpan = document.createElement('span');
-            warnSpan.className = 'gc-member-warn';
-            warnSpan.textContent = readiness.reason;
-            metaLeft.appendChild(warnSpan);
           }
+        };
 
-          const actions = document.createElement('div');
-          actions.className = 'gc-modal-member-actions';
-
-          const promoteBtn = document.createElement('button');
-          promoteBtn.type = 'button';
-          promoteBtn.className = 'btn btn--sm btn--ghost';
-          promoteBtn.dataset.memberAction = 'promote';
-          promoteBtn.disabled = idx === 0;
-          promoteBtn.innerHTML = `${ICONS.crown} <span>Commander</span>`;
-          promoteBtn.addEventListener('click', () => {
-            if (idx <= 0) return;
-            const [item] = members.splice(idx, 1);
-            members.unshift(item);
-            renderSelectedMembers({ idx: 0, action: 'down' });
-          });
-
-          const upBtn = document.createElement('button');
-          upBtn.type = 'button';
-          upBtn.className = 'btn btn--sm btn--icon btn--ghost';
-          upBtn.dataset.memberAction = 'up';
-          upBtn.disabled = idx === 0;
-          upBtn.setAttribute('aria-label', 'Move member up');
-          upBtn.title = 'Move up';
-          upBtn.innerHTML = ICONS.arrowUp;
-          upBtn.addEventListener('click', () => {
-            if (idx <= 0) return;
-            const tmp = members[idx - 1];
-            members[idx - 1] = members[idx];
-            members[idx] = tmp;
-            renderSelectedMembers({ idx: idx - 1, action: idx - 1 === 0 ? 'down' : 'up' });
-          });
-
-          const downBtn = document.createElement('button');
-          downBtn.type = 'button';
-          downBtn.className = 'btn btn--sm btn--icon btn--ghost';
-          downBtn.dataset.memberAction = 'down';
-          downBtn.disabled = idx === members.length - 1;
-          downBtn.setAttribute('aria-label', 'Move member down');
-          downBtn.title = 'Move down';
-          downBtn.innerHTML = ICONS.arrowDown;
-          downBtn.addEventListener('click', () => {
-            if (idx >= members.length - 1) return;
-            const tmp = members[idx + 1];
-            members[idx + 1] = members[idx];
-            members[idx] = tmp;
-            renderSelectedMembers({
-              idx: idx + 1,
-              action: idx + 1 === members.length - 1 ? 'up' : 'down'
-            });
-          });
-
-          const removeBtn = document.createElement('button');
-          removeBtn.type = 'button';
-          removeBtn.className = 'btn btn--sm btn--icon btn--ghost';
-          removeBtn.dataset.memberAction = 'remove';
-          removeBtn.setAttribute('aria-label', 'Remove member');
-          removeBtn.title = 'Remove';
-          removeBtn.innerHTML = ICONS.trash;
-          removeBtn.addEventListener('click', () => {
-            members.splice(idx, 1);
-            renderSelectedMembers(
-              members.length > 0
-                ? { idx: Math.min(idx, members.length - 1), action: 'remove' }
-                : null
-            );
-          });
-
-          actions.appendChild(promoteBtn);
-          actions.appendChild(upBtn);
-          actions.appendChild(downBtn);
-          actions.appendChild(removeBtn);
-
-          topBar.appendChild(metaLeft);
-          topBar.appendChild(actions);
-
-          const fields = document.createElement('div');
-          fields.className = `gc-modal-member-fields${mem.kind === 'openai' ? ' gc-modal-member-fields--openai' : ''}`;
-
-          const aliasInp = document.createElement('input');
-          aliasInp.type = 'text';
-          aliasInp.className = 'field-input field-input--sm';
-          aliasInp.maxLength = MAX_MEMBER_ALIAS_CHARS;
-          aliasInp.setAttribute('maxlength', String(MAX_MEMBER_ALIAS_CHARS));
-          aliasInp.dataset.memberField = 'alias';
-          aliasInp.setAttribute('aria-label', `Member ${idx + 1} alias`);
-          aliasInp.placeholder = 'Alias (e.g. Architect)';
-          aliasInp.value = String(mem.alias || '').slice(0, MAX_MEMBER_ALIAS_CHARS);
-          aliasInp.addEventListener('input', () => {
-            mem.alias = aliasInp.value;
-            if (aliasInp.getAttribute('aria-invalid') === 'true' && aliasInp.value.trim()) {
-              aliasInp.removeAttribute('aria-invalid');
-            }
-          });
-
-          const roleInp = document.createElement('input');
-          roleInp.type = 'text';
-          roleInp.className = 'field-input field-input--sm';
-          roleInp.maxLength = MAX_MEMBER_ROLE_CHARS;
-          roleInp.setAttribute('maxlength', String(MAX_MEMBER_ROLE_CHARS));
-          roleInp.dataset.memberField = 'role';
-          roleInp.setAttribute('aria-label', `Member ${idx + 1} role`);
-          roleInp.placeholder = 'Role / instructions';
-          roleInp.value = String(mem.role || '').slice(0, MAX_MEMBER_ROLE_CHARS);
-          roleInp.addEventListener('input', () => {
-            mem.role = roleInp.value;
-          });
-
-          fields.appendChild(aliasInp);
-          fields.appendChild(roleInp);
-
-          if (mem.kind === 'openai') {
-            const modelInp = document.createElement('input');
-            modelInp.type = 'text';
-            modelInp.className = 'field-input field-input--sm';
-            modelInp.dataset.memberField = 'modelOverride';
-            modelInp.setAttribute('aria-label', `Member ${idx + 1} model override`);
-            modelInp.placeholder = 'Model override (optional)';
-            modelInp.value = mem.modelOverride || '';
-            modelInp.addEventListener('input', () => {
-              mem.modelOverride = modelInp.value;
-            });
-            fields.appendChild(modelInp);
+        clearModalErrors = () => {
+          for (const el of [serverErrorEl, nameErrorEl, membersErrorEl]) {
+            if (!el) continue;
+            el.textContent = '';
+            el.hidden = true;
+            el.setAttribute('hidden', '');
           }
+          for (const el of body.querySelectorAll('[aria-invalid]') || []) {
+            el.removeAttribute('aria-invalid');
+          }
+        };
 
-          row.appendChild(topBar);
-          row.appendChild(fields);
-          membersListEl.appendChild(row);
-        });
-
-        if (restoreFocus && membersListEl) {
-          const targetRow = membersListEl.querySelector(`[data-member-idx="${restoreFocus.idx}"]`);
-          const targetBtn =
-            targetRow?.querySelector(`[data-member-action="${restoreFocus.action}"]`) ||
-            targetRow?.querySelector('[data-member-action="remove"]');
-          if (targetBtn && !targetBtn.disabled) {
+        setModalError = (target, message, focusTarget = null) => {
+          clearModalErrors();
+          const el =
+            target === 'name'
+              ? nameErrorEl
+              : target === 'members'
+                ? membersErrorEl
+                : serverErrorEl;
+          if (el) {
+            el.textContent = String(message || '');
+            el.hidden = false;
+            el.removeAttribute('hidden');
             try {
-              targetBtn.focus?.({ preventScroll: true });
+              el.scrollIntoView?.({ block: 'nearest' });
             } catch {
-              targetBtn.focus?.();
+              // Ignore scroll errors in mock DOM
             }
           }
-        }
-      };
+          if (focusTarget) {
+            const tag = String(focusTarget.tagName || '').toUpperCase();
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+              focusTarget.setAttribute?.('aria-invalid', 'true');
+            }
+            try {
+              focusTarget.focus?.({ preventScroll: false });
+            } catch {
+              focusTarget.focus?.();
+            }
+          }
+        };
 
-      // Populate candidate select
-      if (candidateOptions.length === 0) {
-        const opt = document.createElement('option');
-        opt.value = '';
-        opt.textContent = 'No Muse accounts, providers, or CLIs available';
-        candSelect.appendChild(opt);
-        candSelect.disabled = true;
-        addMemberBtn.disabled = true;
-      } else {
-        for (const optDef of candidateOptions) {
-          const opt = document.createElement('option');
-          opt.value = optDef.key;
-          opt.textContent = optDef.label;
-          candSelect.appendChild(opt);
-        }
-      }
+        const validateLiveAliases = () => {
+          const err = validateMemberAliases(members);
+          if (!err) {
+            clearMembersError();
+            return;
+          }
+          if (membersErrorEl) {
+            membersErrorEl.textContent = err.message;
+            membersErrorEl.hidden = false;
+            membersErrorEl.removeAttribute('hidden');
+          }
+          for (const inp of membersListEl?.querySelectorAll('[data-member-field="alias"]') || []) {
+            inp.removeAttribute('aria-invalid');
+          }
+          const badInput = membersListEl?.querySelector(
+            `[data-member-idx="${err.idx}"] [data-member-field="alias"]`
+          );
+          badInput?.setAttribute('aria-invalid', 'true');
+        };
 
-      CustomSelect.enhance(candSelect, {
-        overlay: true,
-        searchable: true,
-        onOpenChange: overlayHook
-      });
+        const syncDupWarning = () => {
+          if (!nameDupWarnEl) return;
+          const dup = hasDuplicateName(nameInput.value);
+          nameDupWarnEl.hidden = !dup;
+          if (dup) {
+            nameDupWarnEl.removeAttribute('hidden');
+            nameDupWarnEl.textContent = 'Another group already uses this name.';
+          } else {
+            nameDupWarnEl.setAttribute('hidden', '');
+            nameDupWarnEl.textContent = '';
+          }
+        };
 
-      addMemberBtn.addEventListener('click', () => {
-        const key = candSelect.value;
-        const chosen = candidateOptions.find((c) => c.key === key);
-        if (!chosen) {
-          return;
-        }
-        const tpl = templates.find((t) => t.id === selectedTemplateId);
-        const defaultRole =
-          tpl && Array.isArray(tpl.roles) && tpl.roles.length > 0
-            ? String(tpl.roles[members.length] || tpl.roles[tpl.roles.length - 1] || '').slice(
-                0,
-                MAX_MEMBER_ROLE_CHARS
-              )
-            : '';
-        // Ensure unique alias if same candidate is added twice
-        const existingCount = members.filter((m) => m.alias.startsWith(chosen.defaultAlias)).length;
-        const rawAlias =
-          existingCount > 0 ? `${chosen.defaultAlias} ${existingCount + 1}` : chosen.defaultAlias;
-        const alias = rawAlias.slice(0, MAX_MEMBER_ALIAS_CHARS);
-        members.push({
-          kind: chosen.kind,
-          alias,
-          role: defaultRole,
-          accountId: chosen.accountId,
-          providerId: chosen.providerId,
-          modelOverride: chosen.modelOverride || '',
-          cliId: chosen.cliId
+        nameInput.value = existingGroup?.name || '';
+        sharedInput.value = existingGroup?.sharedContext || '';
+        syncDupWarning();
+        nameInput.addEventListener('input', () => {
+          if (nameInput.getAttribute('aria-invalid') === 'true' && nameInput.value.trim()) {
+            nameInput.removeAttribute('aria-invalid');
+            nameErrorEl.hidden = true;
+            nameErrorEl.setAttribute('hidden', '');
+            nameErrorEl.textContent = '';
+          }
+          syncDupWarning();
         });
-        if (membersErrorEl && !membersErrorEl.hidden) {
-          membersErrorEl.hidden = true;
-          membersErrorEl.setAttribute('hidden', '');
-          membersErrorEl.textContent = '';
-        }
-        renderSelectedMembers();
-      });
 
-      renderTemplates();
-      syncModeUi();
-    },
-    onSubmit: async (body) => {
-      clearModalErrors();
-      const nameInput = body.querySelector('#gcModalName');
-      const name = String(nameInput?.value || '').trim();
-      if (!name) {
-        setModalError('name', 'Group name is required.', nameInput);
-        return false;
-      }
-      if (name.length > MAX_GROUP_NAME_CHARS) {
-        setModalError(
-          'name',
-          `Group name must be ${MAX_GROUP_NAME_CHARS} characters or fewer.`,
-          nameInput
-        );
-        return false;
-      }
-      if (members.length === 0) {
-        setModalError(
-          'members',
-          'Add at least one member to the group.',
-          body.querySelector('#gcModalAddMemberBtn')
-        );
-        return false;
-      }
-      const cleanedMembers = [];
-      for (let idx = 0; idx < members.length; idx += 1) {
-        const m = members[idx];
-        const alias = String(m.alias || '').trim();
-        const aliasInput = body.querySelector(
-          `[data-member-idx="${idx}"] [data-member-field="alias"]`
-        );
-        if (!alias) {
-          setModalError('members', `Member #${idx + 1} requires an alias.`, aliasInput);
+        const syncModeUi = () => {
+          for (const btn of modeGroup.querySelectorAll('.rj-segment-btn')) {
+            const active = btn.dataset.mode === currentMode;
+            btn.classList.toggle('is-active', active);
+            btn.setAttribute('aria-checked', active ? 'true' : 'false');
+            btn.tabIndex = active ? 0 : -1;
+          }
+          const isRelay = currentMode === 'a2a_relay';
+          hopsGroup.hidden = !isRelay;
+          if (isRelay) {
+            hopsGroup.removeAttribute('hidden');
+          } else {
+            hopsGroup.setAttribute('hidden', '');
+          }
+          renderSelectedMembers();
+        };
+
+        const modeBtns = [];
+        WORKFLOW_MODES.forEach((m, mIdx) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `rj-segment-btn${currentMode === m.id ? ' is-active' : ''}`;
+          btn.dataset.mode = m.id;
+          btn.setAttribute('role', 'radio');
+          btn.setAttribute('aria-checked', currentMode === m.id ? 'true' : 'false');
+          btn.tabIndex = currentMode === m.id ? 0 : -1;
+          btn.textContent = m.label;
+          btn.addEventListener('click', () => {
+            currentMode = m.id;
+            syncModeUi();
+          });
+          btn.addEventListener('keydown', (evt) => {
+            if (
+              evt.key === 'ArrowRight' ||
+              evt.key === 'ArrowDown' ||
+              evt.key === 'ArrowLeft' ||
+              evt.key === 'ArrowUp'
+            ) {
+              evt.preventDefault();
+              const dir = evt.key === 'ArrowRight' || evt.key === 'ArrowDown' ? 1 : -1;
+              const nextIdx = (mIdx + dir + WORKFLOW_MODES.length) % WORKFLOW_MODES.length;
+              currentMode = WORKFLOW_MODES[nextIdx].id;
+              syncModeUi();
+              modeBtns[nextIdx]?.focus?.();
+            }
+          });
+          modeBtns.push(btn);
+          modeGroup.appendChild(btn);
+        });
+
+        enhanceNumberStepper(hopsInput);
+        hopsInput.value = String(Math.max(1, Math.min(6, maxRelayHops)));
+        syncStepper(hopsInput);
+        hopsInput.addEventListener('change', () => {
+          const v = Number(hopsInput.value);
+          if (Number.isFinite(v) && v >= 1 && v <= 6) {
+            maxRelayHops = Math.floor(v);
+          }
+        });
+
+        if (toggleTplBtn) {
+          toggleTplBtn.addEventListener('click', () => {
+            showTemplatesInEdit = !showTemplatesInEdit;
+            tplGrid.hidden = !showTemplatesInEdit;
+            if (showTemplatesInEdit) {
+              tplGrid.removeAttribute('hidden');
+              toggleTplBtn.textContent = 'Hide Templates';
+            } else {
+              tplGrid.setAttribute('hidden', '');
+              toggleTplBtn.textContent = 'Apply Template';
+            }
+          });
+        }
+
+        const applyTemplateSelection = (tpl) => {
+          selectedTemplateId = tpl.id;
+          if (!isEdit && (!nameInput.value.trim() || templates.some((t) => t.name === nameInput.value.trim()))) {
+            nameInput.value = tpl.name || '';
+            syncDupWarning();
+          }
+          if (tpl.mode && WORKFLOW_MODES.some((w) => w.id === tpl.mode)) {
+            currentMode = tpl.mode;
+          }
+          sharedInput.value = tpl.sharedContext || '';
+          if (Array.isArray(tpl.roles) && tpl.roles.length > 0 && members.length > 0) {
+            members = members.map((mem, idx) => ({
+              ...mem,
+              role: tpl.roles[idx] || tpl.roles[tpl.roles.length - 1] || mem.role
+            }));
+          }
+          renderTemplates();
+          syncModeUi();
+        };
+
+        const renderTemplates = () => {
+          tplGrid.innerHTML = '';
+          if (!Array.isArray(templates) || templates.length === 0) {
+            tplSection.hidden = true;
+            return;
+          }
+          tplSection.hidden = false;
+          tplGrid.hidden = !showTemplatesInEdit;
+          if (showTemplatesInEdit) tplGrid.removeAttribute('hidden');
+          else tplGrid.setAttribute('hidden', '');
+          for (const tpl of templates) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = `gc-template-card${selectedTemplateId === tpl.id ? ' is-selected' : ''}`;
+            chip.dataset.templateId = tpl.id;
+            chip.title = tpl.description || '';
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'gc-template-name';
+            nameSpan.textContent = tpl.name || tpl.id;
+            const badgeSpan = document.createElement('span');
+            badgeSpan.className = 'badge';
+            badgeSpan.textContent = tpl.badge || modeLabel(tpl.mode);
+            chip.appendChild(nameSpan);
+            chip.appendChild(badgeSpan);
+            chip.addEventListener('click', () => {
+              const hasCustomState =
+                isEdit &&
+                (members.some((m) => String(m.role || '').trim()) ||
+                  Boolean(String(sharedInput.value || '').trim()));
+              if (hasCustomState) {
+                openConfirmModal({
+                  title: 'Apply Scenario Template?',
+                  body: `Applying "${tpl.name || tpl.id}" will overwrite existing member roles and shared context in this group.`,
+                  confirmLabel: 'Apply Template',
+                  onOpenChange: overlayHook,
+                  onConfirm: () => {
+                    applyTemplateSelection(tpl);
+                  }
+                });
+                return;
+              }
+              applyTemplateSelection(tpl);
+            });
+            tplGrid.appendChild(chip);
+          }
+        };
+
+        const renderSelectedMembers = (restoreFocus = null) => {
+          membersListEl.innerHTML = '';
+          syncMemberLimitUi();
+          if (members.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'gc-empty-inline';
+            empty.textContent = 'No members selected yet. Add at least one Muse account, OpenAI provider, or CLI.';
+            membersListEl.appendChild(empty);
+            return;
+          }
+          const usesCommander = currentMode !== 'parallel';
+          members.forEach((mem, idx) => {
+            const readiness = evaluateMemberReadiness(mem, candidates);
+            const row = document.createElement('div');
+            row.className = 'gc-modal-member-row';
+            row.dataset.memberIdx = String(idx);
+
+            const orderBadge = document.createElement('span');
+            orderBadge.className = idx === 0 && usesCommander ? 'badge badge--accent' : 'badge';
+            orderBadge.textContent = idx === 0 && usesCommander ? '#1 Commander' : `#${idx + 1}`;
+
+            const kindBadge = document.createElement('span');
+            kindBadge.className = 'badge';
+            kindBadge.textContent = KIND_LABELS[mem.kind] || mem.kind;
+
+            const readyDot = document.createElement('span');
+            readyDot.className = `status-dot ${readiness.ready ? 'status-dot--ok' : 'status-dot--err'}`;
+            readyDot.setAttribute('aria-hidden', 'true');
+
+            const topBar = document.createElement('div');
+            topBar.className = 'gc-modal-member-top';
+
+            const metaLeft = document.createElement('div');
+            metaLeft.className = 'gc-modal-member-badges';
+            metaLeft.appendChild(readyDot);
+            metaLeft.appendChild(orderBadge);
+            metaLeft.appendChild(kindBadge);
+            if (!readiness.ready && readiness.reason) {
+              const warnSpan = document.createElement('span');
+              warnSpan.className = 'gc-member-warn';
+              warnSpan.textContent = readiness.reason;
+              metaLeft.appendChild(warnSpan);
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'gc-modal-member-actions';
+
+            const promoteBtn = document.createElement('button');
+            promoteBtn.type = 'button';
+            promoteBtn.className = 'btn btn--sm btn--ghost';
+            promoteBtn.dataset.memberAction = 'promote';
+            promoteBtn.disabled = idx === 0;
+            promoteBtn.innerHTML = `${ICONS.crown} <span>Commander</span>`;
+            promoteBtn.addEventListener('click', () => {
+              if (idx <= 0) return;
+              const [item] = members.splice(idx, 1);
+              members.unshift(item);
+              renderSelectedMembers({ idx: 0, action: 'down' });
+            });
+
+            const upBtn = document.createElement('button');
+            upBtn.type = 'button';
+            upBtn.className = 'btn btn--sm btn--icon btn--ghost';
+            upBtn.dataset.memberAction = 'up';
+            upBtn.disabled = idx === 0;
+            upBtn.setAttribute('aria-label', 'Move member up');
+            upBtn.title = 'Move up';
+            upBtn.innerHTML = ICONS.arrowUp;
+            upBtn.addEventListener('click', () => {
+              if (idx <= 0) return;
+              const tmp = members[idx - 1];
+              members[idx - 1] = members[idx];
+              members[idx] = tmp;
+              renderSelectedMembers({ idx: idx - 1, action: idx - 1 === 0 ? 'down' : 'up' });
+            });
+
+            const downBtn = document.createElement('button');
+            downBtn.type = 'button';
+            downBtn.className = 'btn btn--sm btn--icon btn--ghost';
+            downBtn.dataset.memberAction = 'down';
+            downBtn.disabled = idx === members.length - 1;
+            downBtn.setAttribute('aria-label', 'Move member down');
+            downBtn.title = 'Move down';
+            downBtn.innerHTML = ICONS.arrowDown;
+            downBtn.addEventListener('click', () => {
+              if (idx >= members.length - 1) return;
+              const tmp = members[idx + 1];
+              members[idx + 1] = members[idx];
+              members[idx] = tmp;
+              renderSelectedMembers({
+                idx: idx + 1,
+                action: idx + 1 === members.length - 1 ? 'up' : 'down'
+              });
+            });
+
+            const removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'btn btn--sm btn--icon btn--ghost';
+            removeBtn.dataset.memberAction = 'remove';
+            removeBtn.setAttribute('aria-label', 'Remove member');
+            removeBtn.title = 'Remove';
+            removeBtn.innerHTML = ICONS.trash;
+            removeBtn.addEventListener('click', () => {
+              members.splice(idx, 1);
+              renderSelectedMembers(
+                members.length > 0
+                  ? { idx: Math.min(idx, members.length - 1), action: 'remove' }
+                  : null
+              );
+              if (members.length > 0 && !membersErrorEl?.hidden) {
+                validateLiveAliases();
+              } else {
+                clearMembersError();
+              }
+            });
+
+            actions.appendChild(promoteBtn);
+            actions.appendChild(upBtn);
+            actions.appendChild(downBtn);
+            actions.appendChild(removeBtn);
+
+            topBar.appendChild(metaLeft);
+            topBar.appendChild(actions);
+
+            const fields = document.createElement('div');
+            fields.className = `gc-modal-member-fields${mem.kind === 'openai' ? ' gc-modal-member-fields--openai' : ''}`;
+
+            const aliasInp = document.createElement('input');
+            aliasInp.type = 'text';
+            aliasInp.className = 'field-input field-input--sm';
+            aliasInp.maxLength = MAX_MEMBER_ALIAS_CHARS;
+            aliasInp.setAttribute('maxlength', String(MAX_MEMBER_ALIAS_CHARS));
+            aliasInp.dataset.memberField = 'alias';
+            aliasInp.setAttribute('aria-label', `Member ${idx + 1} alias`);
+            aliasInp.setAttribute('aria-describedby', 'gcModalMembersError');
+            aliasInp.placeholder = 'Alias (e.g. Architect)';
+            aliasInp.value = String(mem.alias || '').slice(0, MAX_MEMBER_ALIAS_CHARS);
+            aliasInp.addEventListener('input', () => {
+              mem.alias = aliasInp.value;
+              validateLiveAliases();
+            });
+
+            const roleInp = document.createElement('input');
+            roleInp.type = 'text';
+            roleInp.className = 'field-input field-input--sm';
+            roleInp.maxLength = MAX_MEMBER_ROLE_CHARS;
+            roleInp.setAttribute('maxlength', String(MAX_MEMBER_ROLE_CHARS));
+            roleInp.dataset.memberField = 'role';
+            roleInp.setAttribute('aria-label', `Member ${idx + 1} role`);
+            roleInp.placeholder = 'Role / instructions';
+            roleInp.value = String(mem.role || '').slice(0, MAX_MEMBER_ROLE_CHARS);
+            roleInp.addEventListener('input', () => {
+              mem.role = roleInp.value;
+            });
+
+            fields.appendChild(aliasInp);
+            fields.appendChild(roleInp);
+
+            if (mem.kind === 'openai') {
+              const modelWrap = document.createElement('div');
+              modelWrap.className = 'gc-model-field-wrap';
+              const modelInp = document.createElement('input');
+              modelInp.type = 'text';
+              modelInp.className = 'field-input field-input--sm';
+              modelInp.maxLength = MAX_MODEL_OVERRIDE_CHARS;
+              modelInp.setAttribute('maxlength', String(MAX_MODEL_OVERRIDE_CHARS));
+              modelInp.dataset.memberField = 'modelOverride';
+              modelInp.setAttribute('aria-label', `Member ${idx + 1} model override`);
+              modelInp.setAttribute('aria-describedby', 'gcModalMembersError');
+              modelInp.placeholder = 'Model override (optional)';
+              modelInp.value = String(mem.modelOverride || '').slice(0, MAX_MODEL_OVERRIDE_CHARS);
+              const modelCounter = document.createElement('span');
+              modelCounter.className = 'gc-model-counter tabular-nums';
+              modelCounter.dataset.memberCounter = 'modelOverride';
+              modelCounter.textContent = `${modelInp.value.length}/${MAX_MODEL_OVERRIDE_CHARS}`;
+              modelInp.addEventListener('input', () => {
+                mem.modelOverride = modelInp.value;
+                modelCounter.textContent = `${modelInp.value.length}/${MAX_MODEL_OVERRIDE_CHARS}`;
+                if (
+                  modelInp.getAttribute('aria-invalid') === 'true' &&
+                  modelInp.value.length <= MAX_MODEL_OVERRIDE_CHARS
+                ) {
+                  modelInp.removeAttribute('aria-invalid');
+                  clearMembersError();
+                }
+              });
+              modelWrap.appendChild(modelInp);
+              modelWrap.appendChild(modelCounter);
+              fields.appendChild(modelWrap);
+            }
+
+            row.appendChild(topBar);
+            row.appendChild(fields);
+            membersListEl.appendChild(row);
+          });
+
+          if (restoreFocus && membersListEl) {
+            const targetRow = membersListEl.querySelector(`[data-member-idx="${restoreFocus.idx}"]`);
+            const targetBtn =
+              targetRow?.querySelector(`[data-member-action="${restoreFocus.action}"]`) ||
+              targetRow?.querySelector('[data-member-action="remove"]');
+            if (targetBtn && !targetBtn.disabled) {
+              try {
+                targetBtn.focus?.({ preventScroll: true });
+              } catch {
+                targetBtn.focus?.();
+              }
+            }
+          }
+        };
+
+        // Populate candidate select
+        if (candidateOptions.length === 0) {
+          const opt = document.createElement('option');
+          opt.value = '';
+          opt.textContent = 'No Muse accounts, providers, or CLIs available';
+          candSelect.appendChild(opt);
+          candSelect.disabled = true;
+          addMemberBtn.disabled = true;
+        } else {
+          for (const optDef of candidateOptions) {
+            const opt = document.createElement('option');
+            opt.value = optDef.key;
+            opt.textContent = optDef.label;
+            candSelect.appendChild(opt);
+          }
+        }
+
+        CustomSelect.enhance(candSelect, {
+          overlay: true,
+          searchable: true,
+          onOpenChange: overlayHook
+        });
+
+        addMemberBtn.addEventListener('click', () => {
+          if (members.length >= MAX_GROUP_MEMBERS) {
+            syncMemberLimitUi();
+            return;
+          }
+          const key = candSelect.value;
+          const chosen = candidateOptions.find((c) => c.key === key);
+          if (!chosen) {
+            return;
+          }
+          const tpl = templates.find((t) => t.id === selectedTemplateId);
+          const defaultRole =
+            tpl && Array.isArray(tpl.roles) && tpl.roles.length > 0
+              ? String(tpl.roles[members.length] || tpl.roles[tpl.roles.length - 1] || '').slice(
+                  0,
+                  MAX_MEMBER_ROLE_CHARS
+                )
+              : '';
+          // Ensure unique alias (case-insensitive) and never reserved "all"
+          const usedLower = new Set(members.map((m) => String(m.alias || '').trim().toLowerCase()));
+          const baseAlias =
+            String(chosen.defaultAlias || 'Member').trim().toLowerCase() === 'all'
+              ? 'Member'
+              : String(chosen.defaultAlias || 'Member').trim();
+          let rawAlias = baseAlias;
+          let suffix = 2;
+          while (usedLower.has(rawAlias.toLowerCase())) {
+            rawAlias = `${baseAlias} ${suffix}`;
+            suffix += 1;
+          }
+          const alias = rawAlias.slice(0, MAX_MEMBER_ALIAS_CHARS);
+          members.push({
+            kind: chosen.kind,
+            alias,
+            role: defaultRole,
+            accountId: chosen.accountId,
+            providerId: chosen.providerId,
+            modelOverride: String(chosen.modelOverride || '').slice(0, MAX_MODEL_OVERRIDE_CHARS),
+            cliId: chosen.cliId
+          });
+          clearMembersError();
+          renderSelectedMembers();
+        });
+
+        renderTemplates();
+        syncModeUi();
+      },
+      onSubmit: async (body) => {
+        clearModalErrors();
+        const nameInput = body.querySelector('#gcModalName');
+        const name = String(nameInput?.value || '').trim();
+        if (!name) {
+          setModalError('name', 'Group name is required.', nameInput);
           return false;
         }
-        if (alias.length > MAX_MEMBER_ALIAS_CHARS) {
+        if (name.length > MAX_GROUP_NAME_CHARS) {
           setModalError(
-            'members',
-            `Member #${idx + 1} alias must be ${MAX_MEMBER_ALIAS_CHARS} characters or fewer.`,
-            aliasInput
+            'name',
+            `Group name must be ${MAX_GROUP_NAME_CHARS} characters or fewer.`,
+            nameInput
           );
           return false;
         }
-        const entry = {
-          kind: m.kind,
-          alias,
-          role: String(m.role || '').trim().slice(0, MAX_MEMBER_ROLE_CHARS)
-        };
-        if (m.id) entry.id = m.id;
-        if (m.kind === 'muse') entry.accountId = m.accountId;
-        if (m.kind === 'openai') {
-          entry.providerId = m.providerId;
-          if (String(m.modelOverride || '').trim()) {
-            entry.modelOverride = String(m.modelOverride).trim();
-          }
+        if (members.length === 0) {
+          setModalError(
+            'members',
+            'Add at least one member to the group.',
+            body.querySelector('#gcModalAddMemberBtn')
+          );
+          return false;
         }
-        if (m.kind === 'cli') entry.cliId = m.cliId;
-        cleanedMembers.push(entry);
+        if (members.length > MAX_GROUP_MEMBERS) {
+          setModalError(
+            'members',
+            `A group can have at most ${MAX_GROUP_MEMBERS} members.`,
+            null
+          );
+          return false;
+        }
+        const aliasErr = validateMemberAliases(members);
+        if (aliasErr) {
+          const aliasInput = body.querySelector(
+            `[data-member-idx="${aliasErr.idx}"] [data-member-field="alias"]`
+          );
+          setModalError('members', aliasErr.message, aliasInput);
+          return false;
+        }
+
+        const cleanedMembers = [];
+        for (let idx = 0; idx < members.length; idx += 1) {
+          const m = members[idx];
+          const alias = String(m.alias || '').trim();
+          const entry = {
+            kind: m.kind,
+            alias,
+            role: String(m.role || '').trim().slice(0, MAX_MEMBER_ROLE_CHARS)
+          };
+          if (m.id) entry.id = m.id;
+          if (m.kind === 'muse') entry.accountId = m.accountId;
+          if (m.kind === 'openai') {
+            entry.providerId = m.providerId;
+            const trimmedOverride = String(m.modelOverride || '').trim();
+            if (trimmedOverride.length > MAX_MODEL_OVERRIDE_CHARS) {
+              const modelInput = body.querySelector(
+                `[data-member-idx="${idx}"] [data-member-field="modelOverride"]`
+              );
+              setModalError(
+                'members',
+                `Member #${idx + 1} model override must be ${MAX_MODEL_OVERRIDE_CHARS} characters or fewer.`,
+                modelInput
+              );
+              return false;
+            }
+            if (trimmedOverride) {
+              entry.modelOverride = trimmedOverride;
+            }
+          }
+          if (m.kind === 'cli') entry.cliId = m.cliId;
+          cleanedMembers.push(entry);
+        }
+
+        const sharedContext = String(body.querySelector('#gcModalSharedContext')?.value || '')
+          .trim()
+          .slice(0, MAX_SHARED_CONTEXT_CHARS);
+        const rawHops = Number(body.querySelector('#gcModalMaxHops')?.value || maxRelayHops || 3);
+        const safeHops = Math.max(1, Math.min(6, Math.floor(Number.isFinite(rawHops) ? rawHops : 3)));
+
+        const payload = {
+          name,
+          mode: currentMode,
+          members: cleanedMembers,
+          templateId: selectedTemplateId || null,
+          sharedContext,
+          maxRelayHops: safeHops
+        };
+
+        let saved;
+        try {
+          saved = isEdit
+            ? await groupChatApi.update(existingGroup.id, payload)
+            : await groupChatApi.create(payload);
+        } catch (err) {
+          setModalError('server', formatIpcError(err, 'Failed to save group.'));
+          return false;
+        }
+
+        showToast(isEdit ? 'Group updated.' : 'Group created.', 'ok');
+        if (saved?.id) {
+          const detailSeq = nextSliceSeq('groupChatDetail');
+          commitSliceIfCurrent('groupChatDetail', detailSeq, saved, {
+            groupChatSelectedId: saved.id
+          });
+        }
+        await refreshGroupChatState({ groupId: saved?.id || existingGroup?.id });
+        patchGroupChatLive(getState());
       }
-
-      const sharedContext = String(body.querySelector('#gcModalSharedContext')?.value || '')
-        .trim()
-        .slice(0, MAX_SHARED_CONTEXT_CHARS);
-      const rawHops = Number(body.querySelector('#gcModalMaxHops')?.value || maxRelayHops || 3);
-      const safeHops = Math.max(1, Math.min(6, Math.floor(Number.isFinite(rawHops) ? rawHops : 3)));
-
-      const payload = {
-        name,
-        mode: currentMode,
-        members: cleanedMembers,
-        templateId: selectedTemplateId || null,
-        sharedContext,
-        maxRelayHops: safeHops
-      };
-
-      let saved;
-      try {
-        saved = isEdit
-          ? await groupChatApi.update(existingGroup.id, payload)
-          : await groupChatApi.create(payload);
-      } catch (err) {
-        setModalError('server', formatIpcError(err, 'Failed to save group.'));
-        return false;
-      }
-
-      showToast(isEdit ? 'Group updated.' : 'Group created.', 'ok');
-      if (saved?.id) {
-        const detailSeq = nextSliceSeq('groupChatDetail');
-        commitSliceIfCurrent('groupChatDetail', detailSeq, saved, {
-          groupChatSelectedId: saved.id
-        });
-      }
-      await refreshGroupChatState({ groupId: saved?.id || existingGroup?.id });
-      patchGroupChatLive(getState());
-    }
-  });
+    });
+  } catch (err) {
+    groupEditorInFlight = false;
+    throw err;
+  }
 }
 
 function openDeleteGroupModal(group) {
@@ -1630,6 +1829,7 @@ function renderGroupSidebar(root, st) {
           return;
         }
         quoteMessage = null;
+        forceGroupScrollToBottom = true;
         setState({ groupChatSelectedId: g.id });
         const detailSeq = nextSliceSeq('groupChatDetail');
         try {
@@ -1656,20 +1856,26 @@ function renderGroupSidebar(root, st) {
         editBtn.innerHTML = ICONS.edit;
         editBtn.addEventListener('click', async (evt) => {
           evt?.stopPropagation?.();
+          if (groupEditorInFlight) {
+            return;
+          }
+          groupEditorInFlight = true;
           let detail = getState().groupChatDetail?.id === g.id ? getState().groupChatDetail : null;
           if (!detail) {
             try {
               detail = await groupChatApi.get(g.id);
             } catch (err) {
+              groupEditorInFlight = false;
               showToast(formatIpcError(err, 'Failed to load group details.'), 'err');
               return;
             }
           }
           if (!detail?.id) {
+            groupEditorInFlight = false;
             showToast('Failed to load group details.', 'err');
             return;
           }
-          void openGroupEditorModal(detail);
+          void openGroupEditorModal(detail, { _lockHeld: true });
         });
 
         const delBtn = document.createElement('button');
@@ -1768,23 +1974,27 @@ function renderGroupStage(root, st) {
   const sendBtn = root.querySelector('#gcSendBtn');
   const mentionBar = root.querySelector('#gcMentionBar');
   const messagesEl = root.querySelector('#gcMessagesList');
+  const reasonEl = root.querySelector('#gcComposerReason');
+  const liveAnnouncer = root.querySelector('#gcLiveAnnouncer');
 
   const readiness = summarizeGroupReadiness(detail, st.groupChatCandidates);
+  const hasReadyMember = readiness.ready > 0;
   if (titleEl) titleEl.textContent = detail.name || 'Untitled Group';
   if (modeBadge) modeBadge.textContent = modeLabel(detail.mode);
   if (readyDot) {
-    readyDot.className = `status-dot ${readiness.ready > 0 ? 'status-dot--ok' : 'status-dot--err'}`;
+    readyDot.className = `status-dot ${hasReadyMember ? 'status-dot--ok' : 'status-dot--err'}`;
   }
   if (readyText) {
     readyText.textContent = `${readiness.ready}/${readiness.total} ready`;
   }
   if (runningBadge) {
-    runningBadge.hidden = !detail.running;
-    if (detail.running) runningBadge.removeAttribute('hidden');
+    const showRunning = Boolean(detail.running && hasReadyMember);
+    runningBadge.hidden = !showRunning;
+    if (showRunning) runningBadge.removeAttribute('hidden');
     else runningBadge.setAttribute('hidden', '');
   }
   if (alertEl) {
-    const showWarn = readiness.total > 0 && readiness.ready === 0;
+    const showWarn = readiness.total > 0 && !hasReadyMember;
     alertEl.hidden = !showWarn;
     if (showWarn) {
       alertEl.removeAttribute('hidden');
@@ -1795,6 +2005,18 @@ function renderGroupStage(root, st) {
     }
   }
 
+  if (reasonEl) {
+    const showReason = readiness.total > 0 && !hasReadyMember;
+    reasonEl.hidden = !showReason;
+    if (showReason) {
+      reasonEl.removeAttribute('hidden');
+      reasonEl.textContent = 'Connect at least 1 ready member before sending.';
+    } else {
+      reasonEl.setAttribute('hidden', '');
+      reasonEl.textContent = '';
+    }
+  }
+
   if (cancelBtn) {
     cancelBtn.hidden = !detail.running;
     if (detail.running) cancelBtn.removeAttribute('hidden');
@@ -1802,7 +2024,12 @@ function renderGroupStage(root, st) {
   }
   if (sendBtn) {
     const gcVal = String(root.querySelector('#gcComposerInput')?.value || '').trim();
-    sendBtn.disabled = Boolean(detail.running || sendingGroup || !gcVal);
+    sendBtn.disabled = Boolean(detail.running || sendingGroup || !hasReadyMember || !gcVal);
+    if (!hasReadyMember) {
+      sendBtn.title = 'No ready members available in this group.';
+    } else {
+      sendBtn.title = '';
+    }
   }
   if (exportBtn) {
     const hasMsgs = Array.isArray(detail.messages) && detail.messages.length > 0;
@@ -1810,8 +2037,8 @@ function renderGroupStage(root, st) {
   }
 
   // @mention helper pills (hidden when <= 1 member)
+  const members = Array.isArray(detail.members) ? detail.members : [];
   if (mentionBar) {
-    const members = Array.isArray(detail.members) ? detail.members : [];
     const showMentions = members.length > 1;
     mentionBar.hidden = !showMentions;
     if (showMentions) mentionBar.removeAttribute('hidden');
@@ -1837,8 +2064,10 @@ function renderGroupStage(root, st) {
             const cur = inp.value || '';
             const prefix = cur && !cur.endsWith(' ') ? `${cur} ` : cur;
             inp.value = `${prefix}@${mem.alias} `;
+            const curDetail = getState().groupChatDetail;
+            const curReady = summarizeGroupReadiness(curDetail, getState().groupChatCandidates).ready > 0;
             if (sendBtn) {
-              sendBtn.disabled = Boolean(detail.running || sendingGroup || !inp.value.trim());
+              sendBtn.disabled = Boolean(curDetail?.running || sendingGroup || !curReady || !inp.value.trim());
             }
             inp.focus();
           });
@@ -1850,10 +2079,11 @@ function renderGroupStage(root, st) {
 
   syncQuoteChip(root);
 
-  // Transcript messages (fingerprinted to preserve selection/scroll)
+  // Transcript messages (keyed patching + near-bottom scroll preservation)
   const msgs = Array.isArray(detail.messages) ? detail.messages : [];
   const msgFp = JSON.stringify({
     groupId: detail.id,
+    memberCount: members.length,
     msgs: msgs.map((m) => [m.id, m.seq, m.status, m.content?.length || 0, m.errorMessage || '', m.updatedAt || 0])
   });
   if (msgFp === lastGroupMessagesFingerprint) {
@@ -1862,9 +2092,14 @@ function renderGroupStage(root, st) {
   lastGroupMessagesFingerprint = msgFp;
 
   if (!messagesEl) return;
-  messagesEl.innerHTML = '';
+
+  const switchedGroup = detail.id !== lastRenderedGroupId;
+  const shouldScroll = forceGroupScrollToBottom || switchedGroup || isNearBottom(messagesEl);
+  lastRenderedGroupId = detail.id;
+  forceGroupScrollToBottom = false;
 
   if (msgs.length === 0) {
+    messagesEl.innerHTML = '';
     const empty = document.createElement('div');
     empty.className = 'gc-empty-card gc-empty-card--stage';
     const h = document.createElement('div');
@@ -1872,18 +2107,56 @@ function renderGroupStage(root, st) {
     h.textContent = 'Ready for your prompt';
     const p = document.createElement('p');
     p.className = 'gc-empty-desc';
-    p.textContent = `Mode: ${modeLabel(detail.mode)}. Type a message below or @mention a specific member.`;
+    p.textContent =
+      members.length > 1
+        ? `Mode: ${modeLabel(detail.mode)}. Type a message below or @mention a specific member.`
+        : `Mode: ${modeLabel(detail.mode)}. Type a message below to start the conversation.`;
     empty.appendChild(h);
     empty.appendChild(p);
     messagesEl.appendChild(empty);
     return;
   }
 
+  const existingById = new Map();
+  for (const child of Array.from(messagesEl.childNodes)) {
+    const id = child?.dataset?.messageId;
+    if (id) {
+      existingById.set(id, child);
+    }
+  }
+
   const msgById = new Map(msgs.map((m) => [m.id, m]));
+  const nextNodes = [];
+
   for (const m of msgs) {
-    const card = document.createElement('article');
+    const quoted = m.quoteMessageId && msgById.has(m.quoteMessageId) ? msgById.get(m.quoteMessageId) : null;
+    const nodeSig = JSON.stringify([
+      m.role || 'assistant',
+      m.senderAlias || '',
+      m.senderKind || '',
+      m.stage || '',
+      Number(m.hop) || 0,
+      m.status || '',
+      m.content || '',
+      m.errorMessage || '',
+      m.createdAt || 0,
+      quoted ? `${quoted.role}:${quoted.senderAlias || ''}:${String(quoted.content || '').slice(0, 140)}` : ''
+    ]);
+
+    let card = existingById.get(m.id);
+    if (card && card._msgSig === nodeSig) {
+      nextNodes.push(card);
+      continue;
+    }
+
+    if (!card) {
+      card = document.createElement('article');
+      card.dataset.messageId = m.id;
+    } else {
+      card.innerHTML = '';
+    }
     card.className = `gc-msg-card gc-msg-card--${m.role || 'assistant'}`;
-    card.dataset.messageId = m.id;
+    card._msgSig = nodeSig;
 
     const head = document.createElement('div');
     head.className = 'gc-msg-head';
@@ -1959,8 +2232,7 @@ function renderGroupStage(root, st) {
     head.appendChild(right);
     card.appendChild(head);
 
-    if (m.quoteMessageId && msgById.has(m.quoteMessageId)) {
-      const quoted = msgById.get(m.quoteMessageId);
+    if (quoted) {
       const qBlock = document.createElement('div');
       qBlock.className = 'gc-msg-quote';
       const qAuthor = quoted.role === 'user' ? 'User' : quoted.senderAlias || 'Assistant';
@@ -1991,10 +2263,26 @@ function renderGroupStage(root, st) {
       card.appendChild(errEl);
     }
 
-    messagesEl.appendChild(card);
+    nextNodes.push(card);
   }
 
-  messagesEl.scrollTop = messagesEl.scrollHeight;
+  reconcileKeyedChildren(messagesEl, nextNodes);
+
+  if (liveAnnouncer && msgs.length > 0) {
+    const newest = msgs[msgs.length - 1];
+    const announceKey = `${detail.id}:${newest.id}:${newest.status || ''}:${newest.content?.length || 0}`;
+    if (announceKey !== lastAnnouncedGroupKey) {
+      lastAnnouncedGroupKey = announceKey;
+      const author = newest.role === 'user' ? 'User' : newest.senderAlias || 'Assistant';
+      const statusText = newest.status && newest.status !== 'done' ? ` (${newest.status})` : '';
+      const snippet = String(newest.content || newest.errorMessage || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+      liveAnnouncer.textContent = snippet ? `${author}${statusText}: ${snippet}` : `${author}${statusText}`;
+    }
+  }
+
+  if (shouldScroll) {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
 }
 
 // ------------------------------------------------------------------ Direct Chat Tab Rendering
@@ -2037,6 +2325,52 @@ function buildDirectConversations(st) {
   return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+function resolveDirectLockedAccountId(st, conversations = buildDirectConversations(st)) {
+  const selId = st.directChatConversationId;
+  if (!selId) return null;
+  if (!String(selId).startsWith('job:') && st.directChatConversation?.conversationId === selId) {
+    if (st.directChatConversation.accountId) {
+      return st.directChatConversation.accountId;
+    }
+  }
+  const matched = conversations.find((c) => c.conversationId === selId || c.key === selId);
+  if (matched) {
+    return (
+      matched.accountId ||
+      matched.latestJob?.accountId ||
+      matched.latestJob?.boundAccountId ||
+      null
+    );
+  }
+  return null;
+}
+
+function isDirectSendReady(st, conversations = buildDirectConversations(st)) {
+  const accounts = getDirectMuseAccounts(st);
+  const readyCount = accounts.filter((a) => a.ready).length;
+  if (readyCount === 0) {
+    return {
+      ready: false,
+      reason:
+        accounts.length === 0
+          ? 'Add a Muse account in Deck before sending.'
+          : 'No ready Muse accounts available.'
+    };
+  }
+  const lockedAccountId = resolveDirectLockedAccountId(st, conversations);
+  const targetPref = lockedAccountId || st.directChatAccountPref || 'auto';
+  if (targetPref && targetPref !== 'auto') {
+    const acc = accounts.find((a) => a.id === targetPref);
+    if (acc && !acc.ready) {
+      return {
+        ready: false,
+        reason: `${acc.name} is ${acc.reason || 'unavailable'}.`
+      };
+    }
+  }
+  return { ready: true, reason: '' };
+}
+
 function renderDirectAccountSelect(root, st) {
   const selectEl = root.querySelector('#dcAccountSelect');
   const alertEl = root.querySelector('#dcReadinessAlert');
@@ -2045,15 +2379,9 @@ function renderDirectAccountSelect(root, st) {
   const accounts = getDirectMuseAccounts(st);
   const readyCount = accounts.filter((a) => a.ready).length;
   const curPref = st.directChatAccountPref || 'auto';
-  const existingConvId =
-    st.directChatConversationId && !String(st.directChatConversationId).startsWith('job:')
-      ? st.directChatConversationId
-      : null;
-  const lockedAccountId =
-    (existingConvId && st.directChatConversation?.conversationId === existingConvId
-      ? st.directChatConversation.accountId
-      : null) || null;
-  const isLocked = Boolean(existingConvId);
+  const selConvId = st.directChatConversationId || null;
+  const lockedAccountId = resolveDirectLockedAccountId(st);
+  const isLocked = Boolean(selConvId);
   const shouldDisable = isLocked || readyCount === 0;
 
   if (alertEl) {
@@ -2171,9 +2499,12 @@ function renderDirectPane(root, st) {
   const busyBadge = root.querySelector('#dcStageBusyBadge');
   const messagesEl = root.querySelector('#dcMessagesList');
   const sendBtn = root.querySelector('#dcSendBtn');
+  const reasonEl = root.querySelector('#dcComposerReason');
+  const liveAnnouncer = root.querySelector('#dcLiveAnnouncer');
   if (!convListEl || !messagesEl) return;
 
   const conversations = buildDirectConversations(st);
+  const directSendState = isDirectSendReady(st, conversations);
   let selectedConvId = st.directChatConversationId;
   let promotedConvId = null;
   if (selectedConvId && String(selectedConvId).startsWith('job:')) {
@@ -2186,6 +2517,8 @@ function renderDirectPane(root, st) {
   }
   if (promotedConvId) {
     setState({ directChatConversationId: promotedConvId });
+    lastDirectConvLoadedId = null;
+    lastDirectConvLoadedRev = -1;
     void refreshDirectConversation(promotedConvId).then(() => {
       if (activeRoot === root && root.isConnected) {
         lastDirectConvFingerprint = '';
@@ -2204,6 +2537,8 @@ function renderDirectPane(root, st) {
   const fp = JSON.stringify({
     selectedConvId,
     sendingDirect,
+    directReady: directSendState.ready,
+    directReason: directSendState.reason,
     convs: conversations.map((c) => [c.key, c.turnCount, c.latestJob?.state, c.updatedAt]),
     activeView: activeConvView
       ? {
@@ -2267,6 +2602,9 @@ function renderDirectPane(root, st) {
       btn.appendChild(meta);
       btn.addEventListener('click', async () => {
         const targetId = conv.conversationId || conv.key;
+        forceDirectScrollToBottom = true;
+        lastDirectConvLoadedId = null;
+        lastDirectConvLoadedRev = -1;
         setState({ directChatConversationId: targetId });
         if (conv.conversationId) {
           await refreshDirectConversation(conv.conversationId);
@@ -2309,20 +2647,38 @@ function renderDirectPane(root, st) {
     if (isBusy) busyBadge.removeAttribute('hidden');
     else busyBadge.setAttribute('hidden', '');
   }
+  if (reasonEl) {
+    reasonEl.hidden = directSendState.ready;
+    if (!directSendState.ready) {
+      reasonEl.removeAttribute('hidden');
+      reasonEl.textContent = directSendState.reason;
+    } else {
+      reasonEl.setAttribute('hidden', '');
+      reasonEl.textContent = '';
+    }
+  }
   if (sendBtn) {
     const dcVal = String(root.querySelector('#dcComposerInput')?.value || '').trim();
-    sendBtn.disabled = Boolean(sendingDirect || activeConvView?.busy || !dcVal);
+    sendBtn.disabled = Boolean(
+      sendingDirect || activeConvView?.busy || !directSendState.ready || !dcVal
+    );
+    sendBtn.title = directSendState.ready ? '' : directSendState.reason;
   }
 
-  // Turns transcript
-  messagesEl.innerHTML = '';
+  // Turns transcript (keyed patching + near-bottom scroll preservation)
   const turns = activeConvView?.turns
     ? activeConvView.turns
     : selectedEntry?.latestJob
       ? [{ job: selectedEntry.latestJob, assets: [] }]
       : [];
 
+  const switchedConv = (selectedConvId || null) !== lastRenderedDirectConvId;
+  const shouldScroll = forceDirectScrollToBottom || switchedConv || isNearBottom(messagesEl);
+  lastRenderedDirectConvId = selectedConvId || null;
+  forceDirectScrollToBottom = false;
+
   if (turns.length === 0) {
+    messagesEl.innerHTML = '';
     const empty = document.createElement('div');
     empty.className = 'gc-empty-card gc-empty-card--stage';
     const h = document.createElement('div');
@@ -2337,164 +2693,232 @@ function renderDirectPane(root, st) {
     return;
   }
 
+  const existingByKey = new Map();
+  for (const child of Array.from(messagesEl.childNodes)) {
+    const k = child?.dataset?.turnKey;
+    if (k) {
+      existingByKey.set(k, child);
+    }
+  }
+  const nextNodes = [];
+
   for (const turn of turns) {
     const job = turn.job;
     if (!job) continue;
 
     // User turn card
-    const userCard = document.createElement('article');
-    userCard.className = 'gc-msg-card gc-msg-card--user';
-    const uHead = document.createElement('div');
-    uHead.className = 'gc-msg-head';
-    const uLeft = document.createElement('div');
-    uLeft.className = 'gc-msg-meta';
-    const uSender = document.createElement('span');
-    uSender.className = 'gc-msg-sender';
-    uSender.textContent = 'You';
-    uLeft.appendChild(uSender);
-    const uTime = document.createElement('span');
-    uTime.className = 'gc-msg-time tabular-nums';
-    uTime.textContent = formatTime(job.createdAt);
-    uHead.appendChild(uLeft);
-    uHead.appendChild(uTime);
-    const uBody = document.createElement('div');
-    uBody.className = 'gc-msg-body';
-    renderMarkdownInto(uBody, job.prompt || '', {
-      dark: true,
-      onOpenLink: (href) => void openExternalUrl(href)
-    });
-    userCard.appendChild(uHead);
-    userCard.appendChild(uBody);
-    messagesEl.appendChild(userCard);
+    const uKey = `u:${job.id}`;
+    const uSig = JSON.stringify([job.prompt || '', job.createdAt || 0]);
+    let userCard = existingByKey.get(uKey);
+    if (!userCard || userCard._turnSig !== uSig) {
+      if (!userCard) {
+        userCard = document.createElement('article');
+        userCard.dataset.turnKey = uKey;
+      } else {
+        userCard.innerHTML = '';
+      }
+      userCard.className = 'gc-msg-card gc-msg-card--user';
+      userCard._turnSig = uSig;
 
-    // Assistant reply card
-    const aiCard = document.createElement('article');
-    aiCard.className = 'gc-msg-card gc-msg-card--assistant';
-    aiCard.dataset.jobId = job.id;
-
-    const aHead = document.createElement('div');
-    aHead.className = 'gc-msg-head';
-    const aLeft = document.createElement('div');
-    aLeft.className = 'gc-msg-meta';
-    const aSender = document.createElement('span');
-    aSender.className = 'gc-msg-sender';
-    aSender.textContent =
-      activeConvView?.accountAlias ||
-      (job.accountId ? accNameById.get(job.accountId) || job.accountId : 'Muse');
-    aLeft.appendChild(aSender);
-
-    const stMeta = DIRECT_JOB_STATE_META[job.state] || { label: job.state || 'Queued', cls: 'badge' };
-    if (job.state && job.state !== 'completed') {
-      const stBadge = document.createElement('span');
-      stBadge.className = stMeta.cls;
-      stBadge.textContent = stMeta.label;
-      aLeft.appendChild(stBadge);
-    }
-
-    const aRight = document.createElement('div');
-    aRight.className = 'gc-msg-actions';
-    if (ACTIVE_DIRECT_STATES.has(job.state)) {
-      const cancelJobBtn = document.createElement('button');
-      cancelJobBtn.type = 'button';
-      cancelJobBtn.className = 'btn btn--sm btn--ghost';
-      cancelJobBtn.textContent = 'Cancel';
-      cancelJobBtn.addEventListener('click', async () => {
-        try {
-          await studioApi.cancelJob(job.id, { stopRemote: true });
-          showToast('Chat turn cancelled.', 'info');
-          const snap = await studioApi.getSnapshot().catch(() => null);
-          if (snap) {
-            const seq = nextSliceSeq('studioSnapshot');
-            commitSliceIfCurrent('studioSnapshot', seq, snap);
-          }
-          if (selectedConvId && !String(selectedConvId).startsWith('job:')) {
-            await refreshDirectConversation(selectedConvId);
-          }
-          lastDirectConvFingerprint = '';
-          renderDirectPane(root, getState());
-        } catch (err) {
-          showToast(formatIpcError(err, 'Failed to cancel chat turn.'), 'err');
-        }
-      });
-      aRight.appendChild(cancelJobBtn);
-    } else if (job.state === 'failed') {
-      const retryBtn = document.createElement('button');
-      retryBtn.type = 'button';
-      retryBtn.className = 'btn btn--sm btn--ghost';
-      retryBtn.textContent = 'Retry';
-      retryBtn.addEventListener('click', async () => {
-        try {
-          await studioApi.retryJob(job.id);
-          showToast('Retrying chat turn...', 'info');
-          const snap = await studioApi.getSnapshot().catch(() => null);
-          if (snap) {
-            const seq = nextSliceSeq('studioSnapshot');
-            commitSliceIfCurrent('studioSnapshot', seq, snap);
-          }
-          lastDirectConvFingerprint = '';
-          renderDirectPane(root, getState());
-        } catch (err) {
-          showToast(formatIpcError(err, 'Failed to retry chat turn.'), 'err');
-        }
-      });
-      aRight.appendChild(retryBtn);
-    }
-
-    aHead.appendChild(aLeft);
-    aHead.appendChild(aRight);
-    aiCard.appendChild(aHead);
-
-    const aBody = document.createElement('div');
-    aBody.className = 'gc-msg-body';
-    if (job.resultText) {
-      renderMarkdownInto(aBody, job.resultText, {
+      const uHead = document.createElement('div');
+      uHead.className = 'gc-msg-head';
+      const uLeft = document.createElement('div');
+      uLeft.className = 'gc-msg-meta';
+      const uSender = document.createElement('span');
+      uSender.className = 'gc-msg-sender';
+      uSender.textContent = 'You';
+      uLeft.appendChild(uSender);
+      const uTime = document.createElement('span');
+      uTime.className = 'gc-msg-time tabular-nums';
+      uTime.textContent = formatTime(job.createdAt);
+      uHead.appendChild(uLeft);
+      uHead.appendChild(uTime);
+      const uBody = document.createElement('div');
+      uBody.className = 'gc-msg-body';
+      renderMarkdownInto(uBody, job.prompt || '', {
         dark: true,
         onOpenLink: (href) => void openExternalUrl(href)
       });
-    } else if (ACTIVE_DIRECT_STATES.has(job.state)) {
-      const pending = document.createElement('span');
-      pending.className = 'gc-msg-pending';
-      pending.textContent = `${stMeta.label}...`;
-      aBody.appendChild(pending);
-    } else if (!job.errorMessage) {
-      const emptyText = document.createElement('span');
-      emptyText.className = 'gc-msg-pending';
-      emptyText.textContent = 'No text response returned.';
-      aBody.appendChild(emptyText);
+      userCard.appendChild(uHead);
+      userCard.appendChild(uBody);
     }
-    aiCard.appendChild(aBody);
+    nextNodes.push(userCard);
 
-    if (job.errorMessage) {
-      const errEl = document.createElement('div');
-      errEl.className = 'gc-msg-error';
-      errEl.textContent = job.errorMessage;
-      aiCard.appendChild(errEl);
-    }
-
+    // Assistant reply card
+    const aKey = `a:${job.id}`;
+    const senderLabel =
+      activeConvView?.accountAlias ||
+      (job.accountId ? accNameById.get(job.accountId) || job.accountId : 'Muse');
     const turnAssets = Array.isArray(turn.assets) ? turn.assets : [];
-    if (turnAssets.length > 0) {
-      const assetBar = document.createElement('div');
-      assetBar.className = 'gc-turn-assets';
-      for (const asset of turnAssets) {
-        const chip = document.createElement('button');
-        chip.type = 'button';
-        chip.className = 'btn btn--sm btn--ghost';
-        chip.innerHTML = `${ICONS.fileText} <span></span>`;
-        chip.querySelector('span').textContent = asset.filename || asset.id;
-        chip.addEventListener('click', () => {
-          void studioApi.openAssetFile(asset.id).catch((err) => {
-            showToast(formatIpcError(err, 'Unable to open file.'), 'err');
-          });
-        });
-        assetBar.appendChild(chip);
+    const aSig = JSON.stringify([
+      senderLabel,
+      job.state || '',
+      job.resultText || '',
+      job.errorMessage || '',
+      turnAssets.map((a) => [a.id, a.filename || ''])
+    ]);
+    let aiCard = existingByKey.get(aKey);
+    if (!aiCard || aiCard._turnSig !== aSig) {
+      if (!aiCard) {
+        aiCard = document.createElement('article');
+        aiCard.dataset.turnKey = aKey;
+        aiCard.dataset.jobId = job.id;
+      } else {
+        aiCard.innerHTML = '';
       }
-      aiCard.appendChild(assetBar);
-    }
+      aiCard.className = 'gc-msg-card gc-msg-card--assistant';
+      aiCard._turnSig = aSig;
 
-    messagesEl.appendChild(aiCard);
+      const aHead = document.createElement('div');
+      aHead.className = 'gc-msg-head';
+      const aLeft = document.createElement('div');
+      aLeft.className = 'gc-msg-meta';
+      const aSender = document.createElement('span');
+      aSender.className = 'gc-msg-sender';
+      aSender.textContent = senderLabel;
+      aLeft.appendChild(aSender);
+
+      const stMeta = DIRECT_JOB_STATE_META[job.state] || { label: job.state || 'Queued', cls: 'badge' };
+      if (job.state && job.state !== 'completed') {
+        const stBadge = document.createElement('span');
+        stBadge.className = stMeta.cls;
+        stBadge.textContent = stMeta.label;
+        aLeft.appendChild(stBadge);
+      }
+
+      const aRight = document.createElement('div');
+      aRight.className = 'gc-msg-actions';
+      if (ACTIVE_DIRECT_STATES.has(job.state)) {
+        const cancelJobBtn = document.createElement('button');
+        cancelJobBtn.type = 'button';
+        cancelJobBtn.className = 'btn btn--sm btn--ghost';
+        cancelJobBtn.textContent = 'Cancel';
+        cancelJobBtn.addEventListener('click', async () => {
+          try {
+            await studioApi.cancelJob(job.id, { stopRemote: true });
+            showToast('Chat turn cancelled.', 'info');
+            lastDirectConvLoadedId = null;
+            lastDirectConvLoadedRev = -1;
+            const [snap] = await Promise.all([
+              studioApi.getSnapshot().catch(() => null),
+              refreshDirectJobs()
+            ]);
+            if (snap) {
+              const seq = nextSliceSeq('studioSnapshot');
+              commitSliceIfCurrent('studioSnapshot', seq, snap);
+            }
+            if (selectedConvId && !String(selectedConvId).startsWith('job:')) {
+              await refreshDirectConversation(selectedConvId);
+            }
+            lastDirectConvFingerprint = '';
+            renderDirectPane(root, getState());
+          } catch (err) {
+            showToast(formatIpcError(err, 'Failed to cancel chat turn.'), 'err');
+          }
+        });
+        aRight.appendChild(cancelJobBtn);
+      } else if (job.state === 'failed') {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'btn btn--sm btn--ghost';
+        retryBtn.textContent = 'Retry';
+        retryBtn.addEventListener('click', async () => {
+          try {
+            await studioApi.retryJob(job.id);
+            showToast('Retrying chat turn...', 'info');
+            lastDirectConvLoadedId = null;
+            lastDirectConvLoadedRev = -1;
+            const [snap] = await Promise.all([
+              studioApi.getSnapshot().catch(() => null),
+              refreshDirectJobs()
+            ]);
+            if (snap) {
+              const seq = nextSliceSeq('studioSnapshot');
+              commitSliceIfCurrent('studioSnapshot', seq, snap);
+            }
+            if (selectedConvId && !String(selectedConvId).startsWith('job:')) {
+              await refreshDirectConversation(selectedConvId);
+            }
+            lastDirectConvFingerprint = '';
+            renderDirectPane(root, getState());
+          } catch (err) {
+            showToast(formatIpcError(err, 'Failed to retry chat turn.'), 'err');
+          }
+        });
+        aRight.appendChild(retryBtn);
+      }
+
+      aHead.appendChild(aLeft);
+      aHead.appendChild(aRight);
+      aiCard.appendChild(aHead);
+
+      const aBody = document.createElement('div');
+      aBody.className = 'gc-msg-body';
+      if (job.resultText) {
+        renderMarkdownInto(aBody, job.resultText, {
+          dark: true,
+          onOpenLink: (href) => void openExternalUrl(href)
+        });
+      } else if (ACTIVE_DIRECT_STATES.has(job.state)) {
+        const pending = document.createElement('span');
+        pending.className = 'gc-msg-pending';
+        pending.textContent = `${stMeta.label}...`;
+        aBody.appendChild(pending);
+      } else if (!job.errorMessage) {
+        const emptyText = document.createElement('span');
+        emptyText.className = 'gc-msg-pending';
+        emptyText.textContent = 'No text response returned.';
+        aBody.appendChild(emptyText);
+      }
+      aiCard.appendChild(aBody);
+
+      if (job.errorMessage) {
+        const errEl = document.createElement('div');
+        errEl.className = 'gc-msg-error';
+        errEl.textContent = job.errorMessage;
+        aiCard.appendChild(errEl);
+      }
+
+      if (turnAssets.length > 0) {
+        const assetBar = document.createElement('div');
+        assetBar.className = 'gc-turn-assets';
+        for (const asset of turnAssets) {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'btn btn--sm btn--ghost';
+          chip.innerHTML = `${ICONS.fileText} <span></span>`;
+          chip.querySelector('span').textContent = asset.filename || asset.id;
+          chip.addEventListener('click', () => {
+            void studioApi.openAssetFile(asset.id).catch((err) => {
+              showToast(formatIpcError(err, 'Unable to open file.'), 'err');
+            });
+          });
+          assetBar.appendChild(chip);
+        }
+        aiCard.appendChild(assetBar);
+      }
+    }
+    nextNodes.push(aiCard);
   }
 
-  messagesEl.scrollTop = messagesEl.scrollHeight;
+  reconcileKeyedChildren(messagesEl, nextNodes);
+
+  if (liveAnnouncer && turns.length > 0) {
+    const lastTurn = turns[turns.length - 1]?.job;
+    if (lastTurn) {
+      const dKey = `${selectedConvId || ''}:${lastTurn.id}:${lastTurn.state || ''}:${lastTurn.resultText?.length || 0}`;
+      if (dKey !== lastAnnouncedDirectKey) {
+        lastAnnouncedDirectKey = dKey;
+        const snippet = String(lastTurn.resultText || lastTurn.errorMessage || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+        const stateText = DIRECT_JOB_STATE_META[lastTurn.state]?.label || lastTurn.state || '';
+        liveAnnouncer.textContent = snippet ? `Muse (${stateText}): ${snippet}` : `Muse: ${stateText}`;
+      }
+    }
+  }
+
+  if (shouldScroll) {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
 }
 
 // ------------------------------------------------------------------ Page Entry & Live Patch
@@ -2534,7 +2958,13 @@ export function patchGroupChatLive(st = getState()) {
       });
     }
     const convId = st.directChatConversationId;
-    if (convId && !String(convId).startsWith('job:')) {
+    if (
+      convId &&
+      !String(convId).startsWith('job:') &&
+      (convId !== lastDirectConvLoadedId || snapRev !== lastDirectConvLoadedRev)
+    ) {
+      lastDirectConvLoadedId = convId;
+      lastDirectConvLoadedRev = snapRev;
       void refreshDirectConversation(convId).then(() => {
         if (activeRoot && activeRoot.isConnected && getState().groupChatTab === 'direct') {
           renderDirectPane(activeRoot, getState());
@@ -2552,6 +2982,15 @@ export function renderGroupChatPage(container, initialState = getState()) {
   lastDirectAccountFingerprint = '';
   directChatJobs = null;
   lastDirectJobsRev = -1;
+  lastDirectConvLoadedId = null;
+  lastDirectConvLoadedRev = -1;
+  lastRenderedGroupId = null;
+  forceGroupScrollToBottom = true;
+  lastRenderedDirectConvId = null;
+  forceDirectScrollToBottom = true;
+  lastAnnouncedGroupKey = '';
+  lastAnnouncedDirectKey = '';
+  groupEditorInFlight = false;
 
   const activeTab = initialState.groupChatTab === 'direct' ? 'direct' : 'groups';
 
@@ -2631,7 +3070,8 @@ export function renderGroupChatPage(container, initialState = getState()) {
 
               <div class="studio-inline-alert gc-alert" id="gcReadinessAlert" role="alert" hidden></div>
 
-              <div class="gc-messages" id="gcMessagesList" aria-live="polite"></div>
+              <div class="gc-messages" id="gcMessagesList"></div>
+              <div class="sr-only" id="gcLiveAnnouncer" aria-live="polite" aria-atomic="true"></div>
 
               <div class="gc-composer">
                 <div class="gc-quote-chip" id="gcQuoteChip" hidden>
@@ -2648,7 +3088,10 @@ export function renderGroupChatPage(container, initialState = getState()) {
                   aria-label="Group message"
                 ></textarea>
                 <div class="gc-composer-footer">
-                  <span class="gc-hint-text">Ctrl+Enter to send</span>
+                  <div class="gc-composer-left">
+                    <span class="gc-hint-text">Ctrl+Enter to send</span>
+                    <span class="gc-composer-reason" id="gcComposerReason" role="status" hidden></span>
+                  </div>
                   <div class="gc-composer-actions">
                     <button type="button" class="btn btn--danger btn--sm" id="gcCancelBtn" hidden>${ICONS.stop} Cancel</button>
                     <button type="button" class="btn btn--primary btn--sm" id="gcSendBtn" disabled>${ICONS.send} Send</button>
@@ -2688,7 +3131,8 @@ export function renderGroupChatPage(container, initialState = getState()) {
               </div>
             </header>
 
-            <div class="gc-messages" id="dcMessagesList" aria-live="polite"></div>
+            <div class="gc-messages" id="dcMessagesList"></div>
+            <div class="sr-only" id="dcLiveAnnouncer" aria-live="polite" aria-atomic="true"></div>
 
             <div class="gc-composer">
               <div class="gc-attach-list" id="dcAttachList" hidden></div>
@@ -2703,6 +3147,7 @@ export function renderGroupChatPage(container, initialState = getState()) {
                 <div class="gc-composer-left">
                   <button type="button" class="btn btn--sm" id="dcAttachBtn">${ICONS.paperclip} Attach File</button>
                   <span class="gc-hint-text">PDF, CSV, MD, JSON, TXT (Ctrl+Enter to send)</span>
+                  <span class="gc-composer-reason" id="dcComposerReason" role="status" hidden></span>
                 </div>
                 <div class="gc-composer-actions">
                   <button type="button" class="btn btn--primary btn--sm" id="dcSendBtn" disabled>${ICONS.send} Send</button>
@@ -2801,11 +3246,18 @@ export function renderGroupChatPage(container, initialState = getState()) {
   // Send & Cancel Group Chat message
   const gcComposer = shell.querySelector('#gcComposerInput');
   const sendGroupMessage = async () => {
-    const detail = getState().groupChatDetail;
+    const stNow = getState();
+    const detail = stNow.groupChatDetail;
     if (!detail?.id || detail.running || sendingGroup) return;
+    const readiness = summarizeGroupReadiness(detail, stNow.groupChatCandidates);
+    if (readiness.ready <= 0) {
+      showToast('No ready members in this group. Connect a VPN/proxy, configure an OpenAI provider, or verify CLI availability.', 'warn');
+      return;
+    }
     const text = String(gcComposer?.value || '').trim();
     if (!text) return;
     sendingGroup = true;
+    forceGroupScrollToBottom = true;
     renderGroupStage(shell, getState());
     try {
       const mentions = extractExplicitMentions(text, detail.members);
@@ -2833,13 +3285,18 @@ export function renderGroupChatPage(container, initialState = getState()) {
 
   shell.querySelector('#gcSendBtn')?.addEventListener('click', () => void sendGroupMessage());
   gcComposer?.addEventListener('input', () => {
-    const detail = getState().groupChatDetail;
+    const stNow = getState();
+    const detail = stNow.groupChatDetail;
+    const hasReady = summarizeGroupReadiness(detail, stNow.groupChatCandidates).ready > 0;
     const btn = shell.querySelector('#gcSendBtn');
     if (btn) {
-      btn.disabled = Boolean(detail?.running || sendingGroup || !String(gcComposer.value || '').trim());
+      btn.disabled = Boolean(
+        detail?.running || sendingGroup || !hasReady || !String(gcComposer.value || '').trim()
+      );
     }
   });
   gcComposer?.addEventListener('keydown', (evt) => {
+    if (evt.isComposing || evt.keyCode === 229) return;
     if ((evt.ctrlKey || evt.metaKey) && evt.key === 'Enter') {
       evt.preventDefault();
       void sendGroupMessage();
@@ -2868,11 +3325,17 @@ export function renderGroupChatPage(container, initialState = getState()) {
     });
     dcAccountSelect.addEventListener('change', () => {
       setState({ directChatAccountPref: dcAccountSelect.value || 'auto' });
+      lastDirectConvFingerprint = '';
+      renderDirectPane(shell, getState());
     });
   }
 
   shell.querySelector('#dcNewChatBtn')?.addEventListener('click', () => {
+    forceDirectScrollToBottom = true;
+    lastDirectConvLoadedId = null;
+    lastDirectConvLoadedRev = -1;
     setState({ directChatConversationId: null, directChatConversation: null });
+    lastDirectAccountFingerprint = '';
     lastDirectConvFingerprint = '';
     renderDirectPane(shell, getState());
     shell.querySelector('#dcComposerInput')?.focus();
@@ -2880,6 +3343,8 @@ export function renderGroupChatPage(container, initialState = getState()) {
 
   shell.querySelector('#dcRefreshBtn')?.addEventListener('click', async () => {
     try {
+      lastDirectConvLoadedId = null;
+      lastDirectConvLoadedRev = -1;
       const [snap] = await Promise.all([
         studioApi.getSnapshot(),
         refreshDirectJobs()
@@ -2915,24 +3380,38 @@ export function renderGroupChatPage(container, initialState = getState()) {
   const dcComposer = shell.querySelector('#dcComposerInput');
   const sendDirectMessage = async () => {
     if (sendingDirect) return;
+    const cur = getState();
+    const conversations = buildDirectConversations(cur);
+    const sendState = isDirectSendReady(cur, conversations);
+    if (!sendState.ready) {
+      showToast(sendState.reason || 'No ready Muse accounts available.', 'warn');
+      return;
+    }
     const prompt = String(dcComposer?.value || '').trim();
     if (!prompt) return;
     sendingDirect = true;
+    forceDirectScrollToBottom = true;
     renderDirectPane(shell, getState());
     try {
-      const cur = getState();
       const atts = Array.isArray(cur.directChatAttachments) ? cur.directChatAttachments : [];
       let convId =
         cur.directChatConversationId && !String(cur.directChatConversationId).startsWith('job:')
           ? cur.directChatConversationId
           : null;
-      const conversations = buildDirectConversations(cur);
+      let pendingJobAccountId = null;
       if (!convId && cur.directChatConversationId && String(cur.directChatConversationId).startsWith('job:')) {
         const pendingJobId = String(cur.directChatConversationId).slice(4);
-        const matched = conversations.find((c) => c.jobIds && c.jobIds.has(pendingJobId));
+        const matched = conversations.find(
+          (c) => c.key === cur.directChatConversationId || (c.jobIds && c.jobIds.has(pendingJobId))
+        );
         if (matched?.conversationId) {
           convId = matched.conversationId;
         }
+        pendingJobAccountId =
+          matched?.accountId ||
+          matched?.latestJob?.accountId ||
+          matched?.latestJob?.boundAccountId ||
+          null;
       }
       const existingConvEntry = convId
         ? conversations.find((c) => c.conversationId === convId)
@@ -2942,10 +3421,12 @@ export function renderGroupChatPage(container, initialState = getState()) {
           ? cur.directChatConversation.accountId
           : null) ||
         existingConvEntry?.accountId ||
+        pendingJobAccountId ||
         null;
-      const accountPref = convId
-        ? existingAccountId || 'auto'
-        : cur.directChatAccountPref || 'auto';
+      const accountPref =
+        convId || pendingJobAccountId
+          ? existingAccountId || 'auto'
+          : cur.directChatAccountPref || 'auto';
 
       const created = await studioApi.createChatJob({
         prompt,
@@ -2967,6 +3448,8 @@ export function renderGroupChatPage(container, initialState = getState()) {
           : null;
       const nextConvId = convId || createdConvId || (jobId ? `job:${jobId}` : null);
       if (dcComposer) dcComposer.value = '';
+      lastDirectConvLoadedId = null;
+      lastDirectConvLoadedRev = -1;
       setState({
         directChatAttachments: [],
         directChatConversationId: nextConvId
@@ -2983,6 +3466,7 @@ export function renderGroupChatPage(container, initialState = getState()) {
       if (refreshId) {
         await refreshDirectConversation(refreshId);
       }
+      lastDirectAccountFingerprint = '';
       lastDirectConvFingerprint = '';
       renderDirectPane(shell, getState());
     } catch (err) {
@@ -2998,13 +3482,18 @@ export function renderGroupChatPage(container, initialState = getState()) {
 
   shell.querySelector('#dcSendBtn')?.addEventListener('click', () => void sendDirectMessage());
   dcComposer?.addEventListener('input', () => {
+    const stNow = getState();
     const btn = shell.querySelector('#dcSendBtn');
-    const busy = Boolean(getState().directChatConversation?.busy);
+    const busy = Boolean(stNow.directChatConversation?.busy);
+    const ready = isDirectSendReady(stNow).ready;
     if (btn) {
-      btn.disabled = Boolean(sendingDirect || busy || !String(dcComposer.value || '').trim());
+      btn.disabled = Boolean(
+        sendingDirect || busy || !ready || !String(dcComposer.value || '').trim()
+      );
     }
   });
   dcComposer?.addEventListener('keydown', (evt) => {
+    if (evt.isComposing || evt.keyCode === 229) return;
     if ((evt.ctrlKey || evt.metaKey) && evt.key === 'Enter') {
       evt.preventDefault();
       void sendDirectMessage();
@@ -3038,6 +3527,9 @@ export function renderGroupChatPage(container, initialState = getState()) {
     CustomSelect.destroyAll(shell);
     directChatJobs = null;
     lastDirectJobsRev = -1;
+    lastDirectConvLoadedId = null;
+    lastDirectConvLoadedRev = -1;
+    groupEditorInFlight = false;
     if (activeRoot === shell) {
       activeRoot = null;
     }

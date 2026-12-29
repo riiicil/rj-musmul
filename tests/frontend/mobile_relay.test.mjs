@@ -245,6 +245,155 @@ test('URL fragment parsing, normalizeRelayBaseUrl, history.replaceState scrubbin
   // Malformed key rejected
   assert.equal(parsePairingFragment(`http://127.0.0.1:18422/m/#t=${token}&k=short`), null);
 
+  // M-07: Full pasted-URL regression — explicitHost MUST be validated against trusted fallbackOrigin,
+  // never against the untrusted pasted URL prefix (originFromUrl).
+  assert.equal(
+    parsePairingFragment(
+      `https://evil.example/m/#t=${token}&k=${key}&host=https://evil.example`,
+      'http://192.168.1.44:18422'
+    ),
+    null,
+    'Cross-origin pasted URL with matching &host= must be rejected'
+  );
+  assert.equal(
+    parsePairingFragment(
+      `https://evil.example/m/#t=${token}&k=${key}`,
+      'http://192.168.1.44:18422'
+    ),
+    null,
+    'Cross-origin pasted URL without &host= must be rejected'
+  );
+  assert.equal(
+    parsePairingFragment(`https://evil.example/m/#t=${token}&k=${key}`, ''),
+    null,
+    'Public pasted URL with empty fallbackOrigin must be rejected'
+  );
+  assert.deepEqual(
+    parsePairingFragment(
+      `https://host.tailnet.ts.net/m/#t=${token}&k=${key}&host=https://host.tailnet.ts.net`,
+      'https://host.tailnet.ts.net'
+    ),
+    {
+      mode: 'lan',
+      hostUrl: 'https://host.tailnet.ts.net',
+      token,
+      key
+    }
+  );
+  assert.deepEqual(
+    parsePairingFragment(
+      `http://192.168.1.44:18422/m/#t=${token}&k=${key}&host=http://192.168.1.44:18422`,
+      'http://127.0.0.1:18422'
+    ),
+    {
+      mode: 'lan',
+      hostUrl: 'http://192.168.1.44:18422',
+      token,
+      key
+    }
+  );
+
+  // M-23: Optional Worker relay secret (`s`) parsing, persistence, and WebSocket subprotocol wiring
+  const workerSecret = 'relay_secret-ABC123_xyz';
+  const workerSecretReplaced = [];
+  const workerSecretLoc = {
+    origin: 'https://relay.example.workers.dev',
+    pathname: '/m/',
+    search: '',
+    hash: `#relay=${encodeURIComponent('wss://relay.example.workers.dev')}&room=${room}&k=${key}&s=${encodeURIComponent(workerSecret)}`,
+    href: `https://relay.example.workers.dev/m/#relay=${encodeURIComponent('wss://relay.example.workers.dev')}&room=${room}&k=${key}&s=${encodeURIComponent(workerSecret)}`
+  };
+  const workerSecretHist = {
+    replaceState: (_s, _t, url) => {
+      workerSecretReplaced.push(url);
+      workerSecretLoc.hash = '';
+    }
+  };
+  const workerSecretCfg = consumeUrlPairing({
+    location: workerSecretLoc,
+    history: workerSecretHist,
+    storage
+  });
+  assert.deepEqual(workerSecretCfg, {
+    mode: 'worker',
+    relayUrl: 'wss://relay.example.workers.dev',
+    roomId: room,
+    key,
+    workerSecret
+  });
+  assert.deepEqual(workerSecretReplaced, ['/m/']);
+  assert.deepEqual(loadSavedConnection({ storage }), workerSecretCfg);
+
+  // Reject secret containing invalid RFC 6455 subprotocol token chars (comma, whitespace, separator)
+  assert.equal(
+    parsePairingFragment(
+      `#relay=${encodeURIComponent('wss://relay.example.workers.dev')}&room=${room}&k=${key}&s=${encodeURIComponent('bad,auth.injected')}`
+    ),
+    null
+  );
+  assert.equal(
+    parsePairingFragment(
+      `#relay=${encodeURIComponent('wss://relay.example.workers.dev')}&room=${room}&k=${key}&s=${encodeURIComponent('bad secret')}`
+    ),
+    null
+  );
+  assert.equal(
+    parsePairingFragment(
+      `#relay=${encodeURIComponent('wss://relay.example.workers.dev')}&room=${room}&k=${key}&s=${encodeURIComponent('bad=secret')}`
+    ),
+    null
+  );
+
+  // Verify WebSocket subprotocols with and without workerSecret + M-60 offline message wording
+  const wsCalls = [];
+  class FakeWebSocket {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = 1;
+      wsCalls.push({ url, protocols, instance: this });
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const statusesWithSecret = [];
+  const wsClientWithSecret = new MobileRelayClient(workerSecretCfg, {
+    forcePureJs: true,
+    WebSocketImpl: FakeWebSocket,
+    onStatusChange: (s) => statusesWithSecret.push({ ...s })
+  });
+  await wsClientWithSecret.connect();
+  assert.deepEqual(wsCalls[0].protocols, ['rjmm-relay-v1', `secret.${workerSecret}`]);
+
+  // M-60: Verify offline messaging says "Desktop Musmul host is offline." (no "RJ Musmul")
+  await wsClientWithSecret.handleWsMessage(JSON.stringify({ type: 'presence', hostOnline: false }));
+  assert.equal(
+    statusesWithSecret[statusesWithSecret.length - 1].error,
+    'Desktop Musmul host is offline.'
+  );
+  await wsClientWithSecret.handleWsMessage(
+    JSON.stringify({ type: 'error', message: 'host_offline' })
+  );
+  assert.equal(
+    statusesWithSecret[statusesWithSecret.length - 1].error,
+    'Desktop Musmul host is offline.'
+  );
+  wsClientWithSecret.destroy();
+
+  const wsClientNoSecret = new MobileRelayClient(workerCfg, {
+    forcePureJs: true,
+    WebSocketImpl: FakeWebSocket
+  });
+  await wsClientNoSecret.connect();
+  assert.deepEqual(wsCalls[1].protocols, ['rjmm-relay-v1']);
+  wsClientNoSecret.destroy();
+
+  const transportSrc = fs.readFileSync(path.resolve('frontend/mobile/transport.js'), 'utf8');
+  assert.equal(transportSrc.includes('Desktop RJ Musmul host is offline.'), false);
+
   // LAN MobileRelayClient E2EE RPC round-trip with pure-JS AES-GCM against Node crypto host
   const rawKey = base64UrlToBytes(key);
   let capturedAuth = '';
@@ -551,6 +700,13 @@ test('P4M-01, P4M-02, P4M-06: Mobile PWA mounts shell/composer once, handles has
   assert.match(stylesCss, /\.m-btn\s*\{[^}]*min-height:\s*44px/);
   assert.match(stylesCss, /\.m-btn--icon\s*\{[^}]*min-width:\s*44px/);
   assert.match(stylesCss, /\.m-composer-input\s*\{[^}]*min-height:\s*44px/);
+  // M-36: [hidden] and .m-badge[hidden] hide idle Running badge; .m-thread-title truncates cleanly
+  assert.match(stylesCss, /\[hidden\]\s*\{[^}]*display:\s*none\s*!important/);
+  assert.match(stylesCss, /\.m-badge\[hidden\]\s*\{[^}]*display:\s*none/);
+  assert.match(
+    stylesCss,
+    /\.m-thread-title\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap/
+  );
 
   const swJs = fs.readFileSync(path.join(mobileDir, 'sw.js'), 'utf8');
   assert.ok(swJs.includes('./fonts/inter-var.woff2'));
@@ -828,6 +984,305 @@ test('P4M-01, P4M-02, P4M-06: Mobile PWA mounts shell/composer once, handles has
     repairBtn.click();
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(doc.getElementById('mPairInput'));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.fetch = prevFetch;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.setInterval = prevTimers.setInterval;
+    globalThis.clearInterval = prevTimers.clearInterval;
+  }
+});
+
+test('M-36, M-37, M-41: Idle thread hides Running badge, list rows patch in place, slow Chat A never overwrites Chat B, and IME guard blocks composing Enter', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevTimers = {
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval
+  };
+
+  const doc = new ShimDocument();
+  doc.body.innerHTML = `<div id="app"></div>`;
+
+  const storageMap = new Map();
+  const fakeStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k)
+  };
+
+  const intervals = [];
+  const key = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+  const rawKey = base64UrlToBytes(key);
+  const token = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+  const locationObj = {
+    origin: 'http://192.168.1.44:18422',
+    pathname: '/m/',
+    search: '',
+    hash: `#t=${token}&k=${key}`,
+    get href() {
+      return `${this.origin}${this.pathname}${this.search}${this.hash}`;
+    }
+  };
+
+  let accountsData = [
+    { id: 'acc-1', name: 'Alpha', routeMode: 'global_vpn', routeOpen: true, sleeping: false },
+    { id: 'acc-2', name: 'Beta', routeMode: 'account_proxy', routeOpen: false, sleeping: false }
+  ];
+  let chatsData = [
+    {
+      id: 'chat-a',
+      name: 'Chat A With A Very Long Title That Must Truncate Cleanly On Mobile',
+      mode: 'parallel',
+      memberCount: 2,
+      messageCount: 1,
+      running: false,
+      lastMessageAt: 1735390001000
+    },
+    {
+      id: 'chat-b',
+      name: 'Chat B Idle Empty Room',
+      mode: 'sequential',
+      memberCount: 1,
+      messageCount: 0,
+      running: false,
+      lastMessageAt: 1735390002000
+    }
+  ];
+
+  let releaseSlowChatA = null;
+  let holdChatA = false;
+  const sentMessages = [];
+
+  const encryptResp = (id, result) => {
+    const resPlain = new TextEncoder().encode(JSON.stringify({ id, ok: true, result }));
+    const resIv = new Uint8Array(crypto.randomBytes(12));
+    const resCtTag = nodeEncryptAes256Gcm(rawKey, resIv, resPlain, RELAY_AAD_BYTES);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ v: 1, iv: bytesToBase64Url(resIv), ct: bytesToBase64Url(resCtTag) })
+    };
+  };
+
+  const fakeFetch = async (_url, init) => {
+    const reqEnv = JSON.parse(init.body);
+    const plainBytes = nodeDecryptAes256Gcm(
+      rawKey,
+      base64UrlToBytes(reqEnv.iv),
+      base64UrlToBytes(reqEnv.ct),
+      RELAY_AAD_BYTES
+    );
+    const req = JSON.parse(new TextDecoder().decode(plainBytes));
+    if (req.method === 'ping') {
+      return encryptResp(req.id, { pong: true, ts: Date.now(), version: '0.1.0-dev.0' });
+    }
+    if (req.method === 'status') {
+      return encryptResp(req.id, {
+        version: '0.1.0-dev.0',
+        accountCount: accountsData.length,
+        route: { phase: 'connected', label: 'JP-01', exitIp: '10.0.0.1', countryHint: 'JP' }
+      });
+    }
+    if (req.method === 'accounts.list') {
+      return encryptResp(req.id, { accounts: accountsData });
+    }
+    if (req.method === 'groupChat.list') {
+      return encryptResp(req.id, { chats: chatsData });
+    }
+    if (req.method === 'groupChat.messages') {
+      if (req.params?.chatId === 'chat-a') {
+        if (holdChatA) {
+          await new Promise((resolve) => {
+            releaseSlowChatA = resolve;
+          });
+        }
+        return encryptResp(req.id, {
+          chatId: 'chat-a',
+          name: 'Chat A Slow Stale Response',
+          mode: 'parallel',
+          running: true,
+          messages: [
+            {
+              id: 'ma-1',
+              seq: 1,
+              role: 'assistant',
+              senderAlias: 'StaleBot',
+              content: 'Stale Chat A payload',
+              status: 'done',
+              errorMessage: null,
+              createdAt: 1735390001000
+            }
+          ]
+        });
+      }
+      return encryptResp(req.id, {
+        chatId: 'chat-b',
+        name: 'Chat B Idle Empty Room',
+        mode: 'sequential',
+        running: false,
+        messages: []
+      });
+    }
+    if (req.method === 'groupChat.send') {
+      sentMessages.push({ chatId: req.params?.chatId, text: req.params?.text });
+      return encryptResp(req.id, { ok: true });
+    }
+    return encryptResp(req.id, {});
+  };
+
+  globalThis.document = doc;
+  globalThis.localStorage = fakeStorage;
+  globalThis.fetch = fakeFetch;
+  globalThis.setInterval = (fn) => {
+    intervals.push(fn);
+    return intervals.length;
+  };
+  globalThis.clearInterval = () => {};
+  globalThis.window = {
+    isSecureContext: false,
+    location: locationObj,
+    history: {
+      replaceState: () => {
+        locationObj.hash = '';
+      }
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+
+  try {
+    const appMod = await import('../../frontend/mobile/app.js');
+    await appMod.bootMobileApp();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // M-37 (Accounts list): polling patches rows in place by ID instead of wiping innerHTML
+    doc.querySelector('[data-nav-tab="accounts"]').click();
+    await new Promise((r) => setTimeout(r, 30));
+    const accRowBefore = doc.querySelector('[data-account-id="acc-1"]');
+    assert.ok(accRowBefore);
+    assert.ok(accRowBefore.textContent.includes('Open'));
+
+    accountsData = [
+      { id: 'acc-1', name: 'Alpha Updated', routeMode: 'global_vpn', routeOpen: false, sleeping: true },
+      { id: 'acc-2', name: 'Beta', routeMode: 'account_proxy', routeOpen: true, sleeping: false }
+    ];
+    intervals[intervals.length - 1]();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const accRowAfter = doc.querySelector('[data-account-id="acc-1"]');
+    assert.equal(accRowAfter, accRowBefore, 'Accounts polling must reuse existing row DOM node');
+    assert.ok(accRowAfter.textContent.includes('Alpha Updated'));
+    assert.ok(accRowAfter.textContent.includes('Sleeping'));
+
+    // M-37 (Chats list): polling patches buttons in place and preserves focus
+    doc.querySelector('[data-nav-tab="chats"]').click();
+    await new Promise((r) => setTimeout(r, 30));
+    const chatABtnBefore = doc.querySelector('[data-chat-id="chat-a"]');
+    const chatBBtnBefore = doc.querySelector('[data-chat-id="chat-b"]');
+    assert.ok(chatABtnBefore && chatBBtnBefore);
+    chatBBtnBefore.focus();
+
+    chatsData = [
+      { ...chatsData[0], messageCount: 5, running: true },
+      { ...chatsData[1], messageCount: 0, running: false }
+    ];
+    intervals[intervals.length - 1]();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const chatABtnAfter = doc.querySelector('[data-chat-id="chat-a"]');
+    const chatBBtnAfter = doc.querySelector('[data-chat-id="chat-b"]');
+    assert.equal(chatABtnAfter, chatABtnBefore, 'Chats polling must reuse existing button DOM node');
+    assert.equal(chatBBtnAfter, chatBBtnBefore, 'Chats polling must reuse second button DOM node');
+    assert.equal(doc.activeElement, chatBBtnBefore, 'Chats polling must preserve focused chat row');
+    assert.ok(chatABtnAfter.textContent.includes('5 msgs'));
+    assert.ok(chatABtnAfter.textContent.includes('Running'));
+
+    // M-37 (Stale response guard) + M-36 (Idle 0-message thread hides Running badge + .m-thread-title)
+    holdChatA = true;
+    chatABtnAfter.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(typeof releaseSlowChatA === 'function', 'Chat A request should be in flight');
+
+    // Navigate back and open Chat B before Chat A resolves
+    doc.getElementById('mThreadBackBtn').click();
+    await new Promise((r) => setTimeout(r, 25));
+    doc.querySelector('[data-chat-id="chat-b"]').click();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const threadTitle = doc.getElementById('mThreadTitle');
+    const runningBadge = doc.getElementById('mThreadRunningBadge');
+    assert.equal(threadTitle.classList.contains('m-thread-title'), true);
+    assert.equal(threadTitle.textContent, 'Chat B Idle Empty Room');
+    assert.equal(runningBadge.hidden, true, 'Idle 0-message thread must keep Running badge hidden');
+    assert.ok(doc.getElementById('mThreadMessages').textContent.includes('No messages yet.'));
+
+    // Now resolve the slow Chat A response -> MUST be dropped and NOT overwrite Chat B
+    releaseSlowChatA();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(threadTitle.textContent, 'Chat B Idle Empty Room');
+    assert.equal(runningBadge.hidden, true);
+    assert.equal(doc.getElementById('mThreadMessages').textContent.includes('Stale Chat A payload'), false);
+
+    // M-41: IME composing Enter / keyCode 229 must NOT submit composer; normal Enter MUST submit
+    const composerInput = doc.getElementById('mComposerInput');
+    composerInput.value = 'Composing Japanese text';
+    composerInput.dispatchEvent({ type: 'input' });
+
+    let preventedComposing = false;
+    composerInput.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      isComposing: true,
+      preventDefault: () => {
+        preventedComposing = true;
+      }
+    });
+    let prevented229 = false;
+    composerInput.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      keyCode: 229,
+      preventDefault: () => {
+        prevented229 = true;
+      }
+    });
+    let preventedCtrlComposing = false;
+    composerInput.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      ctrlKey: true,
+      isComposing: true,
+      preventDefault: () => {
+        preventedCtrlComposing = true;
+      }
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(preventedComposing, false);
+    assert.equal(prevented229, false);
+    assert.equal(preventedCtrlComposing, false);
+    assert.equal(sentMessages.length, 0, 'IME composing Enter must not send message');
+
+    // Normal Enter sends
+    let preventedNormal = false;
+    composerInput.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: () => {
+        preventedNormal = true;
+      }
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(preventedNormal, true);
+    assert.deepEqual(sentMessages, [{ chatId: 'chat-b', text: 'Composing Japanese text' }]);
+
+    // Clean disconnect so module state returns to idle
+    doc.getElementById('mDisconnectBtn').click();
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;

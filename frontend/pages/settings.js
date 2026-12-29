@@ -541,7 +541,7 @@ function openManualProxyModal() {
           </div>
         </div>
       `;
-      CustomSelect.initAll(body, { onOpenChange: overlayHook });
+      CustomSelect.initAll(body, { overlay: true, onOpenChange: overlayHook });
       initSteppers(body);
     },
     onSubmit: async (body) => {
@@ -1298,6 +1298,7 @@ export function renderSettingsPage(container, stateInput) {
   };
 
   const dirtyKeys = new Set();
+  const dirtyKeyGen = new Map();
 
   const buildDeltaPayload = () => {
     const full = {
@@ -1319,7 +1320,6 @@ export function renderSettingsPage(container, stateInput) {
     for (const key of dirtyKeys) {
       patch[key] = full[key];
     }
-    dirtyKeys.clear();
     return patch;
   };
 
@@ -1327,20 +1327,34 @@ export function renderSettingsPage(container, stateInput) {
     delayMs: 400,
     getPayload: buildDeltaPayload,
     saveFn: async (payload) => {
+      const sentKeys = Object.keys(payload || {});
+      const sentGens = new Map(sentKeys.map((k) => [k, dirtyKeyGen.get(k) || 0]));
       const seq = nextSliceSeq('settingsData');
-      const updated = await updateSettings(payload);
-      const stillDirty = saver.isDirty();
-      const extraPatch = {
-        settingsPendingPatch: stillDirty ? getState().settingsPendingPatch : null
-      };
-      if (!stillDirty && !isDisposed) {
-        extraPatch.settingsDirty = false;
+      try {
+        const updated = await updateSettings(payload);
+        for (const k of sentKeys) {
+          if ((dirtyKeyGen.get(k) || 0) === sentGens.get(k)) {
+            dirtyKeys.delete(k);
+          }
+        }
+        const stillDirty = saver.isDirty() || dirtyKeys.size > 0;
+        const extraPatch = {
+          settingsPendingPatch: stillDirty ? getState().settingsPendingPatch : null
+        };
+        if (!stillDirty && !isDisposed) {
+          extraPatch.settingsDirty = false;
+        }
+        commitSliceIfCurrent('settingsData', seq, updated, extraPatch);
+        if (!isDisposed && hkBadge) {
+          hkBadge.textContent = formatHotkeyLabel(updated?.globalHotkey || 'off');
+        }
+        return updated;
+      } catch (err) {
+        for (const k of sentKeys) {
+          dirtyKeys.add(k);
+        }
+        throw err;
       }
-      commitSliceIfCurrent('settingsData', seq, updated, extraPatch);
-      if (!isDisposed && hkBadge) {
-        hkBadge.textContent = formatHotkeyLabel(updated?.globalHotkey || 'off');
-      }
-      return updated;
     },
     onStateChange: setSaveIndicator
   });
@@ -1352,6 +1366,7 @@ export function renderSettingsPage(container, stateInput) {
   const scheduleSave = (key) => {
     if (key) {
       dirtyKeys.add(key);
+      dirtyKeyGen.set(key, (dirtyKeyGen.get(key) || 0) + 1);
     }
     syncIsolationFieldStates();
     syncStepper(sleepInput);

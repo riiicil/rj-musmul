@@ -302,9 +302,9 @@ export function redactSensitiveText(raw) {
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
     '[REDACTED PRIVATE KEY]'
   );
-  // WireGuard PrivateKey / PresharedKey values (line-start or inline)
+  // WireGuard PrivateKey / PresharedKey values (>= 8 chars)
   out = out.replace(
-    /\b((?:PrivateKey|PresharedKey)\s*=\s*)\S+/gi,
+    /\b((?:PrivateKey|PresharedKey)\s*=\s*)[A-Za-z0-9+/=_-]{8,}/gi,
     '$1[REDACTED]'
   );
   // Email addresses: alice.smith@gmail.com -> a***@gmail.com
@@ -312,13 +312,18 @@ export function redactSensitiveText(raw) {
     /\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g,
     '$1***@$2'
   );
-  // Common provider / platform API keys and RJ Musmul keys
+  // Common provider / platform API keys and RJ Musmul keys (incl. ghu_)
   out = out.replace(
-    /\b(sk-(?:proj-|or-v1-|ant-)?|AIza|ghp_|gho_|github_pat_|xox[baprs]-|rjmm_)[A-Za-z0-9_-]{10,}\b/g,
+    /\b(sk-(?:proj-|or-v1-|ant-)?|AIza|ghp_|gho_|ghu_|github_pat_|xox[baprs]-|rjmm_)[A-Za-z0-9_-]{10,}\b/g,
     '$1********'
   );
   // AWS access keys
   out = out.replace(/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '$1****************');
+  // HTTP Basic Authorization credentials
+  out = out.replace(
+    /\b(Authorization\s*:\s*Basic\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
+    '$1********'
+  );
   // Explicit Bearer tokens
   out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{12,}=*/gi, '$1********');
   // JWT tokens
@@ -326,12 +331,17 @@ export function redactSensitiveText(raw) {
     /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
     'eyJ********'
   );
-  // Mobile Relay pairing URL fragments (#t=...&k=... or #relay=...&room=...&k=...)
+  // Mobile Relay pairing URL fragments (#t=, #k=, #relay=, #room=, #s=)
   out = out.replace(
-    /#(?=(?:[^#\s"'`)]*&)?(?:t|k|relay|room)=)[^\s"'`)]+/gi,
+    /#(?=(?:[^#\s"'`)]*&)?(?:t|k|relay|room|s)=)[^\s"'`)]+/gi,
     '#[REDACTED]'
   );
-  // Mobile Relay Worker WebSocket host auth subprotocol (auth.<hostToken>)
-  out = out.replace(/\bauth\.[A-Za-z0-9_-]{12,}\b/g, 'auth.[REDACTED]');
+  // Mobile Relay query/standalone params (>= 4 chars)
+  out = out.replace(
+    /([?&](?:t|k|s|relay|room)=)[A-Za-z0-9._~+%/-]{4,}=*/gi,
+    '$1[REDACTED]'
+  );
+  // Mobile Relay Worker WebSocket subprotocol tokens (auth.<hostToken> / secret.<relaySecret>)
+  out = out.replace(/\b(auth|secret)\.[A-Za-z0-9_+/-]{8,}=*/gi, '$1.[REDACTED]');
   return out;
 }

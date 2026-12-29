@@ -456,19 +456,15 @@ export function decodeIsolationArg(raw: string): IsolationRuntimeConfig | null {
 export function buildIsolationInitScriptFromConfig(config: IsolationRuntimeConfig): string {
   const serialized = JSON.stringify(config);
   return `(function(){
-  var embedded = ${serialized};
-  var cfg = embedded;
+  var cfg = Object.freeze(${serialized});
   try {
-    var storedRaw = localStorage.getItem('__rjMusmulIsolation');
-    if (storedRaw) {
-      var stored = JSON.parse(storedRaw);
-      if (stored && typeof stored.gen === 'number' && stored.gen > (embedded.gen || 0)) {
-        cfg = stored;
-      }
-    }
+    Object.defineProperty(window, '__rjMusmulIsolation', {
+      get: function () { return cfg; },
+      enumerable: false,
+      configurable: false
+    });
   } catch (e) {}
-  window.__rjMusmulIsolation = cfg;
-  function conf() { return window.__rjMusmulIsolation || embedded; }
+  function conf() { return cfg; }
 
   try {
     window.addEventListener('keydown', function (event) {
@@ -769,7 +765,7 @@ export function buildIsolationInitScript(eff: EffectiveIsolation): string {
 
 export function buildIsolationUpdateScript(eff: EffectiveIsolation): string {
   const config = JSON.stringify(buildIsolationConfig(eff));
-  return `try{localStorage.setItem('__rjMusmulIsolation',${JSON.stringify(config)});window.__rjMusmulIsolation=${config};}catch(e){}`;
+  return `try{var next=Object.freeze(${config});if(!Object.prototype.hasOwnProperty.call(window,'__rjMusmulIsolation')){Object.defineProperty(window,'__rjMusmulIsolation',{get:function(){return next;},enumerable:false,configurable:false});}}catch(e){}`;
 }
 
 export function buildIsolationUpdateAndReloadScript(eff: EffectiveIsolation): string {
@@ -779,20 +775,15 @@ export function buildIsolationUpdateAndReloadScript(eff: EffectiveIsolation): st
 export function buildIsolationReassertScript(eff: EffectiveIsolation): string {
   const config = JSON.stringify(buildIsolationConfig(eff));
   return `try{
-  var want = ${config};
+  var want = Object.freeze(${config});
   var have = window.__rjMusmulIsolation || {};
   if (have.timezone !== want.timezone || have.language !== want.language ||
       have.geolocation !== want.geolocation || have.blockWebrtc !== want.blockWebrtc) {
-    localStorage.setItem('__rjMusmulIsolation', JSON.stringify(want));
-    window.__rjMusmulIsolation = want;
     var guard = '__rjMusmulIsolationReloaded';
     if (sessionStorage.getItem(guard) !== String(want.gen)) {
       sessionStorage.setItem(guard, String(want.gen));
       location.reload();
     }
-  } else {
-    localStorage.setItem('__rjMusmulIsolation', JSON.stringify(want));
-    window.__rjMusmulIsolation = want;
   }
 }catch(e){}`;
 }

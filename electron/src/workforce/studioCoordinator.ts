@@ -772,6 +772,13 @@ export class StudioCoordinator {
           } catch (err) {
             lastErr = err;
             if (
+              signal?.aborted ||
+              err instanceof AbortedError ||
+              (err instanceof ChannelError && err.reason === 'cancelled')
+            ) {
+              throw new AbortedError();
+            }
+            if (
               err instanceof ChannelError &&
               err.reason !== 'connect_failed' &&
               err.reason !== 'stream_lost'
@@ -791,7 +798,27 @@ export class StudioCoordinator {
       });
       this.connecting.set(accountId, p);
     }
-    await p;
+    if (signal) {
+      throwIfAborted(signal);
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+          reject(new AbortedError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        p!.then(
+          () => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          (err) => {
+            signal.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        );
+      });
+    } else {
+      await p;
+    }
     return ch;
   }
 
@@ -1275,8 +1302,10 @@ export class StudioCoordinator {
           }
           stream = null;
         }
+        throwIfAborted(abort.signal);
 
         const ack = stream === null ? null : await this.waitAck(ch, stream, abort.signal);
+        throwIfAborted(abort.signal);
         if (ack && ack.status === 200 && ack.ack?.ok !== false && !ack.ack?.error) {
           const sid = ack.ack?.sessionId && ack.ack.sessionId !== sessionId ? ack.ack.sessionId : null;
           job = this.setJob(job.id, 'submitted', {
@@ -1565,7 +1594,9 @@ export class StudioCoordinator {
     const end = Date.now() + this.timings.ackTimeoutMs;
     const step = Math.max(5, Math.min(250, this.timings.ackTimeoutMs / 10));
     for (;;) {
+      throwIfAborted(signal);
       const a = await ch.ack(stream).catch(() => null);
+      throwIfAborted(signal);
       if (a?.done) return a;
       if (Date.now() >= end) return null;
       await sleep(Math.min(step, Math.max(1, end - Date.now())), signal);
@@ -1924,6 +1955,7 @@ export class StudioCoordinator {
       }
     }
     for (const f of kept) {
+      throwIfAborted(signal);
       n += 1;
       const bytes = await this.fetchWithRetry(
         job,
@@ -1934,6 +1966,7 @@ export class StudioCoordinator {
         failHealth
       );
       if (!bytes) return;
+      throwIfAborted(signal);
       if (earlier.has(f.path) && priorShas.has(createHash('sha256').update(bytes).digest('hex'))) {
         continue;
       }
@@ -2182,6 +2215,7 @@ export class StudioCoordinator {
     const chain = job.chainId ? { id: job.chainId, step: job.stepIndex ?? 1 } : null;
 
     for (let i = 0; i < picked.length; i += 1) {
+      throwIfAborted(signal);
       while (this.diskState() === 'paused') {
         await sleep(5_000, signal);
         await this.refreshDisk();
@@ -2197,6 +2231,7 @@ export class StudioCoordinator {
           failHealth
         ));
       if (!bytes) return;
+      throwIfAborted(signal);
       try {
         const stored = await this.media.store({
           jobId: job.id,
@@ -2283,7 +2318,14 @@ export class StudioCoordinator {
         }
         return r.data;
       } catch (err) {
-        if (err instanceof AbortedError) throw err;
+        if (
+          signal.aborted ||
+          err instanceof AbortedError ||
+          (err instanceof ChannelError && err.reason === 'cancelled')
+        ) {
+          this.store.endAttempt(attId, { endedAt: this.now(), outcome: 'aborted' });
+          throw new AbortedError();
+        }
         if (err instanceof ChannelError && (SIGNAL_CLASS[err.reason] || err.reason === 'proxy')) {
           throw err;
         }
@@ -2594,17 +2636,29 @@ export class StudioCoordinator {
       throw new StudioCommandError('Extend chain has already stopped.', 'state');
     }
     this.store.updateChain(id, { status: 'cancelled', reason: 'Cancelled by user.' }, this.now());
-    const cur = c.currentJobId ? this.store.getJob(c.currentJobId) : null;
-    if (
-      cur &&
-      ['queued', 'held', 'retry_wait', 'preparing', 'submitted', 'generating', 'needs_review'].includes(
-        cur.state
-      )
-    ) {
-      this.cancelJob(cur.id, { stopRemote: true });
+    try {
+      const cur = c.currentJobId ? this.store.getJob(c.currentJobId) : null;
+      if (
+        cur &&
+        [
+          'queued',
+          'held',
+          'retry_wait',
+          'preparing',
+          'submitting',
+          'submitted',
+          'generating',
+          'downloading',
+          'download_retry',
+          'needs_review'
+        ].includes(cur.state)
+      ) {
+        this.cancelJob(cur.id, { stopRemote: true });
+      }
+    } finally {
+      this.store.releaseMuseConversation(id);
+      this.emitChain(id);
     }
-    this.store.releaseMuseConversation(id);
-    this.emitChain(id);
     return this.chainView(this.store.getChain(id)!);
   }
 
@@ -2881,13 +2935,21 @@ export class StudioCoordinator {
       r?.abort.abort();
       return out;
     }
-    if (j.state === 'submitted' || j.state === 'generating') {
+    if (j.state === 'submitting' || j.state === 'submitted' || j.state === 'generating') {
       const r = this.running.get(jobId);
       const out = this.setJob(j, 'cancelled', {
+        stateUntil: null,
         errorMessage: 'Stopped waiting locally; Muse may still finish this turn.'
       });
       r?.abort.abort();
       if (opts.stopRemote) this.stopRemoteTurn(j);
+      return out;
+    }
+    if (j.state === 'downloading' || j.state === 'download_retry') {
+      const r = this.running.get(jobId);
+      const out = this.setJob(j, 'cancelled', { stateUntil: null });
+      r?.abort.abort();
+      this.media.cleanupStaging(jobId);
       return out;
     }
     if (j.state === 'needs_review') {
@@ -3067,11 +3129,20 @@ export class StudioCoordinator {
     this.store.markFailedSeen();
   }
 
-  deleteJob(jobId: string): { deleted: boolean } {
+  deleteJob(jobId: string, opts?: { allowWorkforce?: boolean }): { deleted: boolean } {
     const j = this.store.getJob(jobId);
     if (!j) return { deleted: false };
     if (!TERMINAL.has(j.state)) {
       throw new StudioCommandError('Cannot delete an active job. Cancel it first.', 'state');
+    }
+    if (
+      !opts?.allowWorkforce &&
+      (j.origin === 'workforce' || isTaskTurnRequest(j.clientRequestId))
+    ) {
+      throw new StudioCommandError(
+        'AI Employee task turn jobs cannot be deleted from Studio.',
+        'state'
+      );
     }
     const deleted = this.store.deleteJob(jobId);
     if (deleted) {
@@ -3547,7 +3618,7 @@ export class StudioCoordinator {
     const b = this.mustBatch(id);
     const q = (s: unknown): string => {
       let text = String(s ?? '');
-      if (/^[=+\-@\t\r]/.test(text)) {
+      if (/^\s*[=+\-@\t\r]/.test(text)) {
         text = `'${text}`;
       }
       return `"${text.replace(/"/g, '""')}"`;

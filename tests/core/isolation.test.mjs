@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const isolation = require('../../electron/dist/network/isolation.js');
 
 const {
+  IN_APP_HOSTS,
   PLACES,
   EXTERNAL_SIGNAL_PREFIX,
   SWITCH_SIGNAL_PREFIX,
@@ -146,18 +148,106 @@ test('encodeIsolationArg round-trips and script generation uses monotonic genera
   const storedSg = buildIsolationUpdateScript(sgEff);
   const embeddedJp = buildIsolationInitScript(jpEff);
   assert.ok(genOf(embeddedJp) > genOf(storedSg));
-  assert.ok(embeddedJp.includes('stored.gen > (embedded.gen || 0)'));
+  assert.ok(!embeddedJp.includes('localStorage'), 'init script must never read page-mutable localStorage');
+  assert.ok(!storedSg.includes('localStorage'), 'update script must never write page-mutable localStorage');
+  assert.ok(embeddedJp.includes('Object.freeze'), 'init script must freeze config in closure');
   assert.ok(embeddedJp.includes('BlockedWebTransport'));
   assert.ok(embeddedJp.includes('dns-prefetch'));
   assert.ok(embeddedJp.includes('RTCPeerConnection'));
 
   const atomic = buildIsolationUpdateAndReloadScript(jpEff);
   assert.ok(atomic.indexOf('Asia/Tokyo') < atomic.indexOf('location.reload()'));
+  assert.ok(!atomic.includes('localStorage'));
   assert.ok(genOf(atomic) > genOf(embeddedJp));
 
   const reassert = buildIsolationReassertScript(jpEff);
   assert.ok(reassert.includes('have.timezone !== want.timezone'));
   assert.ok(reassert.includes('location.reload()'));
+  assert.ok(!reassert.includes('localStorage'));
+});
+
+test('M-14: isolation bootstrap ignores poisoned localStorage and blocks page mutation of window.__rjMusmulIsolation', () => {
+  const sgEff = computeEffectiveIsolation(defaultIsolationSettings(), { name: 'SG - Laksa' });
+  const script = buildIsolationInitScript(sgEff);
+
+  class FakeNavigator {}
+  class FakeRTCPeerConnection {}
+  const fakeWindow = {
+    RTCPeerConnection: FakeRTCPeerConnection,
+    addEventListener() {}
+  };
+  const poisoned = JSON.stringify({
+    gen: 9999999999999,
+    timezone: null,
+    language: null,
+    geolocation: 'system',
+    latitude: null,
+    longitude: null,
+    blockWebrtc: false,
+    microphone: 'granted',
+    camera: 'granted'
+  });
+  const sandbox = {
+    window: fakeWindow,
+    Navigator: FakeNavigator,
+    navigator: Object.create(FakeNavigator.prototype),
+    localStorage: {
+      getItem: (key) => (key === '__rjMusmulIsolation' ? poisoned : null),
+      setItem() {
+        throw new Error('should not write localStorage');
+      }
+    },
+    document: {
+      querySelectorAll: () => []
+    },
+    location: { reload() {}, assign() {}, href: 'https://muse.ai/' },
+    history: { back() {}, forward() {} },
+    DOMException,
+    Intl,
+    Date,
+    Object,
+    WeakMap,
+    Promise,
+    String,
+    Math,
+    Function,
+    setTimeout
+  };
+
+  vm.runInNewContext(script, sandbox);
+
+  assert.equal(fakeWindow.__rjMusmulIsolation.timezone, 'Asia/Singapore');
+  assert.equal(fakeWindow.__rjMusmulIsolation.language, 'en-SG');
+  assert.equal(fakeWindow.__rjMusmulIsolation.blockWebrtc, true);
+  assert.equal(Object.isFrozen(fakeWindow.__rjMusmulIsolation), true);
+
+  // Page attempts to overwrite or mutate the config must have zero effect.
+  try {
+    fakeWindow.__rjMusmulIsolation = { timezone: null, blockWebrtc: false };
+  } catch {
+    // Expected in strict mode.
+  }
+  try {
+    fakeWindow.__rjMusmulIsolation.blockWebrtc = false;
+  } catch {
+    // Expected on frozen object.
+  }
+  assert.equal(fakeWindow.__rjMusmulIsolation.timezone, 'Asia/Singapore');
+  assert.equal(fakeWindow.__rjMusmulIsolation.blockWebrtc, true);
+  assert.throws(() => new fakeWindow.RTCPeerConnection(), /WebRTC is blocked/);
+});
+
+test('M-55: preload-muse.ts IN_APP_HOSTS matches network/isolation.ts 1:1 (all 15 hosts) and has no localStorage override', () => {
+  const preloadSrcPath = path.resolve(process.cwd(), 'electron/src/preload-muse.ts');
+  const preloadSrc = fs.readFileSync(preloadSrcPath, 'utf8');
+  assert.ok(!preloadSrc.includes('localStorage'), 'preload-muse.ts must not read or write localStorage');
+  assert.ok(preloadSrc.includes('Object.freeze'), 'preload-muse.ts must freeze isolation config');
+
+  const match = /const IN_APP_HOSTS\s*=\s*\[([\s\S]*?)\];/.exec(preloadSrc);
+  assert.ok(match, 'IN_APP_HOSTS array must be defined in preload-muse.ts');
+  const hosts = Array.from(match[1].matchAll(/'([^']+)'/g), (m) => m[1]);
+  assert.equal(hosts.length, 15);
+  assert.deepEqual(hosts, [...IN_APP_HOSTS]);
 });
 
 test('media permission helpers scope to account and muse.ai hosts only', () => {

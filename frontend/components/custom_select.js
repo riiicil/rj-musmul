@@ -367,6 +367,7 @@ export class CustomSelect {
 
     trigger.addEventListener('keydown', (e) => {
       if (selectEl.disabled) return;
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault?.();
         e.stopPropagation?.();
@@ -448,6 +449,7 @@ export class CustomSelect {
       searchInput.setAttribute('spellcheck', 'false');
       searchInput.addEventListener('click', (e) => e?.stopPropagation?.());
       searchInput.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
           e.preventDefault?.();
           e.stopPropagation?.();

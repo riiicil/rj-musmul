@@ -68,7 +68,7 @@ export interface SidecarHandle {
   stop(): Promise<void>;
 }
 
-/** Pinned sidecar release metadata (archive SHA-256s verified by fetch scripts). */
+/** Pinned sidecar release metadata (archive and extracted executable SHA-256s). */
 export const PINNED_SIDECARS = {
   wireproxy: {
     version: 'v1.1.3',
@@ -78,27 +78,32 @@ export const PINNED_SIDECARS = {
       'x86_64-pc-windows-msvc': {
         file: 'wireproxy_windows_amd64.tar.gz',
         sha256: 'bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f',
-        exe: 'wireproxy.exe'
+        exe: 'wireproxy.exe',
+        exeSha256: 'b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f'
       },
       'x86_64-apple-darwin': {
         file: 'wireproxy_darwin_amd64.tar.gz',
         sha256: '5d89742a0f381d9508d3ad828a0d300dceee24fa49015427eaff42a23f7a50bd',
-        exe: 'wireproxy'
+        exe: 'wireproxy',
+        exeSha256: null
       },
       'aarch64-apple-darwin': {
         file: 'wireproxy_darwin_arm64.tar.gz',
         sha256: '28d34342c48c309b628d9c06ab4efc05b82fba49821f360605c02139c02547a5',
-        exe: 'wireproxy'
+        exe: 'wireproxy',
+        exeSha256: null
       },
       'x86_64-unknown-linux-gnu': {
         file: 'wireproxy_linux_amd64.tar.gz',
         sha256: 'e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c',
-        exe: 'wireproxy'
+        exe: 'wireproxy',
+        exeSha256: null
       },
       'aarch64-unknown-linux-gnu': {
         file: 'wireproxy_linux_arm64.tar.gz',
         sha256: '370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6',
-        exe: 'wireproxy'
+        exe: 'wireproxy',
+        exeSha256: null
       }
     }
   },
@@ -110,27 +115,32 @@ export const PINNED_SIDECARS = {
       'x86_64-pc-windows-msvc': {
         file: 'Xray-windows-64.zip',
         sha256: '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d',
-        exe: 'xray.exe'
+        exe: 'xray.exe',
+        exeSha256: '1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185'
       },
       'x86_64-apple-darwin': {
         file: 'Xray-macos-64.zip',
         sha256: '488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0',
-        exe: 'xray'
+        exe: 'xray',
+        exeSha256: null
       },
       'aarch64-apple-darwin': {
         file: 'Xray-macos-arm64-v8a.zip',
         sha256: '233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26',
-        exe: 'xray'
+        exe: 'xray',
+        exeSha256: null
       },
       'x86_64-unknown-linux-gnu': {
         file: 'Xray-linux-64.zip',
         sha256: 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82',
-        exe: 'xray'
+        exe: 'xray',
+        exeSha256: null
       },
       'aarch64-unknown-linux-gnu': {
         file: 'Xray-linux-arm64-v8a.zip',
         sha256: '64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be',
-        exe: 'xray'
+        exe: 'xray',
+        exeSha256: null
       }
     }
   },
@@ -254,6 +264,26 @@ export function hostSidecarTriple(
     throw new SidecarStartError(`Unsupported host platform for Xray install: ${key}`);
   }
   return triple;
+}
+
+/** Return the embedded executable SHA-256 digest for a pinned sidecar binary, or null if unpinned. */
+export function getPinnedSidecarExeSha256(
+  kind: SidecarKind,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch
+): string | null {
+  if (kind !== 'wireproxy' && kind !== 'xray') {
+    return null;
+  }
+  let triple: XrayTargetTriple;
+  try {
+    triple = hostSidecarTriple(platform, arch);
+  } catch {
+    return null;
+  }
+  const entry = PINNED_SIDECARS[kind].archives[triple];
+  const digest = typeof entry?.exeSha256 === 'string' ? entry.exeSha256.trim().toLowerCase() : '';
+  return /^[0-9a-f]{64}$/.test(digest) ? digest : null;
 }
 
 export async function installXrayBinary(
@@ -865,6 +895,18 @@ export class SidecarManager {
     }
   }
 
+  private isInsideLocalToolsDir(filePath: string): boolean {
+    if (!this.localToolsDir) {
+      return false;
+    }
+    const resolvedFile = path.resolve(filePath);
+    const resolvedDir = path.resolve(this.localToolsDir);
+    const normFile = process.platform === 'win32' ? resolvedFile.toLowerCase() : resolvedFile;
+    const normDir = process.platform === 'win32' ? resolvedDir.toLowerCase() : resolvedDir;
+    const rel = path.relative(normDir, normFile);
+    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  }
+
   private async resolveAndVerify(
     kind: SidecarKind,
     binaryOverride?: string,
@@ -882,14 +924,25 @@ export class SidecarManager {
       );
     }
     const expected = expectedSha256Override ?? this.expectedSha256ByKind[kind];
-    if (expected) {
-      await verifyBinarySha256(binary, expected, { deleteOnMismatch: false });
-    } else if (kind !== 'ssh') {
-      const sidecarDigestPath = `${binary}.sha256`;
-      if (fs.existsSync(sidecarDigestPath)) {
-        const digest = fs.readFileSync(sidecarDigestPath, 'utf8').trim().split(/\s+/)[0] ?? '';
-        await verifyBinarySha256(binary, digest, { deleteOnMismatch: false });
+    if (kind === 'wireproxy' || kind === 'xray') {
+      if (!expected) {
+        throw new SidecarStartError(
+          `No pinned SHA-256 digest is configured for ${kind}. Execution refused.`
+        );
       }
+      const deleteOnMismatch = this.isInsideLocalToolsDir(binary);
+      try {
+        await verifyBinarySha256(binary, expected, { deleteOnMismatch });
+      } catch (err) {
+        if (deleteOnMismatch && err instanceof SidecarHashMismatchError) {
+          fs.rmSync(`${binary}.sha256`, { force: true });
+        }
+        throw err;
+      }
+    } else if (expected) {
+      await verifyBinarySha256(binary, expected, {
+        deleteOnMismatch: this.isInsideLocalToolsDir(binary)
+      });
     }
     return binary;
   }
@@ -996,7 +1049,7 @@ export class SidecarManager {
       timeoutMs,
       pollIntervalMs: 150,
       readyCheck: () => this.tcpProbeFn(socksPort),
-      pongCheck: async () => true,
+      pongCheck: () => this.tcpProbeFn(socksPort),
       label: 'Xray engine',
       signal: opts?.signal
     });
@@ -1063,7 +1116,7 @@ export class SidecarManager {
       timeoutMs,
       pollIntervalMs: 150,
       readyCheck: () => this.tcpProbeFn(socksPort),
-      pongCheck: async () => true,
+      pongCheck: () => this.tcpProbeFn(socksPort),
       label: 'SSH tunnel',
       signal: opts.signal
     });

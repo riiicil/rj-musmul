@@ -36,12 +36,20 @@ const EXTERNAL_SIGNAL_PREFIX = '/__rj-musmul-external/';
 const SWITCH_SIGNAL_PREFIX = '/__rj-musmul-switch/';
 const IN_APP_HOSTS = [
   'muse.ai',
+  'metaaivm.com',
+  'meta.ai',
   'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
   'facebook.com',
   'appleid.apple.com',
+  'idmsa.apple.com',
   'login.microsoftonline.com',
+  'login.live.com',
+  'account.live.com',
   'meta.com',
-  'instagram.com'
+  'instagram.com',
+  'challenges.cloudflare.com'
 ];
 
 function parseIsolationFromArgv(): PreloadIsolationConfig {
@@ -93,19 +101,15 @@ function buildMainWorldBootstrap(config: PreloadIsolationConfig): string {
   return `(function(){
   if (window.__rjMusmulIsolated) return;
   window.__rjMusmulIsolated = true;
-  var embedded = ${serialized};
-  var cfg = embedded;
+  var cfg = Object.freeze(${serialized});
   try {
-    var storedRaw = localStorage.getItem('__rjMusmulIsolation');
-    if (storedRaw) {
-      var stored = JSON.parse(storedRaw);
-      if (stored && typeof stored.gen === 'number' && stored.gen > (embedded.gen || 0)) {
-        cfg = stored;
-      }
-    }
+    Object.defineProperty(window, '__rjMusmulIsolation', {
+      get: function () { return cfg; },
+      enumerable: false,
+      configurable: false
+    });
   } catch (e) {}
-  window.__rjMusmulIsolation = cfg;
-  function conf() { return window.__rjMusmulIsolation || embedded; }
+  function conf() { return cfg; }
 
   try {
     window.addEventListener('keydown', function (event) {

@@ -2124,24 +2124,33 @@ function renderApiPane(paneEl, st) {
       clearTokBtn.className = 'btn btn--sm btn--danger-quiet';
       clearTokBtn.disabled = busyAction === 'tunnelClearToken';
       clearTokBtn.textContent = 'Clear Token';
-      clearTokBtn.addEventListener('click', async () => {
+      clearTokBtn.addEventListener('click', () => {
         if (busyAction === 'tunnelClearToken') return;
-        busyAction = 'tunnelClearToken';
-        clearTokBtn.disabled = true;
-        try {
-          const next = await connectApi.clearTunnelToken();
-          const seq = nextSliceSeq('connectApiStatus');
-          commitSliceIfCurrent('connectApiStatus', seq, next);
-          showToast('Tunnel token cleared.', 'ok');
-        } catch (err) {
-          showToast(formatIpcError(err), 'err');
-        } finally {
-          busyAction = null;
-          clearTokBtn.disabled = false;
-          if (getState().overlayCount === 0) {
-            patchConnectLive(getState());
+        openConfirmModal({
+          title: 'Clear Tunnel Token?',
+          body: 'This removes the saved named-tunnel token from OS Vault. The named tunnel will stop and remain unavailable until a new token is set.',
+          confirmLabel: 'Clear Token',
+          submittingLabel: 'Clearing...',
+          danger: true,
+          onOpenChange: overlayHook,
+          onConfirm: async () => {
+            if (busyAction === 'tunnelClearToken') return;
+            busyAction = 'tunnelClearToken';
+            clearTokBtn.disabled = true;
+            try {
+              const next = await connectApi.clearTunnelToken();
+              const seq = nextSliceSeq('connectApiStatus');
+              commitSliceIfCurrent('connectApiStatus', seq, next);
+              showToast('Tunnel token cleared.', 'ok');
+            } finally {
+              busyAction = null;
+              clearTokBtn.disabled = false;
+              if (getState().overlayCount === 0) {
+                patchConnectLive(getState());
+              }
+            }
           }
-        }
+        });
       });
       tokBtns.appendChild(clearTokBtn);
     }
@@ -2747,32 +2756,41 @@ function renderProxyPane(paneEl, st) {
     rotateBtn.setAttribute('title', 'Enable Local Bearer Auth to rotate token');
   }
   rotateBtn.textContent = 'Rotate Token';
-  rotateBtn.addEventListener('click', async () => {
+  rotateBtn.addEventListener('click', () => {
     if (!proxy.requireLocalAuth || busyAction === 'mcProxyRotate') return;
-    busyAction = 'mcProxyRotate';
-    rotateBtn.disabled = true;
-    try {
-      const next = await museCodeApi.updateProxyConfig({
-        requireLocalAuth: true,
-        rotateToken: true
-      });
-      const seq = nextSliceSeq('connectMuseCodeStatus');
-      commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
-      showToast(
-        next?.usingProxy
-          ? 'Local proxy bearer token rotated and Muse Code settings.json updated.'
-          : 'Local proxy bearer token rotated in OS Vault.',
-        'ok'
-      );
-    } catch (err) {
-      showToast(formatIpcError(err), 'err');
-    } finally {
-      busyAction = null;
-      rotateBtn.disabled = !Boolean(getState().connectMuseCodeStatus?.proxy?.requireLocalAuth);
-      if (getState().overlayCount === 0) {
-        patchConnectLive(getState());
+    openConfirmModal({
+      title: 'Rotate Local Proxy Token?',
+      body: 'Rotating the local bearer token immediately invalidates the current token for active clients. When proxy mode is enabled, Muse Code settings.json is updated with the new token.',
+      confirmLabel: 'Rotate Token',
+      submittingLabel: 'Rotating...',
+      danger: true,
+      onOpenChange: overlayHook,
+      onConfirm: async () => {
+        if (busyAction === 'mcProxyRotate') return;
+        busyAction = 'mcProxyRotate';
+        rotateBtn.disabled = true;
+        try {
+          const next = await museCodeApi.updateProxyConfig({
+            requireLocalAuth: true,
+            rotateToken: true
+          });
+          const seq = nextSliceSeq('connectMuseCodeStatus');
+          commitSliceIfCurrent('connectMuseCodeStatus', seq, next);
+          showToast(
+            next?.usingProxy
+              ? 'Local proxy bearer token rotated and Muse Code settings.json updated.'
+              : 'Local proxy bearer token rotated in OS Vault.',
+            'ok'
+          );
+        } finally {
+          busyAction = null;
+          rotateBtn.disabled = !Boolean(getState().connectMuseCodeStatus?.proxy?.requireLocalAuth);
+          if (getState().overlayCount === 0) {
+            patchConnectLive(getState());
+          }
+        }
       }
-    }
+    });
   });
   appendAll(authControls, authSwitchLabel, rotateBtn);
   appendAll(authRow, authCopy, authControls);
@@ -3879,12 +3897,62 @@ function renderRelayPane(paneEl) {
 
   appendAll(workerInputRow, workerInput, testBtn, saveWorkerBtn);
 
+  const WORKER_SECRET_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,256}$/;
+
   const workerHint = document.createElement('div');
   workerHint.className = 'field-hint';
   workerHint.id = 'mobileRelayWorkerHint';
   workerHint.hidden = true;
 
-  appendAll(workerPanel, workerDesc, workerInputRow, workerHint);
+  const secretHead = document.createElement('div');
+  secretHead.className = 'mobile-relay-secret-head';
+  const secretLabel = document.createElement('label');
+  secretLabel.className = 'rc-toggle-desc';
+  secretLabel.setAttribute('for', 'mobileRelayWorkerSecretInput');
+  secretLabel.textContent = 'Relay Secret (optional RELAY_SECRET for Worker /ws)';
+  const secretStatusBadge = document.createElement('span');
+  secretStatusBadge.className = 'badge';
+  secretStatusBadge.id = 'mobileRelayWorkerSecretBadge';
+  secretStatusBadge.textContent = 'Not set';
+  appendAll(secretHead, secretLabel, secretStatusBadge);
+
+  const secretRow = document.createElement('div');
+  secretRow.className = 'mobile-relay-worker-row';
+  const secretInput = document.createElement('input');
+  secretInput.className = 'field-input';
+  secretInput.id = 'mobileRelayWorkerSecretInput';
+  secretInput.type = 'password';
+  secretInput.autocomplete = 'new-password';
+  secretInput.spellcheck = false;
+  secretInput.maxLength = 256;
+  secretInput.setAttribute('maxlength', '256');
+  secretInput.placeholder = 'Optional RELAY_SECRET token';
+  secretInput.disabled = true;
+  secretInput.setAttribute('aria-label', 'Relay Secret');
+  secretInput.setAttribute('aria-describedby', 'mobileRelayWorkerSecretHint');
+
+  const applySecretBtn = document.createElement('button');
+  applySecretBtn.type = 'button';
+  applySecretBtn.className = 'btn btn--sm';
+  applySecretBtn.id = 'mobileRelayApplySecretBtn';
+  applySecretBtn.disabled = true;
+  applySecretBtn.textContent = 'Apply';
+
+  const clearSecretBtn = document.createElement('button');
+  clearSecretBtn.type = 'button';
+  clearSecretBtn.className = 'btn btn--sm btn--danger-quiet';
+  clearSecretBtn.id = 'mobileRelayClearSecretBtn';
+  clearSecretBtn.disabled = true;
+  clearSecretBtn.textContent = 'Clear';
+
+  appendAll(secretRow, secretInput, applySecretBtn, clearSecretBtn);
+
+  const secretHint = document.createElement('div');
+  secretHint.className = 'field-hint';
+  secretHint.id = 'mobileRelayWorkerSecretHint';
+  secretHint.hidden = true;
+
+  appendAll(workerPanel, workerDesc, workerInputRow, workerHint, secretHead, secretRow, secretHint);
   appendAll(workerRow, workerHead, workerPanel);
 
   appendAll(rows, listenerRow, portErrRow, workerRow);
@@ -3957,10 +4025,37 @@ function renderRelayPane(paneEl) {
     }
   };
 
+  const setSecretHint = (kind, message) => {
+    if (!message) {
+      secretHint.hidden = true;
+      secretHint.textContent = '';
+      secretHint.className = 'field-hint';
+      secretHint.removeAttribute('role');
+      secretInput.removeAttribute('aria-invalid');
+      return;
+    }
+    secretHint.hidden = false;
+    secretHint.textContent = message;
+    if (kind === 'error') {
+      secretHint.className = 'field-error';
+      secretHint.setAttribute('role', 'alert');
+      secretInput.setAttribute('aria-invalid', 'true');
+    } else if (kind === 'ok') {
+      secretHint.className = 'field-hint mobile-relay-worker-ok';
+      secretHint.removeAttribute('role');
+      secretInput.removeAttribute('aria-invalid');
+    } else {
+      secretHint.className = 'field-hint';
+      secretHint.removeAttribute('role');
+      secretInput.removeAttribute('aria-invalid');
+    }
+  };
+
   const syncWorkerCollapse = () => {
     const shouldExpand =
       workerExpandedManually ||
       Boolean(mobileRelayState.workerConfigured) ||
+      Boolean(mobileRelayState.workerSecretConfigured) ||
       Boolean(mobileRelayState.workerError) ||
       workerDraftDirty;
     workerPanel.hidden = !shouldExpand;
@@ -3978,6 +4073,12 @@ function renderRelayPane(paneEl) {
       workerMetaBadge.className = 'badge';
       workerMetaBadge.textContent = 'Optional';
     }
+    const hasSecret = Boolean(mobileRelayState.workerSecretConfigured);
+    secretStatusBadge.className = hasSecret ? 'badge badge--ok' : 'badge';
+    secretStatusBadge.textContent = hasSecret ? 'Configured' : 'Not set';
+    secretInput.placeholder = hasSecret
+      ? 'Stored in OS Vault (enter to replace)'
+      : 'Optional RELAY_SECRET token';
   };
 
   const syncControlDisabledState = () => {
@@ -3992,6 +4093,9 @@ function renderRelayPane(paneEl) {
     workerInput.disabled = locked;
     testBtn.disabled = locked || Boolean(testBtn._busy);
     saveWorkerBtn.disabled = locked;
+    secretInput.disabled = locked;
+    applySecretBtn.disabled = locked;
+    clearSecretBtn.disabled = locked || !Boolean(mobileRelayState.workerSecretConfigured);
 
     const canPair =
       !locked &&
@@ -4095,7 +4199,7 @@ function renderRelayPane(paneEl) {
           openConfirmModal({
             title: 'Revoke Paired Device',
             body: isWorkerPairing
-              ? `Revoke "${deviceName}"? This disconnects the device and rotates the Worker room ID and host token. Other Worker-paired devices must be re-paired.`
+              ? `Revoke "${deviceName}"? This disconnects the device immediately. The Worker room ID and host token rotate only when revoking the last active Worker device.`
               : `Revoke "${deviceName}"? This device will lose access immediately and must be re-paired to reconnect.`,
             confirmLabel: 'Revoke',
             danger: true,
@@ -4106,7 +4210,7 @@ function renderRelayPane(paneEl) {
               );
               showToast(
                 res?.roomRotated
-                  ? `Revoked "${deviceName}". Worker room rotated; re-pair other Worker devices.`
+                  ? `Revoked "${deviceName}". Last active Worker device removed; Worker room rotated.`
                   : `Revoked pairing "${deviceName}".`,
                 'warn'
               );
@@ -4202,7 +4306,11 @@ function renderRelayPane(paneEl) {
     }
   };
 
-  const saveMobileRelayConfig = (patch, successMessage, { isWorker = false } = {}) =>
+  const saveMobileRelayConfig = (
+    patch,
+    successMessage,
+    { isWorker = false, isWorkerSecret = false } = {}
+  ) =>
     enqueueRelayOp(async () => {
       try {
         const updated = await mobileRelayApi.configure(patch);
@@ -4216,6 +4324,14 @@ function renderRelayPane(paneEl) {
             setWorkerHint('', '');
           }
         }
+        if (isWorkerSecret) {
+          secretInput.value = '';
+          if (patch.workerSecret) {
+            setSecretHint('ok', successMessage || 'Relay secret saved.');
+          } else {
+            setSecretHint('', '');
+          }
+        }
         applyMobileRelayStatus(updated, { syncInputs: true });
         if (successMessage) {
           showToast(successMessage, 'ok');
@@ -4227,6 +4343,11 @@ function renderRelayPane(paneEl) {
           workerDraftDirty = true;
           workerExpandedManually = true;
           setWorkerHint('error', msg);
+          syncWorkerCollapse();
+        }
+        if (isWorkerSecret) {
+          workerExpandedManually = true;
+          setSecretHint('error', msg);
           syncWorkerCollapse();
         }
         showToast(msg, 'err');
@@ -4250,6 +4371,14 @@ function renderRelayPane(paneEl) {
   enableChk.addEventListener('change', () => {
     const wantEnabled = Boolean(enableChk.checked);
     if (wantEnabled) {
+      if (workerDraftDirty) {
+        enableChk.checked = false;
+        workerExpandedManually = true;
+        setWorkerHint('error', 'Apply or clear Worker URL before enabling.');
+        syncWorkerCollapse();
+        showToast('Apply or clear Worker URL before enabling.', 'warn');
+        return;
+      }
       const check = validateMobileRelayPort(portInput.value);
       if (!check.valid) {
         enableChk.checked = false;
@@ -4264,6 +4393,14 @@ function renderRelayPane(paneEl) {
       try {
         let updated;
         if (wantEnabled) {
+          if (workerDraftDirty) {
+            enableChk.checked = false;
+            workerExpandedManually = true;
+            setWorkerHint('error', 'Apply or clear Worker URL before enabling.');
+            syncWorkerCollapse();
+            showToast('Apply or clear Worker URL before enabling.', 'warn');
+            return;
+          }
           const check = validateMobileRelayPort(portInput.value);
           if (!check.valid) {
             enableChk.checked = false;
@@ -4312,11 +4449,8 @@ function renderRelayPane(paneEl) {
     }
   });
 
-  portInput.addEventListener('change', () => {
-    submitPort();
-  });
-
   portInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault?.();
       submitPort();
@@ -4349,6 +4483,55 @@ function renderRelayPane(paneEl) {
       { workerBaseUrl: url },
       url ? 'Worker URL saved.' : 'Worker URL cleared (LAN-only).',
       { isWorker: true }
+    );
+  });
+
+  const submitWorkerSecret = () => {
+    const rawSecret = String(secretInput.value || '').trim();
+    if (!rawSecret) {
+      setSecretHint('error', 'Enter a relay secret to apply, or click Clear to remove it.');
+      return;
+    }
+    if (!WORKER_SECRET_TOKEN_RE.test(rawSecret)) {
+      setSecretHint(
+        'error',
+        'Relay secret must be 1-256 valid WebSocket token characters (no spaces or commas).'
+      );
+      return;
+    }
+    setSecretHint('', '');
+    void saveMobileRelayConfig(
+      { workerSecret: rawSecret },
+      'Relay secret saved in OS Vault.',
+      { isWorkerSecret: true }
+    );
+  };
+
+  secretInput.addEventListener('input', () => {
+    if (!secretHint.hidden) {
+      setSecretHint('', '');
+    }
+  });
+
+  secretInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault?.();
+      submitWorkerSecret();
+    }
+  });
+
+  applySecretBtn.addEventListener('click', () => {
+    submitWorkerSecret();
+  });
+
+  clearSecretBtn.addEventListener('click', () => {
+    if (clearSecretBtn.disabled) return;
+    setSecretHint('', '');
+    void saveMobileRelayConfig(
+      { workerSecret: '' },
+      'Relay secret cleared from OS Vault.',
+      { isWorkerSecret: true }
     );
   });
 

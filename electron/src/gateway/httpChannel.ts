@@ -153,6 +153,38 @@ const js = (v: unknown): string => JSON.stringify(v);
 /** reset.code returned when the channel page refuses to read outside the profile scope. */
 const PAGE_REFUSED = -5;
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new ChannelError('Cancelled.', 'cancelled');
+  }
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(new ChannelError('Cancelled.', 'cancelled'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new ChannelError('Cancelled.', 'cancelled'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 function loadElectron(): typeof import('electron') {
   return require('electron') as typeof import('electron');
 }
@@ -167,6 +199,18 @@ export function resolveGatewayPageScriptPath(baseDir: string = __dirname): strin
 
 export class ElectronHttpChannel implements HttpChannel {
   private page: ChannelPage | null = null;
+  private pageGen = 0;
+  private ensurePagePromise: Promise<ChannelPage> | null = null;
+  private connectOp: {
+    promise: Promise<void>;
+    waiters: number;
+    internalAbort: AbortController;
+  } | null = null;
+  private probePromise: Promise<{
+    ok: boolean;
+    reason: ChannelError['reason'] | null;
+    message: string;
+  }> | null = null;
   private open = false;
   private authFails = 0;
   private unloadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -202,10 +246,34 @@ export class ElectronHttpChannel implements HttpChannel {
     }
   }
 
-  private async ensurePage(): Promise<ChannelPage> {
+  private async ensurePage(signal?: AbortSignal): Promise<ChannelPage> {
+    throwIfAborted(signal);
+    this.cancelUnload();
+    if (!this.ensurePagePromise) {
+      const gen = this.pageGen;
+      const run = this.ensurePageOnce(gen).finally(() => {
+        if (this.ensurePagePromise === run) {
+          this.ensurePagePromise = null;
+        }
+      });
+      this.ensurePagePromise = run;
+    }
+    return raceAbort(this.ensurePagePromise, signal);
+  }
+
+  private async ensurePageOnce(gen: number): Promise<ChannelPage> {
     this.cancelUnload();
     if (!this.page) {
-      this.page = await this.deps.openPage();
+      const opened = await this.deps.openPage();
+      if (gen !== this.pageGen) {
+        try {
+          opened.destroy();
+        } catch {
+          // Already destroyed.
+        }
+        throw new ChannelError('Direct channel was closed.', 'connect_failed');
+      }
+      this.page = opened;
     }
     const p = this.page;
     let installed = false;
@@ -215,7 +283,9 @@ export class ElectronHttpChannel implements HttpChannel {
         5_000
       );
     } catch {
-      this.page = null;
+      if (this.page === p) {
+        this.page = null;
+      }
       this.open = false;
       try {
         p.destroy();
@@ -225,12 +295,19 @@ export class ElectronHttpChannel implements HttpChannel {
       throw new ChannelError('Direct channel page did not respond.', 'connect_failed');
     }
 
+    if (gen !== this.pageGen || this.page !== p) {
+      throw new ChannelError('Direct channel was closed.', 'connect_failed');
+    }
+
     if (!this.open || !installed) {
       let origin: unknown = null;
       try {
         origin = await p.eval<string>('location.origin', 5_000);
       } catch {
         // Treat unreadable origin as non-Muse page and recycle it.
+      }
+      if (gen !== this.pageGen || this.page !== p) {
+        throw new ChannelError('Direct channel was closed.', 'connect_failed');
       }
       if (origin !== GW_ORIGIN) {
         this.page = null;
@@ -247,6 +324,9 @@ export class ElectronHttpChannel implements HttpChannel {
     if (!installed) {
       this.open = false;
       await p.eval(this.deps.script(), 10_000);
+      if (gen !== this.pageGen || this.page !== p) {
+        throw new ChannelError('Direct channel was closed.', 'connect_failed');
+      }
     }
     return p;
   }
@@ -255,13 +335,19 @@ export class ElectronHttpChannel implements HttpChannel {
     schema: BridgeSchema<T>,
     expr: string,
     what: string,
-    timeoutMs = GW_JSON_TIMEOUT_MS + 5_000
+    timeoutMs = GW_JSON_TIMEOUT_MS + 5_000,
+    signal?: AbortSignal
   ): Promise<T> {
-    const p = await this.ensurePage();
+    throwIfAborted(signal);
+    const p = await this.ensurePage(signal);
+    throwIfAborted(signal);
     let raw: unknown;
     try {
-      raw = await p.eval(`window.__msg.${expr}`, timeoutMs);
+      raw = await raceAbort(p.eval(`window.__msg.${expr}`, timeoutMs), signal);
     } catch (e) {
+      if (e instanceof ChannelError && e.reason === 'cancelled') {
+        throw e;
+      }
       await this.checkOpen();
       const detail = String((e as Error)?.message ?? e).slice(0, 120);
       throw new ChannelError(`Direct channel error (${what}): ${detail}`, 'stream_lost');
@@ -283,21 +369,83 @@ export class ElectronHttpChannel implements HttpChannel {
     return this.open;
   }
 
-  async connect(): Promise<void> {
-    const p = await this.ensurePage();
+  async connect(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    if (this.probePromise) {
+      await raceAbort(
+        this.probePromise.then(
+          () => undefined,
+          () => undefined
+        ),
+        signal
+      );
+      throwIfAborted(signal);
+    }
+
+    let op = this.connectOp;
+    if (!op) {
+      const internalAbort = new AbortController();
+      const created: {
+        promise: Promise<void>;
+        waiters: number;
+        internalAbort: AbortController;
+      } = {
+        promise: Promise.resolve(),
+        waiters: 0,
+        internalAbort
+      };
+      created.promise = this.connectOnce(internalAbort.signal).finally(() => {
+        if (this.connectOp === created) {
+          this.connectOp = null;
+        }
+      });
+      // Prevent unhandled rejection when all callers abort before connectOnce settles.
+      created.promise.catch(() => undefined);
+      this.connectOp = created;
+      op = created;
+    }
+
+    op.waiters += 1;
+    try {
+      await raceAbort(op.promise, signal);
+    } finally {
+      op.waiters -= 1;
+      if (signal?.aborted && op.waiters <= 0) {
+        op.internalAbort.abort();
+        if (this.connectOp === op) {
+          this.connectOp = null;
+        }
+      }
+    }
+  }
+
+  private async connectOnce(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    const p = await this.ensurePage(signal);
+    throwIfAborted(signal);
     if (this.open) {
-      const st = parse(StateResult, await p.eval('window.__msg.state()', 5_000), 'state');
+      const st = parse(
+        StateResult,
+        await raceAbort(p.eval('window.__msg.state()', 5_000), signal),
+        'state'
+      );
       if (st.open) {
         return;
       }
       this.open = false;
     }
-    const resolved = await p.resolveProxy(GW_PROXY_CHECK_URL).catch(() => 'DIRECT');
+    throwIfAborted(signal);
+    const resolved = await raceAbort(
+      p.resolveProxy(GW_PROXY_CHECK_URL).catch(() => 'DIRECT'),
+      signal
+    );
+    throwIfAborted(signal);
     if (isDirect(resolved) && !this.deps.directAllowed?.()) {
       throw new ChannelError('Account proxy is unavailable for direct channel.', 'proxy');
     }
     this.lastWake = null;
-    const r = await this.call(ConnectResult, 'connect()', 'connect', GW_CONNECT_TIMEOUT_MS);
+    const r = await this.call(ConnectResult, 'connect()', 'connect', GW_CONNECT_TIMEOUT_MS, signal);
+    throwIfAborted(signal);
     this.lastWake = r.wake ?? null;
     if (r.ok) {
       this.open = true;
@@ -305,14 +453,14 @@ export class ElectronHttpChannel implements HttpChannel {
       this.lastWoke = r.woke === true;
       return;
     }
-    const signal = classifyGatewaySignal(r.status, r.step, r.message);
-    if (signal === 'needs_login') {
+    const signalClass = classifyGatewaySignal(r.status, r.step, r.message);
+    if (signalClass === 'needs_login') {
       this.authFails += 1;
       if (this.authFails >= 2) {
         throw new ChannelError(r.message, 'needs_login', r.status);
       }
-    } else if (signal) {
-      throw new ChannelError(r.message, signal, r.status);
+    } else if (signalClass) {
+      throw new ChannelError(r.message, signalClass, r.status);
     }
     throw new ChannelError(r.message, r.reason, r.status);
   }
@@ -575,39 +723,61 @@ export class ElectronHttpChannel implements HttpChannel {
   }
 
   async probe(): Promise<{ ok: boolean; reason: ChannelError['reason'] | null; message: string }> {
-    try {
-      const p = await this.ensurePage();
-      const resolved = await p.resolveProxy(GW_PROXY_CHECK_URL).catch(() => 'DIRECT');
-      if (isDirect(resolved) && !this.deps.directAllowed?.()) {
-        return {
-          ok: false,
-          reason: 'proxy',
-          message: 'Account proxy is unavailable for direct channel.'
-        };
-      }
-      const r = await this.call(
-        ProbeResult,
-        'probe()',
-        'probe',
-        GW_CONNECT_TIMEOUT_MS + GW_JSON_TIMEOUT_MS + 5_000
-      );
-      this.open = r.ok;
-      if (r.ok) {
-        return { ok: true, reason: null, message: '' };
-      }
-      const signal = classifyGatewaySignal(r.status, r.step, r.message);
-      return { ok: false, reason: signal ?? 'connect_failed', message: r.message };
-    } catch (e) {
-      if (e instanceof ChannelError) {
-        return { ok: false, reason: e.reason, message: e.message };
-      }
-      return { ok: false, reason: 'connect_failed', message: String(e).slice(0, 200) };
+    if (this.probePromise) {
+      return this.probePromise;
     }
+    const run = (async () => {
+      if (this.connectOp) {
+        await this.connectOp.promise.catch(() => undefined);
+      }
+      try {
+        const p = await this.ensurePage();
+        const resolved = await p.resolveProxy(GW_PROXY_CHECK_URL).catch(() => 'DIRECT');
+        if (isDirect(resolved) && !this.deps.directAllowed?.()) {
+          return {
+            ok: false,
+            reason: 'proxy' as const,
+            message: 'Account proxy is unavailable for direct channel.'
+          };
+        }
+        const r = await this.call(
+          ProbeResult,
+          'probe()',
+          'probe',
+          GW_CONNECT_TIMEOUT_MS + GW_JSON_TIMEOUT_MS + 5_000
+        );
+        this.open = r.ok;
+        if (r.ok) {
+          return { ok: true, reason: null, message: '' };
+        }
+        const signal = classifyGatewaySignal(r.status, r.step, r.message);
+        return { ok: false, reason: signal ?? ('connect_failed' as const), message: r.message };
+      } catch (e) {
+        if (e instanceof ChannelError) {
+          return { ok: false, reason: e.reason, message: e.message };
+        }
+        return { ok: false, reason: 'connect_failed' as const, message: String(e).slice(0, 200) };
+      }
+    })().finally(() => {
+      if (this.probePromise === run) {
+        this.probePromise = null;
+      }
+    });
+    this.probePromise = run;
+    return run;
   }
 
   close(opts: { unloadPage?: boolean } = {}): void {
     this.open = false;
     this.cancelUnload();
+    if (this.connectOp) {
+      this.connectOp.internalAbort.abort();
+      this.connectOp = null;
+    }
+    if (opts.unloadPage) {
+      this.pageGen += 1;
+      this.ensurePagePromise = null;
+    }
     const p = this.page;
     if (!p) {
       return;
@@ -665,6 +835,7 @@ export class GatewayChannelManager {
   private readonly channels = new Map<string, ElectronHttpChannel>();
   private readonly epochs = new Map<string, number>();
   private readonly useCounts = new Map<string, number>();
+  private readonly openingPromises = new Map<string, Promise<ChannelPage>>();
 
   constructor(opts: GatewayChannelManagerOptions) {
     this.getSession = opts.getSession;
@@ -684,6 +855,7 @@ export class GatewayChannelManager {
 
   private bumpEpoch(accountId: string): void {
     this.epochs.set(accountId, this.epochFor(accountId) + 1);
+    this.openingPromises.delete(accountId);
   }
 
   useChannel(accountId: string): () => void {
@@ -707,7 +879,21 @@ export class GatewayChannelManager {
     return (this.useCounts.get(accountId) ?? 0) > 0;
   }
 
-  private async openPageForAccount(accountId: string): Promise<ChannelPage> {
+  private openPageForAccount(accountId: string): Promise<ChannelPage> {
+    const existing = this.openingPromises.get(accountId);
+    if (existing) {
+      return existing;
+    }
+    const opening = this.openPageForAccountOnce(accountId).finally(() => {
+      if (this.openingPromises.get(accountId) === opening) {
+        this.openingPromises.delete(accountId);
+      }
+    });
+    this.openingPromises.set(accountId, opening);
+    return opening;
+  }
+
+  private async openPageForAccountOnce(accountId: string): Promise<ChannelPage> {
     if (!this.isRouteOpen(accountId)) {
       throw new ChannelError('Account route is blocked.', 'proxy');
     }

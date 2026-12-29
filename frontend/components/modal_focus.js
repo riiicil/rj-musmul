@@ -99,7 +99,7 @@ function pickInitialFocusElement(modalRoot, focusables) {
 /**
  * Focus the first modal form control (or primary action), trap Tab / Shift+Tab within modalRoot, and return a restore callback.
  */
-export function installModalFocusTrap(modalRoot, { restoreFocusTo = null } = {}) {
+export function installModalFocusTrap(modalRoot, { restoreFocusTo = null, isTopmost = null } = {}) {
   if (!modalRoot || typeof document === 'undefined') {
     return () => {};
   }
@@ -132,7 +132,8 @@ export function installModalFocusTrap(modalRoot, { restoreFocusTo = null } = {})
       evt.defaultPrevented ||
       !modalRoot ||
       modalRoot.hidden ||
-      modalRoot.classList?.contains('is-closing')
+      modalRoot.classList?.contains('is-closing') ||
+      (typeof isTopmost === 'function' && !isTopmost())
     ) {
       return;
     }

@@ -1,4 +1,5 @@
 import { CustomSelect } from './components/custom_select.js';
+import { hasOpenModal } from './components/dialog_modal.js';
 import { ICONS } from './components/icons.js';
 import { formatHudRoute } from './components/route_status.js';
 import { showToast } from './components/toast.js';
@@ -311,6 +312,9 @@ function bindNavigation() {
   if (boundKeyDoc !== document) {
     boundKeyDoc = document;
     document.addEventListener('keydown', (event) => {
+      if (getState().overlayCount > 0 || hasOpenModal()) {
+        return;
+      }
       if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey) {
         if (event.key === '1') {
           event.preventDefault();

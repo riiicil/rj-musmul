@@ -81,6 +81,54 @@ function accountStatusMeta(account) {
 
 let activeRowMenu = null;
 let rowMenuOverlayActive = false;
+let lastDeckToolbarInset = 42;
+
+function resolveActiveAccountLease(snap, activeAccount) {
+  if (!activeAccount?.id) {
+    return null;
+  }
+  const direct =
+    snap?.activeLease && snap.activeLease.accountId === activeAccount.id
+      ? snap.activeLease
+      : null;
+  const fromMap =
+    snap?.accountLeases && typeof snap.accountLeases === 'object'
+      ? snap.accountLeases[activeAccount.id] || null
+      : null;
+  const fromAccount =
+    activeAccount.lease && typeof activeAccount.lease === 'object'
+      ? activeAccount.lease
+      : null;
+  return direct || fromMap || fromAccount || null;
+}
+
+function formatDeckLeaseBanner(lease) {
+  if (!lease) {
+    return null;
+  }
+  const kind = lease.exclusiveKind;
+  const activeJobs = Math.max(0, Number(lease.activeJobs || 0));
+  const detail = lease.exclusiveLabel ? ` (${lease.exclusiveLabel})` : '';
+  if (kind === 'swap') {
+    return {
+      tone: 'warn',
+      text: `Account swap in progress${detail} — background write lease active.`
+    };
+  }
+  if (kind === 'employee') {
+    return {
+      tone: 'warn',
+      text: `AI Employee profile sync in progress${detail} — background write lease active.`
+    };
+  }
+  if (activeJobs > 0) {
+    return {
+      tone: 'info',
+      text: `${activeJobs} background job${activeJobs === 1 ? '' : 's'} running on this account.`
+    };
+  }
+  return null;
+}
 
 function setRowMenuOverlay(active) {
   const next = Boolean(active);
@@ -2309,13 +2357,22 @@ function renderDeckViewport(viewport, snap) {
   const accounts = snap.accounts || [];
   const hasAccounts = accounts.length > 0;
   const activeAccount = accounts.find((a) => a.id === snap.activeAccountId) || null;
+  const activeLease = resolveActiveAccountLease(snap, activeAccount);
+  const leaseBanner = formatDeckLeaseBanner(activeLease);
+  const nextToolbarInset = leaseBanner ? 74 : 42;
+  if (nextToolbarInset !== lastDeckToolbarInset) {
+    lastDeckToolbarInset = nextToolbarInset;
+    void setStageInsets({ sidebarWidth: 260, toolbarHeight: nextToolbarInset });
+  }
   const vpKey = activeAccount
     ? JSON.stringify([
         activeAccount.id,
         activeAccount.name,
         Boolean(activeAccount.sleeping),
         Boolean(activeAccount.routeOpen),
-        activeAccount.loadError?.errorDescription || ''
+        activeAccount.loadError?.errorDescription || '',
+        leaseBanner?.tone || '',
+        leaseBanner?.text || ''
       ])
     : hasAccounts
       ? 'unselected'
@@ -2325,6 +2382,26 @@ function renderDeckViewport(viewport, snap) {
   }
   viewport._lastRenderKey = vpKey;
   viewport.innerHTML = '';
+
+  if (leaseBanner) {
+    const banner = document.createElement('div');
+    banner.id = 'deckLeaseBanner';
+    banner.className = `deck-lease-banner deck-lease-banner--${leaseBanner.tone}`;
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('aria-live', 'polite');
+    const dot = document.createElement('span');
+    dot.className =
+      leaseBanner.tone === 'warn'
+        ? 'status-dot status-dot--warn'
+        : 'status-dot status-dot--ok';
+    dot.setAttribute('aria-hidden', 'true');
+    const textEl = document.createElement('span');
+    textEl.className = 'deck-lease-banner-text';
+    textEl.textContent = leaseBanner.text;
+    banner.appendChild(dot);
+    banner.appendChild(textEl);
+    viewport.appendChild(banner);
+  }
 
   const card = document.createElement('section');
   card.className = 'card empty-state';
@@ -2594,6 +2671,7 @@ export function renderDeckPage(container, stateInput) {
     profiles: []
   };
 
+  lastDeckToolbarInset = 42;
   void setStageInsets({ sidebarWidth: 260, toolbarHeight: 42 });
 
   const layout = document.createElement('div');

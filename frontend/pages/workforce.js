@@ -1351,6 +1351,7 @@ function renderTaskDetailPanel(container, detail) {
     replyInput.className = 'field-input';
     replyInput.id = 'wfTaskReplyInput';
     replyInput.placeholder = 'Send a follow-up reply';
+    replyInput.setAttribute('aria-label', 'Follow-up reply');
     const replyBtn = document.createElement('button');
     replyBtn.type = 'button';
     replyBtn.className = 'btn btn--accent-soft btn--sm';
@@ -2107,6 +2108,7 @@ function renderActiveTabContent(root, emp, detail, st) {
       titleInput.id = 'wfTaskTitle';
       titleInput.className = 'field-input wf-composer-title';
       titleInput.placeholder = 'Optional task title';
+      titleInput.setAttribute('aria-label', 'Task title (optional)');
 
       const autoLabel = document.createElement('label');
       autoLabel.className = 'wf-auto-toggle';
@@ -2128,6 +2130,7 @@ function renderActiveTabContent(root, emp, detail, st) {
       promptInput.className = 'field-textarea wf-composer-input wf-textarea-no-resize';
       promptInput.rows = 3;
       promptInput.placeholder = `Brief ${emp.name}`;
+      promptInput.setAttribute('aria-label', `Task prompt for ${emp.name}`);
 
       const footRow = document.createElement('div');
       footRow.className = 'wf-composer-foot';
@@ -2172,7 +2175,8 @@ function renderActiveTabContent(root, emp, detail, st) {
         void submitAssignTask();
       });
       promptInput.addEventListener('keydown', (e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        if (e.isComposing || e.keyCode === 229) return;
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault?.();
           void submitAssignTask();
         }
@@ -2189,6 +2193,7 @@ function renderActiveTabContent(root, emp, detail, st) {
     const promptEl = tasksWrap.querySelector('#wfTaskPrompt');
     if (promptEl) {
       promptEl.placeholder = `Brief ${emp.name}`;
+      promptEl.setAttribute('aria-label', `Task prompt for ${emp.name}`);
     }
     renderTaskList(tasksWrap.querySelector('#wfTaskList'), st);
     renderTaskDetailPanel(tasksWrap.querySelector('#wfTaskDetail'), st.workforceTaskDetail);
@@ -2292,6 +2297,7 @@ function renderActiveTabContent(root, emp, detail, st) {
       editor.id = 'wfMarkdownEditor';
       editor.className = 'field-textarea wf-markdown-editor wf-textarea-no-resize';
       editor.placeholder = `Write ${mdPath} in Markdown`;
+      editor.setAttribute('aria-label', `Markdown editor for ${mdPath}`);
       editor.addEventListener('input', () => {
         setWorkforceDraft(emp.id, mdPath, {
           content: editor.value,
@@ -2587,6 +2593,7 @@ export function renderWorkforcePage(container, state = getState()) {
   searchInput.id = 'wfSearchInput';
   searchInput.className = 'field-input deck-search-input';
   searchInput.placeholder = 'Search employees';
+  searchInput.setAttribute('aria-label', 'Search employees');
   searchInput.value = state.workforceSearch || '';
   searchInput.addEventListener('input', () => {
     setState({ workforceSearch: searchInput.value });

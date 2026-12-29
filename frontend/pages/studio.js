@@ -236,6 +236,8 @@ let activeStudioMenu = null;
 let lastAssetAnchorIdx = -1;
 let libraryViewHydrated = false;
 let suppressNextCheckboxAnchor = false;
+let mediaPreviewOpen = false;
+let jobDetailModalOpen = false;
 
 let queueQuerySeq = 0;
 let queueSearchTimer = null;
@@ -687,7 +689,20 @@ function formatRelativeTime(ts) {
 }
 
 function isTaskTurnJob(job) {
-  return typeof job?.clientRequestId === 'string' && job.clientRequestId.startsWith('staff-turn:');
+  return (
+    job?.origin === 'workforce' ||
+    (typeof job?.clientRequestId === 'string' && job.clientRequestId.startsWith('staff-turn:'))
+  );
+}
+
+function isClearableFinishedJob(job) {
+  return (
+    Boolean(job) &&
+    FINISHED_JOB_STATES.has(job.state) &&
+    !isTaskTurnJob(job) &&
+    job.origin !== 'direct_chat' &&
+    job.origin !== 'group_chat'
+  );
 }
 
 function readFileAsText(file) {
@@ -1005,11 +1020,12 @@ export async function refreshStudioAssets({ page, pageSize, allowClampRetry = tr
 }
 
 function openMediaPreviewModal(asset) {
-  if (!asset || !asset.id) return;
+  if (!asset || !asset.id || mediaPreviewOpen) return;
   if (asset.missing) {
     showToast('Asset file is missing from disk.', 'warn');
     return;
   }
+  mediaPreviewOpen = true;
   const mediaUrl = `app://rjmm/__media/asset/${encodeURIComponent(asset.id)}`;
   openFormModal({
     title: asset.filename || 'Preview',
@@ -1042,6 +1058,9 @@ function openMediaPreviewModal(asset) {
       left.appendChild(revealBtn);
     },
     renderContent: (body, _close, ctx) => {
+      ctx.onClose(() => {
+        mediaPreviewOpen = false;
+      });
       const stage = document.createElement('div');
       stage.className = 'studio-lightbox-stage';
 
@@ -1101,11 +1120,16 @@ function openMediaPreviewModal(asset) {
 }
 
 function openJobDetailModal(jobId) {
+  if (!jobId || jobDetailModalOpen) return;
+  jobDetailModalOpen = true;
   openFormModal({
     title: 'Job Details',
     size: 'lg',
     onOpenChange: overlayHook,
     renderContent: (body, _close, ctx) => {
+      ctx.onClose(() => {
+        jobDetailModalOpen = false;
+      });
       body.textContent = 'Loading job details...';
       void studioApi
         .getJobDetail(jobId)
@@ -2101,6 +2125,7 @@ function renderComposerPane(pane, st) {
       counter.textContent = `${promptEl.value.length} / 4000`;
     });
     promptEl.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault?.();
         void submitComposer();
@@ -2143,6 +2168,7 @@ function renderComposerPane(pane, st) {
     qSearch.id = 'studioQueueSearch';
     qSearch.className = 'field-input studio-search-input studio-queue-search';
     qSearch.placeholder = 'Search queue';
+    qSearch.setAttribute('aria-label', 'Search queue');
     qSearch.value = st.studioQueueSearch || '';
     qSearch.addEventListener('input', () => {
       setState({ studioQueueSearch: qSearch.value, studioQueuePage: 1 });
@@ -2168,7 +2194,7 @@ function renderComposerPane(pane, st) {
       closeStudioRowMenu({ restoreFocus: false });
       openConfirmModal({
         title: 'Clear finished jobs?',
-        body: 'Removes completed, failed, and cancelled jobs from the queue. Generated media files in Library are kept.',
+        body: 'Removes completed, failed, and cancelled Studio jobs from the queue. AI Employee task answers, Direct/Group chats, and generated Library media files are kept.',
         confirmLabel: 'Clear Finished',
         danger: true,
         onOpenChange: overlayHook,
@@ -2177,17 +2203,17 @@ function renderComposerPane(pane, st) {
           const deleted = Number(res?.deleted ?? 0);
           queuePage = {
             ...queuePage,
-            items: queuePage.items.filter((j) => !FINISHED_JOB_STATES.has(j.state)),
+            items: queuePage.items.filter((j) => !isClearableFinishedJob(j)),
             ready: false
           };
           for (const entry of batchJobsState.values()) {
-            entry.items = entry.items.filter((j) => !FINISHED_JOB_STATES.has(j.state));
+            entry.items = entry.items.filter((j) => !isClearableFinishedJob(j));
             entry.rev = -1;
           }
           await refreshStudioState();
           showToast(
             deleted > 0
-              ? `Cleared ${deleted} finished job(s) from queue (Library media kept).`
+              ? `Cleared ${deleted} finished job(s) from queue (Library media and AI Employee answers kept).`
               : 'No finished jobs to clear.',
             deleted > 0 ? 'ok' : 'info'
           );
@@ -2495,7 +2521,7 @@ function buildJobMenuEntries(job) {
     });
   }
 
-  if (FINISHED_JOB_STATES.has(job.state)) {
+  if (FINISHED_JOB_STATES.has(job.state) && !isTaskTurnJob(job)) {
     if (entries.length > 0) {
       entries.push({ type: 'sep' });
     }
@@ -3981,6 +4007,7 @@ function renderLibraryPane(pane, st) {
     search.id = 'studioLibrarySearch';
     search.className = 'field-input studio-search-input';
     search.placeholder = 'Search library';
+    search.setAttribute('aria-label', 'Search library');
     search.value = st.studioLibrarySearch || '';
     search.addEventListener('input', () => {
       selectedAssetIds.clear();

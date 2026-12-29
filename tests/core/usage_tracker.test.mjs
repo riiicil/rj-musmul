@@ -467,6 +467,39 @@ test('P3B-01: exportCsv neutralizes formula triggers (=, +, -, @, tab, CR) in Mu
     });
     assert.ok(directCsv.includes("byok_external,muse_code,SafeProv,'\t=1,1,1,2,3,,exact"));
     assert.ok(directCsv.includes('byok_external,muse_code,SafeProv,"\'\r=1",1,1,2,3,,exact'));
+
+    // M-56 (AP-13): Leading whitespace before formula trigger characters must also be neutralized.
+    const wsCsv = usageSummaryToCsv({
+      ...tracker.getSummary('30d'),
+      museRows: [
+        {
+          accountId: 'acc-ws',
+          alias: ' =1+1',
+          turns: 1,
+          estimatedInputTokens: 2,
+          estimatedOutputTokens: 3,
+          estimatedTotalTokens: 5,
+          quotaDeltaPercent: 0,
+          lastSeenUsedPercent: null
+        }
+      ],
+      byokRows: [
+        {
+          key: 'k-ws',
+          source: 'muse_code',
+          providerId: 'p-ws',
+          providerName: '  +2+2',
+          model: '   @SUM(A1)',
+          requests: 1,
+          inputTokens: 1,
+          outputTokens: 2,
+          totalTokens: 3,
+          exactRequests: 1
+        }
+      ]
+    });
+    assert.ok(wsCsv.includes("muse_account,muse_web,' =1+1,acc-ws,1,2,3,5,0,estimated"));
+    assert.ok(wsCsv.includes("byok_external,muse_code,'  +2+2,'   @SUM(A1),1,1,2,3,,exact"));
   } finally {
     cleanup();
   }

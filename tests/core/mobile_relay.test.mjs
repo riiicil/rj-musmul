@@ -1295,3 +1295,413 @@ test('P4B-06: opQueue serialization, disposed guard, Worker key cache, decrypt f
     await h.cleanup();
   }
 });
+
+test('M-23 & M-52: optional RELAY_SECRET works end-to-end across MobileRelayService host, worker.js, and PWA transport.js', async () => {
+  const repoRoot = path.resolve(
+    path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')),
+    '..',
+    '..'
+  );
+  // M-52: verify relay-worker/README.md points to Connect -> Mobile Relay
+  const readmeText = fs.readFileSync(path.join(repoRoot, 'relay-worker', 'README.md'), 'utf8');
+  assert.ok(readmeText.includes('RJ Musmul -> Connect -> Mobile Relay'));
+  assert.equal(readmeText.includes('Settings -> Network & Routing -> Mobile Companion'), false);
+
+  const workerMod = await import('../../relay-worker/src/worker.js');
+  const workerDefault = workerMod.default;
+  const { RelayRoom } = workerMod;
+  const transportMod = await import('../../frontend/mobile/transport.js');
+
+  const prevWsPair = globalThis.WebSocketPair;
+  const prevResponse = globalThis.Response;
+
+  class MockResponse {
+    constructor(body, init = {}) {
+      this.body = body;
+      this.status = init.status ?? 200;
+      this.statusText = init.statusText ?? '';
+      this.headers = new Headers(init.headers || {});
+      this.webSocket = init.webSocket ?? null;
+    }
+    async text() {
+      return this.body == null ? '' : String(this.body);
+    }
+  }
+
+  // Paired in-memory WebSocket bridge connecting clientSide <-> serverSide inside RelayRoom.
+  function createBridgedPair(roomRef) {
+    const mkSide = () => ({
+      readyState: 1,
+      protocol: '',
+      listeners: new Map(),
+      peer: null,
+      isServer: false,
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+      emit(type, ev) {
+        for (const fn of this.listeners.get(type) || []) fn(ev);
+      },
+      send(data) {
+        if (this.isServer) {
+          queueMicrotask(() => this.peer.emit('message', { data }));
+        } else {
+          queueMicrotask(() => {
+            void roomRef.current.webSocketMessage(this.peer, data);
+          });
+        }
+      },
+      close(code = 1000, reason = '') {
+        this.readyState = 3;
+        if (this.isServer) {
+          queueMicrotask(() => this.peer.emit('close', { code, reason }));
+        } else {
+          queueMicrotask(() => {
+            void roomRef.current.webSocketClose(this.peer);
+          });
+        }
+      }
+    });
+    const clientSide = mkSide();
+    const serverSide = mkSide();
+    serverSide.isServer = true;
+    clientSide.peer = serverSide;
+    serverSide.peer = clientSide;
+    return { 0: clientSide, 1: serverSide };
+  }
+
+  const doStorage = new Map();
+  const acceptedSockets = [];
+  const roomRef = { current: null };
+  const fakeDoState = {
+    storage: {
+      get: async (k) => doStorage.get(k),
+      put: async (k, v) => {
+        doStorage.set(k, v);
+      }
+    },
+    acceptWebSocket(ws, tags) {
+      acceptedSockets.push({ ws, tags });
+    },
+    getWebSockets(tag) {
+      return acceptedSockets
+        .filter((e) => e.ws.readyState === 1 && (!tag || e.tags.includes(tag)))
+        .map((e) => e.ws);
+    },
+    getTags(ws) {
+      const entry = acceptedSockets.find((e) => e.ws === ws);
+      return entry ? entry.tags : [];
+    }
+  };
+  roomRef.current = new RelayRoom(fakeDoState);
+
+  const RELAY_SECRET = 'relay_gate_secret_42';
+  const workerEnv = {
+    RELAY_SECRET,
+    RELAY_ROOM: {
+      idFromName: (n) => n,
+      get: () => roomRef.current
+    }
+  };
+
+  globalThis.WebSocketPair = function WebSocketPair() {
+    return createBridgedPair(roomRef);
+  };
+  globalThis.Response = MockResponse;
+
+  const observedHostProtos = [];
+  const hostWsFactory = (wsUrl, protocols) => {
+    observedHostProtos.push([...protocols]);
+    const httpUrl = wsUrl.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:');
+    const listeners = new Map();
+    const wrapper = {
+      readyState: 0,
+      protocol: '',
+      inner: null,
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      send(data) {
+        this.inner?.send(data);
+      },
+      close(code, reason) {
+        this.readyState = 3;
+        this.inner?.close(code, reason);
+      }
+    };
+    const emit = (type, ev) => {
+      for (const fn of listeners.get(type) || []) fn(ev);
+    };
+    void workerDefault
+      .fetch(
+        new Request(httpUrl, {
+          headers: {
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Protocol': protocols.join(', ')
+          }
+        }),
+        workerEnv
+      )
+      .then((res) => {
+        if (res.status !== 101 || !res.webSocket) {
+          wrapper.readyState = 3;
+          emit('error', { status: res.status });
+          emit('close', { code: 1006 });
+          return;
+        }
+        wrapper.inner = res.webSocket;
+        wrapper.protocol = res.headers.get('Sec-WebSocket-Protocol') || '';
+        wrapper.readyState = 1;
+        res.webSocket.addEventListener('message', (ev) => emit('message', ev));
+        res.webSocket.addEventListener('close', (ev) => {
+          wrapper.readyState = 3;
+          emit('close', ev);
+        });
+        emit('open', {});
+      });
+    return wrapper;
+  };
+
+  const h = await createTestHarness({
+    webSocketFactory: hostWsFactory,
+    wsPingIntervalMs: 60_000,
+    reconnectBackoffMs: [50, 100]
+  });
+
+  try {
+    // Reject invalid secret containing whitespace or comma
+    await assert.rejects(
+      () => h.service.configure({ workerSecret: 'bad secret,value' }),
+      (err) => err instanceof MobileRelayError
+    );
+
+    const port = await getFreePort();
+    const st = await h.service.configure({
+      enabled: true,
+      bindHost: '127.0.0.1',
+      port,
+      workerBaseUrl: 'https://relay.example.workers.dev',
+      workerSecret: RELAY_SECRET
+    });
+    assert.equal(st.workerSecretConfigured, true);
+    assert.equal(await h.vault.get(MOBILE_RELAY_VAULT_KEYS.workerSecret), RELAY_SECRET);
+
+    // Ensure secret is NEVER stored in SQLite settings table
+    const allSettings = h.db.prepare('SELECT key, value FROM settings').all();
+    assert.equal(
+      JSON.stringify(allSettings).includes(RELAY_SECRET),
+      false,
+      'workerSecret must never be stored in SQLite'
+    );
+
+    // Wait for host WS handshake through worker.js with matching RELAY_SECRET
+    for (let i = 0; i < 40 && !h.service.getStatus().workerConnected; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(h.service.getStatus().workerConnected, true);
+    assert.ok(observedHostProtos.length >= 1);
+    assert.ok(observedHostProtos[0].includes(`secret.${RELAY_SECRET}`));
+
+    // Pair a Worker device -> fragment includes &s=<secret>
+    const paired = await h.service.pair({ label: 'Secret Phone', mode: 'worker' });
+    assert.ok(paired.url.includes(`&s=${encodeURIComponent(RELAY_SECRET)}`));
+
+    // Verify PWA transport parses &s= cleanly
+    const parsedCfg = transportMod.parsePairingFragment(
+      paired.url,
+      'https://relay.example.workers.dev'
+    );
+    assert.ok(parsedCfg);
+    assert.equal(parsedCfg.mode, 'worker');
+    assert.equal(parsedCfg.workerSecret, RELAY_SECRET);
+
+    const roomWsUrl = `https://relay.example.workers.dev/ws?room=${encodeURIComponent(parsedCfg.roomId)}&role=client`;
+
+    // Missing secret -> 403 from worker.js
+    const noSecretRes = await workerDefault.fetch(
+      new Request(roomWsUrl, {
+        headers: {
+          Upgrade: 'websocket',
+          Origin: 'https://relay.example.workers.dev',
+          'Sec-WebSocket-Protocol': RELAY_SUBPROTOCOL
+        }
+      }),
+      workerEnv
+    );
+    assert.equal(noSecretRes.status, 403);
+
+    // Wrong secret -> 403 from worker.js
+    const wrongSecretRes = await workerDefault.fetch(
+      new Request(roomWsUrl, {
+        headers: {
+          Upgrade: 'websocket',
+          Origin: 'https://relay.example.workers.dev',
+          'Sec-WebSocket-Protocol': `${RELAY_SUBPROTOCOL}, secret.wrong_secret_99`
+        }
+      }),
+      workerEnv
+    );
+    assert.equal(wrongSecretRes.status, 403);
+
+    // Matching secret via client subprotocol -> 101 and full E2EE RPC round-trip
+    const clientUpgrade = await workerDefault.fetch(
+      new Request(roomWsUrl, {
+        headers: {
+          Upgrade: 'websocket',
+          Origin: 'https://relay.example.workers.dev',
+          'Sec-WebSocket-Protocol': `${RELAY_SUBPROTOCOL}, secret.${parsedCfg.workerSecret}`
+        }
+      }),
+      workerEnv
+    );
+    assert.equal(clientUpgrade.status, 101);
+    assert.equal(clientUpgrade.headers.get('Sec-WebSocket-Protocol'), RELAY_SUBPROTOCOL);
+
+    const clientFrames = [];
+    clientUpgrade.webSocket.addEventListener('message', (ev) => clientFrames.push(String(ev.data)));
+    const reqEnv = encryptEnvelope(
+      { id: 'sec-e2e-1', ts: Date.now(), nonce: 'sec-nonce-12345678', method: 'ping', params: {} },
+      parsedCfg.key
+    );
+    clientUpgrade.webSocket.send(JSON.stringify(reqEnv));
+
+    for (let i = 0; i < 40; i += 1) {
+      const encReply = clientFrames
+        .map((s) => {
+          try {
+            return JSON.parse(s);
+          } catch {
+            return null;
+          }
+        })
+        .find((m) => m && m.v === 1 && m.iv && m.ct);
+      if (encReply) {
+        const plain = decryptEnvelope(encReply, parsedCfg.key);
+        assert.equal(plain.id, 'sec-e2e-1');
+        assert.equal(plain.ok, true);
+        assert.equal(plain.result.pong, true);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(
+      clientFrames.some((s) => s.includes('"v":1')),
+      'expected encrypted E2EE reply routed through RELAY_SECRET-gated Worker'
+    );
+
+    // Clearing workerSecret via empty string removes from vault and omits &s= on new pairings
+    const cleared = await h.service.configure({ workerSecret: '' });
+    assert.equal(cleared.workerSecretConfigured, false);
+    assert.equal(await h.vault.get(MOBILE_RELAY_VAULT_KEYS.workerSecret), null);
+    const pairedNoSecret = await h.service.pair({ label: 'Open Phone', mode: 'worker' });
+    assert.equal(pairedNoSecret.url.includes('&s='), false);
+  } finally {
+    await h.cleanup();
+    globalThis.WebSocketPair = prevWsPair;
+    globalThis.Response = prevResponse;
+  }
+});
+
+test('M-63: revoking a Worker pairing preserves room/hostToken while other active Worker pairings remain, and rotates only on last revoke', async () => {
+  const fakeNow = 1_700_000_000_000;
+  const fakeSockets = [];
+  const makeFakeWs = (url, protos) => {
+    const listeners = new Map();
+    const sock = {
+      url,
+      protos,
+      readyState: 1,
+      sent: [],
+      closed: false,
+      send(data) {
+        this.sent.push(data);
+      },
+      close() {
+        this.closed = true;
+        this.readyState = 3;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      emit(type, ev) {
+        for (const fn of listeners.get(type) || []) fn(ev);
+      }
+    };
+    fakeSockets.push(sock);
+    return sock;
+  };
+
+  const h = await createTestHarness({
+    now: () => fakeNow,
+    webSocketFactory: makeFakeWs,
+    wsPingIntervalMs: 60_000
+  });
+
+  try {
+    const port = await getFreePort();
+    await h.service.configure({
+      enabled: true,
+      bindHost: '127.0.0.1',
+      port,
+      workerBaseUrl: 'https://relay.example.workers.dev'
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const phoneA = await h.service.pair({ label: 'Phone A', mode: 'worker' });
+    const phoneB = await h.service.pair({ label: 'Phone B', mode: 'worker' });
+    const keyA = new URLSearchParams(phoneA.url.split('#')[1]).get('k');
+    const keyB = new URLSearchParams(phoneB.url.split('#')[1]).get('k');
+    const roomInitial = h.service.getStatus().roomId;
+    const hostTokenInitial = await h.vault.get(MOBILE_RELAY_VAULT_KEYS.hostToken);
+    const sockInitial = fakeSockets[fakeSockets.length - 1];
+    sockInitial.emit('open', {});
+
+    // Revoke Phone A while Phone B is still active -> NO room rotation, WS stays open!
+    const revokeA = await h.service.revoke(phoneA.pairingId);
+    assert.equal(revokeA.ok, true);
+    assert.equal(revokeA.roomRotated, false);
+    assert.equal(h.service.getStatus().roomId, roomInitial);
+    assert.equal(await h.vault.get(MOBILE_RELAY_VAULT_KEYS.hostToken), hostTokenInitial);
+    assert.equal(await h.vault.get(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${phoneA.pairingId}`), null);
+    assert.equal(sockInitial.closed, false);
+
+    // Phone A's revoked key is rejected; Phone B's active key continues to work seamlessly
+    sockInitial.emit('message', {
+      data: JSON.stringify(
+        encryptEnvelope(
+          { id: 'revoked-a', ts: fakeNow, nonce: 'nonce-a-12345678', method: 'ping', params: {} },
+          keyA
+        )
+      )
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(sockInitial.sent.length, 0, 'revoked pairing key must not decrypt');
+
+    sockInitial.emit('message', {
+      data: JSON.stringify(
+        encryptEnvelope(
+          { id: 'active-b', ts: fakeNow, nonce: 'nonce-b-12345678', method: 'ping', params: {} },
+          keyB
+        )
+      )
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(sockInitial.sent.length, 1, 'remaining active Worker pairing must still work');
+    const replyB = decryptEnvelope(JSON.parse(sockInitial.sent[0]), keyB);
+    assert.equal(replyB.id, 'active-b');
+    assert.equal(replyB.ok, true);
+
+    // Revoke Phone B (LAST active Worker pairing) -> rotates roomId & hostToken and reconnects WS!
+    const revokeB = await h.service.revoke(phoneB.pairingId);
+    assert.equal(revokeB.ok, true);
+    assert.equal(revokeB.roomRotated, true);
+    assert.notEqual(h.service.getStatus().roomId, roomInitial);
+    assert.notEqual(await h.vault.get(MOBILE_RELAY_VAULT_KEYS.hostToken), hostTokenInitial);
+    assert.equal(sockInitial.closed, true);
+  } finally {
+    await h.cleanup();
+  }
+});

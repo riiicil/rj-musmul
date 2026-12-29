@@ -1263,3 +1263,97 @@ test('C36-08: OAuth client-cap error message directs users to Connect instead of
     await h.close();
   }
 });
+
+test('M-17: TunnelManager probe enforces redirect: error on health fetch', async () => {
+  const binDir = makeTempDir('rjmm-tunnel-m17-');
+  try {
+    const validBytes = Buffer.from('fake-cloudflared-m17', 'utf8');
+    const validSha = createHash('sha256').update(validBytes).digest('hex');
+    const binary = {
+      url: 'https://example.invalid/cloudflared.exe',
+      sha256: validSha,
+      bytes: validBytes.length,
+      file: 'cloudflared-m17.exe'
+    };
+    fs.writeFileSync(path.join(binDir, binary.file), validBytes);
+
+    const probeFetchInits = [];
+    const mgr = new TunnelManager({
+      binDir,
+      binary,
+      instanceId: 'inst-m17-1',
+      selfCheckToken: 'self-probe-m17',
+      probeIntervalMs: 10,
+      healthIntervalMs: 60_000,
+      onlineTimeoutMs: 3_000,
+      spawn: () => createFakeChild(62626),
+      fetch: async (url, init) => {
+        probeFetchInits.push({ url: String(url), redirect: init?.redirect ?? null });
+        return new Response(JSON.stringify({ ok: true, instance_id: 'inst-m17-1' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      },
+      kill: () => undefined
+    });
+
+    await mgr.start({
+      mode: 'named',
+      localPort: 47821,
+      token: 'fake-named-token-1234',
+      hostname: 'api.example.test'
+    });
+    await waitForState(mgr, 'online');
+    await mgr.stop();
+
+    assert.ok(probeFetchInits.length >= 1);
+    assert.equal(probeFetchInits[0].url, 'https://api.example.test/v1/health');
+    assert.equal(probeFetchInits[0].redirect, 'error');
+  } finally {
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test('M-59: GET /oauth/authorize charges the tighter create bucket rather than read', async () => {
+  const fixedNow = 1_750_000_000_000;
+  const h = await createOAuthServerHarness({
+    buckets: {
+      create: { capacity: 2, perMinute: 60 },
+      read: { capacity: 20, perMinute: 240 },
+      upload: { capacity: 5, perMinute: 60 },
+      authfail: { capacity: 10, perMinute: 20 },
+      authfailGlobal: { capacity: 40, perMinute: 120 }
+    },
+    now: () => fixedNow
+  });
+  try {
+    // Register client directly via service (does not touch HTTP IP bucket)
+    const reg = h.oauthService.register({
+      client_name: 'Consent Rate Test',
+      redirect_uris: ['http://127.0.0.1:53400/cb'],
+      scope: 'read'
+    });
+    const challenge = createHash('sha256')
+      .update('verifier_m59_0123456789abcdefghijklmnopqrstuvwxyz')
+      .digest('base64url');
+    const authPath =
+      `/oauth/authorize?client_id=${encodeURIComponent(reg.client_id)}` +
+      `&response_type=code&redirect_uri=${encodeURIComponent('http://127.0.0.1:53400/cb')}` +
+      `&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&scope=read`;
+
+    // create capacity=2 -> 2 GET /oauth/authorize calls succeed, 3rd hits 429
+    const a1 = await httpReq(h.port, { method: 'GET', path: authPath });
+    const a2 = await httpReq(h.port, { method: 'GET', path: authPath });
+    const a3 = await httpReq(h.port, { method: 'GET', path: authPath });
+    assert.equal(a1.status, 200);
+    assert.equal(a2.status, 200);
+    assert.equal(a3.status, 429);
+    assert.equal(a3.json.code, 'rate_limited');
+
+    // read bucket is still untouched -> GET /oauth/jwks succeeds
+    const jwks = await httpReq(h.port, { method: 'GET', path: '/oauth/jwks' });
+    assert.equal(jwks.status, 200);
+  } finally {
+    await h.close();
+  }
+});

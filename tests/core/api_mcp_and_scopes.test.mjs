@@ -642,3 +642,128 @@ test('P3B-09: MCP rate buckets align with REST /v1 (upload / create / read)', as
 
   assert.deepEqual(taken, ['upload', 'create', 'read', 'read']);
 });
+
+test('M-57: MCP validateValue rejects __proto__ and toString prototype keys under additionalProperties:false', async () => {
+  const mcp = new McpHandler({
+    service: {
+      status: () => ({ ok: true })
+    },
+    staff: null,
+    version: '0.1.0-dev.0',
+    take: () => undefined
+  });
+
+  const ctx = { id: 'k-proto', name: 'Read', scope: 'read', via: 'key', base: 'http://127.0.0.1:1' };
+  const sendRaw = (rawJson) =>
+    mcp.handle({
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'mcp-protocol-version': '2025-11-25'
+      },
+      body: Buffer.from(rawJson, 'utf8'),
+      ctx,
+      base: ctx.base,
+      signal: new AbortController().signal
+    });
+
+  // Raw JSON with "__proto__" creates an own property on the parsed arguments object
+  const protoRes = await sendRaw(
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"muse_status","arguments":{"__proto__":{"polluted":true}}}}'
+  );
+  assert.equal(protoRes.status, 200);
+  assert.equal(protoRes.json.result.isError, true);
+  assert.equal(protoRes.json.result.structuredContent.error.code, 'invalid_request');
+  assert.match(protoRes.json.result.structuredContent.error.detail, /Unknown argument: "__proto__"/);
+
+  const toStringRes = await sendRaw(
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"muse_status","arguments":{"toString":"evil"}}}'
+  );
+  assert.equal(toStringRes.status, 200);
+  assert.equal(toStringRes.json.result.isError, true);
+  assert.equal(toStringRes.json.result.structuredContent.error.code, 'invalid_request');
+  assert.match(toStringRes.json.result.structuredContent.error.detail, /Unknown argument: "toString"/);
+});
+
+test('M-58: MCP tools/call charges rate-limit bucket BEFORE scope, validation, and unknown-tool errors without double-charging', async () => {
+  const fixedNow = 1_750_000_000_000;
+  const taken = [];
+  const limiter = new RateLimiter({
+    create: { capacity: 2, perMinute: 60 },
+    read: { capacity: 2, perMinute: 60 },
+    upload: { capacity: 2, perMinute: 60 },
+    authfail: { capacity: 10, perMinute: 20 },
+    authfailGlobal: { capacity: 40, perMinute: 120 }
+  });
+
+  const mcp = new McpHandler({
+    service: {
+      status: () => ({ ok: true }),
+      submitJob: async () => ({ jobs: [{ id: 'j1' }] })
+    },
+    staff: null,
+    version: '0.1.0-dev.0',
+    take: (ctx, bucket) => {
+      taken.push(bucket);
+      limiter.consumeOrThrow(ctx.id, bucket, fixedNow);
+    }
+  });
+
+  const callAs = (ctx, name, args = {}) =>
+    mcp.handle({
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'mcp-protocol-version': '2025-11-25'
+      },
+      body: Buffer.from(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name, arguments: args }
+        }),
+        'utf8'
+      ),
+      ctx,
+      base: ctx.base,
+      signal: new AbortController().signal
+    });
+
+  // 1. Unknown tool errors still charge 'read' bucket and hit 429 on 3rd attempt
+  const unknownCtx = { id: 'k-unk', name: 'U', scope: 'read', via: 'key', base: 'http://127.0.0.1:1' };
+  const u1 = await callAs(unknownCtx, 'no_such_tool', {});
+  const u2 = await callAs(unknownCtx, 'no_such_tool', {});
+  const u3 = await callAs(unknownCtx, 'no_such_tool', {});
+  assert.equal(u1.status, 200);
+  assert.equal(u2.status, 200);
+  assert.equal(u3.status, 429);
+  assert.equal(u3.json.error.data.code, 'rate_limited');
+
+  // 2. Scope refusal & validation errors charge the tool's bucket ('create') and hit 429 on 3rd attempt
+  const probeCtx = { id: 'k-probe', name: 'P', scope: 'read', via: 'key', base: 'http://127.0.0.1:1' };
+  const s1 = await callAs(probeCtx, 'muse_generate', {});
+  const s2 = await callAs(probeCtx, 'muse_generate', { badArg: 1 });
+  const s3 = await callAs(probeCtx, 'muse_generate', {});
+  assert.equal(s1.status, 200);
+  assert.equal(s1.json.result.structuredContent.error.code, 'insufficient_scope');
+  assert.equal(s2.status, 200);
+  assert.equal(s2.json.result.structuredContent.error.code, 'insufficient_scope');
+  assert.equal(s3.status, 429);
+  assert.equal(s3.json.error.data.code, 'rate_limited');
+
+  // 3. Valid calls charge exactly ONCE (no double-charge: capacity=2 allows exactly 2 valid calls)
+  taken.length = 0;
+  const validCtx = { id: 'k-valid', name: 'V', scope: 'read', via: 'key', base: 'http://127.0.0.1:1' };
+  const v1 = await callAs(validCtx, 'muse_status', {});
+  const v2 = await callAs(validCtx, 'muse_status', {});
+  const v3 = await callAs(validCtx, 'muse_status', {});
+  assert.equal(v1.status, 200);
+  assert.equal(v1.json.result.isError, false);
+  assert.equal(v2.status, 200);
+  assert.equal(v2.json.result.isError, false);
+  assert.equal(v3.status, 429);
+  assert.deepEqual(taken, ['read', 'read', 'read']);
+});

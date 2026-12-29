@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -27,6 +28,7 @@ const { ApiService, StaffApi } = require('../../electron/dist/api/service.js');
 const { McpHandler } = require('../../electron/dist/api/mcp.js');
 const {
   API_BUCKETS,
+  API_MAX_REQUESTS_PER_SOCKET,
   RateLimiter,
   SELFCHECK_HEADER,
   generateApiKey,
@@ -1011,6 +1013,173 @@ test('P3B-09: readBody sets Connection: close on 413 when body exceeds max but s
     assert.equal(res.status, 413);
     assert.equal(res.json.code, 'body_too_large');
     assert.equal(String(res.headers.connection ?? '').toLowerCase(), 'close');
+  } finally {
+    await h.close();
+  }
+});
+
+test('M-20: per-IP authfail bucket checked before sleep, global failed-auth cap, maxRequestsPerSocket, Connection: close, and pipelining cutoff', async () => {
+  const fixedNow = 1_750_000_000_000;
+  const h = await createApiHarness({
+    buckets: {
+      ...API_BUCKETS,
+      authfail: { capacity: 3, perMinute: 3 },
+      authfailGlobal: { capacity: 5, perMinute: 5 }
+    },
+    now: () => fixedNow,
+    failDelayMs: 60
+  });
+  try {
+    // 1. server.maxRequestsPerSocket is enforced (default 100)
+    assert.equal(h.server.server.maxRequestsPerSocket, API_MAX_REQUESTS_PER_SOCKET);
+    assert.equal(API_MAX_REQUESTS_PER_SOCKET, 100);
+
+    // 2. Concurrent bad-token burst from single IP: first 3 get 401 + Connection: close, remaining get immediate 429 BEFORE failDelayMs
+    const burst = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        rawRequest(h.port, {
+          path: '/v1/status',
+          headers: { Authorization: 'Bearer msk_invalid_token_value_1234567890' }
+        })
+      )
+    );
+    const statuses = burst.map((r) => r.status).sort((a, b) => a - b);
+    assert.deepEqual(statuses, [401, 401, 401, 429, 429, 429]);
+    for (const r of burst) {
+      assert.equal(String(r.headers.connection ?? '').toLowerCase(), 'close');
+    }
+
+    // Subsequent throttled request must return 429 immediately (< failDelayMs) without sleeping
+    const t0 = Date.now();
+    const fastLimited = await rawRequest(h.port, {
+      path: '/v1/status',
+      headers: { Authorization: 'Bearer msk_invalid_token_value_1234567890' }
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(fastLimited.status, 429);
+    assert.equal(fastLimited.json.code, 'rate_limited');
+    assert.equal(String(fastLimited.headers.connection ?? '').toLowerCase(), 'close');
+    assert.ok(elapsed < 45, `throttled auth-fail must not sleep failDelayMs (took ${elapsed}ms)`);
+
+    // 3. Global failed-auth cap stops failures across distinct IPs (already used 3 of 5 global tokens)
+    const { EventEmitter } = await import('node:events');
+    const hGlobal = await createApiHarness({
+      buckets: {
+        ...API_BUCKETS,
+        authfail: { capacity: 10, perMinute: 10 },
+        authfailGlobal: { capacity: 2, perMinute: 2 }
+      },
+      now: () => fixedNow,
+      failDelayMs: 60,
+      policyOverride: () => ({
+        access: 'local',
+        port: 47821,
+        localNames: ['127.0.0.1'],
+        machineName: null,
+        publicHosts: ['tunnel.example.test'],
+        domainHosts: []
+      })
+    });
+    try {
+      const sendFromCfIp = (cfIp) =>
+        new Promise((resolve) => {
+          const req = new EventEmitter();
+          req.method = 'GET';
+          req.url = '/v1/status';
+          req.headers = {
+            host: 'tunnel.example.test',
+            'cf-connecting-ip': cfIp,
+            authorization: 'Bearer msk_bad_token_global_cap'
+          };
+          req.socket = { remoteAddress: '127.0.0.1', destroyed: false };
+          req.resume = () => undefined;
+          req.pause = () => undefined;
+
+          const headers = {};
+          const chunks = [];
+          const res = new EventEmitter();
+          res.statusCode = 200;
+          res.headersSent = false;
+          res.writableEnded = false;
+          res.writableFinished = false;
+          res.destroyed = false;
+          res.socket = { destroyed: false };
+          res.setHeader = (k, v) => {
+            headers[String(k).toLowerCase()] = v;
+          };
+          res.writeHead = (status, extra) => {
+            res.statusCode = status;
+            if (extra) {
+              for (const [k, v] of Object.entries(extra)) {
+                headers[String(k).toLowerCase()] = v;
+              }
+            }
+            res.headersSent = true;
+          };
+          res.end = (chunk) => {
+            if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            res.headersSent = true;
+            res.writableEnded = true;
+            res.writableFinished = true;
+            res.emit('finish');
+            resolve({ status: res.statusCode, headers });
+          };
+          res.destroy = () => {
+            res.destroyed = true;
+            res.emit('close');
+          };
+
+          hGlobal.server.server.emit('request', req, res);
+        });
+
+      const g1 = await sendFromCfIp('198.51.100.1');
+      const g2 = await sendFromCfIp('198.51.100.2');
+      const gStart = Date.now();
+      const g3 = await sendFromCfIp('198.51.100.3');
+      const gElapsed = Date.now() - gStart;
+      assert.equal(g1.status, 401);
+      assert.equal(g2.status, 401);
+      assert.equal(g3.status, 429);
+      assert.equal(String(g3.headers.connection ?? '').toLowerCase(), 'close');
+      assert.ok(gElapsed < 45, `global auth-fail 429 must not sleep (took ${gElapsed}ms)`);
+    } finally {
+      await hGlobal.close();
+    }
+
+    // 4. Pipelining 12 bad requests on one raw TCP socket closes after the first 401 response
+    const hPipe = await createApiHarness({
+      buckets: {
+        ...API_BUCKETS,
+        authfail: { capacity: 10, perMinute: 10 },
+        authfailGlobal: { capacity: 40, perMinute: 40 }
+      },
+      now: () => fixedNow,
+      failDelayMs: 5
+    });
+    try {
+      const rawResponses = await new Promise((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port: hPipe.port }, () => {
+          const single =
+            `GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:${hPipe.port}\r\n` +
+            `Authorization: Bearer msk_pipelined_bad\r\nConnection: keep-alive\r\n\r\n`;
+          sock.write(single.repeat(12));
+        });
+        const chunks = [];
+        sock.on('data', (c) => chunks.push(c));
+        sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        sock.on('error', reject);
+      });
+      const statusMatches = rawResponses.match(/HTTP\/1\.1\s+(\d{3})/g) ?? [];
+      assert.equal(
+        statusMatches.length,
+        1,
+        `expected Connection: close to stop pipelining after 1 response, got ${statusMatches.length}`
+      );
+      assert.match(rawResponses, /HTTP\/1\.1 401/);
+      assert.match(rawResponses, /connection:\s*close/i);
+    } finally {
+      await hPipe.close();
+    }
   } finally {
     await h.close();
   }

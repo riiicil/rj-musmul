@@ -1,5 +1,5 @@
 import { HandshakeError, initiatorHandshake, type Transport } from './noise';
-import { bytes, concat, decodeFields, fieldBytes, fieldString, fieldVarint, num, ProtoError, str, utf8Decoder, utf8Encoder } from './proto';
+import { bytes, concat, createUtf8Decoder, decodeFields, fieldBytes, fieldString, fieldVarint, num, ProtoError, str, utf8Encoder } from './proto';
 import { vmConnectFirst, vmDisabled, vmRunning } from './vmState';
 
 // Muse hatch gateway client (Noise XX + Protobuf over WebSocket). Pure TypeScript: runs inside the account's hidden
@@ -92,6 +92,7 @@ interface Stream {
   done: boolean;
   reset: { code: number; reason: string } | null;
   buf: string;
+  decoder: TextDecoder | null;
   last: Record<string, unknown> | null;
   t0: number;
   tEnd: number | null;
@@ -452,7 +453,8 @@ export class GatewayClient {
     }
     if (data && data.length) {
       if (st.kind === 'ndjson') {
-        st.buf += utf8Decoder.decode(data, { stream: true });
+        const decoder = (st.decoder ??= createUtf8Decoder());
+        st.buf += decoder.decode(data, { stream: true });
         if (st.buf.length > 8 * 1024 * 1024) throw new ProtoError('event line too long');
         let i: number;
         while ((i = st.buf.indexOf('\n')) >= 0) {
@@ -471,7 +473,19 @@ export class GatewayClient {
       }
     }
     if (end || st.done) {
-      if (st.kind === 'ndjson' && st.buf.trim()) this.pushEvent(st, st.buf, true);
+      if (st.kind === 'ndjson') {
+        if (st.decoder) {
+          st.buf += st.decoder.decode();
+          if (st.buf.length > 8 * 1024 * 1024) throw new ProtoError('event line too long');
+        }
+        let i: number;
+        while ((i = st.buf.indexOf('\n')) >= 0) {
+          const line = st.buf.slice(0, i);
+          st.buf = st.buf.slice(i + 1);
+          if (line.trim()) this.pushEvent(st, line, false);
+        }
+        if (st.buf.trim()) this.pushEvent(st, st.buf, true);
+      }
       st.buf = '';
       st.done = true;
       st.tEnd = this.env.now();
@@ -548,6 +562,7 @@ export class GatewayClient {
       done: false,
       reset: null,
       buf: '',
+      decoder: kind === 'ndjson' ? createUtf8Decoder() : null,
       last: null,
       t0: this.env.now(),
       tEnd: null,
@@ -602,7 +617,7 @@ export class GatewayClient {
     const st = await this.wait(id, ms, true);
     this.forget(id);
     if (!st || !st.done) return { status: null, data: null, reset: { code: -3, reason: 'timeout' } };
-    const txt = utf8Decoder.decode(concat(...st.body));
+    const txt = createUtf8Decoder().decode(concat(...st.body));
     let data: unknown = null;
     try {
       data = txt ? JSON.parse(txt) : null;

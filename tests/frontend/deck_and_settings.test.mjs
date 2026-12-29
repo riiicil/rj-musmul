@@ -2380,3 +2380,190 @@ test('Phase 4.5 F-04/F-03/P4U-04: Empty folders stay visible with 0 accounts, Pe
   assert.ok(tzInst, 'Expected CustomSelect instance on #isoTzMode');
   assert.equal(tzInst.overlay, true, 'Settings CustomSelect must enable overlay portal');
 });
+
+test('Phase 4.6 M-08/M-11/M-29/M-30/M-41/M-43: stacked modal Tab trap, openFormModal setFieldError & IME guard, Deck lease banner, Settings autosave reject-then-edit, and Manual Proxy overlay', async () => {
+  const { doc } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { CustomSelect } = await import('../../frontend/components/custom_select.js');
+  const { openFormModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { patchDeckLive } = await import('../../frontend/pages/deck.js');
+  const { getState, setState } = await import('../../frontend/state.js');
+
+  setState({ deckSidebarTab: 'accounts', deckFilter: 'all', deckSearch: '' });
+  await bootstrapApp();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // M-11: Deck write-lease banner renders for exclusive swap/employee lease and activeJobs > 0
+  const baseSnap = getState().deckSnapshot;
+  const swapSnap = {
+    ...baseSnap,
+    activeAccountId: 'a1',
+    activeLease: {
+      accountId: 'a1',
+      exclusiveKind: 'swap',
+      exclusiveLabel: 'Swap A->B',
+      activeJobs: 0,
+      deckActive: false,
+      busy: true
+    }
+  };
+  patchDeckLive(swapSnap, { ...getState(), deckSnapshot: swapSnap });
+  const swapBanner = doc.getElementById('deckLeaseBanner');
+  assert.ok(swapBanner, 'Expected #deckLeaseBanner when swap lease is active');
+  assert.ok(swapBanner.textContent.includes('Account swap in progress'));
+
+  const jobsSnap = {
+    ...baseSnap,
+    activeAccountId: 'a1',
+    activeLease: null,
+    accountLeases: {
+      a1: {
+        accountId: 'a1',
+        exclusiveKind: null,
+        exclusiveLabel: null,
+        activeJobs: 2,
+        deckActive: true,
+        busy: true
+      }
+    }
+  };
+  patchDeckLive(jobsSnap, { ...getState(), deckSnapshot: jobsSnap });
+  const jobsBanner = doc.getElementById('deckLeaseBanner');
+  assert.ok(jobsBanner, 'Expected #deckLeaseBanner when activeJobs > 0');
+  assert.ok(jobsBanner.textContent.includes('2 background jobs running'));
+
+  // M-08: Stacked modal Tab trap only traps in topmost modal
+  const closeLower = openFormModal({
+    title: 'Lower Modal',
+    renderContent: (body) => {
+      body.innerHTML = '<input id="lowerInp" type="text" />';
+    }
+  });
+  const closeUpper = openFormModal({
+    title: 'Upper Modal',
+    renderContent: (body) => {
+      body.innerHTML = '<input id="upperInp" type="text" />';
+    }
+  });
+  const upperInp = doc.getElementById('upperInp');
+  assert.equal(doc.activeElement, upperInp, 'Topmost modal should receive initial focus');
+  // Press Tab while focused on last focusable of upper modal -> wraps inside upper modal, never steals focus to lower modal
+  const upperCancel = doc.querySelectorAll('.rc-modal-backdrop')[1].querySelector('[data-action="cancel"]');
+  upperCancel.focus();
+  let tabPrevented = false;
+  doc.dispatchEvent({
+    type: 'keydown',
+    key: 'Tab',
+    shiftKey: false,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+      tabPrevented = true;
+    }
+  });
+  assert.equal(tabPrevented, true, 'Topmost modal should handle wrap Tab');
+  assert.ok(
+    doc.querySelectorAll('.rc-modal-backdrop')[1].contains(doc.activeElement),
+    'Focus must remain inside topmost stacked modal'
+  );
+  closeUpper({ immediate: true });
+  closeLower({ immediate: true });
+
+  // M-41 & M-43: IME composing guard on Enter + setFieldError(el, msg) with aria-invalid/aria-describedby + banner outside body scroll
+  let modalSubmits = 0;
+  let capturedCtx = null;
+  const closeForm = openFormModal({
+    title: 'Validation Modal',
+    renderContent: (body, _close, ctx) => {
+      capturedCtx = ctx;
+      body.innerHTML = `
+        <div class="field-group">
+          <label class="field-label" for="valName">Name</label>
+          <input class="field-input" id="valName" type="text" />
+        </div>
+      `;
+    },
+    onSubmit: async (body, _close, ctx) => {
+      modalSubmits += 1;
+      const inp = body.querySelector('#valName');
+      if (!inp.value.trim()) {
+        ctx.setFieldError(inp, 'Name is required.');
+        return false;
+      }
+    }
+  });
+  const valInp = doc.getElementById('valName');
+  const formBody = doc.querySelector('.rc-modal-body');
+  // Composing Enter must NOT submit
+  formBody.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true, target: valInp, preventDefault() {} });
+  formBody.dispatchEvent({ type: 'keydown', key: 'Enter', keyCode: 229, target: valInp, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(modalSubmits, 0, 'IME composing Enter must not trigger form submit');
+  // Real Enter submits and triggers setFieldError
+  formBody.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, target: valInp, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(modalSubmits, 1);
+  assert.equal(valInp.getAttribute('aria-invalid'), 'true');
+  const descId = valInp.getAttribute('aria-describedby');
+  assert.ok(descId && doc.getElementById(descId).textContent.includes('Name is required.'));
+  assert.equal(doc.activeElement, valInp, 'First invalid field must receive focus');
+  assert.ok(typeof capturedCtx?.setFieldError === 'function');
+  assert.ok(doc.querySelector('.rc-modal-error-banner'), 'Error banner must be mounted above modal footer');
+  closeForm({ immediate: true });
+  closeAllModals({ immediate: true });
+
+  // M-30: openManualProxyModal passes overlay: true to CustomSelect.initAll
+  navigateTo('settings');
+  await new Promise((r) => setTimeout(r, 15));
+  doc.querySelector('[data-settings-tab="network"]').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  doc.getElementById('setAddProxyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  const mpKindSel = doc.getElementById('mpKind');
+  const mpKindInst = CustomSelect.instances.get(mpKindSel);
+  assert.ok(mpKindInst, 'Expected CustomSelect instance on #mpKind');
+  assert.equal(mpKindInst.overlay, true, 'Manual Proxy modal CustomSelect must enable overlay: true');
+  closeAllModals({ immediate: true });
+
+  // M-29: Settings autosave keeps dirtyKeys on save reject so subsequent edit still sends failed key
+  const origUpdateSettings = globalThis.rjMusmul.settings.update;
+  const sentPayloads = [];
+  let failNext = true;
+  globalThis.rjMusmul.settings.update = async (patch) => {
+    sentPayloads.push({ ...patch });
+    if (failNext) {
+      failNext = false;
+      throw new Error('Transient disk lock');
+    }
+    return origUpdateSettings(patch);
+  };
+  try {
+    doc.querySelector('[data-settings-tab="workspace"]').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 10));
+    const hkSel = doc.getElementById('setHotkeySelect');
+    const sleepInp = doc.getElementById('setAutoSleepInput');
+
+    // Edit globalHotkey -> first flush rejects
+    hkSel.value = 'CommandOrControl+Shift+M';
+    hkSel.dispatchEvent({ type: 'change' });
+    const { flushPendingSettingsSaves } = await import('../../frontend/services/settings_autosave.js');
+    await flushPendingSettingsSaves({ captureNow: true });
+    assert.equal(sentPayloads.length, 1);
+    assert.equal(sentPayloads[0].globalHotkey, 'CommandOrControl+Shift+M');
+
+    // Now edit a DIFFERENT key (autoSleepMinutes) -> retry payload MUST still include globalHotkey!
+    sleepInp.value = '45';
+    sleepInp.dispatchEvent({ type: 'change' });
+    await flushPendingSettingsSaves({ captureNow: true });
+    assert.equal(sentPayloads.length, 2);
+    assert.equal(
+      sentPayloads[1].globalHotkey,
+      'CommandOrControl+Shift+M',
+      'Failed key must remain in dirtyKeys and be sent on subsequent save'
+    );
+    assert.equal(sentPayloads[1].autoSleepMinutes, 45);
+  } finally {
+    globalThis.rjMusmul.settings.update = origUpdateSettings;
+  }
+});

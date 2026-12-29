@@ -77,14 +77,16 @@ test('HealthTracker tolerates ICMP stale pong until threshold and drops on proce
   assert.equal(t.observeProcessExited(), 'drop');
 });
 
-test('ReverifyTracker tolerates transient probe failures and confirms direct IP twice before drop', () => {
+test('ReverifyTracker drops after 3 consecutive failed probes and confirms direct IP twice before drop', () => {
   const t = new ReverifyTracker();
   assert.equal(t.observe('failed'), 'keep');
   assert.equal(t.observe('failed'), 'keep');
-  assert.equal(t.observe('failed'), 'cross_check');
+  assert.equal(t.observe('failed'), 'drop');
   assert.equal(t.observe('failed'), 'keep');
   assert.equal(t.observe('changed'), 'keep');
   assert.equal(t.observe('failed'), 'keep');
+  assert.equal(t.observe('failed'), 'keep');
+  assert.equal(t.observe('changed'), 'keep');
   assert.equal(t.observe('failed'), 'keep');
 
   assert.equal(t.observe('direct'), 'cross_check');

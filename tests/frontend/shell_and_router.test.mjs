@@ -270,6 +270,24 @@ test('router switches routes cleanly and notifies overlay state for non-deck vie
   assert.equal(doc.getElementById('routeBreadcrumb').textContent, 'Settings');
   assert.equal(getState().route, 'settings');
 
+  // Phase 4.6 M-44: Global Alt+1..6, Ctrl+,, Ctrl+1..9 hotkeys early-return while modal/overlay is open
+  navigateTo('deck');
+  const { openInfoModal, closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+  const closeInfo = openInfoModal({
+    title: 'Blocking Dialog',
+    body: 'Keep modal open',
+    onOpenChange: (open) => void setModalOverlayDelta(open ? 1 : -1)
+  });
+  assert.equal(getState().overlayCount, 1);
+  doc.dispatchEvent({ type: 'keydown', key: '6', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, preventDefault() {} });
+  doc.dispatchEvent({ type: 'keydown', key: ',', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, preventDefault() {} });
+  doc.dispatchEvent({ type: 'keydown', key: '2', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, preventDefault() {} });
+  assert.equal(getState().route, 'deck', 'Route hotkeys must be ignored while modal/overlay is open');
+  assert.ok(doc.querySelector('.rc-modal-backdrop'), 'Modal must stay open when global route hotkeys are pressed');
+  closeInfo({ immediate: true });
+  closeAllModals({ immediate: true });
+  assert.equal(getState().overlayCount, 0);
+
   // Zero em dashes in frontend/app.js (P4U-03)
   const appSrc = fs.readFileSync(path.resolve('frontend/app.js'), 'utf8');
   assert.equal(appSrc.includes('\u2014'), false, 'frontend/app.js must not contain em dashes');

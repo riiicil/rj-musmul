@@ -38,7 +38,14 @@ export async function flushPendingSettingsSaves(options = {}) {
  *   onStateChange?: (status: 'pending' | 'saving' | 'saved' | 'error', error?: any) => void
  * }} config
  */
-export function createDebouncedSaver({ delayMs = 400, getPayload, saveFn, onStateChange } = {}) {
+export function createDebouncedSaver({
+  delayMs = 400,
+  getPayload,
+  saveFn,
+  onStateChange,
+  onSaveSuccess,
+  onSaveError
+} = {}) {
   let timerId = null;
   let dirty = false;
   let inFlight = null;
@@ -76,11 +83,13 @@ export function createDebouncedSaver({ delayMs = 400, getPayload, saveFn, onStat
 
       onStateChange?.('saving');
       try {
-        await saveFn(payload, { keepalive: useKeepalive });
+        const result = await saveFn(payload, { keepalive: useKeepalive });
+        onSaveSuccess?.(payload, result);
         if (!dirty && !hasCapturedPayload && !cancelled) {
           onStateChange?.('saved');
         }
       } catch (err) {
+        onSaveError?.(err, payload);
         if (!dirty && !hasCapturedPayload && !cancelled) {
           onStateChange?.('error', err);
         }

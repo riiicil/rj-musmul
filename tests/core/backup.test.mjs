@@ -314,3 +314,173 @@ test('4.3 P4B-04: importBackupToDb resets mobile_relay_enabled to 0 and clears s
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('4.6 M-09: importBackupToDb preserves local Phase 3/4 settings, reconciles removed account references, and stages vault safely', async () => {
+  const dir = makeTempDir('rjmm-bak-m09-');
+  try {
+    const dbRes = openDatabase(sqlite, path.join(dir, 'store.sqlite3'), path.join(dir, 'b'));
+    const vault = new AsyncVault(path.join(dir, 'vault.json'), makeAsyncCipher(), 'dpapi');
+    await vault.init();
+
+    // Seed local Phase 3/4 settings and machine-local download_dir.
+    const set = dbRes.db.prepare('INSERT INTO settings(key, value) VALUES(?, ?)');
+    set.run('download_dir', 'C:\\Users\\tester\\Downloads');
+    set.run('api_enabled', '1');
+    set.run('api_port', '18420');
+    set.run('muse_code_proxy_enabled', '1');
+    set.run('muse_code_proxy_port', '18421');
+    set.run('mobile_relay_enabled', '1');
+    set.run('mobile_relay_room_id', 'local-room-secret');
+    set.run('mobile_relay_port', '18422');
+    set.run('global_hotkey', 'alt+v');
+
+    // Seed accounts: a1 (will be kept by backup) and a-removed (will be removed by backup).
+    dbRes.db
+      .prepare(
+        "INSERT INTO accounts(id, name, partition_key, created_at, updated_at) VALUES('a1', '@kept', 'acc-a1', 10, 10)"
+      )
+      .run();
+    dbRes.db
+      .prepare(
+        "INSERT INTO accounts(id, name, partition_key, created_at, updated_at) VALUES('a-removed', '@gone', 'acc-gone', 10, 10)"
+      )
+      .run();
+
+    // Seed unbacked Phase 2-4 tables referencing both a1 and a-removed.
+    dbRes.db
+      .prepare(
+        "INSERT INTO group_chats(id, name, mode, created_at, updated_at) VALUES('g1', 'Room', 'parallel', 10, 10)"
+      )
+      .run();
+    dbRes.db
+      .prepare(
+        "INSERT INTO group_chat_members(id, group_id, sort_order, kind, alias, account_id, created_at, updated_at) VALUES('m-keep', 'g1', 0, 'muse', 'Kept', 'a1', 10, 10)"
+      )
+      .run();
+    dbRes.db
+      .prepare(
+        "INSERT INTO group_chat_members(id, group_id, sort_order, kind, alias, account_id, created_at, updated_at) VALUES('m-gone', 'g1', 1, 'muse', 'Gone', 'a-removed', 10, 10)"
+      )
+      .run();
+    dbRes.db
+      .prepare(
+        "INSERT INTO group_chat_members(id, group_id, sort_order, kind, alias, provider_id, created_at, updated_at) VALUES('m-byok', 'g1', 2, 'openai', 'BYOK', 'prov-1', 10, 10)"
+      )
+      .run();
+
+    dbRes.db
+      .prepare(
+        "INSERT INTO employees(id, name, name_key, handle, account_id, created_at, updated_at, rev) VALUES('e-keep', 'KeepEmp', 'keepemp', 'keepemp', 'a1', 10, 10, 1)"
+      )
+      .run();
+    dbRes.db
+      .prepare(
+        "INSERT INTO employees(id, name, name_key, handle, account_id, created_at, updated_at, rev) VALUES('e-gone', 'GoneEmp', 'goneemp', 'goneemp', 'a-removed', 10, 10, 1)"
+      )
+      .run();
+
+    dbRes.db
+      .prepare(
+        `INSERT INTO jobs(id, kind, mode, prompt, account_pref, account_id, bound_account_id, state, created_at, updated_at, rev)
+         VALUES('j-bound-gone', 'chat', 'text', 'hi', 'a-removed', 'a-removed', 'a-removed', 'queued', 10, 10, 1)`
+      )
+      .run();
+    dbRes.db
+      .prepare(
+        `INSERT INTO jobs(id, kind, mode, prompt, account_pref, account_id, bound_account_id, state, created_at, updated_at, rev)
+         VALUES('j-pref-gone', 'image', 'text', 'cat', 'a-removed', NULL, NULL, 'queued', 10, 10, 1)`
+      )
+      .run();
+    dbRes.db
+      .prepare(
+        `INSERT INTO jobs(id, kind, mode, prompt, account_pref, account_id, bound_account_id, state, created_at, updated_at, rev)
+         VALUES('j-keep', 'image', 'text', 'dog', 'a1', 'a1', 'a1', 'queued', 10, 10, 1)`
+      )
+      .run();
+
+    dbRes.db
+      .prepare(
+        "INSERT INTO muse_conversations(id, account_id, conversation) VALUES('mc-keep', 'a1', 'conv-1')"
+      )
+      .run();
+    dbRes.db
+      .prepare(
+        "INSERT INTO muse_conversations(id, account_id, conversation) VALUES('mc-gone', 'a-removed', 'conv-2')"
+      )
+      .run();
+
+    const payload = basePayload(); // contains only account 'a1'
+    payload.settings = { global_hotkey: 'ctrl+shift+v' };
+    await importBackupToDb(dbRes.db, vault, payload);
+
+    const getSetting = (key) => {
+      const row = dbRes.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+      return row ? row.value : null;
+    };
+
+    // Portable settings updated; local Phase 3/4 settings preserved; mobile_relay_enabled=0 & room_id cleared.
+    assert.equal(getSetting('global_hotkey'), 'ctrl+shift+v');
+    assert.equal(getSetting('download_dir'), 'C:\\Users\\tester\\Downloads');
+    assert.equal(getSetting('api_enabled'), '1');
+    assert.equal(getSetting('api_port'), '18420');
+    assert.equal(getSetting('muse_code_proxy_enabled'), '1');
+    assert.equal(getSetting('muse_code_proxy_port'), '18421');
+    assert.equal(getSetting('mobile_relay_port'), '18422');
+    assert.equal(getSetting('mobile_relay_enabled'), '0');
+    assert.equal(getSetting('mobile_relay_room_id'), null);
+
+    // Dangling group_chat_members removed; kept Muse & BYOK members preserved.
+    const members = dbRes.db.prepare('SELECT id FROM group_chat_members ORDER BY sort_order').all().map((r) => r.id);
+    assert.deepEqual(members, ['m-keep', 'm-byok']);
+
+    // Employees: detached removed account, kept retained account.
+    assert.equal(dbRes.db.prepare("SELECT account_id FROM employees WHERE id='e-keep'").get().account_id, 'a1');
+    assert.equal(dbRes.db.prepare("SELECT account_id FROM employees WHERE id='e-gone'").get().account_id, null);
+
+    // Jobs: bound job for removed account cancelled & detached; pref reset to auto; kept job intact.
+    const jBound = dbRes.db.prepare("SELECT state, account_id, bound_account_id FROM jobs WHERE id='j-bound-gone'").get();
+    assert.equal(jBound.state, 'cancelled');
+    assert.equal(jBound.account_id, null);
+    assert.equal(jBound.bound_account_id, null);
+    const jPref = dbRes.db.prepare("SELECT state, account_pref FROM jobs WHERE id='j-pref-gone'").get();
+    assert.equal(jPref.state, 'queued');
+    assert.equal(jPref.account_pref, 'auto');
+    const jKeep = dbRes.db.prepare("SELECT state, account_id, account_pref FROM jobs WHERE id='j-keep'").get();
+    assert.equal(jKeep.state, 'queued');
+    assert.equal(jKeep.account_id, 'a1');
+    assert.equal(jKeep.account_pref, 'a1');
+
+    // muse_conversations: removed account rows deleted, kept account rows preserved.
+    const convs = dbRes.db.prepare('SELECT id FROM muse_conversations').all().map((r) => r.id);
+    assert.deepEqual(convs, ['mc-keep']);
+
+    // Vault staging failure leaves existing DB untouched.
+    const failingVault = new AsyncVault(
+      path.join(dir, 'vault-fail.json'),
+      {
+        available: async () => true,
+        encrypt: async () => {
+          throw new Error('dpapi unavailable');
+        },
+        decrypt: async () => ({ result: '', shouldReEncrypt: false })
+      },
+      'dpapi'
+    );
+    await failingVault.init();
+    const otherPayload = basePayload();
+    otherPayload.accounts[0].id = 'a-other';
+    otherPayload.accounts[0].partitionKey = 'acc-other';
+    otherPayload.projectChats = [];
+    otherPayload.autoApproveRules = [];
+    otherPayload.mediaPermissions = [];
+    await assert.rejects(
+      () => importBackupToDb(dbRes.db, failingVault, otherPayload),
+      /Failed to update encrypted vault/
+    );
+    assert.ok(dbRes.db.prepare("SELECT id FROM accounts WHERE id='a1'").get(), 'DB must remain unchanged on vault failure');
+
+    dbRes.db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -212,6 +212,7 @@ function makeHarness({
             accountPref: input.accountId,
             conversationId: input.conversationId,
             clientRequestId: input.clientRequestId,
+            origin: 'workforce',
             bind: true
           });
         } catch (err) {
@@ -222,6 +223,7 @@ function makeHarness({
         }
       },
       cancelJob: (jobId, opts) => coord.cancelJob(jobId, opts),
+      deleteJob: (jobId) => coord.deleteJob(jobId, { allowWorkforce: true }),
       emit: (type, payload) => events.push({ type: `task:${type}`, payload }),
       log: () => undefined
     });
@@ -1524,7 +1526,9 @@ test('K37-07: exportBatchCsv neutralizes CSV formula triggers and resolves reloc
         { line: 3, prompt: '-1+1', reference: null },
         { line: 4, prompt: '@SUM(A1:A2)', reference: null },
         { line: 5, prompt: '\tTabbedPrompt', reference: null },
-        { line: 6, prompt: '\rCRPrompt', reference: null }
+        { line: 6, prompt: '\rCRPrompt', reference: null },
+        { line: 7, prompt: ' =1+1', reference: null },
+        { line: 8, prompt: '   +SUM(A1:A2)', reference: null }
       ]
     });
     const now = Date.now();
@@ -1608,6 +1612,8 @@ test('K37-07: exportBatchCsv neutralizes CSV formula triggers and resolves reloc
     assert.ok(csv.includes(`"'@SUM(A1:A2)"`), 'leading @ must be neutralized');
     assert.ok(csv.includes(`"'\tTabbedPrompt"`), 'leading tab must be neutralized');
     assert.ok(csv.includes(`"'\rCRPrompt"`), 'leading CR must be neutralized');
+    assert.ok(csv.includes(`"' =1+1"`), 'leading whitespace before = must be neutralized');
+    assert.ok(csv.includes(`"'   +SUM(A1:A2)"`), 'leading whitespace before + must be neutralized');
     assert.ok(csv.includes(`"'@creator"`), 'account alias starting with @ must be neutralized');
     assert.ok(csv.includes(`"'=ERR(""boom"")"`), 'error cell starting with = must be neutralized');
     assert.ok(csv.includes(`"${localImgPath}"`), 'exportBatchCsv must resolve relocated asset paths via resolveAssetPath');
@@ -1727,13 +1733,247 @@ test('4.3 P4B-01: job origin tags isolate Group Chat and Direct Chat from Studio
     assert.equal(dcPage.total, 1);
     assert.equal(dcPage.items[0].id, dcId);
 
-    // clearFinishedJobs deletes studio + workforce settled jobs, skips direct_chat and group_chat.
+    // clearFinishedJobs deletes studio settled jobs, skips direct_chat, group_chat, and workforce.
     const cleared = h.coord.clearFinishedJobs();
-    assert.equal(cleared.deleted, 107);
+    assert.equal(cleared.deleted, 106);
     assert.ok(h.studioStore.getJob(dcId), 'direct_chat history must survive clearFinishedJobs');
     assert.ok(h.studioStore.getJob(gcId), 'group_chat turns must survive clearFinishedJobs');
+    assert.ok(h.studioStore.getJob(wfId), 'workforce task turns must survive clearFinishedJobs');
     assert.equal(h.studioStore.getJob(studioId), null);
+    assert.throws(
+      () => h.coord.deleteJob(wfId),
+      (err) => err instanceof StudioCommandError && err.code === 'state'
+    );
+    assert.deepEqual(h.coord.deleteJob(wfId, { allowWorkforce: true }), { deleted: true });
     assert.equal(h.studioStore.getJob(wfId), null);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('4.6 M-01: completed AI Employee task answers survive clearFinishedJobs and reject user deleteJob, while TaskService.remove cleans up', async () => {
+  const h = makeHarness({
+    channelConfigs: {
+      'acc-1': {
+        ackDelayMs: 5,
+        completeMs: 15,
+        reply: () => ({
+          text: 'Persisted AI Employee answer that must survive Studio Clear Finished.'
+        })
+      }
+    }
+  });
+  try {
+    const { employees, taskService } = h.makeWorkforce();
+    FakeHttpChannel.fsOf('acc-1').seed('IDENTITY.md', 'Analyst');
+    const emp = await employees.createFromAccount({ name: 'Analyst', accountId: 'acc-1' });
+    const task = taskService.assign({
+      employee: emp.id,
+      title: 'Quarterly summary',
+      prompt: 'Summarize Q4 highlights.'
+    });
+
+    await waitFor(
+      () => taskService.get(task.code).state === 'done',
+      5_000,
+      'workforce task completion'
+    );
+
+    const detailBefore = taskService.detail(task.code);
+    assert.equal(detailBefore.turns.length, 1);
+    const wfJobId = detailBefore.turns[0].jobId;
+    assert.ok(wfJobId);
+    assert.equal(
+      detailBefore.turns[0].answer?.text,
+      'Persisted AI Employee answer that must survive Studio Clear Finished.'
+    );
+
+    // Also add a normal settled Studio job to verify clearFinishedJobs still removes Studio rows.
+    const now = Date.now();
+    const studioJob = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'image',
+      origin: 'studio',
+      mode: 'text',
+      prompt: 'Studio settled job',
+      referenceIds: [],
+      accountPref: 'acc-1',
+      state: 'completed',
+      priority: 0,
+      clientRequestId: null,
+      now
+    });
+
+    const cleared = h.coord.clearFinishedJobs();
+    assert.equal(cleared.deleted, 1);
+    assert.equal(h.studioStore.getJob(studioJob.id), null);
+    assert.ok(h.studioStore.getJob(wfJobId), 'workforce job must remain after clearFinishedJobs');
+
+    // User-facing deleteJob rejects workforce task turn jobs.
+    assert.throws(
+      () => h.coord.deleteJob(wfJobId),
+      (err) =>
+        err instanceof StudioCommandError &&
+        err.code === 'state' &&
+        /AI Employee task turn jobs cannot be deleted from Studio/.test(err.message)
+    );
+
+    // TaskService.detail() still renders the persisted answer intact.
+    const detailAfter = taskService.detail(task.code);
+    assert.equal(
+      detailAfter.turns[0].answer?.text,
+      'Persisted AI Employee answer that must survive Studio Clear Finished.'
+    );
+
+    // TaskService.remove() uses { allowWorkforce: true } to clean up the ended turn job.
+    taskService.remove(task.code);
+    assert.equal(h.studioStore.getJob(wfJobId), null);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('4.6 M-24: cancelJob safely cancels submitting, downloading, and download_retry jobs and cancelChain always releases conversation', async () => {
+  const h = makeHarness({
+    accounts: [
+      { id: 'acc-1', alias: 'Alpha', state: 'ready', quotaBlocked: false, lastActiveAt: 0, maxConcurrent: 4 }
+    ]
+  });
+  try {
+    const now = Date.now();
+    const states = ['submitting', 'downloading', 'download_retry'];
+    for (const st of states) {
+      const inserted = h.studioStore.insertJob({
+        batchId: null,
+        kind: 'image',
+        origin: 'studio',
+        mode: 'text',
+        prompt: `Cancel in ${st}`,
+        referenceIds: [],
+        accountPref: 'acc-1',
+        state: st,
+        priority: 0,
+        clientRequestId: null,
+        now
+      });
+      const cancelled = h.coord.cancelJob(inserted.id, { stopRemote: true });
+      assert.equal(cancelled.state, 'cancelled', `job in ${st} must transition to cancelled`);
+      assert.equal(cancelled.stateUntil, null);
+    }
+
+    // cancelChain with active job in downloading must cancel job and release the reserved Muse conversation.
+    const rootAsset = h.studioStore.insertAsset({
+      jobId: 'jb_seed',
+      batchId: null,
+      path: path.join(h.dir, 'seed.mp4'),
+      sha256: 'a'.repeat(64),
+      kind: 'video',
+      mime: 'video/mp4',
+      filename: 'seed.mp4',
+      width: 640,
+      height: 360,
+      durationMs: 10_000,
+      bytes: 128,
+      accountAlias: 'Alpha',
+      prompt: 'Seed video',
+      createdAt: now
+    });
+    const convKey = 'gw:conv-m24-1';
+    h.studioStore.setMuseTip('acc-1', convKey, rootAsset.id);
+    const chain = h.studioStore.insertChain({
+      rootAssetId: rootAsset.id,
+      accountId: 'acc-1',
+      mode: 'auto',
+      directive: null,
+      plan: { kind: 'steps', steps: 2 },
+      maxSteps: 2,
+      priority: 1,
+      apiKeyId: null,
+      clientRequestId: null,
+      apiFingerprint: null,
+      now
+    });
+    assert.equal(h.studioStore.reserveMuseConversation('acc-1', convKey, chain.id), true);
+    const chainJob = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'video',
+      origin: 'studio',
+      mode: 'text',
+      operation: 'extend',
+      prompt: 'Extend step 1',
+      referenceIds: [],
+      accountPref: 'acc-1',
+      boundAccountId: 'acc-1',
+      sourceAssetId: rootAsset.id,
+      chainId: chain.id,
+      stepIndex: 1,
+      state: 'downloading',
+      priority: 1,
+      clientRequestId: null,
+      now
+    });
+    h.studioStore.updateChain(chain.id, { currentJobId: chainJob.id }, now);
+
+    const cancelledChain = h.coord.cancelChain(chain.id);
+    assert.equal(cancelledChain.status, 'cancelled');
+    assert.equal(h.studioStore.getJob(chainJob.id)?.state, 'cancelled');
+    assert.equal(
+      h.studioStore.museConversation('acc-1', convKey)?.busyJobId,
+      null,
+      'cancelChain must release reserved Muse conversation'
+    );
+
+    // Even if cancelJob throws unexpectedly inside cancelChain, finally must still release the conversation.
+    const convKey2 = 'gw:conv-m24-2';
+    h.studioStore.setMuseTip('acc-1', convKey2, rootAsset.id);
+    const chain2 = h.studioStore.insertChain({
+      rootAssetId: rootAsset.id,
+      accountId: 'acc-1',
+      mode: 'auto',
+      directive: null,
+      plan: { kind: 'steps', steps: 2 },
+      maxSteps: 2,
+      priority: 1,
+      apiKeyId: null,
+      clientRequestId: null,
+      apiFingerprint: null,
+      now
+    });
+    assert.equal(h.studioStore.reserveMuseConversation('acc-1', convKey2, chain2.id), true);
+    const chain2Job = h.studioStore.insertJob({
+      batchId: null,
+      kind: 'video',
+      origin: 'studio',
+      mode: 'text',
+      operation: 'extend',
+      prompt: 'Extend step throw',
+      referenceIds: [],
+      accountPref: 'acc-1',
+      boundAccountId: 'acc-1',
+      sourceAssetId: rootAsset.id,
+      chainId: chain2.id,
+      stepIndex: 1,
+      state: 'submitting',
+      priority: 1,
+      clientRequestId: null,
+      now
+    });
+    h.studioStore.updateChain(chain2.id, { currentJobId: chain2Job.id }, now);
+
+    const origCancelJob = h.coord.cancelJob.bind(h.coord);
+    h.coord.cancelJob = () => {
+      throw new Error('simulated cancel failure');
+    };
+    try {
+      assert.throws(() => h.coord.cancelChain(chain2.id), /simulated cancel failure/);
+      assert.equal(
+        h.studioStore.museConversation('acc-1', convKey2)?.busyJobId,
+        null,
+        'cancelChain finally must release Muse conversation even on error'
+      );
+    } finally {
+      h.coord.cancelJob = origCancelJob;
+    }
   } finally {
     await h.cleanup();
   }

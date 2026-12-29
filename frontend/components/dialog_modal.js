@@ -32,9 +32,19 @@ function setButtonBusy(btn, busy, idleLabel, submittingLabel) {
 }
 
 let modalSeq = 0;
+let fieldErrorSeq = 0;
 const modalStack = [];
 const closingModals = new Set();
 let boundEscDoc = null;
+
+function isTopmost(backdrop) {
+  const top = modalStack[modalStack.length - 1];
+  return Boolean(top && top.backdrop === backdrop);
+}
+
+export function hasOpenModal() {
+  return modalStack.length > 0;
+}
 
 function onGlobalModalEscape(event) {
   if (event?.key !== 'Escape') {
@@ -172,6 +182,7 @@ function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChang
   };
 
   const stackEntry = {
+    backdrop,
     close: (opts) => close(opts)
   };
 
@@ -262,7 +273,10 @@ function mountModal({ title, size, wide = false, variant = 'dialog', onOpenChang
   }
 
   const activateFocus = () => {
-    releaseFocus = installModalFocusTrap(backdrop, { restoreFocusTo });
+    releaseFocus = installModalFocusTrap(backdrop, {
+      restoreFocusTo,
+      isTopmost: () => isTopmost(backdrop)
+    });
   };
 
   return {
@@ -378,9 +392,121 @@ export function openFormModal({
   let submitting = false;
 
   const errorEl = document.createElement('div');
-  errorEl.className = 'field-error';
+  errorEl.className = 'field-error rc-modal-error-banner';
   errorEl.setAttribute('role', 'alert');
   errorEl.hidden = true;
+  errorEl.setAttribute('hidden', '');
+
+  const fieldErrors = new Map();
+
+  const clearFieldError = (el) => {
+    if (!el) return;
+    const rec = fieldErrors.get(el);
+    el.removeAttribute?.('aria-invalid');
+    if (rec) {
+      const curDesc = String(el.getAttribute?.('aria-describedby') || '')
+        .split(/\s+/)
+        .filter((tok) => tok && tok !== rec.errId);
+      if (curDesc.length > 0) {
+        el.setAttribute?.('aria-describedby', curDesc.join(' '));
+      } else {
+        el.removeAttribute?.('aria-describedby');
+      }
+      if (rec.errEl) {
+        rec.errEl.textContent = '';
+        rec.errEl.hidden = true;
+        rec.errEl.setAttribute?.('hidden', '');
+      }
+      fieldErrors.delete(el);
+    }
+  };
+
+  const clearFieldErrors = () => {
+    for (const el of Array.from(fieldErrors.keys())) {
+      clearFieldError(el);
+    }
+  };
+
+  const setFieldError = (el, msg) => {
+    const text = String(msg || '').trim();
+    if (!el) {
+      if (!text) {
+        errorEl.textContent = '';
+        errorEl.hidden = true;
+        errorEl.setAttribute('hidden', '');
+      } else {
+        errorEl.textContent = text;
+        errorEl.hidden = false;
+        errorEl.removeAttribute('hidden');
+        try {
+          errorEl.scrollIntoView?.({ block: 'nearest' });
+        } catch {
+          // Ignore scroll errors in mock DOM
+        }
+      }
+      return;
+    }
+    if (!text) {
+      clearFieldError(el);
+      return;
+    }
+    let rec = fieldErrors.get(el);
+    if (!rec) {
+      fieldErrorSeq += 1;
+      const errId = `rcFieldErr_${fieldErrorSeq}`;
+      const errNode = document.createElement('div');
+      errNode.className = 'field-error rc-inline-field-error';
+      errNode.id = errId;
+      errNode.setAttribute('role', 'alert');
+      const group = el.closest?.('.field-group');
+      if (group && typeof group.appendChild === 'function') {
+        group.appendChild(errNode);
+      } else if (el.parentNode && typeof el.parentNode.insertBefore === 'function') {
+        el.parentNode.insertBefore(errNode, el.nextSibling || null);
+      } else {
+        modal.bodyEl.appendChild(errNode);
+      }
+      rec = { errId, errEl: errNode };
+      fieldErrors.set(el, rec);
+    }
+    el.setAttribute?.('aria-invalid', 'true');
+    const existingTokens = String(el.getAttribute?.('aria-describedby') || '')
+      .split(/\s+/)
+      .filter(Boolean);
+    if (!existingTokens.includes(rec.errId)) {
+      existingTokens.push(rec.errId);
+      el.setAttribute?.('aria-describedby', existingTokens.join(' '));
+    }
+    rec.errEl.textContent = text;
+    rec.errEl.hidden = false;
+    rec.errEl.removeAttribute?.('hidden');
+    try {
+      el.scrollIntoView?.({ block: 'nearest' });
+    } catch {
+      // Ignore scroll errors in mock DOM
+    }
+    try {
+      el.focus?.({ preventScroll: false });
+    } catch {
+      el.focus?.();
+    }
+  };
+
+  const focusFirstInvalid = () => {
+    const firstInvalid = modal.bodyEl.querySelector?.('[aria-invalid="true"]');
+    if (firstInvalid) {
+      try {
+        firstInvalid.scrollIntoView?.({ block: 'nearest' });
+      } catch {
+        // Ignore scroll errors in mock DOM
+      }
+      try {
+        firstInvalid.focus?.({ preventScroll: false });
+      } catch {
+        firstInvalid.focus?.();
+      }
+    }
+  };
 
   const cancelBtn = document.createElement('button');
   cancelBtn.type = 'button';
@@ -420,7 +546,10 @@ export function openFormModal({
     setFooterVisible,
     setSubmitVisible,
     setSubmitLabel,
-    setSubmittingLabel
+    setSubmittingLabel,
+    setFieldError,
+    clearFieldError,
+    clearFieldErrors
   };
 
   if (typeof renderContent === 'function') {
@@ -431,7 +560,7 @@ export function openFormModal({
       throw err;
     }
   }
-  modal.bodyEl.appendChild(errorEl);
+  modal.panel.insertBefore(errorEl, modal.actionsEl);
 
   const runSubmit = async () => {
     if (submitting || modal.isClosed() || typeof onSubmit !== 'function') {
@@ -439,17 +568,30 @@ export function openFormModal({
     }
     submitting = true;
     errorEl.hidden = true;
+    errorEl.setAttribute('hidden', '');
     errorEl.textContent = '';
     setButtonBusy(submitBtn, true, currentSubmitLabel, currentSubmittingLabel);
     try {
       const ok = await onSubmit(modal.bodyEl, modal.close, ctx);
       if (!modal.isClosed() && ok !== false) {
         modal.close();
+      } else if (!modal.isClosed() && ok === false) {
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        if (!active || active.getAttribute?.('aria-invalid') !== 'true') {
+          focusFirstInvalid();
+        }
       }
     } catch (err) {
       if (!modal.isClosed()) {
         errorEl.textContent = formatIpcError(err);
         errorEl.hidden = false;
+        errorEl.removeAttribute('hidden');
+        try {
+          errorEl.scrollIntoView?.({ block: 'nearest' });
+        } catch {
+          // Ignore scroll errors in mock DOM
+        }
+        focusFirstInvalid();
       }
     } finally {
       submitting = false;
@@ -465,6 +607,8 @@ export function openFormModal({
 
   modal.bodyEl.addEventListener('keydown', (event) => {
     if (
+      event?.isComposing ||
+      event?.keyCode === 229 ||
       event?.key !== 'Enter' ||
       event.shiftKey ||
       event.ctrlKey ||

@@ -133,6 +133,46 @@ test('redactSensitiveText masks emails, API keys, AWS keys, Bearer tokens, JWTs,
   assert.equal(out.includes('c2VjcmV0X3dpcmVndWFyZF9wcml2YXRlX2tleQ=='), false);
 });
 
+test('M-21: redactSensitiveText canonical parity vectors cover Basic auth, ghu_, relay fragments/queries, worker secrets, and short PrivateKey', () => {
+  const vectors = [
+    ['Authorization: Basic dXNlcjpwYXNzMTIz', 'Authorization: Basic ********'],
+    ['GitHub user token ghu_1234567890abcdef', 'GitHub user token ghu_********'],
+    ['PrivateKey = abcd1234', 'PrivateKey = [REDACTED]'],
+    ['PresharedKey=shortKey99', 'PresharedKey=[REDACTED]'],
+    [
+      'Scan http://192.168.1.44:18422/m/#t=AbCdEf0123456789_tok&k=XyZ0123456789_key_abc now',
+      'Scan http://192.168.1.44:18422/m/#[REDACTED] now'
+    ],
+    [
+      'http://10.0.0.5:18422/m/#k=KeyVal123456789&t=TokVal123456789',
+      'http://10.0.0.5:18422/m/#[REDACTED]'
+    ],
+    [
+      '[pair](https://relay.example.workers.dev/m/#relay=wss%3A%2F%2Frelay.example.workers.dev&room=RoomId1234567890123456&k=Key1234567890123456&s=MyRelaySecret99)',
+      '[pair](https://relay.example.workers.dev/m/#[REDACTED])'
+    ],
+    ['Short fragment https://host/m/#t=abcd', 'Short fragment https://host/m/#[REDACTED]'],
+    ['Room fragment https://host/m/#room=Room1234', 'Room fragment https://host/m/#[REDACTED]'],
+    ['Relay fragment https://host/m/#relay=wss%3A%2F%2Fx', 'Relay fragment https://host/m/#[REDACTED]'],
+    [
+      'Query https://host/m/?t=abcd&s=wsec9999',
+      'Query https://host/m/?t=[REDACTED]&s=[REDACTED]'
+    ],
+    [
+      'Sec-WebSocket-Protocol: rjmm-relay-v1, auth.HostToken_0123456789ABCDEF, secret.RelaySecret_1234',
+      'Sec-WebSocket-Protocol: rjmm-relay-v1, auth.[REDACTED], secret.[REDACTED]'
+    ],
+    [
+      'See https://example.com/docs#section-1 and auth.ts and #about=1 and Basic overview',
+      'See https://example.com/docs#section-1 and auth.ts and #about=1 and Basic overview'
+    ]
+  ];
+
+  for (const [input, expected] of vectors) {
+    assert.equal(redactSensitiveText(input), expected, `mismatch for vector: ${input}`);
+  }
+});
+
 test('parseAndValidatePngDataUrl validates PNG magic bytes and 32 MiB cap', () => {
   const validPng = Buffer.concat([PNG_MAGIC_BYTES, Buffer.from('0000000d49484452', 'hex')]);
   const validUrl = `data:image/png;base64,${validPng.toString('base64')}`;
@@ -205,17 +245,17 @@ test('4.3 P4B-07: redactSensitiveText strips Mobile Relay #t/#k fragments and au
   const redactedLan = redactSensitiveText(`Scan ${lanUrl} now`);
   assert.ok(!redactedLan.includes('pairToken12345678'));
   assert.ok(!redactedLan.includes('aesKeyBase64UrlSecretValue'));
-  assert.ok(redactedLan.includes('#t=********&k=********'));
+  assert.ok(redactedLan.includes('#[REDACTED]'));
 
   const workerUrl = 'https://relay.example.com/m/#relay=wss%3A%2F%2Frelay.example.com&room=r1&k=SecretWorkerKey999';
   const redactedWorker = redactSensitiveText(workerUrl);
   assert.ok(!redactedWorker.includes('SecretWorkerKey999'));
-  assert.ok(redactedWorker.includes('&k=********'));
+  assert.ok(redactedWorker.includes('#[REDACTED]'));
 
   const protoText = 'Subprotocol auth.hostSecretTokenValue987654 and file auth.ts stay distinct';
   const redactedProto = redactSensitiveText(protoText);
   assert.ok(!redactedProto.includes('hostSecretTokenValue987654'));
-  assert.ok(redactedProto.includes('auth.********'));
+  assert.ok(redactedProto.includes('auth.[REDACTED]'));
   assert.ok(redactedProto.includes('auth.ts'));
 });
 

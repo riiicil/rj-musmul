@@ -321,7 +321,7 @@ export class ReverifyTracker {
         this.failedProbes += 1;
         if (this.failedProbes >= 3) {
           this.failedProbes = 0;
-          return 'cross_check';
+          return 'drop';
         }
         return 'keep';
     }

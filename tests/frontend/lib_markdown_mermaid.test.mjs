@@ -32,6 +32,62 @@ test('P4B-07: redactSensitiveText redacts Mobile Relay pairing fragments and aut
   );
 });
 
+test('Phase 4.6 M-21: redactSensitiveText matches canonical backend pattern parity vectors', () => {
+  const vectors = [
+    [
+      'Authorization: Basic dXNlcjpzZWNyZXQ=',
+      'Authorization: Basic ********',
+      'dXNlcjpzZWNyZXQ'
+    ],
+    [
+      'Token ghu_AbCdEf0123456789xyz',
+      'Token ghu_********',
+      'AbCdEf0123456789xyz'
+    ],
+    [
+      'https://relay.example.workers.dev/m/#relay=wss%3A%2F%2Frelay.example&room=rm01&k=Key12345&s=Sec98765',
+      'https://relay.example.workers.dev/m/#[REDACTED]',
+      'Sec98765'
+    ],
+    [
+      'https://host.local/pair?t=abcd&s=MyRelaySecret123',
+      'https://host.local/pair?t=[REDACTED]&s=[REDACTED]',
+      'MyRelaySecret123'
+    ],
+    [
+      'PrivateKey = AbCd1234',
+      'PrivateKey = [REDACTED]',
+      'AbCd1234'
+    ],
+    [
+      '-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----',
+      '[REDACTED PRIVATE KEY]',
+      'MIIBVQIBADAN'
+    ],
+    [
+      'JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+      'JWT eyJ********',
+      'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
+    ],
+    [
+      'Key sk-proj-abcdefghijklmno',
+      'Key sk-proj-********',
+      'abcdefghijklmno'
+    ],
+    [
+      'Subprotocol auth.HostToken12345 and secret.RelaySec12345',
+      'Subprotocol auth.[REDACTED] and secret.[REDACTED]',
+      'RelaySec12345'
+    ]
+  ];
+
+  for (const [input, expected, forbidden] of vectors) {
+    const out = redactSensitiveText(input);
+    assert.equal(out, expected);
+    assert.equal(out.includes(forbidden), false);
+  }
+});
+
 test('P4B-09: renderMermaidToSvg splits chained flowchart edges cleanly without greedy labels', () => {
   const simpleChain = renderMermaidToSvg('flowchart LR\n  A --> B --> C', true);
   assert.equal(simpleChain.ok, true);

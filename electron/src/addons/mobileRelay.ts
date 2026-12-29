@@ -54,7 +54,8 @@ export const MOBILE_RELAY_SETTINGS_KEYS = Object.freeze({
 
 export const MOBILE_RELAY_VAULT_KEYS = Object.freeze({
   keyPrefix: 'mobileRelay:key:',
-  hostToken: 'mobileRelay:hostToken'
+  hostToken: 'mobileRelay:hostToken',
+  workerSecret: 'mobileRelay:workerSecret'
 });
 
 const MOBILE_STATIC_MIME: Record<string, string> = {
@@ -73,6 +74,8 @@ const MOBILE_STATIC_MIME: Record<string, string> = {
 
 const RELAY_AAD_BUF = Buffer.from(RELAY_AAD, 'utf8');
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+// RFC 6455 / RFC 9110 HTTP token characters safe for Sec-WebSocket-Protocol subprotocols.
+const WORKER_SECRET_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,256}$/;
 const IPV4_STRICT_RE = /^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/;
 const DEFAULT_RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000, 30_000];
 const DEFAULT_WS_PING_INTERVAL_MS = 20_000;
@@ -133,6 +136,7 @@ export interface MobileRelayConfigPatch {
   bindHost?: string;
   port?: number;
   workerBaseUrl?: string;
+  workerSecret?: string;
 }
 
 export interface MobileRelayStatus {
@@ -145,6 +149,7 @@ export interface MobileRelayStatus {
   lanUrl: string | null;
   lanError: string | null;
   workerConfigured: boolean;
+  workerSecretConfigured: boolean;
   workerConnected: boolean;
   workerPeers: number;
   workerError: string | null;
@@ -833,6 +838,7 @@ export class MobileRelayService {
 
   private readonly pairingKeyCache = new Map<string, string | null>();
   private activeWorkerPairingIdsCache: string[] | null = null;
+  private workerSecretCache: string | null | undefined = undefined;
 
   private readonly nonceLru = new NonceLru(NONCE_LRU_MAX, MAX_CLOCK_SKEW_MS * 2);
   private readonly pairingLimiter = new SlidingWindowLimiter(
@@ -921,6 +927,23 @@ export class MobileRelayService {
     const created = generateRandomBase64Url(WORKER_ROOM_BYTES);
     this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.roomId, created);
     return created;
+  }
+
+  private async loadWorkerSecret(): Promise<string | null> {
+    if (this.workerSecretCache !== undefined) {
+      return this.workerSecretCache;
+    }
+    let raw: string | null = null;
+    try {
+      raw = await this.vault.get(MOBILE_RELAY_VAULT_KEYS.workerSecret);
+    } catch {
+      raw = null;
+    }
+    const clean = typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+    if (!this.disposed) {
+      this.workerSecretCache = clean;
+    }
+    return clean;
   }
 
   private async ensureHostToken(): Promise<string> {
@@ -1056,6 +1079,7 @@ export class MobileRelayService {
   async init(): Promise<MobileRelayStatus> {
     return this.enqueueOp(async () => {
       this.assertNotDisposed();
+      await this.loadWorkerSecret();
       const cfg = this.readConfig();
       if (cfg.enabled) {
         await this.applyRunningState();
@@ -1081,6 +1105,7 @@ export class MobileRelayService {
       lanUrl: lanRunning ? `http://${this.boundHost}:${this.boundPort}/m/` : null,
       lanError: this.lanError,
       workerConfigured: Boolean(cfg.workerBaseUrl),
+      workerSecretConfigured: Boolean(this.workerSecretCache),
       workerConnected: this.wsConnected,
       workerPeers: this.wsPeers,
       workerError: this.wsError,
@@ -1137,6 +1162,25 @@ export class MobileRelayService {
             );
           }
           this.setSetting(MOBILE_RELAY_SETTINGS_KEYS.workerBaseUrl, normalized.httpBase);
+        }
+      }
+
+      if (patch.workerSecret !== undefined) {
+        if (typeof patch.workerSecret !== 'string') {
+          throw new MobileRelayError('Worker secret must be a string.');
+        }
+        const trimmedSecret = patch.workerSecret.trim();
+        if (trimmedSecret === '') {
+          await this.vault.delete(MOBILE_RELAY_VAULT_KEYS.workerSecret);
+          this.workerSecretCache = null;
+        } else {
+          if (!WORKER_SECRET_RE.test(trimmedSecret)) {
+            throw new MobileRelayError(
+              'Worker secret must be 1 to 256 WebSocket-safe token characters (letters, digits, or -._~!#$%&\'*+^`|~).'
+            );
+          }
+          await this.vault.set(MOBILE_RELAY_VAULT_KEYS.workerSecret, trimmedSecret);
+          this.workerSecretCache = trimmedSecret;
         }
       }
 
@@ -1261,7 +1305,9 @@ export class MobileRelayService {
         }
         const roomId = this.ensureRoomId();
         await this.ensureHostToken();
-        url = `${normalized.httpBase}/m/#relay=${encodeURIComponent(normalized.wsBase)}&room=${roomId}&k=${aesKey}`;
+        const workerSecret = await this.loadWorkerSecret();
+        const secretSuffix = workerSecret ? `&s=${encodeURIComponent(workerSecret)}` : '';
+        url = `${normalized.httpBase}/m/#relay=${encodeURIComponent(normalized.wsBase)}&room=${roomId}&k=${aesKey}${secretSuffix}`;
       }
 
       await this.vault.set(`${MOBILE_RELAY_VAULT_KEYS.keyPrefix}${pairingId}`, aesKey);
@@ -1321,14 +1367,19 @@ export class MobileRelayService {
 
       let roomRotated = false;
       if (existing.mode === 'worker') {
-        this.clearKeyCaches();
-        await this.rotateRoomCredentials();
-        roomRotated = true;
-        const cfg = this.readConfig();
-        if (cfg.enabled && cfg.workerBaseUrl) {
-          this.startWorkerLoop(cfg.workerBaseUrl);
-        } else {
-          this.stopWorkerLoop();
+        this.pairingKeyCache.delete(cleanId);
+        this.activeWorkerPairingIdsCache = null;
+        const remainingWorkerIds = this.getActiveWorkerPairingIds();
+        if (remainingWorkerIds.length === 0) {
+          this.clearKeyCaches();
+          await this.rotateRoomCredentials();
+          roomRotated = true;
+          const cfg = this.readConfig();
+          if (cfg.enabled && cfg.workerBaseUrl) {
+            this.startWorkerLoop(cfg.workerBaseUrl);
+          } else {
+            this.stopWorkerLoop();
+          }
         }
       } else {
         this.pairingKeyCache.delete(cleanId);
@@ -1838,9 +1889,11 @@ export class MobileRelayService {
     }
     let hostToken: string;
     let roomId: string;
+    let workerSecret: string | null;
     try {
       roomId = this.ensureRoomId();
       hostToken = await this.ensureHostToken();
+      workerSecret = await this.loadWorkerSecret();
     } catch (err) {
       this.wsError = `Failed to load Worker credentials: ${err instanceof Error ? err.message : String(err)}`;
       this.emitChange(this.getStatus());
@@ -1853,9 +1906,13 @@ export class MobileRelayService {
     }
 
     const wsUrl = `${wsBase}/ws?room=${encodeURIComponent(roomId)}&role=host`;
+    const protocols = [RELAY_SUBPROTOCOL, `auth.${hostToken}`];
+    if (workerSecret) {
+      protocols.push(`secret.${workerSecret}`);
+    }
     let socket: WebSocketLike;
     try {
-      socket = this.webSocketFactory(wsUrl, [RELAY_SUBPROTOCOL, `auth.${hostToken}`]);
+      socket = this.webSocketFactory(wsUrl, protocols);
     } catch (err) {
       this.wsError = `Worker connection error: ${err instanceof Error ? err.message : String(err)}`;
       this.emitChange(this.getStatus());

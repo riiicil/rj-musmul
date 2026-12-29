@@ -2172,3 +2172,160 @@ test('K37-05: Workforce Backups renders Undo Swap only on failed non-undone swap
     globalThis.rjMusmul.workforce.getEmployeeDetail = origGetDetail;
   }
 });
+
+test('Phase 4.6 M-01/M-24/M-41/M-45: Studio hides Delete on workforce jobs, Clear Finished copy, Cancel on submitting/downloading/download_retry, IME guard, and Workforce/Studio aria-labels', async () => {
+  const { doc, calls } = setupDom();
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { setState } = await import('../../frontend/state.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+
+  const flush = () => new Promise((r) => setTimeout(r, 20));
+  const now = Date.now();
+  const jobs = [
+    {
+      seq: 1,
+      id: 'wf-turn-job',
+      origin: 'workforce',
+      kind: 'chat',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Completed employee task turn',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      state: 'completed',
+      priority: 1,
+      clientRequestId: 'staff-turn:t1:1',
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+      rev: 1,
+      assets: []
+    },
+    {
+      seq: 2,
+      id: 'st-submitting-job',
+      origin: 'studio',
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Active submitting image',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      state: 'submitting',
+      priority: 1,
+      clientRequestId: 'st-sub-1',
+      createdAt: now - 8_000,
+      updatedAt: now - 4_000,
+      rev: 1,
+      assets: []
+    },
+    {
+      seq: 3,
+      id: 'st-dl-retry-job',
+      origin: 'studio',
+      kind: 'image',
+      mode: 'text',
+      operation: 'generate',
+      prompt: 'Retrying download image',
+      referenceIds: [],
+      accountPref: 'auto',
+      accountId: 'acc-1',
+      state: 'download_retry',
+      priority: 1,
+      clientRequestId: 'st-dl-1',
+      createdAt: now - 6_000,
+      updatedAt: now - 2_000,
+      rev: 1,
+      assets: []
+    }
+  ];
+
+  globalThis.rjMusmul.studio.getSnapshot = async () => ({
+    jobs,
+    batches: [],
+    chains: [],
+    counts: { unfinished: 2, review: 0, failedUnseen: 0, running: 1, completed: 1, assets: 0 },
+    diskState: 'ok',
+    diskFreeBytes: 10_000_000_000,
+    compat: 'ok',
+    busyConversations: {},
+    rev: 99
+  });
+  globalThis.rjMusmul.studio.queryJobs = async () => ({ items: jobs, total: jobs.length });
+
+  await bootstrapApp();
+  await flush();
+
+  // M-45: Workforce aria-labels on employee search, task title/prompt, reply, and markdown editor
+  setState({ workforceSelectedEmployeeId: 'em_1', workforceTab: 'tasks' });
+  navigateTo('workforce');
+  await flush();
+  assert.ok(doc.getElementById('wfSearchInput').getAttribute('aria-label'));
+  assert.ok(doc.getElementById('wfTaskTitle').getAttribute('aria-label'));
+  assert.ok(doc.getElementById('wfTaskPrompt').getAttribute('aria-label'));
+  const replyInp = doc.getElementById('wfTaskReplyInput');
+  if (replyInp) {
+    assert.ok(replyInp.getAttribute('aria-label'));
+  }
+  doc.querySelector('[data-wf-tab="soul"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.ok(doc.getElementById('wfMarkdownEditor').getAttribute('aria-label'));
+
+  // Switch to Studio
+  setState({ studioTab: 'composer', studioQueueFilter: 'all', studioQueueSearch: '', studioQueuePage: 1 });
+  navigateTo('studio');
+  await flush();
+
+  // M-45: Studio queue & library search aria-labels
+  assert.ok(doc.getElementById('studioQueueSearch').getAttribute('aria-label'));
+
+  // M-41: Studio prompt Ctrl+Enter ignores IME composing events
+  const promptEl = doc.getElementById('studioPromptInput');
+  const beforeCreate = calls.createJobs.length;
+  promptEl.value = 'Composing test prompt';
+  promptEl.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, isComposing: true, preventDefault() {} });
+  promptEl.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, keyCode: 229, preventDefault() {} });
+  await flush();
+  assert.equal(calls.createJobs.length, beforeCreate, 'IME composing Ctrl+Enter must not submit Studio job');
+
+  // M-01: Workforce job row hides Delete action
+  const wfRow = doc.querySelector('[data-studio-job-id="wf-turn-job"]');
+  assert.ok(wfRow);
+  wfRow.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click', stopPropagation() {} });
+  await flush();
+  assert.equal(
+    doc.querySelector('#studioRowMenu [data-menu-action="delete"]'),
+    null,
+    'origin=workforce job must not offer per-row Delete action'
+  );
+  wfRow.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click', stopPropagation() {} });
+
+  // M-24: submitting & download_retry jobs expose Cancel action
+  for (const jobId of ['st-submitting-job', 'st-dl-retry-job']) {
+    const row = doc.querySelector(`[data-studio-job-id="${jobId}"]`);
+    assert.ok(row);
+    row.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click', stopPropagation() {} });
+    await flush();
+    assert.ok(
+      doc.querySelector('#studioRowMenu [data-menu-action="cancel"]'),
+      `Job ${jobId} must expose Cancel action`
+    );
+    row.querySelector('.studio-row-menu-btn').dispatchEvent({ type: 'click', stopPropagation() {} });
+  }
+
+  // M-01: Clear Finished confirm copy clarifies AI Employee answers, Direct/Group chats, and Library media are kept
+  doc.getElementById('studioClearFinishedBtn').dispatchEvent({ type: 'click' });
+  await flush();
+  const confirmText = doc.querySelector('.rc-modal-body').textContent;
+  assert.ok(confirmText.includes('AI Employee task answers'));
+  assert.ok(confirmText.includes('Direct/Group chats'));
+  assert.ok(confirmText.includes('Library media files are kept'));
+  closeAllModals({ immediate: true });
+
+  // Library tab search aria-label
+  doc.querySelector('[data-studio-tab="library"]').dispatchEvent({ type: 'click' });
+  await flush();
+  assert.ok(doc.getElementById('studioLibrarySearch').getAttribute('aria-label'));
+});

@@ -117,7 +117,8 @@ const appState = {
     error: null
   },
   pollTimer: null,
-  forceScrollBottom: false
+  forceScrollBottom: false,
+  refreshSeq: 0
 };
 
 const dom = {
@@ -435,11 +436,12 @@ function mountAppShell(root) {
     appState.activeChatId = null;
     appState.activeChatDetail = null;
     appState.forceScrollBottom = false;
+    appState.refreshSeq += 1;
     patchView();
     void refreshActiveView({ silent: false });
   });
   topHead.appendChild(backBtn);
-  const threadTitle = el('h2', 'm-card-title', 'Conversation');
+  const threadTitle = el('h2', 'm-card-title m-thread-title', 'Conversation');
   threadTitle.id = 'mThreadTitle';
   topHead.appendChild(threadTitle);
   const threadRunningBadge = el('span', 'm-badge m-badge--warn', 'Running');
@@ -474,6 +476,9 @@ function mountAppShell(root) {
     appState.draftText = composerInput.value;
   });
   composerInput.addEventListener('keydown', (evt) => {
+    if (evt.isComposing || evt.keyCode === 229) {
+      return;
+    }
     if (evt.key === 'Enter' && !evt.shiftKey) {
       evt.preventDefault();
       void sendGroupChatMessage();
@@ -513,6 +518,7 @@ function mountAppShell(root) {
         appState.activeChatId = null;
         appState.activeChatDetail = null;
       }
+      appState.refreshSeq += 1;
       patchView();
       void refreshActiveView({ silent: false });
     });
@@ -652,41 +658,157 @@ function patchStatusSection() {
   }
 }
 
+function createAccountRow(accId) {
+  const row = el('div', 'm-row');
+  row.setAttribute('data-account-id', accId);
+  const info = el('div', 'm-row-main');
+  info.appendChild(el('div', 'm-row-title'));
+  info.appendChild(el('div', 'm-row-meta'));
+  row.appendChild(info);
+  row.appendChild(el('span', 'm-badge'));
+  return row;
+}
+
+function updateAccountRow(row, acc) {
+  const info = row.children[0];
+  const titleEl = info?.children[0];
+  const metaEl = info?.children[1];
+  const badgeEl = row.children[1];
+
+  const nextTitle = acc.name || acc.id || '';
+  if (titleEl && titleEl.textContent !== nextTitle) {
+    titleEl.textContent = nextTitle;
+  }
+  const nextMeta = `Route: ${formatEnumLabel(acc.routeMode || 'global_vpn', ROUTE_MODE_LABELS)}`;
+  if (metaEl && metaEl.textContent !== nextMeta) {
+    metaEl.textContent = nextMeta;
+  }
+  const nextBadgeClass = acc.sleeping
+    ? 'm-badge'
+    : acc.routeOpen
+      ? 'm-badge m-badge--ok'
+      : 'm-badge m-badge--err';
+  const nextBadgeText = acc.sleeping ? 'Sleeping' : acc.routeOpen ? 'Open' : 'Blocked';
+  if (badgeEl) {
+    if (badgeEl.className !== nextBadgeClass) {
+      badgeEl.className = nextBadgeClass;
+    }
+    if (badgeEl.textContent !== nextBadgeText) {
+      badgeEl.textContent = nextBadgeText;
+    }
+  }
+}
+
 function patchAccountsSection() {
   if (!dom.accountsList || !dom.accountsTitle) {
     return;
   }
   dom.accountsTitle.textContent = `Accounts (${appState.accounts.length})`;
   const list = dom.accountsList;
-  list.innerHTML = '';
 
   if (appState.accounts.length === 0) {
-    list.appendChild(
-      el('div', 'm-muted', appState.loading ? 'Loading accounts...' : 'No accounts reported.')
-    );
+    const emptyText = appState.loading ? 'Loading accounts...' : 'No accounts reported.';
+    let emptyEl = null;
+    for (const child of Array.from(list.children)) {
+      if (!emptyEl && child.classList.contains('m-list-empty')) {
+        emptyEl = child;
+      } else {
+        child.remove();
+      }
+    }
+    if (!emptyEl) {
+      emptyEl = el('div', 'm-muted m-list-empty', emptyText);
+      list.appendChild(emptyEl);
+    } else if (emptyEl.textContent !== emptyText) {
+      emptyEl.textContent = emptyText;
+    }
     return;
   }
 
-  for (const acc of appState.accounts) {
-    const row = el('div', 'm-row');
-    const info = el('div', 'm-row-main');
-    info.appendChild(el('div', 'm-row-title', acc.name || acc.id));
-    info.appendChild(
-      el('div', 'm-row-meta', `Route: ${formatEnumLabel(acc.routeMode || 'global_vpn', ROUTE_MODE_LABELS)}`)
-    );
-    row.appendChild(info);
+  const existingById = new Map();
+  for (const child of Array.from(list.children)) {
+    const key = child.getAttribute('data-account-id');
+    if (key && !existingById.has(key)) {
+      existingById.set(key, child);
+    } else {
+      child.remove();
+    }
+  }
 
-    const badge = el(
-      'span',
-      acc.sleeping
-        ? 'm-badge'
-        : acc.routeOpen
-          ? 'm-badge m-badge--ok'
-          : 'm-badge m-badge--err',
-      acc.sleeping ? 'Sleeping' : acc.routeOpen ? 'Open' : 'Blocked'
-    );
-    row.appendChild(badge);
-    list.appendChild(row);
+  const desiredKeys = appState.accounts.map((acc, i) =>
+    acc && acc.id != null ? String(acc.id) : `acc-idx-${i}`
+  );
+  const desiredSet = new Set(desiredKeys);
+  for (const [key, node] of existingById.entries()) {
+    if (!desiredSet.has(key)) {
+      node.remove();
+      existingById.delete(key);
+    }
+  }
+
+  for (let i = 0; i < appState.accounts.length; i += 1) {
+    const acc = appState.accounts[i];
+    const key = desiredKeys[i];
+    let row = existingById.get(key);
+    if (!row) {
+      row = createAccountRow(key);
+      existingById.set(key, row);
+    }
+    updateAccountRow(row, acc);
+    const currentAtIdx = list.children[i] || null;
+    if (currentAtIdx !== row) {
+      list.insertBefore(row, currentAtIdx);
+    }
+  }
+}
+
+function createChatRow(chatId) {
+  const btn = el('button', 'm-row m-row--clickable');
+  btn.type = 'button';
+  btn.setAttribute('data-chat-id', chatId);
+  const info = el('div', 'm-row-main');
+  info.appendChild(el('div', 'm-row-title'));
+  info.appendChild(el('div', 'm-row-meta'));
+  btn.appendChild(info);
+  btn.appendChild(el('span', 'm-badge'));
+  btn.addEventListener('click', () => {
+    const targetId = btn.getAttribute('data-chat-id');
+    if (!targetId) {
+      return;
+    }
+    appState.activeChatId = targetId;
+    appState.activeChatDetail = null;
+    appState.forceScrollBottom = true;
+    appState.refreshSeq += 1;
+    patchView();
+    void refreshActiveView({ silent: false });
+  });
+  return btn;
+}
+
+function updateChatRow(btn, chat) {
+  const info = btn.children[0];
+  const titleEl = info?.children[0];
+  const metaEl = info?.children[1];
+  const badgeEl = btn.children[1];
+
+  const nextTitle = chat.name || chat.id || '';
+  if (titleEl && titleEl.textContent !== nextTitle) {
+    titleEl.textContent = nextTitle;
+  }
+  const nextMeta = `${formatEnumLabel(chat.mode || 'parallel', CHAT_MODE_LABELS)} | ${chat.memberCount ?? 0} members | ${chat.messageCount ?? 0} msgs`;
+  if (metaEl && metaEl.textContent !== nextMeta) {
+    metaEl.textContent = nextMeta;
+  }
+  const nextBadgeClass = chat.running ? 'm-badge m-badge--warn' : 'm-badge';
+  const nextBadgeText = chat.running ? 'Running' : formatTime(chat.lastMessageAt);
+  if (badgeEl) {
+    if (badgeEl.className !== nextBadgeClass) {
+      badgeEl.className = nextBadgeClass;
+    }
+    if (badgeEl.textContent !== nextBadgeText) {
+      badgeEl.textContent = nextBadgeText;
+    }
   }
 }
 
@@ -696,48 +818,62 @@ function patchChatsListSection() {
   }
   dom.chatsTitle.textContent = `Group Chats (${appState.chats.length})`;
   const list = dom.chatsList;
-  list.innerHTML = '';
 
   if (appState.chats.length === 0) {
-    list.appendChild(
-      el(
-        'div',
-        'm-muted',
-        appState.loading
-          ? 'Loading group chats...'
-          : 'No group chats yet. Create one in desktop Musmul.'
-      )
-    );
+    const emptyText = appState.loading
+      ? 'Loading group chats...'
+      : 'No group chats yet. Create one in desktop Musmul.';
+    let emptyEl = null;
+    for (const child of Array.from(list.children)) {
+      if (!emptyEl && child.classList.contains('m-list-empty')) {
+        emptyEl = child;
+      } else {
+        child.remove();
+      }
+    }
+    if (!emptyEl) {
+      emptyEl = el('div', 'm-muted m-list-empty', emptyText);
+      list.appendChild(emptyEl);
+    } else if (emptyEl.textContent !== emptyText) {
+      emptyEl.textContent = emptyText;
+    }
     return;
   }
 
-  for (const chat of appState.chats) {
-    const btn = el('button', 'm-row m-row--clickable');
-    btn.type = 'button';
-    const info = el('div', 'm-row-main');
-    info.appendChild(el('div', 'm-row-title', chat.name || chat.id));
-    info.appendChild(
-      el(
-        'div',
-        'm-row-meta',
-        `${formatEnumLabel(chat.mode || 'parallel', CHAT_MODE_LABELS)} | ${chat.memberCount ?? 0} members | ${chat.messageCount ?? 0} msgs`
-      )
-    );
-    btn.appendChild(info);
-
-    if (chat.running) {
-      btn.appendChild(el('span', 'm-badge m-badge--warn', 'Running'));
+  const existingById = new Map();
+  for (const child of Array.from(list.children)) {
+    const key = child.getAttribute('data-chat-id');
+    if (key && !existingById.has(key)) {
+      existingById.set(key, child);
     } else {
-      btn.appendChild(el('span', 'm-badge', formatTime(chat.lastMessageAt)));
+      child.remove();
     }
-    btn.addEventListener('click', () => {
-      appState.activeChatId = chat.id;
-      appState.activeChatDetail = null;
-      appState.forceScrollBottom = true;
-      patchView();
-      void refreshActiveView({ silent: false });
-    });
-    list.appendChild(btn);
+  }
+
+  const desiredKeys = appState.chats.map((chat, i) =>
+    chat && chat.id != null ? String(chat.id) : `chat-idx-${i}`
+  );
+  const desiredSet = new Set(desiredKeys);
+  for (const [key, node] of existingById.entries()) {
+    if (!desiredSet.has(key)) {
+      node.remove();
+      existingById.delete(key);
+    }
+  }
+
+  for (let i = 0; i < appState.chats.length; i += 1) {
+    const chat = appState.chats[i];
+    const key = desiredKeys[i];
+    let btn = existingById.get(key);
+    if (!btn) {
+      btn = createChatRow(key);
+      existingById.set(key, btn);
+    }
+    updateChatRow(btn, chat);
+    const currentAtIdx = list.children[i] || null;
+    if (currentAtIdx !== btn) {
+      list.insertBefore(btn, currentAtIdx);
+    }
   }
 }
 
@@ -983,7 +1119,9 @@ async function connectWithConfig(cfg) {
   appState.chats = [];
   appState.activeChatId = null;
   appState.activeChatDetail = null;
+  appState.loading = false;
   appState.forceScrollBottom = false;
+  appState.refreshSeq += 1;
 
   const client = new MobileRelayClient(cfg, {
     onStatusChange: (nextStatus) => {
@@ -1017,7 +1155,9 @@ function disconnectCompanion() {
   appState.activeChatDetail = null;
   appState.draftText = '';
   appState.pairError = '';
+  appState.loading = false;
   appState.forceScrollBottom = false;
+  appState.refreshSeq += 1;
   appState.transportStatus = {
     mode: null,
     connected: false,
@@ -1030,46 +1170,73 @@ function disconnectCompanion() {
 }
 
 async function refreshActiveView({ silent = false } = {}) {
-  if (!appState.client) {
+  const client = appState.client;
+  if (!client) {
     return;
   }
+  const seq = (appState.refreshSeq += 1);
+  const reqTab = appState.tab;
+  const reqChatId = appState.activeChatId;
+  const isStale = () =>
+    seq !== appState.refreshSeq ||
+    client !== appState.client ||
+    reqTab !== appState.tab ||
+    reqChatId !== appState.activeChatId;
+
   if (!silent) {
     appState.loading = true;
     patchView();
   }
   try {
-    if (appState.tab === 'status') {
+    if (reqTab === 'status') {
       const [statusData, pingData] = await Promise.all([
-        appState.client.rpc('status', {}),
-        appState.client.rpc('ping', {})
+        client.rpc('status', {}),
+        client.rpc('ping', {})
       ]);
+      if (isStale()) {
+        return;
+      }
       appState.statusData = statusData || null;
       if (pingData && typeof pingData.ts === 'number') {
         appState.lastPingMs = appState.transportStatus.latencyMs;
       }
-    } else if (appState.tab === 'accounts') {
-      const res = await appState.client.rpc('accounts.list', {});
+    } else if (reqTab === 'accounts') {
+      const res = await client.rpc('accounts.list', {});
+      if (isStale()) {
+        return;
+      }
       appState.accounts = Array.isArray(res?.accounts) ? res.accounts : [];
-    } else if (appState.tab === 'chats') {
-      if (appState.activeChatId) {
-        const detail = await appState.client.rpc('groupChat.messages', {
-          chatId: appState.activeChatId,
+    } else if (reqTab === 'chats') {
+      if (reqChatId) {
+        const detail = await client.rpc('groupChat.messages', {
+          chatId: reqChatId,
           limit: 100
         });
+        if (isStale() || (detail && detail.chatId && detail.chatId !== reqChatId)) {
+          return;
+        }
         appState.activeChatDetail = detail || null;
       } else {
-        const res = await appState.client.rpc('groupChat.list', {});
+        const res = await client.rpc('groupChat.list', {});
+        if (isStale()) {
+          return;
+        }
         appState.chats = Array.isArray(res?.chats) ? res.chats : [];
       }
     }
   } catch (err) {
+    if (isStale()) {
+      return;
+    }
     appState.transportStatus = {
       ...appState.transportStatus,
       error: err instanceof Error ? err.message : 'Request failed.'
     };
   } finally {
-    appState.loading = false;
-    patchView();
+    if (!isStale()) {
+      appState.loading = false;
+      patchView();
+    }
   }
 }
 
@@ -1125,7 +1292,7 @@ export async function handleHashChange() {
     await connectWithConfig(parsed);
     return parsed;
   }
-  if (/(?:^|[#&])(t|k|relay|room)=/i.test(rawHash)) {
+  if (/(?:^|[#&])(t|k|relay|room|s)=/i.test(rawHash)) {
     const msg = 'Invalid pairing link or missing 32-byte E2EE key.';
     if (appState.config) {
       appState.transportStatus = { ...appState.transportStatus, error: msg };

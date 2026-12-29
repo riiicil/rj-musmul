@@ -25,7 +25,7 @@ Optional self-hosted Cloudflare Worker + Durable Object (`RelayRoom`) that lets 
    npx wrangler deploy
    ```
 3. Copy your deployed `https://` Worker URL (for example, `https://rj-musmul-relay.<your-subdomain>.workers.dev`).
-4. In **RJ Musmul -> Settings -> Network & Routing -> Mobile Companion**, paste your Worker URL, click **Test**, enable the companion relay, and generate a **Worker** pairing QR code.
+4. In **RJ Musmul -> Connect -> Mobile Relay**, paste your Worker URL, click **Test**, enable the companion relay, and generate a **Worker** pairing QR code.
 
 ## Local Development
 

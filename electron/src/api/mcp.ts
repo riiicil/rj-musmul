@@ -1218,14 +1218,14 @@ function validateValue(
 
     if (schema.additionalProperties === false) {
       for (const key of Object.keys(obj)) {
-        if (!(key in props)) {
+        if (!Object.hasOwn(props, key)) {
           throw new ApiError(400, 'invalid_request', `Unknown argument: "${key}".`);
         }
       }
     }
 
     for (const reqKey of required) {
-      if (!(reqKey in obj) || obj[reqKey] === undefined) {
+      if (!Object.hasOwn(obj, reqKey) || obj[reqKey] === undefined) {
         throw new ApiError(400, 'invalid_request', `Missing required argument: "${reqKey}".`);
       }
     }
@@ -1234,7 +1234,7 @@ function validateValue(
       if (val === undefined) {
         continue;
       }
-      if (key in props) {
+      if (Object.hasOwn(props, key)) {
         validateValue(val, props[key], fieldPath ? `${fieldPath}.${key}` : key);
       }
     }
@@ -1486,23 +1486,33 @@ export class McpHandler {
       return { status: 202 };
     }
 
-    // Charge read bucket on non-tool MCP requests; tools/call charges its own bucket.
-    if (m.method !== 'tools/call') {
-      try {
-        this.d.take(req.ctx, 'read');
-      } catch (err) {
-        if (err instanceof ApiError) {
-          return rpcFail(
-            err.status,
-            m.id,
-            JSONRPC.INTERNAL,
-            err.detail,
-            { code: err.code, retry_after: err.retryAfter ?? null },
-            err.retryAfter ? { 'Retry-After': String(err.retryAfter) } : undefined
-          );
+    // Charge rate-limit bucket BEFORE tool lookup, scope checks, and argument validation
+    // so invalid/unauthorized/unknown tools/call requests cannot bypass rate limiting.
+    let bucket: ApiBucket = 'read';
+    if (m.method === 'tools/call') {
+      const rawName = (m.params as { name?: unknown } | undefined)?.name;
+      if (typeof rawName === 'string' && rawName) {
+        const staffMeta = STAFF_TOOL_META.get(rawName);
+        const tool = staffMeta && !this.d.staff ? undefined : TOOL_BY_NAME.get(rawName);
+        if (tool) {
+          bucket = toolBucket(tool.name);
         }
-        throw err;
       }
+    }
+    try {
+      this.d.take(req.ctx, bucket);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        return rpcFail(
+          err.status,
+          m.id,
+          JSONRPC.INTERNAL,
+          err.detail,
+          { code: err.code, retry_after: err.retryAfter ?? null },
+          err.retryAfter ? { 'Retry-After': String(err.retryAfter) } : undefined
+        );
+      }
+      throw err;
     }
 
     return modern
@@ -1718,8 +1728,6 @@ export class McpHandler {
       }
 
       const args = validateToolArgs(tool, p.arguments);
-
-      this.d.take(req.ctx, toolBucket(tool.name));
 
       const data = staffMeta
         ? await this.runStaffTool(this.d.staff as StaffApi, tool.name, args, req)

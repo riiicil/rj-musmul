@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+const mainSrcPath = path.resolve(process.cwd(), 'electron/src/main.ts');
+const directConnPath = path.resolve(process.cwd(), 'electron/src/network/directConnection.ts');
+
+test('4.6 M-02: main.ts acquires single-instance lock before whenReady and isolates userData per RJ_MUSMUL_DATA_DIR', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  const setUserDataIdx = src.indexOf("app.setPath('userData'");
+  const lockIdx = src.indexOf('app.requestSingleInstanceLock()');
+  const secondIdx = src.indexOf("app.on('second-instance'");
+  const whenReadyIdx = src.indexOf('app.whenReady()');
+
+  assert.ok(setUserDataIdx > 0, 'RJ_MUSMUL_DATA_DIR must isolate userData before lock');
+  assert.ok(lockIdx > setUserDataIdx, 'requestSingleInstanceLock must run after setPath(userData)');
+  assert.ok(secondIdx > lockIdx, 'second-instance listener must be registered after lock check');
+  assert.ok(whenReadyIdx > lockIdx, 'requestSingleInstanceLock must run before app.whenReady()');
+  assert.ok(src.includes('if (!gotSingleInstanceLock)'), 'must guard startup on single-instance lock');
+});
+
+test('4.6 M-03: main.ts passes pinned sidecar executable SHA-256 digests to SidecarManager', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  assert.ok(src.includes("getPinnedSidecarExeSha256('wireproxy')"));
+  assert.ok(src.includes("getPinnedSidecarExeSha256('xray')"));
+  assert.ok(src.includes('expectedSha256ByKind:'));
+});
+
+test('4.6 M-05 & M-09: backup IPC enforces OS dialogs, 16 MiB stat cap, and try/finally service restart', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  const exportStart = src.indexOf("handleTrustedIpc(\n    'backup:export'");
+  const importStart = src.indexOf("handleTrustedIpc(\n    'backup:import'");
+  const importEnd = src.indexOf("handleTrustedIpc('window:minimize'", importStart);
+  assert.ok(exportStart > 0 && importStart > exportStart && importEnd > importStart);
+
+  const exportBlock = src.slice(exportStart, importStart);
+  const importBlock = src.slice(importStart, importEnd);
+
+  assert.ok(!exportBlock.includes('opts?.filePath') && !exportBlock.includes('opts.filePath'));
+  assert.ok(exportBlock.includes('dialog.showSaveDialog'));
+
+  assert.ok(!importBlock.includes('opts?.filePath') && !importBlock.includes('opts.filePath'));
+  assert.ok(importBlock.includes('dialog.showOpenDialog'));
+  assert.ok(importBlock.includes('MAX_BACKUP_IMPORT_BYTES'));
+  assert.ok(importBlock.includes('fs.statSync(sourcePath)'));
+  assert.ok(importBlock.includes('} finally {'));
+  assert.ok(importBlock.includes('await initWorkforceServices()'));
+});
+
+test('4.6 M-06: every ipcMain.handle registration in main.ts goes through handleTrustedIpc', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  const rawHandles = src.match(/\bipcMain\.handle\s*\(/g) ?? [];
+  assert.equal(
+    rawHandles.length,
+    1,
+    `Expected exactly 1 raw ipcMain.handle inside handleTrustedIpc, found ${rawHandles.length}`
+  );
+  assert.ok(src.includes('event.sender !== mainWindow.webContents'));
+  assert.ok(src.includes('event.senderFrame !== mainFrame'));
+  assert.ok(src.includes('parsed.protocol === `${APP_PROTOCOL_SCHEME}:`'));
+  assert.ok(src.includes('parsed.hostname === APP_PROTOCOL_HOST'));
+});
+
+test('4.6 M-10: account:delete clears partition storage data and cache with failure logging', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  const start = src.indexOf("handleTrustedIpc('account:delete'");
+  const end = src.indexOf("handleTrustedIpc(\n    'account:activate'", start);
+  assert.ok(start > 0 && end > start);
+  const block = src.slice(start, end);
+  assert.ok(block.includes('session.fromPartition(partitionForAccount(id))'));
+  assert.ok(block.includes('clearStorageData()'));
+  assert.ok(block.includes('clearCache()'));
+});
+
+test('4.6 M-01, M-11, M-15, M-23 glue and M-67 header comment are wired cleanly', () => {
+  const src = fs.readFileSync(mainSrcPath, 'utf8');
+  assert.ok(src.includes('sc.deleteJob(jobId, { allowWorkforce: true })'));
+  assert.ok(src.includes("handleTrustedIpc('studio:deleteJob'"));
+  assert.ok(src.includes('return studioCoordinator.deleteJob(id);'));
+  assert.ok(src.includes('deckManager?.syncDeckLease()'));
+  assert.ok(src.includes('activeLease,'));
+  assert.ok(src.includes('accountLeases: accountLeasesMap,'));
+  assert.ok(src.includes('onLeaseChange:'));
+  assert.ok(src.includes('patch.workerSecret = rawSecret;'));
+  assert.ok(src.includes('decodeBoundedBase64'));
+  assert.ok(src.includes('MAX_PNG_DATA_URL_CHARS'));
+
+  const directSrc = fs.readFileSync(directConnPath, 'utf8');
+  assert.ok(directSrc.includes('Settings -> Network & Routing'));
+  assert.ok(!directSrc.includes('Settings -> Proxy'));
+});

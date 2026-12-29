@@ -13,7 +13,9 @@ export type ApiAccess = 'local' | 'lan';
 export const API_BUCKETS = {
   create: { capacity: 30, perMinute: 120 },
   read: { capacity: 60, perMinute: 240 },
-  upload: { capacity: 10, perMinute: 60 }
+  upload: { capacity: 10, perMinute: 60 },
+  authfail: { capacity: 10, perMinute: 20 },
+  authfailGlobal: { capacity: 40, perMinute: 120 }
 } as const;
 
 export type ApiBucket = keyof typeof API_BUCKETS;
@@ -120,6 +122,7 @@ export const API_HEADERS_TIMEOUT_MS = 10_000;
 export const API_REQUEST_TIMEOUT_MS = 120_000;
 export const API_KEEPALIVE_TIMEOUT_MS = 5_000;
 export const API_MAX_CONNECTIONS = 128;
+export const API_MAX_REQUESTS_PER_SOCKET = 100;
 export const API_MAX_HEADER_BYTES = 16 * 1024;
 
 export const SELFCHECK_HEADER = 'x-rjmm-selfcheck';
@@ -653,7 +656,9 @@ export class RateLimiter<B extends string> {
     const k = `${keyId}\u0000${bucket}`;
     let b = this.buckets.get(k);
     if (!b) {
-      b = new TokenBucket(this.specs[bucket], now);
+      const spec =
+        this.specs[bucket] ?? (API_BUCKETS as Record<string, BucketSpec>)[bucket];
+      b = new TokenBucket(spec, now);
       this.buckets.set(k, b);
     }
     return b.take(now);

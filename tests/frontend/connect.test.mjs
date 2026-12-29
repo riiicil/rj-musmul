@@ -505,11 +505,22 @@ test('Connect page Muse Code Proxy tab: 8 presets (4x2 with Ollama), CLI Actions
     calls.some(([fn, arg]) => fn === 'museCode:updateProxyConfig' && arg?.requireLocalAuth === true)
   );
 
-  // Rotate Token is now enabled -> clicking rotates and shows updated settings.json toast (E-04)
+  // Rotate Token is now enabled -> clicking opens danger confirm modal before rotating (M-32)
   const rotateBtnOn = doc.getElementById('connectMcProxyRotateBtn');
   assert.equal(rotateBtnOn.disabled, false, 'Rotate Token must be enabled when auth is ON');
   rotateBtnOn.dispatchEvent({ type: 'click' });
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    calls.some(([fn, arg]) => fn === 'museCode:updateProxyConfig' && arg?.rotateToken === true),
+    false,
+    'Rotate Token must require confirmation before rotating'
+  );
+  const rotateConfirmBtn = doc.querySelector('.rc-modal [data-action="confirm"]');
+  assert.ok(rotateConfirmBtn, 'Expected confirm modal for Rotate Token');
+  assert.ok(rotateConfirmBtn.classList.contains('btn--danger'));
+  assert.ok(doc.querySelector('.rc-modal-body').textContent.includes('active clients'));
+  rotateConfirmBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
   assert.ok(
     calls.some(([fn, arg]) => fn === 'museCode:updateProxyConfig' && arg?.rotateToken === true)
   );
@@ -1385,8 +1396,19 @@ test('Phase 4.4 P4M-03/04/05/06: Connect Mobile Relay tab loading state, LAN Lis
   assert.equal(workerHint.classList.contains('mobile-relay-worker-ok'), false);
   assert.ok(workerHint.textContent.includes('HTTPS'));
 
-  // P4M-04: Enable toggle must NOT save the un-applied draft workerBaseUrl
+  // M-34: Enable toggle blocks start when unapplied workerDraftDirty URL exists
   const enableChk = doc.getElementById('mobileRelayEnabled');
+  const cfgBeforeBlockedEnable = calls.configure.length;
+  enableChk.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.start, 0, 'Enable must be blocked while Worker URL draft is unapplied');
+  assert.equal(calls.configure.length, cfgBeforeBlockedEnable);
+  assert.equal(enableChk.checked, false);
+  assert.ok(workerHint.textContent.includes('Apply or clear Worker URL before enabling.'));
+
+  // Clear the unapplied draft -> Enable toggle now succeeds (LAN-only)
+  workerInp.value = '';
+  workerInp.dispatchEvent({ type: 'input' });
   enableChk.click();
   await new Promise((r) => setTimeout(r, 25));
   const enableCfg = calls.configure[calls.configure.length - 1];
@@ -1426,13 +1448,13 @@ test('Phase 4.4 P4M-03/04/05/06: Connect Mobile Relay tab loading state, LAN Lis
   doc.querySelector('[data-action="cancel"]').dispatchEvent({ type: 'click' });
   await new Promise((r) => setTimeout(r, 15));
 
-  // P4M-04: Revoke Worker pairing opens confirm modal noting room rotation & re-pairing
+  // M-63: Revoke Worker pairing opens confirm modal noting rotation happens only on last active Worker device
   doc.querySelector('[data-revoke-pairing="p-wrk"]').dispatchEvent({ type: 'click' });
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(calls.revoke.length, 0, 'Revoke must require confirm modal');
   const modalBodyText = doc.querySelector('.rc-modal-body').textContent;
-  assert.ok(modalBodyText.includes('rotates the Worker room ID'));
-  assert.ok(modalBodyText.includes('re-paired'));
+  assert.ok(modalBodyText.includes('Worker room ID'));
+  assert.ok(modalBodyText.includes('last active Worker device'));
   doc.querySelector('[data-action="confirm"]').dispatchEvent({ type: 'click' });
   await new Promise((r) => setTimeout(r, 25));
   assert.deepEqual(calls.revoke, ['p-wrk']);
@@ -1501,4 +1523,136 @@ test('Phase 4.5 P4U-02/03/04: Connect inline port errors, compact Add Provider m
   assert.match(pagesCss, /\.studio-row-menu\s*\{[^}]*z-index:\s*310;/);
   assert.match(pagesCss, /\.studio-job-row\.is-running/);
   assert.match(pagesCss, /\.studio-account-repeat-row\s*\{[^}]*minmax\(0,\s*1fr\)\s+110px;/);
+});
+
+test('Phase 4.6 M-23/M-32/M-33/M-34/M-35/M-63: Relay Secret Apply/Clear, Clear Token confirm modal, portInput no duplicate change IPC', async () => {
+  const { doc, calls } = setupConnectEnv();
+  // Enable named tunnel with token so Clear Token button renders
+  let tunnelHasToken = true;
+  const origGetStatus = globalThis.rjMusmul.api.getStatus;
+  globalThis.rjMusmul.api.getStatus = async () => {
+    const base = await origGetStatus();
+    return {
+      ...base,
+      tunnelMode: 'named',
+      tunnel: {
+        ...(base.tunnel || {}),
+        mode: 'named',
+        hasToken: tunnelHasToken,
+        state: 'stopped'
+      }
+    };
+  };
+  globalThis.rjMusmul.api.clearTunnelToken = async () => {
+    calls.push(['api:clearTunnelToken']);
+    tunnelHasToken = false;
+    return globalThis.rjMusmul.api.getStatus();
+  };
+
+  let relayStatus = {
+    enabled: false,
+    bindHost: '127.0.0.1',
+    port: 18422,
+    lanRunning: false,
+    lanUrl: null,
+    lanError: null,
+    workerBaseUrl: 'https://relay.example.workers.dev',
+    workerConfigured: true,
+    workerSecretConfigured: false,
+    workerConnected: false,
+    workerPeers: 0,
+    workerError: null,
+    activePairings: 0,
+    revokedPairings: 0
+  };
+  const relayConfigCalls = [];
+  globalThis.rjMusmul.mobileRelay = {
+    status: async () => ({ ...relayStatus }),
+    interfaces: async () => [{ address: '127.0.0.1', name: 'Loopback', kind: 'loopback', label: '127.0.0.1' }],
+    listPairings: async () => [],
+    configure: async (patch) => {
+      relayConfigCalls.push({ ...patch });
+      if (patch.port !== undefined) relayStatus.port = patch.port;
+      if (patch.workerSecret !== undefined) {
+        relayStatus.workerSecretConfigured = Boolean(patch.workerSecret);
+      }
+      return { ...relayStatus };
+    },
+    start: async () => ({ ...relayStatus, enabled: true, lanRunning: true }),
+    stop: async () => ({ ...relayStatus, enabled: false, lanRunning: false }),
+    testWorker: async () => ({ ok: true, latencyMs: 12 }),
+    pair: async () => ({}),
+    revoke: async () => ({ ok: true, roomRotated: false }),
+    onChanged: () => () => {}
+  };
+
+  const { bootstrapApp } = await import('../../frontend/app.js');
+  const { navigateTo } = await import('../../frontend/router.js');
+  const { setState } = await import('../../frontend/state.js');
+
+  setState({ connectTab: 'api', connectApiRequestsPage: 1 });
+  await bootstrapApp();
+  navigateTo('connect');
+  await new Promise((r) => setTimeout(r, 25));
+
+  // M-33: Clear Token requires danger confirm modal
+  const clearTokBtn = doc.getElementById('connectTunnelClearTokenBtn');
+  assert.ok(clearTokBtn, 'Expected Clear Token button when named tunnel has token');
+  clearTokBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls.some(([fn]) => fn === 'api:clearTunnelToken'), false, 'Clear Token must require confirmation');
+  const clearBody = doc.querySelector('.rc-modal-body').textContent;
+  assert.ok(clearBody.includes('named tunnel'));
+  const clearConfirm = doc.querySelector('.rc-modal [data-action="confirm"]');
+  assert.ok(clearConfirm.classList.contains('btn--danger'));
+  clearConfirm.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(calls.filter(([fn]) => fn === 'api:clearTunnelToken').length, 1);
+
+  // Switch to Mobile Relay tab
+  doc.getElementById('connectTab_relay').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 30));
+
+  // M-35: portInput change event does NOT fire duplicate configure; only Enter / Apply does
+  const portInp = doc.getElementById('mobileRelayPortInput');
+  portInp.value = '18555';
+  portInp.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(relayConfigCalls.length, 0, 'Blur/change on portInput must not fire duplicate configure');
+  doc.getElementById('mobileRelayPortApplyBtn').dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(relayConfigCalls.length, 1);
+  assert.equal(relayConfigCalls[0].port, 18555);
+
+  // M-23: Relay Secret password input + Apply / Clear wired to configure({ workerSecret })
+  const secretInp = doc.getElementById('mobileRelayWorkerSecretInput');
+  const secretBadge = doc.getElementById('mobileRelayWorkerSecretBadge');
+  const applySecretBtn = doc.getElementById('mobileRelayApplySecretBtn');
+  const clearSecretBtn = doc.getElementById('mobileRelayClearSecretBtn');
+  assert.equal(secretInp.type, 'password');
+  assert.equal(secretBadge.textContent, 'Not set');
+  assert.equal(clearSecretBtn.disabled, true);
+
+  // Invalid whitespace secret rejected inline
+  secretInp.value = 'bad secret';
+  applySecretBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(doc.getElementById('mobileRelayWorkerSecretHint').hidden, false);
+  assert.equal(relayConfigCalls.length, 1);
+
+  // Valid secret saved -> status badge updates & Clear enables
+  secretInp.value = 'TopSecret_Token-99';
+  applySecretBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(relayConfigCalls[relayConfigCalls.length - 1].workerSecret, 'TopSecret_Token-99');
+  assert.equal(secretBadge.textContent, 'Configured');
+  assert.equal(clearSecretBtn.disabled, false);
+  assert.equal(secretInp.value, '');
+
+  // Clear secret sends empty string
+  clearSecretBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(relayConfigCalls[relayConfigCalls.length - 1].workerSecret, '');
+  assert.equal(secretBadge.textContent, 'Not set');
+  assert.equal(clearSecretBtn.disabled, true);
 });

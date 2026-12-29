@@ -145,7 +145,7 @@ export class AccountLeaseCoordinator {
   ): AccountLeaseHandle | null {
     this.assertAccountId(accountId);
     const current = this.accounts.get(accountId);
-    if (current && (current.exclusive !== null || current.jobs.size > 0)) {
+    if (current && (current.exclusive !== null || current.jobs.size > 0 || current.decks.size > 0)) {
       return null;
     }
     const state = current ?? this.getOrCreateState(accountId);

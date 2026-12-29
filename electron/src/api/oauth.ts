@@ -863,7 +863,7 @@ export class OAuthStore {
     return (
       this.db
         .prepare(
-          'SELECT * FROM oauth_consents WHERE decided_at IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 5'
+          'SELECT * FROM oauth_consents WHERE decided_at IS NULL AND expires_at > ? ORDER BY created_at DESC, rowid DESC LIMIT 5'
         )
         .all(now) as Row[]
     ).map(mapConsent);

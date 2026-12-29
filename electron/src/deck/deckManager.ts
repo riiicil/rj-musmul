@@ -38,7 +38,11 @@ import {
 } from './autoapprove';
 import type { DeckBoundsController } from './bounds';
 import type { DownloadEvent, DownloadFinalizer } from './downloadFinalizer';
-import type { AccountLeaseCoordinator, AccountLeaseSummary } from '../workforce/lease';
+import type {
+  AccountLeaseCoordinator,
+  AccountLeaseHandle,
+  AccountLeaseSummary
+} from '../workforce/lease';
 import {
   buildRadarInitScript,
   isRadarSignal,
@@ -95,6 +99,7 @@ export interface DeckManagerOptions {
   onLoadRecovered?: (accountId: string) => void;
   onRenderProcessGone?: (accountId: string) => void;
   onViewClosed?: (accountId: string) => void;
+  onLeaseChange?: (accountId: string, summary: AccountLeaseSummary) => void;
 }
 
 interface ManagedAccountView {
@@ -260,10 +265,15 @@ export class DeckManager {
   private readonly onLoadRecovered?: (accountId: string) => void;
   private readonly onRenderProcessGone?: (accountId: string) => void;
   private readonly onViewClosed?: (accountId: string) => void;
+  private readonly onLeaseChange?: (accountId: string, summary: AccountLeaseSummary) => void;
 
   private readonly views = new Map<string, ManagedAccountView>();
   private readonly configuredSessions = new WeakSet<Electron.Session>();
   private activeAccountId: string | null = null;
+  private activeDeckLease: AccountLeaseHandle | null = null;
+  private pendingDeckLeaseAccountId: string | null = null;
+  private syncingDeckLease = false;
+  private unsubscribeLease: (() => void) | null = null;
 
   constructor(opts: DeckManagerOptions) {
     this.bounds = opts.bounds;
@@ -288,6 +298,22 @@ export class DeckManager {
     this.onLoadRecovered = opts.onLoadRecovered;
     this.onRenderProcessGone = opts.onRenderProcessGone;
     this.onViewClosed = opts.onViewClosed;
+    this.onLeaseChange = opts.onLeaseChange;
+    if (this.leases) {
+      this.unsubscribeLease = this.leases.onChange((accountId, summary) => {
+        if (this.activeDeckLease && this.activeDeckLease.isReleased()) {
+          this.activeDeckLease = null;
+        }
+        this.onLeaseChange?.(accountId, summary);
+        if (
+          !this.syncingDeckLease &&
+          this.pendingDeckLeaseAccountId === accountId &&
+          summary.exclusiveKind === null
+        ) {
+          this.syncDeckLease();
+        }
+      });
+    }
   }
 
   getActiveViewCount(): number {
@@ -328,6 +354,76 @@ export class DeckManager {
 
   getAccountLeaseSummary(accountId: string): AccountLeaseSummary | null {
     return this.leases?.getSummary(accountId) ?? null;
+  }
+
+  getActiveLeaseSummary(): AccountLeaseSummary | null {
+    return this.activeAccountId ? this.getAccountLeaseSummary(this.activeAccountId) : null;
+  }
+
+  getAccountLeaseMap(): Record<string, AccountLeaseSummary> {
+    const out: Record<string, AccountLeaseSummary> = {};
+    if (!this.leases) {
+      return out;
+    }
+    for (const summary of this.leases.listSummaries()) {
+      out[summary.accountId] = summary;
+    }
+    return out;
+  }
+
+  private releaseDeckLease(): void {
+    this.pendingDeckLeaseAccountId = null;
+    const prev = this.activeDeckLease;
+    if (!prev) {
+      return;
+    }
+    this.activeDeckLease = null;
+    prev.release();
+  }
+
+  syncDeckLease(): void {
+    if (!this.leases || this.syncingDeckLease) {
+      return;
+    }
+    this.syncingDeckLease = true;
+    try {
+      const activeId = this.activeAccountId;
+      const entry = activeId ? this.views.get(activeId) : undefined;
+      const boundsState = this.bounds.getState();
+      const shouldHold =
+        Boolean(activeId) &&
+        Boolean(entry) &&
+        boundsState.attached &&
+        Boolean(entry?.routeOpen) &&
+        !entry?.loadFailed &&
+        !entry?.needsReloadOnResume;
+
+      if (!shouldHold || !activeId) {
+        this.releaseDeckLease();
+        return;
+      }
+
+      if (
+        this.activeDeckLease &&
+        !this.activeDeckLease.isReleased() &&
+        this.activeDeckLease.accountId === activeId
+      ) {
+        this.pendingDeckLeaseAccountId = null;
+        return;
+      }
+
+      this.releaseDeckLease();
+      const handle = this.leases.holdForDeck(activeId, { label: 'Deck active view' });
+      if (handle) {
+        this.activeDeckLease = handle;
+        this.pendingDeckLeaseAccountId = null;
+      } else {
+        this.activeDeckLease = null;
+        this.pendingDeckLeaseAccountId = activeId;
+      }
+    } finally {
+      this.syncingDeckLease = false;
+    }
   }
 
   resolveEffectiveIsolation(record: DeckAccountRecord): EffectiveIsolation {
@@ -673,6 +769,7 @@ export class DeckManager {
             entry.failedLoadGen = targetGen;
             if (this.activeAccountId === entry.accountId) {
               this.bounds.setActiveView(null);
+              this.syncDeckLease();
             }
             this.onLoadFailed?.(entry.accountId, errObj);
           }
@@ -811,6 +908,7 @@ export class DeckManager {
       entry.failedLoadGen = entry.activeLoadGen;
       if (this.activeAccountId === entry.accountId) {
         this.bounds.setActiveView(null);
+        this.syncDeckLease();
       }
       this.onLoadFailed?.(entry.accountId, err);
     });
@@ -836,6 +934,7 @@ export class DeckManager {
         entry.failedLoadGen = null;
         if (this.activeAccountId === entry.accountId && entry.routeOpen && !entry.needsReloadOnResume) {
           this.bounds.setActiveView(entry.view);
+          this.syncDeckLease();
         }
         this.onLoadRecovered?.(entry.accountId);
       }
@@ -911,6 +1010,7 @@ export class DeckManager {
             entry.failedLoadGen = initGen;
             if (this.activeAccountId === entry.accountId) {
               this.bounds.setActiveView(null);
+              this.syncDeckLease();
             }
             this.onLoadFailed?.(entry.accountId, errObj);
           }
@@ -964,6 +1064,7 @@ export class DeckManager {
       }
       if (this.activeAccountId === accountId) {
         this.bounds.setActiveView(null);
+        this.syncDeckLease();
       }
       return false;
     }
@@ -978,6 +1079,7 @@ export class DeckManager {
     entry.needsReloadOnResume = false;
     if (this.activeAccountId === accountId) {
       this.bounds.setActiveView(entry.view);
+      this.syncDeckLease();
     }
     this.reloadEntryToTarget(entry, { forceLoadUrl: wasFailed });
     return true;
@@ -1033,6 +1135,7 @@ export class DeckManager {
 
     if (!wake) {
       this.bounds.setActiveView(null);
+      this.syncDeckLease();
       return false;
     }
 
@@ -1045,6 +1148,7 @@ export class DeckManager {
         existing.navGen += 1;
       }
       this.bounds.setActiveView(null);
+      this.syncDeckLease();
       return false;
     }
 
@@ -1066,6 +1170,7 @@ export class DeckManager {
     }
     entry.lastActiveAt = Date.now();
     this.bounds.setActiveView(entry.view);
+    this.syncDeckLease();
     return true;
   }
 
@@ -1079,6 +1184,7 @@ export class DeckManager {
       }
       if (this.activeAccountId === record.id) {
         this.bounds.setActiveView(null);
+        this.syncDeckLease();
       }
       return false;
     }
@@ -1102,6 +1208,7 @@ export class DeckManager {
       }
       if (this.activeAccountId === id) {
         this.bounds.setActiveView(null);
+        this.syncDeckLease();
       }
     }
   }
@@ -1117,6 +1224,9 @@ export class DeckManager {
     if (this.activeAccountId === accountId) {
       this.activeAccountId = null;
       this.bounds.setActiveView(null);
+      this.syncDeckLease();
+    } else if (this.activeDeckLease?.accountId === accountId || this.pendingDeckLeaseAccountId === accountId) {
+      this.releaseDeckLease();
     }
 
     const entry = this.views.get(accountId);
@@ -1238,6 +1348,9 @@ export class DeckManager {
   }
 
   disposeAll(): void {
+    this.releaseDeckLease();
+    this.unsubscribeLease?.();
+    this.unsubscribeLease = null;
     this.bounds.detachAll();
     this.bounds.setActiveView(null);
     for (const id of Array.from(this.views.keys())) {

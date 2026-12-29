@@ -25,6 +25,7 @@ export const RELAY_SUBPROTOCOL = 'rjmm-relay-v1';
 
 const ROOM_ID_RE = /^[A-Za-z0-9_-]{12,64}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const WORKER_SECRET_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,256}$/;
 
 const IPV4_STRICT_RE = /^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/;
 
@@ -158,11 +159,11 @@ function validateAesKey(keyStr) {
  *
  * Supported formats:
  * - LAN:    `http://<bindHost>:<port>/m/#t=<token>&k=<key>` (or `#t=<token>&k=<key>` with fallbackOrigin)
- * - Worker: `<workerBase>/m/#relay=<wss>&room=<room>&k=<key>` (or `#relay=<wss>&room=<room>&k=<key>`)
+ * - Worker: `<workerBase>/m/#relay=<wss>&room=<room>&k=<key>[&s=<secret>]` (or `#relay=...`)
  *
  * @param {string} raw
  * @param {string} [fallbackOrigin='']
- * @returns {{ mode: 'lan', hostUrl: string, token: string, key: string } | { mode: 'worker', relayUrl: string, roomId: string, key: string } | null}
+ * @returns {{ mode: 'lan', hostUrl: string, token: string, key: string } | { mode: 'worker', relayUrl: string, roomId: string, key: string, workerSecret?: string } | null}
  */
 export function parsePairingFragment(raw, fallbackOrigin = '') {
   const text = String(raw || '').trim();
@@ -171,7 +172,8 @@ export function parsePairingFragment(raw, fallbackOrigin = '') {
   }
 
   let fragment = '';
-  let originFromUrl = String(fallbackOrigin || '').trim();
+  const trustedOrigin = String(fallbackOrigin || '').trim();
+  let originFromUrl = trustedOrigin;
   const hashIdx = text.indexOf('#');
   if (hashIdx !== -1) {
     const before = text.slice(0, hashIdx).trim();
@@ -206,19 +208,26 @@ export function parsePairingFragment(raw, fallbackOrigin = '') {
     if (!normalized || !ROOM_ID_RE.test(room)) {
       return null;
     }
-    return {
+    const rawSecret = (sp.get('s') || '').trim();
+    if (rawSecret && !WORKER_SECRET_RE.test(rawSecret)) {
+      return null;
+    }
+    const cfg = {
       mode: 'worker',
       relayUrl: normalized.wsBase,
       roomId: room,
       key
     };
+    if (rawSecret) {
+      cfg.workerSecret = rawSecret;
+    }
+    return cfg;
   }
 
   const token = (sp.get('t') || '').trim();
   const explicitHost = (sp.get('host') || '').trim().replace(/\/+$/, '');
   const hostCandidate = explicitHost || originFromUrl.replace(/\/+$/, '');
-  const sameOriginRef = explicitHost ? originFromUrl : String(fallbackOrigin || originFromUrl).trim();
-  if (token && TOKEN_RE.test(token) && isAllowedLanHostUrl(hostCandidate, sameOriginRef)) {
+  if (token && TOKEN_RE.test(token) && isAllowedLanHostUrl(hostCandidate, trustedOrigin)) {
     return {
       mode: 'lan',
       hostUrl: hostCandidate,
@@ -292,12 +301,20 @@ export function loadSavedConnection(env = {}) {
       typeof obj.roomId === 'string' &&
       ROOM_ID_RE.test(obj.roomId)
     ) {
-      return {
+      const rawSecret = typeof obj.workerSecret === 'string' ? obj.workerSecret.trim() : '';
+      if (rawSecret && !WORKER_SECRET_RE.test(rawSecret)) {
+        return null;
+      }
+      const cfg = {
         mode: 'worker',
         relayUrl: normalizeRelayBaseUrl(obj.relayUrl).wsBase,
         roomId: obj.roomId,
         key: obj.key
       };
+      if (rawSecret) {
+        cfg.workerSecret = rawSecret;
+      }
+      return cfg;
     }
   } catch {
     // ignore corrupt localStorage entry
@@ -333,7 +350,7 @@ export function consumeUrlPairing(env = {}) {
     return parsed;
   }
   // Scrub fragments that appear to carry secret parameters even if malformed
-  if (/(?:^|[#&])(t|k|relay|room)=/i.test(loc.hash)) {
+  if (/(?:^|[#&])(t|k|relay|room|s)=/i.test(loc.hash)) {
     scrubUrlFragment(env);
   }
   return null;
@@ -466,8 +483,14 @@ export class MobileRelayClient {
     }
 
     const wsUrl = `${this.config.relayUrl}/ws?room=${encodeURIComponent(this.config.roomId)}&role=client`;
+    const protocols = [RELAY_SUBPROTOCOL];
+    const workerSecret =
+      typeof this.config.workerSecret === 'string' ? this.config.workerSecret.trim() : '';
+    if (workerSecret && WORKER_SECRET_RE.test(workerSecret)) {
+      protocols.push(`secret.${workerSecret}`);
+    }
     try {
-      const ws = new this.WebSocketImpl(wsUrl, [RELAY_SUBPROTOCOL]);
+      const ws = new this.WebSocketImpl(wsUrl, protocols);
       this.ws = ws;
       this.lastRxAt = Date.now();
 
@@ -553,7 +576,7 @@ export class MobileRelayClient {
       this.emitStatus({
         connected: true,
         hostOnline,
-        error: hostOnline ? null : 'Desktop RJ Musmul host is offline.'
+        error: hostOnline ? null : 'Desktop Musmul host is offline.'
       });
       return;
     }
@@ -561,7 +584,7 @@ export class MobileRelayClient {
     if (msg.type === 'error') {
       const errText =
         msg.message === 'host_offline'
-          ? 'Desktop RJ Musmul host is offline.'
+          ? 'Desktop Musmul host is offline.'
           : String(msg.message || 'Relay returned an error.');
       if (msg.message === 'host_offline') {
         this.emitStatus({ hostOnline: false, error: errText });

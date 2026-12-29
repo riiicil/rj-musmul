@@ -645,6 +645,27 @@ test('groupchat.js Direct Chat tab supports pickChatAttachment, createChatJob, c
 
   const dcInput = doc.getElementById('dcComposerInput');
   dcInput.value = 'Review the attached spec';
+  // M-28: With 0 ready Muse accounts, Send is gated and Ctrl+Enter does not submit
+  assert.equal(doc.getElementById('dcSendBtn').disabled, true, 'Direct Send must be disabled at 0 ready');
+  assert.equal(doc.getElementById('dcComposerReason').hidden, false);
+  dcInput.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.createChatJob.length, 0, 'Direct Ctrl+Enter must not submit at 0 ready');
+
+  // Make account ready -> Ctrl+Enter now submits with referenceIds & conversationId
+  const { getState } = await import('../../frontend/state.js');
+  setState({
+    groupChatCandidates: {
+      muse: [{ accountId: 'acc-1', name: 'Noah', ready: true, reason: null }],
+      providers: [],
+      clis: []
+    }
+  });
+  const { patchGroupChatLive } = await import('../../frontend/pages/groupchat.js');
+  patchGroupChatLive(getState());
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(doc.getElementById('dcSendBtn').disabled, false);
+
   dcInput.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 25));
 
@@ -1298,6 +1319,241 @@ test('4.5 P4U-01/02/03/04: modal focus preventScroll, inline errors, maxlength, 
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(doc.getElementById('dcAccountSelect').disabled, true, '#dcAccountSelect locked on existing thread');
   assert.ok(!doc.getElementById('dcMessagesList').textContent.includes('Completed'), 'default Completed badge hidden on assistant card');
+
+  cleanup();
+});
+
+test('Phase 4.6 M-08/M-27/M-28/M-38/M-39/M-40/M-41/M-61/M-62: Group Chat modal cap/aliases/modelOverride/a11y, readiness gate, scroll preservation, rev-gated conversationView, IME guard, Edit template confirm, and single-member copy', async () => {
+  const { doc, calls } = setupGroupChatEnv({
+    groups: [
+      {
+        id: 'grp-single',
+        name: 'Solo Room',
+        mode: 'commander',
+        sharedContext: 'Keep answers brief',
+        members: [
+          { id: 'm1', alias: 'Solo', kind: 'muse', accountId: 'acc-blocked', role: 'Custom Architect' }
+        ],
+        messages: []
+      }
+    ],
+    candidates: {
+      muse: [{ accountId: 'acc-blocked', name: 'BlockedAcc', ready: false, reason: 'Route blocked' }],
+      providers: [{ providerId: 'prov-1', name: 'OpenRouter', model: 'gpt-4o' }],
+      clis: []
+    },
+    conversations: {
+      'conv-rev': {
+        conversationId: 'conv-rev',
+        accountId: 'acc-blocked',
+        accountAlias: 'BlockedAcc',
+        busy: false,
+        turns: [
+          {
+            job: {
+              id: 'j-rev-1',
+              kind: 'chat',
+              origin: 'direct_chat',
+              prompt: 'Hi',
+              accountId: 'acc-blocked',
+              conversationId: 'conv-rev',
+              state: 'completed',
+              resultText: 'Hello there',
+              createdAt: Date.now()
+            },
+            assets: []
+          }
+        ]
+      }
+    },
+    studioSnapshot: {
+      jobs: [
+        {
+          id: 'j-rev-1',
+          kind: 'chat',
+          origin: 'direct_chat',
+          prompt: 'Hi',
+          accountId: 'acc-blocked',
+          conversationId: 'conv-rev',
+          state: 'completed',
+          resultText: 'Hello there',
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        }
+      ],
+      batches: [],
+      chains: [],
+      counts: { unfinished: 0, review: 0, failedUnseen: 0, running: 0, assets: 0 },
+      diskState: 'ok',
+      rev: 5
+    }
+  });
+
+  const { setState, getState } = await import('../../frontend/state.js');
+  const { renderGroupChatPage, patchGroupChatLive } = await import('../../frontend/pages/groupchat.js');
+  const { closeAllModals } = await import('../../frontend/components/dialog_modal.js');
+
+  setState({
+    groupChatTab: 'groups',
+    groupChatSelectedId: 'grp-single',
+    groupChatSearch: '',
+    groupChatPage: 1,
+    directChatConversationId: null,
+    directChatConversation: null
+  });
+
+  const stage = doc.getElementById('pageStage');
+  const cleanup = renderGroupChatPage(stage);
+  await new Promise((r) => setTimeout(r, 30));
+
+  // M-62: Single-member empty state must NOT advertise @mention
+  const emptyText = doc.getElementById('gcMessagesList').textContent;
+  assert.equal(emptyText.includes('@mention'), false, 'Single-member empty state must not mention @mention');
+
+  // M-28: Group Send gated at 0/1 ready with inline reason
+  const gcInp = doc.getElementById('gcComposerInput');
+  gcInp.value = 'Attempt send at 0 ready';
+  gcInp.dispatchEvent({ type: 'input' });
+  assert.equal(doc.getElementById('gcSendBtn').disabled, true, 'Group Send must be disabled at 0 ready');
+  assert.equal(doc.getElementById('gcComposerReason').hidden, false);
+  gcInp.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.send.length, 0, 'Ctrl+Enter must not submit when ready === 0');
+
+  // M-41: Group Ctrl+Enter ignores IME composing even when ready > 0
+  setState({
+    groupChatCandidates: {
+      muse: [{ accountId: 'acc-blocked', name: 'BlockedAcc', ready: true, reason: null }],
+      providers: [{ providerId: 'prov-1', name: 'OpenRouter', model: 'gpt-4o' }],
+      clis: []
+    }
+  });
+  patchGroupChatLive(getState());
+  gcInp.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, isComposing: true, preventDefault() {} });
+  gcInp.dispatchEvent({ type: 'keydown', key: 'Enter', ctrlKey: true, keyCode: 229, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls.send.length, 0, 'IME composing Ctrl+Enter must not send group message');
+
+  // M-38: Scoped aria-live announcer (not on #gcMessagesList) + near-bottom scroll preservation + keyed DOM patching
+  assert.equal(doc.getElementById('gcMessagesList').getAttribute('aria-live'), null);
+  assert.equal(doc.getElementById('gcLiveAnnouncer').getAttribute('aria-live'), 'polite');
+  const msgsEl = doc.getElementById('gcMessagesList');
+  setState({
+    groupChatDetail: {
+      ...getState().groupChatDetail,
+      messages: [
+        { id: 'm-1', seq: 1, role: 'user', content: 'First', status: 'done', createdAt: Date.now() },
+        { id: 'm-2', seq: 2, role: 'assistant', senderAlias: 'Solo', content: 'Reply 1', status: 'done', createdAt: Date.now() }
+      ]
+    }
+  });
+  patchGroupChatLive(getState());
+  const firstNode = msgsEl.querySelector('[data-message-id="m-1"]');
+  // Simulate user scrolled up (far from bottom)
+  msgsEl.scrollHeight = 1000;
+  msgsEl.clientHeight = 300;
+  msgsEl.scrollTop = 100;
+  setState({
+    groupChatDetail: {
+      ...getState().groupChatDetail,
+      messages: [
+        { id: 'm-1', seq: 1, role: 'user', content: 'First', status: 'done', createdAt: Date.now() },
+        { id: 'm-2', seq: 2, role: 'assistant', senderAlias: 'Solo', content: 'Reply 1', status: 'done', createdAt: Date.now() },
+        { id: 'm-3', seq: 3, role: 'assistant', senderAlias: 'Solo', content: 'Reply 2', status: 'done', createdAt: Date.now() }
+      ]
+    }
+  });
+  patchGroupChatLive(getState());
+  assert.equal(msgsEl.querySelector('[data-message-id="m-1"]'), firstNode, 'Keyed message node should be reused');
+  assert.equal(msgsEl.scrollTop, 100, 'Scrolled-up transcript must not snap to bottom on background message');
+
+  // M-08: Rapid double-click on #gcNewGroupBtn opens only ONE modal
+  doc.getElementById('gcNewGroupBtn').click();
+  doc.getElementById('gcNewGroupBtn').click();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 1, 'In-flight guard must prevent double-stacked New Group modals');
+
+  // M-40: Empty-member submit must NOT set aria-invalid on #gcModalAddMemberBtn; name field has aria-describedby
+  const nameInp = doc.getElementById('gcModalName');
+  assert.ok(String(nameInp.getAttribute('aria-describedby') || '').includes('gcModalNameError'));
+  nameInp.value = 'Squad Test';
+  doc.querySelector('[data-action="submit"]').click();
+  await new Promise((r) => setTimeout(r, 20));
+  const addBtn = doc.getElementById('gcModalAddMemberBtn');
+  assert.equal(addBtn.getAttribute('aria-invalid'), null, 'Never set aria-invalid on #gcModalAddMemberBtn');
+  assert.equal(doc.getElementById('gcModalMembersError').hidden, false);
+
+  // M-27: Reserved "all" alias, duplicate alias, modelOverride maxlength="160" + counter, and MAX_GROUP_MEMBERS = 24 cap
+  const candSel = doc.getElementById('gcModalCandidateSelect');
+  candSel.value = 'openai:prov-1';
+  addBtn.click();
+  assert.equal(doc.getElementById('gcModalMembersError').hidden, true, 'Adding a member clears empty-members error');
+  const modelInp = doc.querySelector('[data-member-idx="0"] [data-member-field="modelOverride"]');
+  assert.equal(modelInp.getAttribute('maxlength'), '160');
+  const modelCounter = doc.querySelector('[data-member-idx="0"] [data-member-counter="modelOverride"]');
+  modelInp.value = 'gpt-4o-mini';
+  modelInp.dispatchEvent({ type: 'input' });
+  assert.equal(modelCounter.textContent, '11/160');
+
+  const alias0 = doc.querySelector('[data-member-idx="0"] [data-member-field="alias"]');
+  assert.equal(alias0.getAttribute('aria-describedby'), 'gcModalMembersError');
+  alias0.value = 'all';
+  alias0.dispatchEvent({ type: 'input' });
+  assert.equal(doc.getElementById('gcModalMembersError').hidden, false);
+  assert.ok(doc.getElementById('gcModalMembersError').textContent.includes('reserved'));
+  assert.equal(alias0.getAttribute('aria-invalid'), 'true');
+
+  alias0.value = 'Architect';
+  alias0.dispatchEvent({ type: 'input' });
+  assert.equal(doc.getElementById('gcModalMembersError').hidden, true);
+  assert.equal(alias0.getAttribute('aria-invalid'), null);
+
+  // Duplicate alias validation
+  addBtn.click();
+  const alias1 = doc.querySelector('[data-member-idx="1"] [data-member-field="alias"]');
+  alias1.value = 'architect';
+  alias1.dispatchEvent({ type: 'input' });
+  assert.equal(doc.getElementById('gcModalMembersError').hidden, false);
+  assert.ok(doc.getElementById('gcModalMembersError').textContent.includes('Duplicate'));
+  alias1.value = 'Reviewer';
+  alias1.dispatchEvent({ type: 'input' });
+  assert.equal(doc.getElementById('gcModalMembersError').hidden, true);
+
+  // Cap at 24 members disables Add Member + shows hint
+  while (doc.querySelectorAll('.gc-modal-member-row').length < 24) {
+    addBtn.click();
+  }
+  assert.equal(addBtn.disabled, true, 'Add Member must disable at 24 members');
+  assert.equal(doc.getElementById('gcModalMemberCapHint').hidden, false);
+  closeAllModals({ immediate: true });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // M-61: Edit-mode template click confirms before overwriting custom roles
+  doc.getElementById('gcEditGroupBtn').click();
+  await new Promise((r) => setTimeout(r, 25));
+  doc.getElementById('gcModalToggleTemplatesBtn').click();
+  const firstTplBtn = doc.querySelector('.gc-template-card');
+  assert.ok(firstTplBtn);
+  firstTplBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(doc.querySelectorAll('.rc-modal-backdrop').length, 2, 'Edit-mode template click with custom roles must open confirm dialog');
+  closeAllModals({ immediate: true });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // M-39: patchGroupChatLive gates studioApi.conversationView on (lastDirectConvLoadedId, lastDirectConvLoadedRev)
+  doc.querySelector('[data-gc-tab="direct"]').click();
+  await new Promise((r) => setTimeout(r, 20));
+  doc.querySelector('[data-conversation-id="conv-rev"]').click();
+  await new Promise((r) => setTimeout(r, 20));
+  const convCallsAfterSelect = calls.conversationView.length;
+  patchGroupChatLive(getState());
+  patchGroupChatLive(getState());
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    calls.conversationView.length,
+    convCallsAfterSelect,
+    'Unrelated live patches at same rev must not fire redundant conversationView IPC'
+  );
 
   cleanup();
 });
