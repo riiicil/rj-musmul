@@ -1122,7 +1122,7 @@ test('2.0d visual craft & animation fixes: easing split, drawer, keyed tabs/chev
   });
   navigateTo('settings');
   assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, false);
-  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Toggles save immediately');
+  assert.equal(doc.getElementById('settingsAutosaveStatus').textContent, 'Auto-save on');
   assert.equal(doc.getElementById('settingsGlobalDisconnectWrap'), null);
   assert.ok(doc.querySelector('.profile-row.is-connected'));
   assert.ok(doc.querySelector('.profile-row.is-connected [data-disconnect]'));
@@ -3063,6 +3063,18 @@ test('Sub-Phase 5.4 2.3/2.4/2.5/B5/B12/B13/C4/A11: Network Drawer auto-connect, 
     doc.querySelector('[data-settings-tab="backup"]').dispatchEvent({ type: 'click' });
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+    const backupPane = doc.getElementById('settingsPane_backup');
+    assert.ok(doc.getElementById('settingsDiagGrid').classList.contains('rc-diag-grid'));
+    assert.equal(doc.getElementById('diagVersion'), null);
+    assert.equal(doc.getElementById('diagPlatform'), null);
+    assert.ok(doc.getElementById('diagDb'));
+    assert.ok(doc.getElementById('diagVault'));
+    assert.ok(doc.getElementById('diagDataDir'));
+    assert.ok(doc.getElementById('diagLogsDir'));
+    assert.equal(backupPane.textContent.includes('App Version'), false);
+    assert.equal(backupPane.textContent.includes('Platform'), false);
+    assert.ok(backupPane.textContent.includes('SQLite Mode / Schema'));
+    assert.ok(backupPane.textContent.includes('Vault Protection'));
     const backupOpenLogs = doc.getElementById('backupOpenLogsBtn');
     assert.ok(backupOpenLogs);
     backupOpenLogs.dispatchEvent({ type: 'click' });
@@ -3071,13 +3083,24 @@ test('Sub-Phase 5.4 2.3/2.4/2.5/B5/B12/B13/C4/A11: Network Drawer auto-connect, 
 
     doc.querySelector('[data-settings-tab="about"]').dispatchEvent({ type: 'click' });
     await new Promise((r) => setTimeout(r, 30));
-    assert.ok(doc.getElementById('settingsPane_about').classList.contains('is-active'));
+    const aboutPane = doc.getElementById('settingsPane_about');
+    assert.ok(aboutPane.classList.contains('is-active'));
     assert.equal(doc.getElementById('settingsAutosaveStatus').hidden, true);
+    const aboutLogo = doc.querySelector('.about-logo');
+    assert.equal(aboutLogo?.getAttribute('src'), 'assets/app_icon.png');
+    assert.equal(aboutLogo?.getAttribute('alt'), 'Musmul');
     assert.equal(doc.querySelector('.about-wordmark')?.textContent, 'Musmul');
+    assert.ok(doc.getElementById('aboutVersionBadge')?.textContent.startsWith('v'));
+    assert.ok(aboutPane.textContent.includes('Zero Telemetry & License'));
+    assert.ok(doc.getElementById('aboutRuntimeGrid').classList.contains('rc-diag-grid'));
+    assert.ok(aboutPane.textContent.includes('SQLite Mode / Schema'));
+    assert.equal(aboutPane.textContent.includes('SQLite Schema / Mode'), false);
     assert.equal(doc.getElementById('aboutElectron')?.textContent, '45.0.0');
-    doc.getElementById('aboutOpenLogsBtn').dispatchEvent({ type: 'click' });
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(openLogsCalls, 2);
+    assert.equal(aboutPane.textContent.includes('Local Paths'), false);
+    assert.equal(doc.getElementById('aboutDataDir'), null);
+    assert.equal(doc.getElementById('aboutLogsDir'), null);
+    assert.equal(doc.getElementById('aboutOpenLogsBtn'), null);
+    assert.equal(openLogsCalls, 1);
 
     doc.getElementById('aboutCopyInfoBtn').dispatchEvent({ type: 'click' });
     await new Promise((r) => setTimeout(r, 15));

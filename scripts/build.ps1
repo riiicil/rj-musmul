@@ -55,16 +55,38 @@ try {
   }
   if ($packExit -ne 0) { exit $packExit }
 
-  $packagedExe = Join-Path $repoRoot 'dist\win-unpacked\RJ Musmul.exe'
+  $rootPkg = Get-Content -Raw -Path (Join-Path $repoRoot 'package.json') | ConvertFrom-Json
+  $appVersion = ([string]$rootPkg.version).Trim()
+  if (-not $appVersion) {
+    throw "Root package.json is missing a valid 'version' field."
+  }
+
+  $distDir = Join-Path $repoRoot 'dist'
+  $winUnpacked = Join-Path $distDir 'win-unpacked'
+  $packagedExe = Join-Path $winUnpacked 'RJ Musmul.exe'
   if (-not (Test-Path $packagedExe)) {
     throw "Packaged executable missing: $packagedExe"
   }
+
+  Write-Host '[BUILD] Auditing dist/win-unpacked/ for forbidden secrets or scratch files...'
+  $forbiddenFileRegex = '(?i)(\.sqlite3(-wal|-shm)?$|^vault\.json$|^\.env(\..+)?$|\.env$|\.(key|pem|conf)$)'
+  $forbiddenDirRegex = '(?i)(^|[\\/])(bahan|scratch)([\\/]|$)'
+  $unpackedViolations = @()
+  Get-ChildItem -Path $winUnpacked -Recurse -Force | ForEach-Object {
+    $rel = $_.FullName.Substring($winUnpacked.Length).TrimStart('\', '/')
+    if ($rel -match $forbiddenDirRegex -or (-not $_.PSIsContainer -and $_.Name -match $forbiddenFileRegex)) {
+      $unpackedViolations += $_.FullName
+    }
+  }
+  if ($unpackedViolations.Count -gt 0) {
+    throw ("Packaging hygiene audit failed; forbidden item(s) found in win-unpacked:`n" + ($unpackedViolations -join "`n"))
+  }
+  Write-Host '[BUILD] win-unpacked hygiene audit passed.'
 
   Write-Host '[BUILD] Verifying packaged Electron fuses...'
   node scripts/verify_electron_fuses.mjs $packagedExe
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  $distDir = Join-Path $repoRoot 'dist'
   $artifacts = Get-ChildItem -Path $distDir -File -Filter '*.exe' | Sort-Object Name
   if (-not $artifacts -or $artifacts.Count -eq 0) {
     throw "No installer or portable .exe artifacts found in $distDir."
@@ -83,6 +105,57 @@ try {
   foreach ($line in $sumLines) {
     Write-Host "  $line"
   }
+
+  $installerExe = Join-Path $distDir 'rj-musmul-installer.exe'
+  if (-not (Test-Path $installerExe)) {
+    throw "Expected NSIS installer missing: $installerExe"
+  }
+
+  $releasesDir = Join-Path $repoRoot 'releases'
+  if (-not (Test-Path $releasesDir)) {
+    New-Item -ItemType Directory -Path $releasesDir -Force | Out-Null
+  }
+  $zipStage = Join-Path $distDir '_zip_stage'
+  $zipPath = Join-Path $releasesDir "v$appVersion.zip"
+  if (Test-Path $zipStage) { Remove-Item -Path $zipStage -Recurse -Force }
+  if (Test-Path $zipPath) { Remove-Item -Path $zipPath -Force }
+  New-Item -ItemType Directory -Path $zipStage -Force | Out-Null
+
+  Write-Host "[BUILD] Creating release archive releases/v$appVersion.zip..."
+  try {
+    Copy-Item -Path $installerExe -Destination (Join-Path $zipStage 'rj-musmul-installer.exe') -Force
+    Copy-Item -Path $sumsPath -Destination (Join-Path $zipStage 'SHA256SUMS.txt') -Force
+
+    foreach ($docFile in @('README.md', 'CHANGELOG.md', 'LICENSE', 'THIRD_PARTY_LICENSES.md')) {
+      $srcPath = Join-Path $repoRoot $docFile
+      if (-not (Test-Path $srcPath)) {
+        throw "Required release archive file missing: $srcPath"
+      }
+      Copy-Item -Path $srcPath -Destination (Join-Path $zipStage $docFile) -Force
+    }
+
+    foreach ($urlFile in @('SC.url', 'SUPPORT ME.url')) {
+      $urlSrc = Join-Path (Join-Path $repoRoot 'bahan') $urlFile
+      if (Test-Path $urlSrc) {
+        Copy-Item -Path $urlSrc -Destination (Join-Path $zipStage $urlFile) -Force
+        Write-Host "[BUILD] Included optional link: bahan/$urlFile"
+      } else {
+        Write-Host "[BUILD] Optional link not present (skipped): bahan/$urlFile"
+      }
+    }
+
+    Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+  } finally {
+    if (Test-Path $zipStage) {
+      Remove-Item -Path $zipStage -Recurse -Force
+    }
+  }
+
+  $zipItem = Get-Item -Path $zipPath
+  $zipSizeMb = [math]::Round($zipItem.Length / 1MB, 2)
+  $zipSha = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+  Write-Host "[BUILD] Release ZIP created: $zipPath ($($zipItem.Length) bytes / ${zipSizeMb} MiB)"
+  Write-Host "[BUILD] Release ZIP SHA-256: $zipSha"
   Write-Host '[BUILD_OK] Release packaging and verification completed.'
 } finally {
   Pop-Location

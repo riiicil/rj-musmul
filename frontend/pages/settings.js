@@ -39,8 +39,8 @@ const SETTINGS_TABS = Object.freeze([
 const AUTOSAVE_TABS = new Set(['network', 'privacy', 'workspace']);
 const SAVED_REVERT_MS = 2500;
 
-function idleAutosaveLabel(tabId) {
-  return tabId === 'network' ? 'Toggles save immediately' : 'Auto-save on';
+function idleAutosaveLabel() {
+  return 'Auto-save on';
 }
 
 function formatSanitizedSystemInfo(info) {
@@ -410,14 +410,6 @@ export function patchSettingsLiveStatus(statusInput, deckSnapshotInput, settings
   }
   renderSettingsProfiles(profList, snap.profiles || [], routeGlobal);
 
-  const diagVersion = document.getElementById('diagVersion');
-  if (diagVersion) {
-    diagVersion.textContent = String(status.version || '0.1.0-dev.0');
-  }
-  const diagPlatform = document.getElementById('diagPlatform');
-  if (diagPlatform) {
-    diagPlatform.textContent = String(status.platform || 'unknown');
-  }
   const diagDataDir = document.getElementById('diagDataDir');
   if (diagDataDir) {
     diagDataDir.textContent = String(status.dataDir || 'unavailable');
@@ -801,7 +793,7 @@ export function renderSettingsPage(container, stateInput) {
           </button>`
         ).join('')}
       </div>
-      <span class="rc-autosave-indicator" id="settingsAutosaveStatus" aria-live="polite"${AUTOSAVE_TABS.has(activeTab) ? '' : ' hidden'}>${idleAutosaveLabel(activeTab)}</span>
+      <span class="rc-autosave-indicator" id="settingsAutosaveStatus" aria-live="polite"${AUTOSAVE_TABS.has(activeTab) ? '' : ' hidden'}>${idleAutosaveLabel()}</span>
     </div>
 
     <div class="rc-settings-scroll">
@@ -1020,14 +1012,24 @@ export function renderSettingsPage(container, stateInput) {
           <button type="button" class="btn btn--sm" id="backupOpenLogsBtn">${ICONS.folderOpen} Open Logs Folder</button>
         </div>
 
-        <div class="rc-settings-panel rc-settings-diag-pad">
-          <div class="kv-grid" id="settingsDiagGrid">
-            <span class="kv-key">App Version</span><span class="kv-value" id="diagVersion"></span>
-            <span class="kv-key">Platform</span><span class="kv-value" id="diagPlatform"></span>
-            <span class="kv-key">Data Directory</span><span class="kv-value" id="diagDataDir"></span>
-            <span class="kv-key">Logs Directory</span><span class="kv-value" id="diagLogsDir"></span>
-            <span class="kv-key">SQLite Mode / Schema</span><span class="kv-value" id="diagDb"></span>
-            <span class="kv-key">Vault Protection</span><span class="kv-value" id="diagVault"></span>
+        <div class="rc-settings-panel">
+          <div class="rc-diag-grid" id="settingsDiagGrid">
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">SQLite Mode / Schema</span>
+              <span class="rc-diag-value" id="diagDb"></span>
+            </div>
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">Vault Protection</span>
+              <span class="rc-diag-value" id="diagVault"></span>
+            </div>
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">Data Directory</span>
+              <span class="rc-diag-value" id="diagDataDir"></span>
+            </div>
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">Logs Directory</span>
+              <span class="rc-diag-value" id="diagLogsDir"></span>
+            </div>
           </div>
         </div>
       </div>
@@ -1035,7 +1037,7 @@ export function renderSettingsPage(container, stateInput) {
       <div class="rc-settings-pane ${activeTab === 'about' ? 'is-active' : ''}" id="settingsPane_about" role="tabpanel" aria-labelledby="settingsTab_about" data-settings-pane="about">
         <div class="rc-settings-panel about-hero-card">
           <div class="about-hero-main">
-            <img class="about-logo" src="assets/logo_rj.png" alt="RJ" width="40" height="40" />
+            <img class="about-logo" src="assets/app_icon.png" alt="Musmul" width="40" height="40" />
             <div class="about-hero-copy">
               <div class="about-title-row">
                 <h2 class="about-wordmark">Musmul</h2>
@@ -1078,37 +1080,32 @@ export function renderSettingsPage(container, stateInput) {
           </div>
         </div>
 
-        <div class="rc-settings-panel rc-settings-diag-pad">
-          <div class="kv-grid" id="aboutRuntimeGrid">
-            <span class="kv-key">App Version</span><span class="kv-value mono tabular-nums" id="aboutVersion"></span>
-            <span class="kv-key">Electron</span><span class="kv-value mono tabular-nums" id="aboutElectron"></span>
-            <span class="kv-key">Chromium</span><span class="kv-value mono tabular-nums" id="aboutChromium"></span>
-            <span class="kv-key">Node.js</span><span class="kv-value mono tabular-nums" id="aboutNode"></span>
-            <span class="kv-key">SQLite Schema / Mode</span><span class="kv-value mono tabular-nums" id="aboutSqlite"></span>
-            <span class="kv-key">OS Platform / Arch</span><span class="kv-value mono tabular-nums" id="aboutOs"></span>
-          </div>
-        </div>
-
-        <div class="rc-settings-section-head mt-sm">
-          <div>
-            <h2 class="rc-settings-section-title">Local Paths</h2>
-            <p class="rc-settings-section-desc">Encrypted state, SQLite storage, and daily rotating redacted logs.</p>
-          </div>
-        </div>
-
         <div class="rc-settings-panel">
-          <div class="rc-settings-row about-path-row">
-            <div class="rc-toggle-copy">
-              <span class="rc-toggle-title">Data Directory</span>
-              <span class="rc-toggle-desc mono about-path-value" id="aboutDataDir"></span>
+          <div class="rc-diag-grid" id="aboutRuntimeGrid">
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">App Version</span>
+              <span class="rc-diag-value" id="aboutVersion"></span>
             </div>
-          </div>
-          <div class="rc-settings-row about-path-row">
-            <div class="rc-toggle-copy">
-              <span class="rc-toggle-title">Logs Directory</span>
-              <span class="rc-toggle-desc mono about-path-value" id="aboutLogsDir"></span>
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">Electron</span>
+              <span class="rc-diag-value" id="aboutElectron"></span>
             </div>
-            <button type="button" class="btn btn--sm" id="aboutOpenLogsBtn">${ICONS.folderOpen} Open Logs Folder</button>
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">Chromium</span>
+              <span class="rc-diag-value" id="aboutChromium"></span>
+            </div>
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">Node.js</span>
+              <span class="rc-diag-value" id="aboutNode"></span>
+            </div>
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">SQLite Mode / Schema</span>
+              <span class="rc-diag-value" id="aboutSqlite"></span>
+            </div>
+            <div class="rc-diag-item">
+              <span class="rc-diag-key">OS Platform / Arch</span>
+              <span class="rc-diag-value" id="aboutOs"></span>
+            </div>
           </div>
         </div>
       </div>
@@ -1355,22 +1352,18 @@ export function renderSettingsPage(container, stateInput) {
   // Hydrate Backup & Diagnostics tab
   shell.querySelector('#exportBackupBtn').addEventListener('click', () => openBackupModal('export'));
   shell.querySelector('#importBackupBtn').addEventListener('click', () => openBackupModal('import'));
-  shell.querySelector('#diagVersion').textContent = String(status.version || '0.1.0-dev.0');
-  shell.querySelector('#diagPlatform').textContent = String(status.platform || 'unknown');
   shell.querySelector('#diagDataDir').textContent = String(status.dataDir || 'unavailable');
   shell.querySelector('#diagLogsDir').textContent = String(settingsData.logsDir || status.logsDir || 'unavailable');
   shell.querySelector('#diagDb').textContent = `${status.dbMode || 'offline'} / v${status.dbSchemaVersion || 0}`;
   shell.querySelector('#diagVault').textContent = `${vault.level || 'plain'} (${vault.backend || 'unknown'}, entries: ${vault.entryCount || 0})`;
 
-  const bindOpenLogsButton = (btn) => {
-    if (!btn) {
-      return;
-    }
-    btn.addEventListener('click', async () => {
-      if (btn.disabled) {
+  const backupOpenLogsBtn = shell.querySelector('#backupOpenLogsBtn');
+  if (backupOpenLogsBtn) {
+    backupOpenLogsBtn.addEventListener('click', async () => {
+      if (backupOpenLogsBtn.disabled) {
         return;
       }
-      btn.disabled = true;
+      backupOpenLogsBtn.disabled = true;
       try {
         const res = await openLogsDir();
         if (res && res.ok === false) {
@@ -1379,19 +1372,15 @@ export function renderSettingsPage(container, stateInput) {
       } catch (err) {
         showToast(formatIpcError(err, 'Failed to open logs folder.'), 'err');
       } finally {
-        btn.disabled = false;
+        backupOpenLogsBtn.disabled = false;
       }
     });
-  };
-  bindOpenLogsButton(shell.querySelector('#backupOpenLogsBtn'));
-  bindOpenLogsButton(shell.querySelector('#aboutOpenLogsBtn'));
+  }
 
   // Hydrate About tab with immediate status fallback and live fetchAppInfo()
   let latestAppInfo = {
     version: status.version || '0.1.0-dev.0',
     platform: status.platform || 'unknown',
-    dataDir: status.dataDir || 'unavailable',
-    logsDir: settingsData.logsDir || status.logsDir || 'unavailable',
     electronVersion: '',
     chromeVersion: '',
     nodeVersion: '',
@@ -1419,8 +1408,6 @@ export function renderSettingsPage(container, stateInput) {
     shell.querySelector('#aboutNode').textContent = latestAppInfo.nodeVersion || 'unavailable';
     shell.querySelector('#aboutSqlite').textContent = `${latestAppInfo.dbMode || 'offline'} / v${latestAppInfo.dbSchemaVersion ?? 0}`;
     shell.querySelector('#aboutOs').textContent = osText;
-    shell.querySelector('#aboutDataDir').textContent = String(latestAppInfo.dataDir || 'unavailable');
-    shell.querySelector('#aboutLogsDir').textContent = String(latestAppInfo.logsDir || 'unavailable');
   };
   applyAboutInfo(latestAppInfo);
 
@@ -1497,7 +1484,7 @@ export function renderSettingsPage(container, stateInput) {
         !statusEl.classList.contains('is-saved') &&
         !statusEl.classList.contains('is-error')
       ) {
-        statusEl.textContent = idleAutosaveLabel(tabId);
+        statusEl.textContent = idleAutosaveLabel();
       }
     }
   };
@@ -1591,7 +1578,7 @@ export function renderSettingsPage(container, stateInput) {
         savedRevertTimer = null;
         if (!isDisposed && statusEl && statusEl.classList.contains('is-saved')) {
           statusEl.classList.remove('is-saved');
-          statusEl.textContent = idleAutosaveLabel(currentTab);
+          statusEl.textContent = idleAutosaveLabel();
         }
       }, SAVED_REVERT_MS);
     } else if (stateName === 'error') {
@@ -1599,7 +1586,7 @@ export function renderSettingsPage(container, stateInput) {
       statusEl.textContent = 'Save failed';
       showToast(formatIpcError(err, 'Failed to save settings.'), 'err');
     } else {
-      statusEl.textContent = idleAutosaveLabel(currentTab);
+      statusEl.textContent = idleAutosaveLabel();
     }
   };
 

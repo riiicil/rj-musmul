@@ -5,6 +5,7 @@ import {
   globalShortcut,
   ipcMain,
   Menu,
+  nativeImage,
   protocol,
   safeStorage,
   session,
@@ -181,6 +182,7 @@ import {
   resolveExtraResourcesDir,
   resolveFrontendDir,
   resolveIconPath,
+  resolveTrayIconCandidates,
   type AppDataLayout,
   type MigrateLegacyUserDataResult
 } from './paths';
@@ -1191,11 +1193,48 @@ function formatTrayVpnLabel(hud: HudRouteSummary | null): string {
   return `VPN: Connected - ${label}${ipPart}`;
 }
 
+const TRAY_FALLBACK_ICON_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAQAAAC1+jfqAAAAE0lEQVR42mNk+M9Qz0AEYBxVSFUAAP4CEQGqQ3xGAAAAAElFTkSuQmCC';
+
+function isCloseToTrayEnabled(): boolean {
+  return getSetting(CLOSE_TO_TRAY_KEY, '0') === '1';
+}
+
+function shouldKeepAliveInTray(): boolean {
+  return (
+    !isQuitting &&
+    !quitRequested &&
+    process.env.RJ_MUSMUL_HEADLESS_SMOKE !== '1' &&
+    Boolean(tray) &&
+    isCloseToTrayEnabled()
+  );
+}
+
+function createTrayImage(): Electron.NativeImage {
+  const candidates = resolveTrayIconCandidates({
+    baseDir: __dirname,
+    resourcesPath: process.resourcesPath
+  });
+  for (const candidate of candidates) {
+    try {
+      const img = nativeImage.createFromPath(candidate);
+      if (!img.isEmpty()) {
+        return process.platform === 'win32' ? img.resize({ width: 16, height: 16 }) : img;
+      }
+    } catch {
+      // Try next tray icon candidate.
+    }
+  }
+  dailyLogger?.log('tray', 'App icon missing or empty; using fallback tray icon');
+  return nativeImage.createFromDataURL(TRAY_FALLBACK_ICON_DATA_URL);
+}
+
 function hideToTray(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
   windowHiddenInTray = true;
+  mainWindow.setSkipTaskbar(true);
   mainWindow.hide();
   boundsController?.detachAll();
   deckManager?.syncDeckLease();
@@ -1206,9 +1245,12 @@ function showFromTray(): void {
     return;
   }
   windowHiddenInTray = false;
-  mainWindow.show();
+  mainWindow.setSkipTaskbar(false);
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
   }
   mainWindow.focus();
   syncActiveAccountViewport();
@@ -1242,26 +1284,24 @@ function rebuildTrayMenu(): void {
   }
 }
 
-function initTray(): void {
-  if (tray || process.env.RJ_MUSMUL_HEADLESS_SMOKE === '1') {
-    return;
+function initTray(): boolean {
+  if (tray) {
+    return true;
   }
-  const iconPath = resolveIconPath({
-    baseDir: __dirname,
-    resourcesPath: process.resourcesPath
-  });
-  if (!iconPath) {
-    dailyLogger?.log('tray', 'App icon missing; system tray disabled');
-    return;
+  if (process.env.RJ_MUSMUL_HEADLESS_SMOKE === '1') {
+    return false;
   }
   try {
-    tray = new Tray(iconPath);
+    const trayImage = createTrayImage();
+    tray = new Tray(trayImage);
     tray.on('click', () => showFromTray());
     tray.on('double-click', () => showFromTray());
     rebuildTrayMenu();
+    return true;
   } catch (err) {
     tray = null;
     dailyLogger?.log('tray', 'Failed to create system tray', err);
+    return false;
   }
 }
 
@@ -3103,6 +3143,9 @@ function registerIpcHandlers(): void {
         } else {
           throw new Error('Close to tray must be a boolean or "0"/"1".');
         }
+        if (isCloseToTrayEnabled()) {
+          initTray();
+        }
       }
       if (obj.studioSoundEnabled !== undefined) {
         if (typeof obj.studioSoundEnabled !== 'boolean') {
@@ -4334,11 +4377,15 @@ function createMainWindow(): BrowserWindow {
       !isQuitting &&
       !quitRequested &&
       process.env.RJ_MUSMUL_HEADLESS_SMOKE !== '1' &&
-      Boolean(tray) &&
-      getSetting(CLOSE_TO_TRAY_KEY, '0') === '1'
+      isCloseToTrayEnabled()
     ) {
-      event.preventDefault();
-      hideToTray();
+      if (!tray) {
+        initTray();
+      }
+      if (Boolean(tray)) {
+        event.preventDefault();
+        hideToTray();
+      }
     }
   });
 
@@ -4910,6 +4957,8 @@ app.on('before-quit', (event) => {
 });
 
 app.on('window-all-closed', () => {
-  app.quit();
+  if (process.platform !== 'darwin' && !shouldKeepAliveInTray()) {
+    app.quit();
+  }
 });
 }

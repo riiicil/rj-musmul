@@ -161,6 +161,36 @@ export function resolveIconPath(opts: ResolveIconPathOptions): string | undefine
 }
 
 /**
+ * Resolve ordered system tray icon candidates (`app.ico` first, `app.png` fallback).
+ */
+export function resolveTrayIconCandidates(opts: ResolveIconPathOptions): string[] {
+  const candidates = [
+    opts.resourcesPath ? path.join(opts.resourcesPath, 'icons', 'app.ico') : '',
+    path.resolve(opts.baseDir, '..', '..', 'resources', 'icons', 'app.ico'),
+    path.resolve(opts.baseDir, '..', 'resources', 'icons', 'app.ico'),
+    opts.resourcesPath ? path.join(opts.resourcesPath, 'icons', 'app.png') : '',
+    path.resolve(opts.baseDir, '..', '..', 'resources', 'icons', 'app.png'),
+    path.resolve(opts.baseDir, '..', 'resources', 'icons', 'app.png')
+  ];
+  const seen = new Set<string>();
+  const existing: string[] = [];
+  for (const candidate of candidates) {
+    if (!candidate) {
+      continue;
+    }
+    const normalized = path.resolve(candidate).toLowerCase();
+    if (seen.has(normalized)) {
+      continue;
+    }
+    if (isFile(candidate)) {
+      seen.add(normalized);
+      existing.push(candidate);
+    }
+  }
+  return existing;
+}
+
+/**
  * Resolve unified data, userData, and sessionData directories across override,
  * packaged, and dev runs.
  *
