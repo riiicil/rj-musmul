@@ -370,6 +370,10 @@ export function patchSettingsLiveStatus(statusInput, deckSnapshotInput, settings
   if (soundChk && !soundChk._saving) {
     soundChk.checked = settingsData.studioSoundEnabled === true;
   }
+  const closeToTrayChk = document.getElementById('setCloseToTray');
+  if (closeToTrayChk && !closeToTrayChk._saving) {
+    closeToTrayChk.checked = settingsData.closeToTray === true;
+  }
   renderSettingsProfiles(profList, snap.profiles || [], routeGlobal);
 
   const diagVersion = document.getElementById('diagVersion');
@@ -705,6 +709,7 @@ export function renderSettingsPage(container, stateInput) {
     globalHotkey: status.globalHotkey || 'ctrl+alt+v',
     autoSleepMinutes: 0,
     autoConnectRoute: false,
+    closeToTray: false,
     studioSoundEnabled: false,
     lastGlobalProfileId: null,
     defaultIsolation: {
@@ -910,6 +915,14 @@ export function renderSettingsPage(container, stateInput) {
               <span class="rc-toggle-desc">Play a subtle offline chime when Studio jobs finish or need review</span>
             </span>
             <span id="setStudioSoundSlot"></span>
+          </label>
+
+          <label class="rc-settings-row rc-settings-row-clickable" id="setCloseToTrayRow">
+            <span class="rc-toggle-copy">
+              <span class="rc-toggle-title">Keep running in system tray on close</span>
+              <span class="rc-toggle-desc">Hide the window to the notification area instead of quitting</span>
+            </span>
+            <span id="setCloseToTraySlot"></span>
           </label>
         </div>
 
@@ -1182,6 +1195,39 @@ export function renderSettingsPage(container, stateInput) {
       soundChk._saving = false;
       soundChk.disabled = false;
       soundSwitch.wrap.classList.remove('disabled');
+    }
+  });
+
+  const closeToTraySlot = shell.querySelector('#setCloseToTraySlot');
+  const closeToTraySwitch = makeSwitchControl(
+    'setCloseToTray',
+    settingsData.closeToTray === true,
+    { ariaLabel: 'Keep running in system tray on close' }
+  );
+  if (closeToTraySlot?.parentNode) {
+    closeToTraySlot.parentNode.insertBefore(closeToTraySwitch.wrap, closeToTraySlot);
+    closeToTraySlot.remove();
+  }
+  const closeToTrayChk = closeToTraySwitch.input;
+  closeToTrayChk.addEventListener('change', async () => {
+    const nextValue = Boolean(closeToTrayChk.checked);
+    closeToTrayChk._saving = true;
+    closeToTrayChk.disabled = true;
+    closeToTraySwitch.wrap.classList.add('disabled');
+    try {
+      const seq = nextSliceSeq('settingsData');
+      const updated = await updateSettings({ closeToTray: nextValue });
+      commitSliceIfCurrent('settingsData', seq, updated);
+      if (updated && typeof updated.closeToTray === 'boolean') {
+        closeToTrayChk.checked = updated.closeToTray;
+      }
+    } catch (err) {
+      closeToTrayChk.checked = !nextValue;
+      showToast(formatIpcError(err, 'Failed to update close-to-tray setting.'), 'err');
+    } finally {
+      closeToTrayChk._saving = false;
+      closeToTrayChk.disabled = false;
+      closeToTraySwitch.wrap.classList.remove('disabled');
     }
   });
 

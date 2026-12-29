@@ -13,7 +13,7 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 | **Phase 2** | `task/deck-viewport-and-ui-polish`, `task/direct-gateway-workforce-studio` | UI foundation polish & race hardening (`2.0a`–`2.0d`), CTA/sleep/folder/modal polish (`2.1`), HUD/sync/launchers (`2.2`), verbatim `muse4ai` Noise XX + Protobuf Direct Gateway (`2.3`), AI Employees/Account Swap/Tasks (`2.4`), Studio Image 2 / Video 2 queue (`2.5`), Workforce & Studio UI (`2.6`), lease/auto-connect/error/launcher hardening (`2.7`), Deck/Studio/Workforce UI polish (`2.8`), Studio UX polish (`4a04a38`, merged to `dev` at `2e4c50c`) | `[COMPLETE]` |
 | **Phase 3** | `task/agent-api-proxy-analytics` | Hardened REST `/v1`, stateless MCP (33 tools), OAuth 2.1, `cloudflared` tunnel, `cli/rjmusmul.mjs`, Muse Code Proxy (`:18421`), Usage Analytics, Connect UI, E2E audit remediations (`3.4`–`3.5`), live model fetch/sanitizer/Connect polish (`3.6`), & core hardening (`3.7`, merged to `dev` at `0e9f401`) | `[COMPLETE]` |
 | **Phase 4** | `task/group-chat-mobile-relay` | Gateway-backed Local Group Chat Studio (`4.1`), E2EE Mobile Companion PWA Relay (`4.2`), Audit Remediation (`4.3`–`4.6`), Batches 1-4 (`87c286d`, merged to `dev` at `137a143`; Supabase Room (formerly 4.3) `[DEFERRED -> 0.2.x+]`) | `[COMPLETE]` |
-| **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, pre-bundled `wireproxy.exe`, `verify_electron_fuses.mjs` gate, packaged `U-04` CDP smoke test, `THIRD_PARTY_LICENSES.md`, `audit-001` Tiers A/B, `5.1` hardening, `v0.1.0` release | `[COMPLETE]` |
+| **Phase 5** | `task/packaging-hardening-release` | NSIS/Portable packaging, `installer.nsh`, pre-bundled `wireproxy.exe`, `verify_electron_fuses.mjs` gate, packaged `U-04` CDP smoke test, `THIRD_PARTY_LICENSES.md`, `audit-001` Tiers A/B, `5.1` hardening (`d208803`), `5.2` chat/session/tray/logger, `5.3`–`5.4` post-5.1 UI/UX/About & `v0.1.0` rebuild | `[IN_PROGRESS]` |
 
 ---
 
@@ -277,9 +277,9 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 
 ---
 
-### Phase 5: Packaging, Hardening & `0.1.0` Release (`task/packaging-hardening-release`) `[COMPLETE]` (awaiting `[OWNER CHECKPOINT 5]`)
+### Phase 5: Packaging, Hardening & `0.1.0` Release (`task/packaging-hardening-release`) `[IN_PROGRESS]`
 
-#### Sub-Phase 5.1 — `build(packaging): configure nsis, portable, fuses gate, and cdp smoke` `[COMPLETE]`
+#### Sub-Phase 5.1 — `build(packaging): configure nsis, portable, fuses gate, and cdp smoke` (`d208803`) `[COMPLETE]`
 - **Release Gates (`M-04`, `M-54`, `M-118`, `D-3`, `D-8`):**
   - [x] `M-04`: Pre-bundled `resources/tools/wireproxy.exe` -> `tools/wireproxy.exe` in `electron/package.json` `extraResources` (`10,666,496` B, SHA-256 `b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f`; binary never committed to git).
   - [x] `M-54`: Completed `THIRD_PARTY_LICENSES.md` (`42,127` B packaged under `resources/`) with bundled font `OFL-1.1` (`Inter`, `JetBrains Mono`, `Plus Jakarta Sans`), `Lucide` `ISC` (+ Feather MIT), full sidecar license texts (`wireproxy` ISC, `Xray-core` MPL-2.0 retaining upstream URL, `cloudflared` Apache-2.0 — MPL-2.0 & Apache-2.0 verified byte-identical vs Chromium notices), and `Electron`/`esbuild` MIT notices.
@@ -311,4 +311,17 @@ This document tracks **RJ Musmul** (`0.1.0-dev.0` -> `0.1.0`) across Phases 0–
 - **Explicitly Kept (`audit-001` Tier C per `DESIGN.md`):**
   - [x] Preserved Raycast Dark Precision base, inline Lucide icons, offline `Inter` (`ss03`) / `JetBrains Mono` / `Plus Jakarta Sans`, `2px` teal active rail pill, animated Studio running border glow, version pill, Deck sidebar route card, modal confirmation flows, and semantic toast titles.
 - **Gate:**
-  - [x] `scripts/build.ps1` exit `0` (`3m7s`): `[CHECK_OK]` (`[EMOJI_OK]` `180` files / `0` emoji, `[VERSION_OK]` `0.1.0`, `tsc` + `esbuild` `65875` B, `339/339` core, `69/69` frontend, `0` em-dashes in `frontend/`), `electron-builder` `26.18.0` built `dist/rj-musmul-installer.exe` (`126,767,241` B), `dist/RJ Musmul-Portable-0.1.0-x64.exe` (`115,454,042` B), `dist/SHA256SUMS.txt`, `[FUSES_OK]`, and packaged `scripts/cdp_smoke.mjs --exe "dist/win-unpacked/RJ Musmul.exe"` `[CDP_SMOKE_OK]` (3 sessions, `0` errors, `0` orphans) -> awaiting `[OWNER CHECKPOINT 5]` before merging `dev` -> `main` and tagging `v0.1.0`.
+  - [x] `scripts/build.ps1` exit `0` (`3m7s`): `[CHECK_OK]` (`[EMOJI_OK]` `180` files / `0` emoji, `[VERSION_OK]` `0.1.0`, `tsc` + `esbuild` `65875` B, `339/339` core, `69/69` frontend, `0` em-dashes in `frontend/`), `electron-builder` `26.18.0` built `dist/rj-musmul-installer.exe` (`126,767,241` B), `dist/RJ Musmul-Portable-0.1.0-x64.exe` (`115,454,042` B), `dist/SHA256SUMS.txt`, `[FUSES_OK]`, and packaged `scripts/cdp_smoke.mjs --exe "dist/win-unpacked/RJ Musmul.exe"` `[CDP_SMOKE_OK]` (3 sessions, `0` errors, `0` orphans).
+
+#### Sub-Phase 5.2 — `fix(core): fix chat framing, unified session, tray, and daily logs` `[COMPLETE]`
+- [x] `C1` (`electron/src/addons/groupChat.ts`, `tests/core/group_chat.test.mjs`): Removed `<untrusted_request>` from `UNTRUSTED_DATA_INSTRUCTION` and unwrapped operator `[Current Request]` (`cleanQuestion`) while keeping all peer/external `<untrusted_*>` delimiters intact.
+- [x] `2.2` + `C2` (`electron/src/paths.ts`, `electron/src/main.ts`, `tests/core/paths.test.mjs`): Added pure testable `resolveAppDataLayout()` and one-time non-destructive `migrateLegacyUserDataIfNeeded()` (`LEGACY_MIGRATION_MARKER`, skips `Singleton*`/`lockfile`, preserves legacy folder); `RJ_MUSMUL_DATA_DIR` -> `<override>/user-data`; packaged -> `%LOCALAPPDATA%\.rjmusmul` + `electron-session`; dev -> isolated `%LOCALAPPDATA%\.rjmusmul\dev` + `electron-session-dev`; applied `app.setPath('userData'/'sessionData')` before `app.requestSingleInstanceLock()` and `app.whenReady()`.
+- [x] `2.1` (`electron/src/main.ts`, `electron/src/preload.ts`, `frontend/services/ipc_bridge.js`, `frontend/pages/settings.js`, `tests/core/tray_and_session.test.mjs`): Added System Tray (`Tray`/`Menu`), `close_to_tray` setting (default `'0'`, instant-save `#setCloseToTray` switch via `makeSwitchControl` under Workspace & Hotkeys), guarded `win.on('close')` calling `hideToTray()` (`win.hide()`, `boundsController?.detachAll()`, `deckManager?.syncDeckLease()`, `windowHiddenInTray` guard), centralized `showFromTray()` (tray click/double-click, `Show Musmul`, `second-instance`, `toggleWindowFromHotkey`), dynamic tray menu on `hybridRouter.onStatusChange`, and `quitRequested = true` triggering full `before-quit` `runBoundedTeardown(...)` + `destroyTray()`.
+- [x] `2.4` core (`electron/src/lifecycle/dailyLogger.ts`, `electron/src/main.ts`, `electron/src/preload.ts`, `frontend/services/ipc_bridge.js`, `tests/core/daily_logger.test.mjs`): Implemented pure-TS `DailyLogger` (zero Electron imports, `RJ_LOGS_DIR` override, 14-day prune, 12-rule `redactSensitiveText` adding `Cookie:`/`Set-Cookie:` and `://user:pass@` imported/re-exported by `groupChat.ts`), wired lifecycle/error logging across `main.ts`, and exposed `app:openLogsDir` (`shell.openPath`) + `app:getInfo` via `handleTrustedIpc` plus `logsDir` on `app:getStatus`/`getSettingsSnapshot()`.
+- [x] Gate: `scripts/check.ps1` exit `0` (`19s`, `[CHECK_OK]`: `[EMOJI_OK]` `183` files / `0` native emoji, `[VERSION_OK]` `0.1.0`, `tsc` + `esbuild` `65,875` B, `347/347` core, `69/69` frontend, `0` em-dashes in `frontend/`, `preload-muse.ts` untouched, `[FUSES_OK]`).
+
+#### Sub-Phase 5.3 — Post-5.1 UI/CSS/Modal Fixes `[PLANNED]`
+- [ ] `A1`–`A5`, `B1`–`B4`, `A8`–`A10` + live CDP assertions.
+
+#### Sub-Phase 5.4 — Post-5.1 UX Polish, About Tab & Final `0.1.0` Rebuild `[PLANNED]`
+- [ ] `2.3`, `2.4` UI, `2.5` (`About` tab), `A6`/`A7`/`A11`–`A13`, `B5`–`B13`, `C3`–`C7`, doc hash backfills, `scripts/build.ps1`, packaged `cdp_smoke.mjs`, and `[OWNER CHECKPOINT 5]`.

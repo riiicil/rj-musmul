@@ -4,6 +4,7 @@ export interface AppStatusPayload {
   version: string;
   platform: string;
   dataDir: string;
+  logsDir?: string;
   dbSchemaVersion: number;
   dbMode: string;
   vault: {
@@ -38,6 +39,13 @@ contextBridge.exposeInMainWorld('rjMusmul', {
   getVersion: () => ipcRenderer.invoke('app:getVersion') as Promise<string>,
   getPlatform: () => ipcRenderer.invoke('app:getPlatform') as Promise<string>,
   getAppStatus: () => ipcRenderer.invoke('app:getStatus') as Promise<AppStatusPayload>,
+  getAppInfo: () => ipcRenderer.invoke('app:getInfo'),
+  openLogsDir: () =>
+    ipcRenderer.invoke('app:openLogsDir') as Promise<{
+      ok: boolean;
+      path: string;
+      error?: string;
+    }>,
   setOverlayOpen: (open: boolean, seq?: number) =>
     ipcRenderer.invoke('deck:setOverlayOpen', Boolean(open), seq) as Promise<boolean>,
   setRoute: (route: string) =>

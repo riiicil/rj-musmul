@@ -5,6 +5,9 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  LEGACY_MIGRATION_MARKER,
+  migrateLegacyUserDataIfNeeded,
+  resolveAppDataLayout,
   resolveExtraResourcesDir,
   resolveFrontendDir,
   resolveIconPath
@@ -109,6 +112,131 @@ test('resolveIconPath finds repo icon in dev mode and resourcesPath icon first w
       resourcesPath: resDir
     });
     assert.equal(path.resolve(resolved), iconFile);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveAppDataLayout handles RJ_MUSMUL_DATA_DIR override, packaged, and isolated dev layouts', () => {
+  const tmp = makeTempDir('rjmm-layout-');
+  try {
+    const overrideDir = path.join(tmp, 'smoke-data');
+    const localAppData = path.join(tmp, 'LocalAppData');
+    const appData = path.join(tmp, 'RoamingAppData');
+
+    const overrideLayout = resolveAppDataLayout({
+      isPackaged: true,
+      env: {
+        RJ_MUSMUL_DATA_DIR: overrideDir,
+        LOCALAPPDATA: localAppData,
+        APPDATA: appData
+      }
+    });
+    assert.equal(overrideLayout.mode, 'override');
+    assert.equal(overrideLayout.dataDir, path.resolve(overrideDir));
+    assert.equal(overrideLayout.userDataDir, path.join(path.resolve(overrideDir), 'user-data'));
+    assert.equal(overrideLayout.sessionDataDir, overrideLayout.userDataDir);
+    assert.equal(overrideLayout.legacyUserDataDir, null);
+    assert.equal(overrideLayout.shouldApplyUserDataPath, true);
+
+    const overrideExplicitArg = resolveAppDataLayout({
+      isPackaged: false,
+      env: { RJ_MUSMUL_DATA_DIR: overrideDir },
+      hasExplicitUserDataArg: true
+    });
+    assert.equal(overrideExplicitArg.shouldApplyUserDataPath, false);
+
+    const packagedLayout = resolveAppDataLayout({
+      isPackaged: true,
+      env: { LOCALAPPDATA: localAppData, APPDATA: appData }
+    });
+    assert.equal(packagedLayout.mode, 'packaged');
+    assert.equal(packagedLayout.dataDir, path.join(localAppData, '.rjmusmul'));
+    assert.equal(
+      packagedLayout.userDataDir,
+      path.join(localAppData, '.rjmusmul', 'electron-session')
+    );
+    assert.equal(packagedLayout.sessionDataDir, packagedLayout.userDataDir);
+    assert.equal(
+      packagedLayout.legacyUserDataDir,
+      path.join(appData, '@rj-musmul', 'electron')
+    );
+
+    const devLayout = resolveAppDataLayout({
+      isPackaged: false,
+      env: { LOCALAPPDATA: localAppData, APPDATA: appData }
+    });
+    assert.equal(devLayout.mode, 'dev');
+    assert.equal(devLayout.dataDir, path.join(localAppData, '.rjmusmul', 'dev'));
+    assert.equal(
+      devLayout.userDataDir,
+      path.join(localAppData, '.rjmusmul', 'electron-session-dev')
+    );
+    assert.equal(devLayout.sessionDataDir, devLayout.userDataDir);
+    assert.equal(devLayout.legacyUserDataDir, null);
+
+    // Ensure dev dataDir/vault/session never collide with packaged paths.
+    assert.notEqual(devLayout.dataDir, packagedLayout.dataDir);
+    assert.notEqual(devLayout.userDataDir, packagedLayout.userDataDir);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('migrateLegacyUserDataIfNeeded performs one-time non-destructive copy and skips lock files', () => {
+  const tmp = makeTempDir('rjmm-migrate-');
+  try {
+    const legacyDir = path.join(tmp, 'legacy');
+    const targetDir = path.join(tmp, 'target');
+
+    assert.equal(
+      migrateLegacyUserDataIfNeeded({ legacyDir, targetDir }).reason,
+      'missing-legacy'
+    );
+    assert.equal(
+      migrateLegacyUserDataIfNeeded({ legacyDir, targetDir: legacyDir }).reason,
+      'same-dir'
+    );
+
+    fs.mkdirSync(path.join(legacyDir, 'Partitions', 'acc-1'), { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'Local State'), '{"os_crypt":{}}', 'utf8');
+    fs.writeFileSync(path.join(legacyDir, 'Partitions', 'acc-1', 'Cookies'), 'cookie-data', 'utf8');
+    fs.writeFileSync(path.join(legacyDir, 'SingletonLock'), 'lock', 'utf8');
+    fs.writeFileSync(path.join(legacyDir, 'lockfile'), 'lock', 'utf8');
+
+    fs.mkdirSync(targetDir, { recursive: true });
+    const first = migrateLegacyUserDataIfNeeded({ legacyDir, targetDir });
+    assert.equal(first.migrated, true);
+    assert.equal(first.reason, 'copied');
+    assert.equal(first.copiedEntries, 2);
+    assert.equal(fs.existsSync(path.join(targetDir, 'Local State')), true);
+    assert.equal(
+      fs.readFileSync(path.join(targetDir, 'Partitions', 'acc-1', 'Cookies'), 'utf8'),
+      'cookie-data'
+    );
+    assert.equal(fs.existsSync(path.join(targetDir, 'SingletonLock')), false);
+    assert.equal(fs.existsSync(path.join(targetDir, 'lockfile')), false);
+    assert.equal(fs.existsSync(path.join(targetDir, LEGACY_MIGRATION_MARKER)), true);
+    // Non-destructive: legacy folder and contents remain untouched.
+    assert.equal(fs.existsSync(path.join(legacyDir, 'Local State')), true);
+    assert.equal(fs.existsSync(path.join(legacyDir, 'Partitions', 'acc-1', 'Cookies')), true);
+
+    // Re-running is a no-op.
+    const second = migrateLegacyUserDataIfNeeded({ legacyDir, targetDir });
+    assert.equal(second.migrated, false);
+    assert.equal(second.reason, 'already-initialized');
+
+    // Target with existing Local State (without marker) is also left untouched.
+    const existingTarget = path.join(tmp, 'existing-target');
+    fs.mkdirSync(existingTarget, { recursive: true });
+    fs.writeFileSync(path.join(existingTarget, 'Local State'), '{"keep":true}', 'utf8');
+    const skipped = migrateLegacyUserDataIfNeeded({ legacyDir, targetDir: existingTarget });
+    assert.equal(skipped.migrated, false);
+    assert.equal(skipped.reason, 'already-initialized');
+    assert.equal(
+      fs.readFileSync(path.join(existingTarget, 'Local State'), 'utf8'),
+      '{"keep":true}'
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
